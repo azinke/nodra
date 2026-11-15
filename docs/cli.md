@@ -1,12 +1,15 @@
-# Local execution and the `nod` CLI
+# Local and OCI execution with the `nod` CLI
 
 Build with `go build ./cmd/nod`, or use `go run ./cmd/nod`. Go 1.24 or later is
-required. Phase 2 supports provider-neutral JSON workflows and local processes;
-it does **not** implement GitLab YAML, containers, artifact/cache
-transfer, or persistent logs. Unsupported settings and source fields fail closed.
+required. The CLI supports provider-neutral JSON workflows and an intentionally
+bounded GitLab CI frontend. GitLab syntax is lowered to the shared workflow
+model; image jobs run through Podman or Docker, while jobs without an image use
+local processes. This is not GitLab Runner parity: unsupported semantics fail
+closed rather than being ignored or guessed.
 
 ```sh
 nod validate --file examples/workflow.json
+nod validate --frontend gitlab --file .gitlab-ci.yml
 nod plan report --file examples/workflow.json --format json
 nod run report --file examples/workflow.json --concurrency 2
 nod run --file examples/workflow.json --quiet --format json >result.json
@@ -28,6 +31,62 @@ fields (including incorrect case), null values, duplicate object members,
 multiple documents, invalid versions, invalid graphs, and unsupported execution
 fields are rejected. `validate` and `plan` check local executables/directories
 without executing commands or resolving secrets.
+
+Select `--frontend gitlab --file .gitlab-ci.yml` (or set `frontend: gitlab` in
+settings) to load GitLab CI YAML. The frontend targets the current stable
+GitLab CI syntax documented as of November 2026, but only the features below
+are implemented:
+
+| Area | Supported behavior |
+| --- | --- |
+| Loading and merge | Local `include` paths/globs under the workspace; include files merge in order and the root file wins. YAML anchors/aliases, map merge keys, hidden job templates, and `extends` deep merges are supported. Arrays are replaced. |
+| Defaults and variables | `default` keys `image`, `before_script`, `after_script`, `retry`, `timeout`, and `variables`; `inherit:default` and `inherit:variables`; top-level, job, workflow-rule, and job-rule variables. `--env NAME=VALUE` values are available as pipeline variables. |
+| Pipeline and jobs | `stages`, `workflow:rules`, `stage`, `script`, `before_script`, `after_script`, `image`/`image:name`, `extends`, and `variables`. The default stages are `.pre`, `build`, `test`, `deploy`, `.post`. |
+| Eligibility and graph | Ordered first-match `rules` with `if`, `exists`, `when`, `allow_failure`, and `variables`; `needs` job lists, `optional`, `needs: []`, and `needs:artifacts: false`; implicit prior-stage barriers. `rules:if` supports variables, parentheses, `!`, `&&`, `||`, `==`, `!=`, `=~`, and `!~`. |
+
+GitLab scripts default to `sh`. Use `--shell bash` (or an executable path) with
+`validate`, `plan`, or `run` to select another POSIX-style shell; the executable
+must be available locally or in the job image. The Go frontend API also accepts
+`gitlab.Frontend{Shell: "bash"}`.
+| Policies | `when: on_success`, `on_failure`, `always`, or `manual`; boolean `allow_failure`; retries only as `{max: N, when: script_failure}`; positive Go-duration `timeout` values. |
+| Image execution | `image` names run as OCI containers using the first available `podman` or `docker` on the explicitly configured `PATH`. The workspace is mounted read-write at `/workspace`; `--offline` disables image pulls. |
+
+```yaml
+stages: [build, test]
+default:
+  image: golang:1.26
+variables:
+  GOFLAGS: -mod=readonly
+build:
+  stage: build
+  script:
+    - go build ./...
+test:
+  stage: test
+  needs: [build]
+  script:
+    - go test ./...
+```
+
+`rules:exists` checks workspace-relative paths/globs. Supply GitLab/predefined
+pipeline variables explicitly when evaluating rules that depend on repository
+or pipeline context. `CI_PROJECT_DIR`, `CI_JOB_NAME`, and `CI_JOB_STAGE` are
+provided for lowered jobs. `before_script` and `script` share a shell;
+`after_script` runs in a fresh shell and does not change the job exit status.
+
+The frontend rejects remote/project/template/component includes, include
+conditions, `spec:inputs`, `!reference`, `rules:changes`, and unsupported
+keywords such as `services`, `artifacts`, `cache`, `parallel`, `environment`,
+`trigger`, and `release`. Artifact/cache transfer, service containers, runner
+tags, delayed/manual interaction parity, and external GitLab integrations are
+not implemented in this milestone. `needs:artifacts: true`, retry policies
+other than script failures, and unsupported `image` options are errors.
+
+OCI containers are **not a security sandbox**. They receive the caller's
+workspace read-write and run with the container runtime's configured privileges
+and network access. Images may be pulled unless `--offline` is set. A canceled
+container job stops the runtime client; container cleanup behavior ultimately
+depends on the installed OCI runtime.
 
 ```json
 {

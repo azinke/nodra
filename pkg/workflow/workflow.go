@@ -21,6 +21,8 @@ type Dependency struct {
 	JobID     string    `json:"job"`
 	Condition Condition `json:"condition"`
 	Optional  bool      `json:"optional,omitempty"`
+	// AnyOf groups all AnyOf dependencies on a job into one OR condition.
+	AnyOf bool `json:"any_of,omitempty"`
 }
 
 type Command struct {
@@ -29,6 +31,7 @@ type Command struct {
 	Dir     string            `json:"dir,omitempty"`
 	Env     map[string]string `json:"env,omitempty"`
 	Timeout time.Duration     `json:"timeout_ns,omitempty"`
+	Image   string            `json:"image,omitempty"`
 }
 
 type Job struct {

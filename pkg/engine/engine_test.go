@@ -257,6 +257,43 @@ func TestRunFailureConditionAndManualGate(t *testing.T) {
 	}
 }
 
+func TestRunAnyFailureDependencyGroup(t *testing.T) {
+	backend := &fakeBackend{exitCodes: map[string][]int{"failed": {1}}}
+	engine := newTestEngine(t, backend)
+	graph := newWorkflow(t,
+		workflow.Job{ID: "failed", Action: workflow.Command{Path: "false"}},
+		workflow.Job{ID: "passed", Action: workflow.Command{Path: "true"}},
+		workflow.Job{ID: "recover", Action: workflow.Command{Path: "recover"}, Dependencies: []workflow.Dependency{
+			{JobID: "failed", Condition: workflow.OnFailure, AnyOf: true},
+			{JobID: "passed", Condition: workflow.OnFailure, AnyOf: true},
+		}},
+	)
+	result, err := engine.Run(context.Background(), plan(t, engine, graph), RunOptions{Concurrency: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Jobs[2].Status != StatusSuccess {
+		t.Fatalf("recovery job status = %q, want success", result.Jobs[2].Status)
+	}
+}
+
+func TestAllowFailureManualGateSatisfiesSuccessDependency(t *testing.T) {
+	engine := newTestEngine(t, &fakeBackend{})
+	graph := newWorkflow(t,
+		workflow.Job{ID: "approval", Action: workflow.Command{Path: "approve"}, Manual: true, AllowFailure: true},
+		workflow.Job{ID: "next", Action: workflow.Command{Path: "next"}, Dependencies: []workflow.Dependency{
+			{JobID: "approval", Condition: workflow.OnSuccess},
+		}},
+	)
+	result, err := engine.Run(context.Background(), plan(t, engine, graph), RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Outcome != OutcomeSuccess || result.Jobs[0].Status != StatusManual || result.Jobs[1].Status != StatusSuccess {
+		t.Fatalf("manual stage statuses = %#v", result.Jobs)
+	}
+}
+
 func TestManualGateProducesIncompleteOutcome(t *testing.T) {
 	engine := newTestEngine(t, &fakeBackend{})
 	graph := newWorkflow(t,

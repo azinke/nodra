@@ -42,6 +42,59 @@ func testSource(t *testing.T, mode string) string {
 	return fmt.Sprintf(`{"version":1,"jobs":[{"id":"x","command":%s}]}`, testCommand(t, mode))
 }
 
+func TestGitLabFrontendValidationUsesSharedWorkflowAPI(t *testing.T) {
+	dir := t.TempDir()
+	config := `stages: [build, test]
+variables:
+  MODE: test
+build:
+  stage: build
+  script:
+    - echo "$MODE"
+test:
+  stage: test
+  needs: [build]
+  script: '[[ -n "${BASH_VERSION:-}" ]] && echo verified'
+`
+	if err := os.WriteFile(filepath.Join(dir, ".gitlab-ci.yml"), []byte(config), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	code := Execute(context.Background(), []string{
+		"validate", "--frontend", "gitlab", "--file", ".gitlab-ci.yml", "--format", "json",
+	}, Options{
+		Dir: dir, UserConfig: filepath.Join(dir, "user.yaml"), Stdout: &stdout, Stderr: &stderr,
+		LookupEnv: func(name string) (string, bool) {
+			if name == "PATH" {
+				return os.Getenv("PATH"), true
+			}
+			return "", false
+		},
+	})
+	if code != 0 {
+		t.Fatalf("code=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stdout.String(), `"valid":true`) || strings.Contains(stderr.String(), "echo verified") {
+		t.Fatalf("GitLab validation result: stdout=%s stderr=%s", stdout.String(), stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	code = Execute(context.Background(), []string{
+		"run", "--frontend", "gitlab", "--shell", "bash", "--file", ".gitlab-ci.yml", "--format", "json",
+	}, Options{
+		Dir: dir, UserConfig: filepath.Join(dir, "user.yaml"), Stdout: &stdout, Stderr: &stderr,
+		LookupEnv: func(name string) (string, bool) {
+			if name == "PATH" {
+				return os.Getenv("PATH"), true
+			}
+			return "", false
+		},
+	})
+	if code != 0 || !strings.Contains(stderr.String(), "verified") {
+		t.Fatalf("GitLab run code=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	}
+}
+
 func TestCLIProcessHelper(t *testing.T) {
 	switch os.Getenv("NODRA_CLI_HELPER") {
 	case "success":

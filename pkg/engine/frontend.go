@@ -16,6 +16,8 @@ type LoadRequest struct {
 	File      string
 	Workspace string
 	Offline   bool
+	// Variables supplies caller-provided pipeline variables to frontends.
+	Variables map[string]string
 }
 
 type Source struct {

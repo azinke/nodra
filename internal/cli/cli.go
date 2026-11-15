@@ -12,7 +12,9 @@ import (
 	"github.com/azinke/nodra/internal/cli/settings"
 	"github.com/azinke/nodra/internal/cli/ui"
 	"github.com/azinke/nodra/pkg/backend/local"
+	ocibackend "github.com/azinke/nodra/pkg/backend/oci"
 	"github.com/azinke/nodra/pkg/engine"
+	gitlabfrontend "github.com/azinke/nodra/pkg/frontend/gitlab"
 	jsonfrontend "github.com/azinke/nodra/pkg/frontend/json"
 	"github.com/azinke/nodra/pkg/secret"
 	"github.com/azinke/nodra/pkg/workflow"
@@ -110,9 +112,9 @@ func Execute(ctx context.Context, args []string, options Options) int {
 
 func (app *application) commands() *cobra.Command {
 	root := &cobra.Command{
-		Use: "nod", Short: "Validate, plan, and run local workflows",
-		Long:         "Nodra runs explicit provider-neutral workflows. Local commands execute with your permissions, without sandboxing.",
-		Example:      "  nod validate --file nod.workflow.json\n  nod plan test --format json\n  nod run test --concurrency 4\n  nod config show",
+		Use: "nod", Short: "Validate, plan, and run local or OCI-backed workflows",
+		Long:         "Nodra loads provider-neutral JSON or supported GitLab CI YAML. Local commands and OCI containers run with caller-controlled permissions, without sandboxing.",
+		Example:      "  nod validate --file nod.workflow.json\n  nod validate --frontend gitlab --file .gitlab-ci.yml\n  nod plan test --format json\n  nod run test --concurrency 4\n  nod config show",
 		SilenceUsage: true, SilenceErrors: true,
 	}
 	root.CompletionOptions.DisableDefaultCmd = true
@@ -148,7 +150,8 @@ func (app *application) commands() *cobra.Command {
 			RunE:    func(cmd *cobra.Command, jobs []string) error { return app.workflowCommand(cmd, operation, jobs) },
 		}
 		cmd.Flags().String("file", "", "Workflow input file (not settings)")
-		cmd.Flags().String("frontend", "", "Workflow frontend (json)")
+		cmd.Flags().String("frontend", "", "Workflow frontend (json or gitlab)")
+		cmd.Flags().String("shell", "sh", "GitLab script shell executable")
 		cmd.Flags().String("backend", "", "Execution backend (local)")
 		cmd.Flags().Bool("offline", false, "Forbid source fetching (JSON always reads only local input)")
 		cmd.Flags().String("secret-provider", "", "Secret provider: keyring or env (no fallback)")
@@ -277,13 +280,21 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 	}
 	frontends := app.options.Frontends
 	if frontends == nil {
-		frontends = map[string]engine.Frontend{"json": jsonfrontend.Frontend{}}
+		shell, err := cmd.Flags().GetString("shell")
+		if err != nil {
+			return app.failure(fmt.Errorf("read shell option: %w", err), true)
+		}
+		frontends = map[string]engine.Frontend{
+			"json": jsonfrontend.Frontend{}, "gitlab": gitlabfrontend.Frontend{Shell: shell},
+		}
 	}
 	frontend, exists := frontends[s.Frontend]
 	if !exists || frontend == nil {
 		return app.failure(fmt.Errorf("frontend %q is not configured", s.Frontend), true)
 	}
-	loaded, err := frontend.Load(cmd.Context(), engine.LoadRequest{File: s.File, Workspace: s.Workspace, Offline: s.Offline})
+	loaded, err := frontend.Load(cmd.Context(), engine.LoadRequest{
+		File: s.File, Workspace: s.Workspace, Offline: s.Offline, Variables: environment,
+	})
 	if err != nil {
 		return app.failure(err, false)
 	}
@@ -304,9 +315,18 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 		}
 		baseEnv[name] = value
 	}
-	backend, err := local.New(local.Options{Workspace: s.Workspace, GracePeriod: s.GracePeriod, Environment: baseEnv})
+	localBackend, err := local.New(local.Options{Workspace: s.Workspace, GracePeriod: s.GracePeriod, Environment: baseEnv})
 	if err != nil {
 		return app.failure(err, false)
+	}
+	var backend engine.Backend = localBackend
+	if s.Frontend == "gitlab" {
+		backend, err = ocibackend.New(localBackend, ocibackend.Options{
+			Workspace: s.Workspace, Environment: baseEnv, Offline: s.Offline,
+		})
+		if err != nil {
+			return app.failure(err, false)
+		}
 	}
 	runner, err := engine.New(engine.Options{
 		Backends: map[string]engine.Backend{"local": backend}, Events: app.reporter, Output: app.reporter.Output,

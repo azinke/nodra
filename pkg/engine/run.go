@@ -388,20 +388,30 @@ func processExecution(
 }
 
 func dependenciesMatch(job workflow.Job, statuses map[string]JobStatus, planned map[string]PlannedJob) bool {
+	hasAnyOf := false
+	anySatisfied := false
 	for _, dependency := range job.Dependencies {
 		upstream, exists := planned[dependency.JobID]
 		if !exists {
 			if dependency.Optional {
 				continue
 			}
+			if dependency.AnyOf {
+				hasAnyOf = true
+				continue
+			}
 			return false
 		}
 		status := statuses[dependency.JobID]
-		if !DependencySatisfied(dependency.Condition, status, upstream.job.AllowFailure) {
+		satisfied := DependencySatisfied(dependency.Condition, status, upstream.job.AllowFailure)
+		if dependency.AnyOf {
+			hasAnyOf = true
+			anySatisfied = anySatisfied || satisfied
+		} else if !satisfied {
 			return false
 		}
 	}
-	return true
+	return !hasAnyOf || anySatisfied
 }
 
 func outcomeFor(jobs []JobRunResult, canceled, infrastructureFailure bool) RunOutcome {
@@ -419,7 +429,9 @@ func outcomeFor(jobs []JobRunResult, canceled, infrastructureFailure bool) RunOu
 				return OutcomeFailed
 			}
 		case StatusManual:
-			incomplete = true
+			if !job.AllowedFailure {
+				incomplete = true
+			}
 		case StatusCanceled:
 			return OutcomeCanceled
 		}

@@ -27,7 +27,8 @@ func (status JobStatus) Terminal() bool {
 func DependencySatisfied(condition workflow.Condition, status JobStatus, allowFailure bool) bool {
 	switch condition {
 	case workflow.OnSuccess:
-		return status == StatusSuccess || (status == StatusFailed && allowFailure)
+		return status == StatusSuccess || (status == StatusFailed && allowFailure) ||
+			(status == StatusManual && allowFailure)
 	case workflow.OnFailure:
 		return status == StatusFailed && !allowFailure
 	case workflow.Always:
