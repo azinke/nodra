@@ -1,4 +1,4 @@
-package settings
+package filelock
 
 import (
 	"fmt"
@@ -7,7 +7,7 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func acquireConfigLock(dir string) (func() error, error) {
+func Acquire(dir, name string) (func() error, error) {
 	token := windows.GetCurrentProcessToken()
 	user, err := token.GetTokenUser()
 	if err != nil {
@@ -73,7 +73,7 @@ func acquireConfigLock(dir string) (func() error, error) {
 	if err != nil {
 		return nil, err
 	}
-	lock, err := openPrivate(filepath.Join(dir, lockName), windows.FILE_ATTRIBUTE_NORMAL, windows.OPEN_ALWAYS)
+	lock, err := openPrivate(filepath.Join(dir, name), windows.FILE_ATTRIBUTE_NORMAL, windows.OPEN_ALWAYS)
 	if err != nil {
 		windows.CloseHandle(directory)
 		return nil, err

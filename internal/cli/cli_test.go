@@ -80,7 +80,7 @@ test:
 	stdout.Reset()
 	stderr.Reset()
 	code = Execute(context.Background(), []string{
-		"run", "--frontend", "gitlab", "--shell", "bash", "--file", ".gitlab-ci.yml", "--format", "json",
+		"run", "--storage-root", filepath.Join(dir, "state"), "--frontend", "gitlab", "--shell", "bash", "--file", ".gitlab-ci.yml", "--format", "json",
 	}, Options{
 		Dir: dir, UserConfig: filepath.Join(dir, "user.yaml"), Stdout: &stdout, Stderr: &stderr,
 		LookupEnv: func(name string) (string, bool) {
@@ -101,6 +101,9 @@ func TestCLIProcessHelper(t *testing.T) {
 	case "output":
 		fmt.Fprintln(os.Stdout, "tool-output")
 		fmt.Fprintln(os.Stderr, "tool-error")
+	case "output-failure":
+		fmt.Fprintln(os.Stdout, "attempt-output")
+		os.Exit(7)
 	case "failure":
 		os.Exit(7)
 	case "stderr":
@@ -113,6 +116,23 @@ func TestCLIProcessHelper(t *testing.T) {
 	os.Exit(0)
 }
 
+func TestVerboseRunKeepsJobOutputAndJobSummary(t *testing.T) {
+	for _, flag := range []string{"--verbose", "-v"} {
+		code, out, stderr := invocation(t, testSource(t, "output"), "run", flag)
+		if code != 0 || !strings.Contains(out, ": success") || !strings.Contains(out, "●  x  Done") ||
+			!strings.Contains(stderr, "[x · attempt 1] tool-output") ||
+			!strings.Contains(stderr, "[x · attempt 1] tool-error") ||
+			strings.Contains(out+stderr, "\x1b") {
+			t.Fatalf("%s: code=%d stdout=%q stderr=%q", flag, code, out, stderr)
+		}
+	}
+	code, out, stderr := invocation(t, testSource(t, "output"), "run", "--verbose", "--format", "json")
+	document(t, out, code)
+	if code != 0 || stderr != "tool-output\ntool-error\n" && stderr != "tool-error\ntool-output\n" {
+		t.Fatalf("verbose changed JSON streams: code=%d stdout=%q stderr=%q", code, out, stderr)
+	}
+}
+
 func invocation(t *testing.T, content string, args ...string) (int, string, string) {
 	t.Helper()
 	dir := t.TempDir()
@@ -122,7 +142,7 @@ func invocation(t *testing.T, content string, args ...string) (int, string, stri
 		}
 	}
 	var stdout, stderr bytes.Buffer
-	code := Execute(context.Background(), args, Options{
+	code := Execute(context.Background(), append([]string{"--storage-root", filepath.Join(dir, "state")}, args...), Options{
 		Dir: dir, UserConfig: filepath.Join(dir, "user.yaml"), Stdout: &stdout, Stderr: &stderr,
 		LookupEnv: func(string) (string, bool) { return "", false },
 	})
@@ -268,7 +288,7 @@ func TestCLIInterruptedRun(t *testing.T) {
 	defer cancel()
 	var stdout, stderr bytes.Buffer
 	start := time.Now()
-	code := Execute(ctx, []string{"run", "--format", "json", "--grace-period", "100ms"}, Options{
+	code := Execute(ctx, []string{"run", "--storage-root", filepath.Join(dir, "state"), "--format", "json", "--grace-period", "100ms"}, Options{
 		Dir: dir, UserConfig: filepath.Join(dir, "user.yaml"), Stdout: &stdout, Stderr: &stderr,
 		LookupEnv: func(string) (string, bool) { return "", false },
 	})
@@ -299,7 +319,7 @@ func TestStderrFailureStillProducesJSONDocument(t *testing.T) {
 		t.Fatal(err)
 	}
 	var stdout bytes.Buffer
-	code := Execute(context.Background(), []string{"run", "--format", "json"}, Options{
+	code := Execute(context.Background(), []string{"run", "--storage-root", filepath.Join(dir, "state"), "--format", "json"}, Options{
 		Dir: dir, UserConfig: filepath.Join(dir, "missing"), Stdout: &stdout, Stderr: failingWriter{},
 		LookupEnv: func(string) (string, bool) { return "", false },
 	})
@@ -323,7 +343,7 @@ func TestDefaultWorkflowFollowsSelectedWorkspace(t *testing.T) {
 		t.Fatal(err)
 	}
 	var stdout bytes.Buffer
-	code := Execute(context.Background(), []string{"run", "--workspace", workspace, "--format", "json"}, Options{
+	code := Execute(context.Background(), []string{"run", "--storage-root", filepath.Join(dir, "state"), "--workspace", workspace, "--format", "json"}, Options{
 		Dir: dir, UserConfig: filepath.Join(dir, "missing"), Stdout: &stdout, Stderr: io.Discard,
 		LookupEnv: func(string) (string, bool) { return "", false },
 	})
@@ -340,7 +360,7 @@ func TestCLIFrontendBindingIsPerInvocation(t *testing.T) {
 	}
 	dir := t.TempDir()
 	var stdout bytes.Buffer
-	code := Execute(context.Background(), []string{"run", "--frontend", "custom", "--format", "json"}, Options{
+	code := Execute(context.Background(), []string{"run", "--storage-root", filepath.Join(dir, "state"), "--frontend", "custom", "--format", "json"}, Options{
 		Dir: dir, UserConfig: filepath.Join(dir, "user.yaml"), Stdout: &stdout, Stderr: io.Discard,
 		LookupEnv: func(string) (string, bool) { return "", false },
 		Frontends: map[string]engine.Frontend{"custom": programmaticFrontend{command: workflow.Command{

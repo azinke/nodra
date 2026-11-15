@@ -1,0 +1,518 @@
+package ui
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/azinke/nodra/pkg/engine"
+	"github.com/azinke/nodra/pkg/storage"
+	"github.com/azinke/nodra/pkg/workflow"
+)
+
+type GraphContent storage.RunSnapshot
+
+func (reporter *Reporter) writeGraph(content GraphContent) error {
+	jobs := make([]workflow.Job, 0, len(content.Plan.Jobs))
+	for _, job := range content.Plan.Jobs {
+		jobs = append(jobs, workflow.Job{
+			ID: job.ID, Dependencies: job.Dependencies,
+			AllowFailure: job.AllowFailure, Manual: job.Manual,
+		})
+	}
+	graph := graphForJobs(jobs)
+	if content.Result != nil {
+		graph.finish(*content.Result)
+	}
+	return writeFull(reporter.options.Stdout, []byte(strings.Join(graph.lines(reporter, true), "\n")+"\n"))
+}
+
+type graphJob struct {
+	id           string
+	attemptID    string
+	dependencies []workflow.Dependency
+	allowFailure bool
+	status       string
+	attempt      int
+	exitCode     int
+	duration     time.Duration
+	started      time.Time
+	timedAttempt int
+}
+
+type graphRow struct {
+	prefix string
+	job    *graphJob
+}
+
+type runGraph struct {
+	jobs    map[string]*graphJob
+	rows    []graphRow
+	compact bool
+}
+
+const maxGraphLanes = 12
+
+// SetPlan supplies display metadata without retaining commands or environment values.
+func (reporter *Reporter) SetPlan(plan *engine.Plan) error {
+	reporter.mu.Lock()
+	defer reporter.mu.Unlock()
+	if reporter.closed || reporter.finished {
+		return reporter.currentError(errors.New("cannot set plan on a finished reporter"))
+	}
+	if reporter.format == "json" {
+		return reporter.err
+	}
+	reporter.graph = newRunGraph(plan)
+	return reporter.err
+}
+
+func newRunGraph(plan *engine.Plan) *runGraph {
+	jobs := make([]workflow.Job, 0, len(plan.Jobs()))
+	for _, planned := range plan.Jobs() {
+		jobs = append(jobs, planned.Job())
+	}
+	return graphForJobs(jobs)
+}
+
+func graphForJobs(jobs []workflow.Job) *runGraph {
+	graph := &runGraph{jobs: make(map[string]*graphJob)}
+	var pending []*graphJob
+	remaining := make(map[string]int)
+	for _, job := range jobs {
+		view := &graphJob{
+			id: job.ID, dependencies: job.Dependencies,
+			allowFailure: job.AllowFailure, status: string(engine.StatusPending),
+		}
+		graph.jobs[job.ID] = view
+		pending = append(pending, view)
+	}
+	for _, job := range pending {
+		for _, dependency := range job.dependencies {
+			if graph.jobs[dependency.JobID] != nil {
+				remaining[dependency.JobID]++
+			}
+		}
+	}
+
+	// Each lane holds a predecessor until its last outgoing edge is drawn.
+	var lanes []string
+	// Engine plans are already topologically ordered.
+	for _, job := range pending {
+		incoming := make(map[int]bool)
+		target := -1
+		for _, dependency := range job.dependencies {
+			if graph.jobs[dependency.JobID] == nil {
+				continue
+			}
+			remaining[dependency.JobID]--
+			for column, id := range lanes {
+				if id == dependency.JobID {
+					incoming[column] = true
+					if remaining[id] == 0 && (target < 0 || column < target) {
+						target = column
+					}
+					break
+				}
+			}
+		}
+		if target < 0 {
+			for column, id := range lanes {
+				if id == "" {
+					target = column
+					break
+				}
+			}
+		}
+		if target < 0 {
+			if len(lanes) == maxGraphLanes {
+				graph.compact = true
+				graph.rows = nil
+				for _, job := range pending {
+					graph.rows = append(graph.rows, graphRow{prefix: "●  ", job: job})
+				}
+				return graph
+			}
+			target = len(lanes)
+			lanes = append(lanes, "")
+		}
+		if len(incoming) > 0 {
+			graph.rows = append(graph.rows, graphRow{prefix: graphConnector(lanes, incoming, remaining, target)})
+		}
+		for column := range incoming {
+			if remaining[lanes[column]] == 0 {
+				lanes[column] = ""
+			}
+		}
+		lanes[target] = job.id
+		for len(lanes) > 0 && lanes[len(lanes)-1] == "" {
+			lanes = lanes[:len(lanes)-1]
+		}
+		var prefix strings.Builder
+		for column, id := range lanes {
+			switch {
+			case column == target:
+				prefix.WriteString("●  ")
+			case id != "":
+				prefix.WriteString("│  ")
+			default:
+				prefix.WriteString("   ")
+			}
+		}
+		graph.rows = append(graph.rows, graphRow{prefix: prefix.String(), job: job})
+		if remaining[job.id] == 0 {
+			lanes[target] = ""
+		}
+	}
+	return graph
+}
+
+const (
+	north = 1 << iota
+	east
+	south
+	west
+)
+
+func graphConnector(lanes []string, incoming map[int]bool, remaining map[string]int, target int) string {
+	left, right := target*3, target*3
+	for column := range incoming {
+		left = min(left, column*3)
+		right = max(right, column*3)
+	}
+	cells := make([]int, len(lanes)*3)
+	for column, id := range lanes {
+		if id == "" {
+			continue
+		}
+		cells[column*3] |= north
+		if !incoming[column] || remaining[id] > 0 {
+			cells[column*3] |= south
+		}
+	}
+	cells[target*3] |= south
+	for cell := left; cell < right; cell++ {
+		cells[cell] |= east
+		cells[cell+1] |= west
+	}
+	var line strings.Builder
+	for index, cell := range cells {
+		switch cell {
+		case north, south, north | south:
+			line.WriteRune('│')
+		case east | west:
+			line.WriteRune('─')
+		case east | south:
+			line.WriteRune('╭')
+		case south | west:
+			line.WriteRune('╮')
+		case north | east:
+			line.WriteRune('╰')
+		case north | west:
+			line.WriteRune('╯')
+		case north | east | south:
+			line.WriteRune('├')
+		case north | south | west:
+			line.WriteRune('┤')
+		case east | south | west:
+			line.WriteRune('┬')
+		case north | east | west:
+			line.WriteRune('┴')
+		case north | east | south | west:
+			if index%3 == 0 && !incoming[index/3] && index/3 != target {
+				line.WriteRune('┊')
+			} else {
+				line.WriteRune('┼')
+			}
+		default:
+			line.WriteRune(' ')
+		}
+	}
+	return strings.TrimRight(line.String(), " ")
+}
+
+func (graph *runGraph) update(event engine.Event) {
+	job := graph.jobs[event.JobID]
+	if job == nil {
+		return
+	}
+	if event.Attempt > 0 {
+		job.attemptID = (engine.JobIdentity{RunID: event.RunID, JobID: event.JobID, Attempt: event.Attempt}).AttemptID()
+	}
+	switch event.Type {
+	case engine.EventJobStarted:
+		job.status = string(engine.StatusRunning)
+		job.attempt = event.Attempt
+		job.started = time.Now()
+	case engine.EventJobAttemptFinished, engine.EventJobFinished:
+		job.status = strings.ToLower(string(event.Status))
+		job.attempt = event.Attempt
+		job.exitCode = event.ExitCode
+		if event.Type == engine.EventJobAttemptFinished && event.Attempt > job.timedAttempt {
+			job.duration += event.Duration
+			job.timedAttempt = event.Attempt
+		}
+		job.started = time.Time{}
+	}
+}
+
+func (graph *runGraph) finish(run engine.RunResult) {
+	for _, result := range run.Jobs {
+		job := graph.jobs[result.JobID]
+		if job == nil {
+			continue
+		}
+		job.status = string(result.Status)
+		job.duration = 0
+		job.started = time.Time{}
+		for _, attempt := range result.Attempts {
+			job.duration += attempt.Duration
+		}
+		if len(result.Attempts) > 0 {
+			last := result.Attempts[len(result.Attempts)-1]
+			job.attempt, job.exitCode = last.Number, last.ExitCode
+			job.attemptID = last.ID
+		}
+	}
+}
+
+func (graph *runGraph) allowed(id string) bool {
+	return graph.jobs[id] != nil && graph.jobs[id].allowFailure
+}
+
+func (graph *runGraph) progress() string {
+	var complete, running int
+	for _, job := range graph.jobs {
+		if engine.JobStatus(job.status).Terminal() {
+			complete++
+		}
+		if job.status == string(engine.StatusRunning) {
+			running++
+		}
+	}
+	return fmt.Sprintf("%d/%d complete · %d running", complete, len(graph.jobs), running)
+}
+
+func (graph *runGraph) lines(reporter *Reporter, final bool) []string {
+	rows := graph.rows
+	hidden := 0
+	if !final {
+		limit := max(1, (reporter.windowLines()-3)/2)
+		if len(rows) > limit {
+			start := 0
+			for index, row := range rows {
+				if row.job != nil && row.job.status == string(engine.StatusRunning) {
+					start = max(0, index-min(1, limit-1))
+					break
+				}
+			}
+			start = min(start, len(rows)-limit)
+			hidden = len(rows) - limit
+			rows = rows[start : start+limit]
+		}
+	}
+	width := graph.nameWidth()
+	lines := make([]string, 0, len(rows)+1)
+	for _, row := range rows {
+		line := reporter.dim(row.prefix)
+		if row.job != nil {
+			job := row.job
+			line = reporter.graphPrefix(row.prefix, job)
+			line += fmt.Sprintf("%-*s  %s", width, safeInline(job.id), graph.jobState(job))
+			var policies []string
+			for _, dependency := range job.dependencies {
+				if graph.compact || dependency.Condition != "" && dependency.Condition != workflow.OnSuccess {
+					label := safeInline(dependency.JobID)
+					if dependency.Condition != "" && dependency.Condition != workflow.OnSuccess {
+						label += " on " + string(dependency.Condition)
+					}
+					policies = append(policies, label)
+					if !final && len(policies) == 4 && len(job.dependencies) > 4 {
+						policies = append(policies, fmt.Sprintf("+%d more", len(job.dependencies)-4))
+						break
+					}
+				}
+			}
+			if len(policies) > 0 {
+				label := " · "
+				if graph.compact {
+					label += "needs "
+				}
+				line += label + strings.Join(policies, ", ")
+			}
+		}
+		lines = append(lines, line)
+	}
+	if hidden > 0 {
+		lines = append(lines, fmt.Sprintf("… %d graph rows hidden; full graph follows", hidden))
+	}
+	return lines
+}
+
+func (reporter *Reporter) dim(text string) string {
+	if reporter.color {
+		return "\x1b[90m" + text + "\x1b[0m"
+	}
+	return text
+}
+
+func (reporter *Reporter) graphPrefix(prefix string, job *graphJob) string {
+	before, after, found := strings.Cut(prefix, "●")
+	if !found {
+		return reporter.dim(prefix)
+	}
+	return reporter.dim(before) + reporter.jobIcon(job.status, job.allowFailure) + reporter.dim(after)
+}
+
+func (graph *runGraph) nameWidth() int {
+	width := 0
+	for _, job := range graph.jobs {
+		width = max(width, len([]rune(safeInline(job.id))))
+	}
+	return width
+}
+
+func (graph *runGraph) jobState(job *graphJob) string {
+	var label string
+	switch engine.JobStatus(job.status) {
+	case engine.StatusSuccess:
+		label = "Done"
+	case engine.StatusRunning:
+		label = "Running"
+	case engine.StatusPending:
+		label = "Waiting"
+	case engine.StatusSkipped:
+		label = "Skipped"
+		var blockers []string
+		for _, dependency := range job.dependencies {
+			upstream := graph.jobs[dependency.JobID]
+			if upstream == nil || dependency.Condition != "" && dependency.Condition != workflow.OnSuccess {
+				continue
+			}
+			if engine.JobStatus(upstream.status).Terminal() &&
+				!engine.DependencySatisfied(workflow.OnSuccess, engine.JobStatus(upstream.status), upstream.allowFailure) {
+				blockers = append(blockers, safeInline(upstream.id))
+			}
+		}
+		if len(blockers) > 0 {
+			label = "Blocked by " + strings.Join(blockers, ", ")
+		}
+	case engine.StatusFailed:
+		label = "Failed"
+		if job.attempt > 0 && job.exitCode != 0 {
+			label += fmt.Sprintf(" · exit %d", job.exitCode)
+		}
+	case engine.StatusManual:
+		label = "Manual"
+	case engine.StatusCanceled:
+		label = "Canceled"
+	default:
+		label = safeInline(job.status)
+	}
+	duration := job.duration
+	if !job.started.IsZero() {
+		duration += time.Since(job.started)
+	}
+	if duration > 0 {
+		label += fmt.Sprintf(" · %.1fs", duration.Seconds())
+	}
+	if job.attempt > 1 {
+		label += fmt.Sprintf(" · attempt %d", job.attempt)
+	}
+	if job.allowFailure {
+		label += " · allow failure"
+	}
+	if job.attemptID != "" {
+		label += " · id " + safeInline(shortID(job.attemptID))
+	}
+	return label
+}
+
+func (graph *runGraph) runLines(reporter *Reporter, final bool) []string {
+	width := graph.nameWidth()
+	var lines []string
+	active := -1
+	for _, row := range graph.rows {
+		job := row.job
+		if job == nil {
+			continue
+		}
+		if !final && active < 0 && job.status == string(engine.StatusRunning) {
+			active = len(lines)
+		}
+		lines = append(lines, reporter.jobIcon(job.status, job.allowFailure)+"  "+
+			fmt.Sprintf("%-*s  %s", width, safeInline(job.id), graph.jobState(job)))
+		if !final || job.status == string(engine.StatusFailed) {
+			var tail *jobView
+			for _, view := range reporter.jobs {
+				if view.identity.JobID == job.id && (tail == nil || view.identity.Attempt > tail.identity.Attempt) {
+					tail = view
+				}
+			}
+			if tail != nil {
+				output := append([]string(nil), tail.lines...)
+				if len(tail.current) > 0 {
+					output = append(output, tail.currentLine())
+				}
+				for _, text := range output[max(0, len(output)-jobTailLines):] {
+					lines = append(lines, "   "+text)
+				}
+			}
+		}
+		if final && job.status != string(engine.StatusSuccess) {
+			for _, id := range reporter.jobLogs[job.id] {
+				lines = append(lines, "   log: nod log show "+shortID(id))
+			}
+		}
+	}
+	if !final {
+		limit := max(1, reporter.windowLines()-2)
+		if len(lines) > limit {
+			start := min(max(0, active), len(lines)-limit)
+			lines = lines[start : start+limit]
+		}
+	}
+	return lines
+}
+
+func statusIcon(status string) string {
+	switch engine.JobStatus(status) {
+	case engine.StatusRunning:
+		return spinnerFrames[0]
+	case engine.StatusPending, engine.StatusManual, engine.StatusSkipped:
+		return "○"
+	default:
+		return "●"
+	}
+}
+
+func (reporter *Reporter) jobIcon(status string, allowed bool) string {
+	icon := statusIcon(status)
+	if status == string(engine.StatusRunning) {
+		icon = spinnerFrames[reporter.spinner]
+	}
+	if !reporter.color {
+		return icon
+	}
+	color := "90"
+	switch engine.JobStatus(status) {
+	case engine.StatusSuccess:
+		color = "32"
+	case engine.StatusFailed:
+		color = "31"
+	case engine.StatusRunning:
+		color = "36"
+	}
+	if allowed && (status == string(engine.StatusFailed) || status == string(engine.StatusManual)) {
+		color = "38;5;214"
+	}
+	return "\x1b[" + color + "m" + icon + "\x1b[0m"
+}
+
+func shortID(id string) string {
+	if len(id) > 8 {
+		return id[:8]
+	}
+	return id
+}

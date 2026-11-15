@@ -123,8 +123,8 @@ func TestTerminalRestorationAndErrors(t *testing.T) {
 			var stdout bytes.Buffer
 			reporter, err := newReporter(Options{Terminal: true, Stdout: &stdout}, func(io.Writer) (bool, func() error, error) {
 				return true, func() error {
-					if stdout.Len() != 0 {
-						t.Error("terminal restored after writing result")
+					if finish && stdout.Len() == 0 {
+						t.Error("terminal restored before writing the styled result")
 					}
 					restored++
 					return failure

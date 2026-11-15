@@ -1,8 +1,12 @@
 package engine
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"io"
+	"strconv"
 	"sync"
+	"time"
 
 	"github.com/azinke/nodra/pkg/secret"
 	"github.com/azinke/nodra/pkg/workflow"
@@ -12,6 +16,12 @@ type JobIdentity struct {
 	RunID   string
 	JobID   string
 	Attempt int
+}
+
+// AttemptID identifies one execution attempt, independently of its output digest.
+func (identity JobIdentity) AttemptID() string {
+	digest := sha256.Sum256([]byte(identity.RunID + "\x00" + identity.JobID + "\x00" + strconv.Itoa(identity.Attempt)))
+	return hex.EncodeToString(digest[:])
 }
 
 type JobOutput struct {
@@ -54,11 +64,14 @@ type Event struct {
 	Status   JobStatus
 	ExitCode int
 	Outcome  RunOutcome
+	Duration time.Duration
 }
 
 type AttemptResult struct {
-	Number   int `json:"number"`
-	ExitCode int `json:"exit_code"`
+	ID       string        `json:"id,omitempty"`
+	Number   int           `json:"number"`
+	ExitCode int           `json:"exit_code"`
+	Duration time.Duration `json:"duration_ns,omitempty"`
 }
 
 type JobRunResult struct {
@@ -81,6 +94,7 @@ type executionResult struct {
 	result    JobResult
 	err       error
 	outputErr error
+	duration  time.Duration
 }
 
 type runOutput struct {

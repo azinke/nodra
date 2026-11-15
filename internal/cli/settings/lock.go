@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"github.com/azinke/nodra/internal/filelock"
 )
 
 const lockName = ".nod-config.lock"
@@ -23,7 +25,7 @@ func lockUserConfig(path string) (func() error, error) {
 	if !info.IsDir() {
 		return nil, fmt.Errorf("user configuration directory must be a directory, not a symlink")
 	}
-	unlock, err := acquireConfigLock(dir)
+	unlock, err := filelock.Acquire(dir, lockName)
 	if err != nil {
 		return nil, fmt.Errorf("lock user configuration directory %s: %w", dir, err)
 	}

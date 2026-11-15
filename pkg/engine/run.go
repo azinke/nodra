@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"runtime"
 	"sync"
+	"time"
 
 	"github.com/azinke/nodra/pkg/workflow"
 )
@@ -274,6 +275,7 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 				backend := e.backends[planned.backend]
 				invocation := JobInvocation{Job: cloneWorkflowJob(planned.job), Attempt: attempt, Secrets: secrets}
 				go func(jobID string, number int, backend Backend, invocation JobInvocation, output JobOutput, tracked runOutput, finalize func() error) {
+					started := time.Now()
 					jobResult, executeErr := backend.Execute(runCtx, invocation, output)
 					outputErr := errors.Join(finalize(), tracked.stdout.Error(), tracked.stderr.Error())
 					executions <- executionResult{
@@ -282,6 +284,7 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 						result:    jobResult,
 						err:       executeErr,
 						outputErr: outputErr,
+						duration:  time.Since(started),
 					}
 				}(id, attempt, backend, invocation, wrappedOutput, tracked, finalizeOutput)
 			}
@@ -347,7 +350,8 @@ func processExecution(
 	index := resultIndex[execution.jobID]
 	planned := plannedByID[execution.jobID]
 	jobResult := &result.Jobs[index]
-	jobResult.Attempts = append(jobResult.Attempts, AttemptResult{Number: execution.attempt, ExitCode: execution.result.ExitCode})
+	identity := JobIdentity{RunID: result.ID, JobID: execution.jobID, Attempt: execution.attempt}
+	jobResult.Attempts = append(jobResult.Attempts, AttemptResult{ID: identity.AttemptID(), Number: execution.attempt, ExitCode: execution.result.ExitCode, Duration: execution.duration})
 
 	status := StatusSuccess
 	switch {
@@ -371,6 +375,7 @@ func processExecution(
 		Attempt:  execution.attempt,
 		Status:   status,
 		ExitCode: execution.result.ExitCode,
+		Duration: execution.duration,
 	}); err != nil {
 		recordError(err)
 		status = StatusFailed

@@ -12,6 +12,13 @@ nod validate --file examples/workflow.json
 nod validate --frontend gitlab --file .gitlab-ci.yml
 nod plan report --file examples/workflow.json --format json
 nod run report --file examples/workflow.json --concurrency 2
+nod run --frontend gitlab --file .gitlab-ci.yml --verbose
+nod graph
+nod graph 8cff
+nod runs
+nod log show 1a2b3c4d
+nod log show 1a --interactive
+nod log prune
 nod run --file examples/workflow.json --quiet --format json >result.json
 nod config show --format json
 nod config set concurrency 4
@@ -169,18 +176,60 @@ print progress, diagnostics, or loaders. The engine and backends know nothing
 about terminal rendering or process-global streams.
 
 `--format text` sends final results to stdout; diagnostics, progress, and job
-stdout/stderr go to stderr. Text terminals use a bounded fixed-height output
-window with the spinner `⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏`. The window is cleared at
-completion, is clamped to terminal dimensions, and falls back to streaming on a
-single-row terminal; failed jobs retain a bounded tail. Full logs are **not**
-persisted in phase 2. Redirecting either output stream disables animation and ANSI output;
+stdout/stderr go to stderr. Normal runs show job names and aligned status text,
+separately from the dependency diagram. On supported terminals, circles are
+green for success, red for failure, and amber (ANSI palette 214) for jobs
+that fail but are configured to allow failure (also labeled explicitly). These are ordinary
+text glyphs, not emoji: `○` waiting, `⠋` running, and `●` finished.
+Pending, manual, skipped, and canceled jobs
+have distinct status labels; dependency conditions other than success are
+annotated on the graph.
+Text terminals use a bounded live job/output window with the spinner
+`⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏`. Running jobs show up to five recent log
+lines. Each successful job's output window clears automatically, leaving its
+name and final status visible, including in the final run summary. Failures retain
+the last five output lines and log commands; skipped/blocked, manual, and canceled
+jobs also remain visible. Successful jobs retain their status row without output
+or log commands. Elapsed time sums execution time
+across retries, excluding queue time; retry counts appear only after a retry.
+Each attempt has a distinct ID; retries do not reuse IDs. Job status rows include
+the latest attempt's eight-character ID, including on success. Use it with
+`nod log show ID` to retrieve that attempt's output.
+
+```text
+Run 8cffec788e: failed
+  ●  test     Failed · exit 1 · 2.8s · id 1a2b3c4d
+     auth.test.ts:42 - expected 200, received 401
+     log: nod log show 1a2b3c4d
+  ○  publish  Blocked by test
+```
+
+While a run is active, `F2` opens full output in a separate scrollable terminal
+screen. Arrow keys, Page Up/Down, Home/End navigate; `F2`, `q`, or Esc returns to
+the run. Output is spooled to a private temporary file, not retained unboundedly
+in memory; the spool is removed and terminal input restored on completion.
+This viewer requires supported terminal input/output and is disabled by
+`--non-interactive`, `--quiet`, `--verbose`, and JSON output. Runs still exit
+normally on failure; use `nod log show ID` to browse afterward.
+
+`nod run --verbose` (`-v`) disables animation and streams **all** sanitized job output live,
+with job/attempt labels, without clearing or truncating it. Retries retain their
+own output. Interleaved partial lines are separated and relabeled so concurrent
+jobs remain identifiable. Default tails indicate truncated lines as well as
+omitted lines. The live window is clamped to terminal dimensions and falls back to
+streaming on a single-row terminal. Complete, secret-redacted and terminal-sanitized
+logs are persisted
+for every attempt, including empty logs, failures, retries, and cancellation.
+Redirecting either output stream disables animation and ANSI output;
 nonterminal job output streams directly with backpressure rather than growing
 an in-memory log. Use `2>tools.log` to capture full tool output in a caller-owned
 file. `--quiet` disables progress but retains errors and job output.
 Windows console cursor rendering enables virtual-terminal processing and restores
 the original mode; unsupported consoles fall back to plaintext streaming.
-`--no-color` disables colors; ordinary commands never prompt, independently of
-`--non-interactive`. Raw nonterminal tool streams may themselves contain ANSI.
+`--no-color` disables colors while preserving Unicode connectors and status text;
+redirected output never includes reporter-generated ANSI. Ordinary commands never
+prompt; `--non-interactive` also disables viewer key handling. Job terminal escapes and control
+characters are sanitized in every output mode.
 
 `--format json` reserves stdout for exactly **one** schema-versioned result,
 including argument, validation, execution, and infrastructure failures. Help
@@ -193,11 +242,105 @@ written to JSON stdout. Job output still goes to stderr. The envelope contains:
 
 Optional `diagnostics` and `error` fields describe failures. Diagnostic severities
 are numeric (`1` warning, `2` error). Run data includes each job's status, allowed
-failure flag, and attempt numbers/exit codes. Plan data contains selected jobs
+failure flag, and attempt IDs/numbers/exit codes and `duration_ns` execution timing. Plan data contains selected jobs
 and backend names; `timeout_ns` is the normalized duration in nanoseconds.
 Source manifests record absolute identities and SHA-256 digests, not live handles.
 A broken result/output writer causes exit 3; a failed writer cannot reliably
 receive its own error document.
+
+## Dependency graphs
+
+`nod graph` resolves the current workflow without executing it or resolving runtime
+secrets. It supports the workflow input flags, including `--file`, `--frontend`,
+`--env`, and `--backend`, and displays what would run with waiting states.
+`nod graph RUN-ID` instead loads the stored resolved graph with completed execution
+statuses, timings, and the latest attempt's eight-character job ID, without
+needing the original workflow file or executables. Jobs that have not been
+attempted have no execution ID.
+Both support `--format json`; graph JSON contains a versioned display plan and,
+for an executed run, its result.
+
+```text
+●  build  Done · 1.4s · id 5e6f7a8b
+│
+●  test   Done · 2.8s · id 1a2b3c4d
+```
+
+Rails are dim; rounded connectors mark forks and joins. Straight pipelines have
+no arrows, boxes, or graph header. The dotted crossing `┊` passes through an
+unrelated dependency lane without joining it. Graphs wider than twelve concurrent
+lanes collapse to explicit `needs` lists. Text status labels preserve meaning
+without color. `--no-color` preserves the Unicode graph, rather than switching to
+ASCII or terminal graphics.
+
+## Persisted logs and content storage
+
+`nod runs` lists retained run IDs, start times and outcomes, newest first.
+An `incomplete` outcome means no final result was recorded; the run may still be
+active or may have stopped before its result was saved. Use an ID with
+`nod graph RUN-ID` to inspect its stored graph. JSON output contains an array of
+objects with `id`, `created`, and `status` fields.
+
+`nod log show JOB-ID` displays a complete attempt log without headers,
+truncation, or job prefixes. Text output from `nod runs` and `nod log show`
+automatically uses `less -FX` when both stdin and stdout are terminals. This
+requires `less` on PATH; use `--non-interactive` to bypass the pager. Redirected
+output and JSON are never paged. Before paging, sanitized output is spooled to a
+private temporary file which is removed afterward. `nod log show ID --interactive`
+continues to offer the built-in scrolling viewer. A crash or forced termination
+can leave a plaintext spool behind in the system temporary directory (or, for
+the built-in viewer, the user cache directory).
+
+The ID can be full or an unambiguous lowercase
+hexadecimal prefix of at least two characters. `nod graph RUN-ID` uses the same
+prefix rule in the run namespace. Short prefixes are accepted only when unique;
+add characters when ambiguous. Unknown, expired, malformed, or
+ambiguous IDs fail explicitly; ambiguity reports matching full IDs. `--format json`
+streams one result containing `data.record` and sanitized `data.content`, without
+buffering the complete log in memory. Stored terminal escapes are removed on replay.
+
+The CLI records output only after the engine's secret-redaction stage. Stdout and
+stderr are sanitized independently before merging, so fragmented escape sequences
+cannot hide the other stream. CRLF is normalized to one newline. Redaction
+is best effort: logs can still contain sensitive information not registered as a
+secret. Storage is private but **not encrypted**; use a trusted disk and encryption
+at rest where needed. A storage failure is an infrastructure error (exit 3), not a
+successful run with silently missing logs. `validate` and `plan` do not create logs.
+
+Resolved run display plans and final results are stored in the same content-addressed
+store, indexed by run ID. Display plans retain only job IDs, dependency policies,
+backend names, and manual/allowed-failure flags, not commands, environment values,
+or secret bindings. An initial plan is published before execution and updated with
+the result afterward, including failed and canceled runs. This is a display
+snapshot, not an executable plan or a mechanism to resume execution.
+
+Logs expire **30 days after the attempt finishes**; run snapshots are retained
+for 30 days after run start. Expired records cannot be read;
+cleanup runs automatically before `run`, `runs`, `log show`, and stored `graph` queries. `nod log prune` also
+performs cleanup explicitly. This is lazy expiration, not a background daemon:
+physical deletion occurs on the next cleanup. Shared blobs remain while any
+non-expired record references them.
+
+The reusable `pkg/storage` contract and `pkg/storage/local` adapter separate
+immutable content from retaining records:
+
+```text
+<storage.root>/store/
+  blobs/<sha256>             immutable content, deduplicated across records
+  records/logs/<id>.json     versioned attempt metadata, digest, and expiry
+  records/runs/<id>.json     resolved display plan and execution result reference
+  tmp/<random>              leased streaming writes, never exposed as finished logs
+```
+
+SHA-256 identifies the **content**, not the attempt. Two attempts may share a blob
+while retaining distinct IDs and metadata. Writes stream to disk, sync, and publish
+atomically under a cross-process lock. Reads verify the digest before replay;
+pruning uses the same lock. Abandoned temporary files are reclaimed after 30 days;
+active leases protect long-running attempts. Owner-only permissions are enforced
+on Unix, and owner-restricted ACLs on Windows. Unsafe storage paths are rejected.
+No automatic size quota is imposed within the retention window; ensure sufficient
+disk space. Artifact/cache transfer and their retention policies remain future work,
+but can reuse the same blob/record store without depending on the terminal renderer.
 
 Exit codes:
 
@@ -245,8 +388,9 @@ environment:
 User-only settings may additionally include `storage: {root: /private/nod}`,
 `secret_provider`, `secret_env`, and `secret_grants` (see below).
 Project configuration cannot select storage roots or grant credentials/trust.
-The root setting is preparatory: it creates no managed storage and enables no
-persistence, transfer, or retention. Changing it never migrates or deletes data.
+The root is used for persisted logs and shared content storage. Changing it never
+migrates or deletes old data; old roots require an explicit cleanup invocation
+using `--storage-root OLD-PATH`.
 Linux defaults to `$XDG_STATE_HOME/nod` or `~/.local/state/nod`; see settings
 package documentation for other platform defaults.
 

@@ -10,8 +10,9 @@ the CLI, or a terminal.
 The first implementation slice is the public Go library in `pkg/workflow` and `pkg/engine`.
 Phase 2 adds the local backend, a strict neutral JSON frontend, and the shared `nod`
 CLI/settings/reporter. See [CLI documentation](cli.md) for implemented commands and
-contracts. This document also describes future architecture: GitLab and
-managed storage are not implemented yet.
+contracts. The bounded GitLab frontend and private content-addressed log storage
+are implemented. This document also describes future architecture, including
+artifact/cache transfer and broader GitLab compatibility.
 
 Target users are developers running CI locally and Go projects embedding workflow execution.
 Their main needs are understandable compatibility, reusable workflows, predictable output,
@@ -485,6 +486,18 @@ and validation/planning never resolves runtime secrets.
 
 ## Local storage, lifecycle, and isolation
 
+The implemented storage slice provides `pkg/storage` blob/record contracts and
+`pkg/storage/local`, wired to a CLI log recorder after engine redaction. Attempt
+IDs are distinct from content digests; each retry has its own record. Log records
+expire 30 days after completion, with lazy cleanup on run/replay and explicit
+`nod log prune`. The terminal clears successful job windows and retains failed
+job tails, with full output in the F2 viewer or `nod log show ID`. Redacted display
+plans and run results share the content-addressed store; `nod graph` resolves
+the current plan, and `nod graph RUN-ID` renders a stored execution separately
+from normal run output. Artifact/cache transfer is not enabled by this slice.
+See [CLI storage contracts](cli.md#persisted-logs-and-content-storage) for the
+implemented layout, permissions, replay, and expiration behavior.
+
 Use an injected storage port for source caches, persisted redacted logs, and artifacts.
 The CLI wires a local adapter rooted at `storage.root`; embedding applications inject their
 own store and the library never discovers a root or environment variable. The local adapter
@@ -528,7 +541,8 @@ persistence. Garbage collection removes only unreferenced blobs and expired mana
 under the same lock, and never deletes the configured root or user workspaces. Runs using
 ephemeral CI roots can remove those roots through the CI platform after `nod` exits. Until
 the transfer and retention contracts are implemented, reject artifact/cache requirements
-and do not claim persisted logs or artifacts are available.
+and do not claim artifact/cache transfer is available. The implemented log-only
+storage slice above does provide persisted logs.
 
 ## Validation and acceptance criteria
 

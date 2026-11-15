@@ -1,6 +1,6 @@
 //go:build darwin || dragonfly || freebsd || linux || netbsd || openbsd
 
-package settings
+package filelock
 
 import (
 	"errors"
@@ -10,7 +10,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func acquireConfigLock(dir string) (func() error, error) {
+func Acquire(dir, name string) (func() error, error) {
 	directory, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, err
@@ -26,7 +26,7 @@ func acquireConfigLock(dir string) (func() error, error) {
 	if err := unix.Fchmod(directory, 0700); err != nil {
 		return nil, fmt.Errorf("secure configuration directory: %w", err)
 	}
-	fd, err := unix.Openat(directory, lockName, unix.O_RDWR|unix.O_CREAT|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0600)
+	fd, err := unix.Openat(directory, name, unix.O_RDWR|unix.O_CREAT|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0600)
 	if err != nil {
 		return nil, fmt.Errorf("open private lock file: %w", err)
 	}

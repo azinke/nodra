@@ -145,6 +145,12 @@ func TestTextRunResultUsesTypedDomainFields(t *testing.T) {
 		ID:      "run-123",
 		Outcome: engine.OutcomeFailed,
 		Jobs: []engine.JobRunResult{{
+			JobID:  "lint",
+			Status: engine.StatusSuccess,
+			Attempts: []engine.AttemptResult{{
+				ID: "1234567890abcdef", Number: 1,
+			}},
+		}, {
 			JobID:  "build",
 			Status: engine.StatusFailed,
 			Attempts: []engine.AttemptResult{{
@@ -158,7 +164,7 @@ func TestTextRunResultUsesTypedDomainFields(t *testing.T) {
 	if err := reporter.Close(); err != nil {
 		t.Fatal(err)
 	}
-	for _, expected := range []string{"Run run-123: failed", "build: failed (attempt 2, exit 7)"} {
+	for _, expected := range []string{"Run run-123: failed", "lint: success (attempt 1, exit 0) · id 12345678", "build: failed (attempt 2, exit 7)"} {
 		if !strings.Contains(stdout.String(), expected) {
 			t.Errorf("text result %q does not include %q", stdout.String(), expected)
 		}
@@ -244,7 +250,7 @@ func TestJSONRunResultUsesTaggedDomainFields(t *testing.T) {
 
 func TestTTYWindowAndFailureTailAreBoundedAndSanitized(t *testing.T) {
 	var stdout, stderr bytes.Buffer
-	reporter, err := New(Options{Stdout: &stdout, Stderr: &stderr, Terminal: true, WindowLines: 3})
+	reporter, err := New(Options{Stdout: &stdout, Stderr: &stderr, Terminal: true, NoColor: true, WindowLines: 3})
 	if err != nil {
 		t.Fatal(err)
 	}

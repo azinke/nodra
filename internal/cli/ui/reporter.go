@@ -13,6 +13,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/azinke/nodra/internal/termsafe"
 	"github.com/azinke/nodra/pkg/engine"
 	"github.com/azinke/nodra/pkg/workflow"
 	"golang.org/x/term"
@@ -28,21 +29,31 @@ type Outcome struct {
 }
 
 type Options struct {
+	Stdin   io.Reader
 	Stdout  io.Writer
 	Stderr  io.Writer
 	Format  string
 	Quiet   bool
 	NoColor bool
-	// Terminal enables an animated window where supported. Windows consoles
-	// without virtual-terminal support fall back to plain streaming output.
+	Verbose bool
+	// Terminal enables styling and, unless Verbose is set, an animated window.
+	// Windows consoles without virtual-terminal support fall back to streaming.
 	Terminal    bool
 	WindowLines int
+	Cancel      context.CancelFunc
 }
 
 type Reporter struct {
-	options Options
-	format  string
-	tty     bool
+	options      Options
+	format       string
+	tty          bool
+	color        bool
+	graph        *runGraph
+	stream       *streamWriter
+	viewerStream *streamWriter
+	viewer       *logViewer
+	viewing      bool
+	runID        string
 
 	mu            sync.Mutex
 	err           error
@@ -52,6 +63,8 @@ type Reporter struct {
 	renderedLines int
 	spinner       int
 	jobs          map[string]*jobView
+	jobLogs       map[string][]string
+	savedLogs     map[string]bool
 	stop          chan struct{}
 	done          chan struct{}
 	stopOnce      sync.Once
@@ -60,33 +73,29 @@ type Reporter struct {
 }
 
 type jobView struct {
-	identity engine.JobIdentity
-	status   string
-	lines    []string
-	current  []byte
-	failed   bool
-	active   bool
-	order    uint64
+	identity      engine.JobIdentity
+	status        string
+	lines         []string
+	current       []byte
+	failed        bool
+	active        bool
+	order         uint64
+	printed       bool
+	truncated     bool
+	lineTruncated bool
 }
 
 type streamWriter struct {
-	reporter *Reporter
-	job      *jobView
-	escape   escapeState
+	reporter        *Reporter
+	job             *jobView
+	filter          termsafe.Filter
+	lineStart       bool
+	viewerLineStart bool
 }
 
-type escapeState uint8
-
 const (
-	escapeNormal escapeState = iota
-	escapeStart
-	escapeCSI
-	escapeOSC
-	escapeOSCEscape
-)
-
-const (
-	defaultWindowLines = 8
+	defaultWindowLines = 12
+	jobTailLines       = 5
 	maxWindowLines     = 100
 	maxLineBytes       = 512
 	writeChunkBytes    = 4096
@@ -118,22 +127,31 @@ func newReporter(options Options, setup func(io.Writer) (bool, func() error, err
 		options.WindowLines = maxWindowLines
 	}
 	reporter := &Reporter{
-		options: options,
-		format:  format,
-		tty:     options.Terminal && format != "json" && !options.Quiet,
-		jobs:    make(map[string]*jobView),
-		stop:    make(chan struct{}),
-		done:    make(chan struct{}),
+		options:   options,
+		format:    format,
+		tty:       options.Terminal && format != "json" && !options.Quiet,
+		jobs:      make(map[string]*jobView),
+		jobLogs:   make(map[string][]string),
+		savedLogs: make(map[string]bool),
+		stop:      make(chan struct{}),
+		done:      make(chan struct{}),
 	}
 	if reporter.tty {
 		supported, restore, err := setup(options.Stderr)
 		if err != nil {
 			return nil, fmt.Errorf("configure terminal: %w", err)
 		}
-		reporter.tty = supported
+		reporter.tty = supported && !options.Verbose
+		reporter.color = supported && !options.NoColor
 		reporter.restore = restore
 	}
 	if reporter.tty && !options.Quiet {
+		var err error
+		reporter.viewer, err = newLogViewer(options.Stdin)
+		if err != nil {
+			reporter.restoreTerminal()
+			return nil, errors.Join(err, reporter.err)
+		}
 		go reporter.animate()
 	} else {
 		close(reporter.done)
@@ -141,9 +159,9 @@ func newReporter(options Options, setup func(io.Writer) (bool, func() error, err
 	return reporter, nil
 }
 
-// IsTerminal reports whether writer is a terminal file known to x/term.
-func IsTerminal(writer io.Writer) bool {
-	file, ok := writer.(interface{ Fd() uintptr })
+// IsTerminal reports whether stream is a terminal file known to x/term.
+func IsTerminal(stream any) bool {
+	file, ok := stream.(interface{ Fd() uintptr })
 	return ok && term.IsTerminal(int(file.Fd()))
 }
 
@@ -163,17 +181,23 @@ func (reporter *Reporter) Emit(_ context.Context, event engine.Event) error {
 	if reporter.format == "json" {
 		return nil
 	}
+	if reporter.graph != nil {
+		reporter.graph.update(event)
+	}
+	if event.RunID != "" {
+		reporter.runID = event.RunID
+	}
 	if !reporter.tty {
 		if reporter.options.Quiet {
 			return nil
 		}
 		switch event.Type {
 		case engine.EventJobStarted:
-			return reporter.writeProgress(fmt.Sprintf("started %s", event.JobID))
+			return reporter.writeProgress(fmt.Sprintf("started %s (attempt %d)", safeInline(event.JobID), event.Attempt))
 		case engine.EventJobAttemptFinished:
-			return reporter.writeProgress(fmt.Sprintf("%s %s (exit %d)", event.JobID, strings.ToLower(string(event.Status)), event.ExitCode))
+			return reporter.writeProgress(fmt.Sprintf("%s %s (exit %d)", safeInline(event.JobID), strings.ToLower(string(event.Status)), event.ExitCode))
 		case engine.EventJobFinished:
-			return reporter.writeProgress(fmt.Sprintf("finished %s: %s", event.JobID, strings.ToLower(string(event.Status))))
+			return reporter.writeProgress(fmt.Sprintf("finished %s: %s", safeInline(event.JobID), strings.ToLower(string(event.Status))))
 		case engine.EventRunFinished:
 			return reporter.writeProgress(fmt.Sprintf("run %s", strings.ToLower(string(event.Outcome))))
 		default:
@@ -200,6 +224,9 @@ func (reporter *Reporter) Emit(_ context.Context, event engine.Event) error {
 		job.status = strings.ToLower(string(event.Status))
 		job.active = false
 		job.failed = event.Status == engine.StatusFailed
+		if reporter.graph == nil && job.failed {
+			reporter.persistTail(job, event.ExitCode)
+		}
 		if !job.failed {
 			delete(reporter.jobs, jobKey(job.identity))
 		}
@@ -208,17 +235,18 @@ func (reporter *Reporter) Emit(_ context.Context, event engine.Event) error {
 		job.status = strings.ToLower(string(event.Status))
 		job.active = false
 		job.failed = event.Status == engine.StatusFailed
+		if reporter.graph == nil && job.failed {
+			reporter.persistTail(job, event.ExitCode)
+		}
 		if !job.failed {
 			delete(reporter.jobs, jobKey(job.identity))
 		}
-		reporter.pruneFailures()
 	case engine.EventRunFinished:
 		for _, job := range reporter.jobs {
 			if job.identity.RunID == event.RunID {
 				job.active = false
 			}
 		}
-		reporter.pruneFailures()
 	}
 	if reporter.tty && (!reporter.options.Quiet || event.Type == engine.EventRunFinished || event.Type == engine.EventJobFinished) {
 		reporter.render()
@@ -243,8 +271,8 @@ func (reporter *Reporter) Output(_ context.Context, identity engine.JobIdentity)
 	if reporter.tty {
 		job = reporter.ensureJob(identity)
 	}
-	stdout := &streamWriter{reporter: reporter, job: job}
-	stderr := &streamWriter{reporter: reporter, job: job}
+	stdout := &streamWriter{reporter: reporter, job: job, lineStart: true, viewerLineStart: true}
+	stderr := &streamWriter{reporter: reporter, job: job, lineStart: true, viewerLineStart: true}
 	return engine.JobOutput{Stdout: stdout, Stderr: stderr}, nil
 }
 
@@ -258,9 +286,16 @@ func (reporter *Reporter) Finish(outcome Outcome) error {
 	if reporter.closed {
 		reporter.finishErr = reporter.currentError(errors.New("reporter is closed"))
 		reporter.finished = true
+		reporter.closeViewer()
 		return reporter.finishErr
 	}
 	reporter.finished = true
+	reporter.closeViewer()
+	if log, ok := outcome.Data.(LogContent); ok {
+		reporter.finishErr = reporter.writeLog(outcome, log)
+		reporter.restoreTerminal()
+		return reporter.currentError(reporter.finishErr)
+	}
 	if reporter.format == "json" {
 		encoded, err := json.Marshal(outcome)
 		if err == nil {
@@ -274,6 +309,7 @@ func (reporter *Reporter) Finish(outcome Outcome) error {
 	if reporter.tty {
 		reporter.clearWindow()
 	}
+	reporter.breakVerboseLine()
 	for _, diagnostic := range outcome.Diagnostics {
 		if err := reporter.writeStderr([]byte(formatDiagnostic(diagnostic))); err != nil {
 			reporter.recordError(err)
@@ -284,13 +320,10 @@ func (reporter *Reporter) Finish(outcome Outcome) error {
 			reporter.recordError(err)
 		}
 	}
-	if reporter.tty {
-		reporter.render()
-	}
-	reporter.restoreTerminal()
 	if err := reporter.writeTextData(outcome.Data); err != nil {
 		reporter.recordError(err)
 	}
+	reporter.restoreTerminal()
 	reporter.finishErr = reporter.err
 	return reporter.finishErr
 }
@@ -306,6 +339,7 @@ func (reporter *Reporter) Close() error {
 			return
 		}
 		reporter.closed = true
+		reporter.closeViewer()
 		if reporter.tty && !reporter.finished {
 			reporter.clearWindow()
 		}
@@ -337,9 +371,19 @@ func (reporter *Reporter) animate() {
 			return
 		case <-ticker.C:
 			reporter.mu.Lock()
-			if !reporter.closed && !reporter.finished && reporter.hasActiveJobs() {
+			if !reporter.closed && !reporter.finished {
+				if reporter.viewer != nil {
+					if err := reporter.viewer.Poll(); err != nil {
+						reporter.recordError(err)
+					}
+					if reporter.viewer.Interrupted() && reporter.options.Cancel != nil {
+						reporter.options.Cancel()
+					}
+				}
 				reporter.spinner = (reporter.spinner + 1) % len(spinnerFrames)
-				reporter.render()
+				if reporter.hasActiveJobs() || reporter.viewer != nil {
+					reporter.render()
+				}
 			}
 			reporter.mu.Unlock()
 		}
@@ -383,10 +427,22 @@ func (reporter *Reporter) recordError(err error) {
 }
 
 func (reporter *Reporter) writeProgress(text string) error {
+	reporter.breakVerboseLine()
 	if err := reporter.writeStderr([]byte(text + "\n")); err != nil {
 		reporter.recordError(err)
 	}
 	return reporter.err
+}
+
+func (reporter *Reporter) breakVerboseLine() {
+	if reporter.stream == nil {
+		return
+	}
+	reporter.stream.lineStart = true
+	reporter.stream = nil
+	if err := writeFull(reporter.options.Stderr, []byte("\n")); err != nil {
+		reporter.recordError(err)
+	}
 }
 
 func (reporter *Reporter) writeStderr(data []byte) error {
@@ -404,6 +460,9 @@ func (reporter *Reporter) writeTextData(data any) error {
 	if data == nil {
 		return nil
 	}
+	if graph, ok := data.(GraphContent); ok {
+		return reporter.writeGraph(graph)
+	}
 	if help, ok := data.(map[string]string); ok && len(help) == 1 {
 		if text, exists := help["help"]; exists {
 			return writeFull(reporter.options.Stdout, []byte(text))
@@ -412,11 +471,21 @@ func (reporter *Reporter) writeTextData(data any) error {
 	if run, ok := runResult(data); ok {
 		var output strings.Builder
 		fmt.Fprintf(&output, "Run %s: %s\n", run.ID, strings.ToLower(string(run.Outcome)))
+		if reporter.graph != nil {
+			reporter.graph.finish(run)
+			for _, line := range reporter.graph.runLines(reporter, true) {
+				output.WriteString("  " + line + "\n")
+			}
+			return writeFull(reporter.options.Stdout, []byte(output.String()))
+		}
 		for _, job := range run.Jobs {
 			fmt.Fprintf(&output, "  %s: %s", job.JobID, strings.ToLower(string(job.Status)))
 			if len(job.Attempts) > 0 {
 				last := job.Attempts[len(job.Attempts)-1]
 				fmt.Fprintf(&output, " (attempt %d, exit %d)", last.Number, last.ExitCode)
+				if last.ID != "" {
+					fmt.Fprintf(&output, " · id %s", safeInline(shortID(last.ID)))
+				}
 			}
 			output.WriteByte('\n')
 		}
@@ -466,23 +535,29 @@ func (reporter *Reporter) hasActiveJobs() bool {
 	return false
 }
 
-func (reporter *Reporter) pruneFailures() {
-	var failed []*jobView
-	for _, job := range reporter.jobs {
-		if job.failed {
-			failed = append(failed, job)
-		}
-	}
-	sort.Slice(failed, func(i, j int) bool { return failed[i].order < failed[j].order })
-	for len(failed) > reporter.options.WindowLines {
-		delete(reporter.jobs, jobKey(failed[0].identity))
-		failed = failed[1:]
-	}
-}
-
 func (reporter *Reporter) render() {
 	if reporter.err != nil {
 		return
+	}
+	if reporter.viewer != nil {
+		active := reporter.viewer.Active()
+		if active != reporter.viewing {
+			reporter.clearWindow()
+			control := "\x1b[?1049h"
+			if !active {
+				control = "\x1b[?1049l"
+			}
+			reporter.recordError(writeFull(reporter.options.Stderr, []byte(control)))
+			reporter.viewing = active
+		}
+		if active {
+			lines, err := reporter.viewer.Lines(reporter.terminalWidth()-1, reporter.windowLines())
+			reporter.recordError(err)
+			if err == nil {
+				reporter.recordError(writeFull(reporter.options.Stderr, []byte("\x1b[H\x1b[2J"+strings.Join(lines, "\r\n"))))
+			}
+			return
+		}
 	}
 	lines := reporter.displayLines()
 	limit := reporter.windowLines()
@@ -497,6 +572,17 @@ func (reporter *Reporter) render() {
 			return
 		}
 		reporter.renderedLines++
+	}
+}
+
+func (reporter *Reporter) closeViewer() {
+	if reporter.viewing {
+		reporter.recordError(writeFull(reporter.options.Stderr, []byte("\x1b[?1049l")))
+		reporter.viewing = false
+	}
+	if reporter.viewer != nil {
+		reporter.recordError(reporter.viewer.Close())
+		reporter.viewer = nil
 	}
 }
 
@@ -525,6 +611,9 @@ func (reporter *Reporter) displayLines() []string {
 	}
 	jobs := make([]orderedJob, 0, len(reporter.jobs))
 	for key, job := range reporter.jobs {
+		if job.printed {
+			continue
+		}
 		if reporter.options.Quiet && !job.failed {
 			continue
 		}
@@ -539,36 +628,87 @@ func (reporter *Reporter) displayLines() []string {
 		}
 		return jobs[i].job.order < jobs[j].job.order
 	})
-	lines := make([]string, 0, len(jobs)*2)
+	var lines []string
+	if reporter.graph != nil && !reporter.finished {
+		if reporter.runID != "" {
+			lines = append(lines, "Run "+shortID(reporter.runID))
+		}
+		lines = append(lines, reporter.graph.runLines(reporter, false)...)
+		if reporter.viewer != nil {
+			lines = append(lines, "F2  Full output")
+		}
+		return lines
+	}
 	for _, item := range jobs {
 		job := item.job
-		prefix := " "
-		if job.active {
-			prefix = spinnerFrames[reporter.spinner]
-		} else if job.failed {
-			prefix = "!"
+		allowed := reporter.graph != nil && reporter.graph.allowed(job.identity.JobID)
+		lines = append(lines, reporter.jobIcon(job.status, allowed)+" "+safeInline(job.identity.JobID)+": "+shortID(job.identity.AttemptID()))
+		var tail []string
+		tail = append(tail, job.lines...)
+		if len(job.current) != 0 {
+			tail = append(tail, job.currentLine())
 		}
-		lines = append(lines, prefix+" "+safeInline(job.identity.JobID)+": "+job.status)
-		if job.active {
-			if len(job.current) != 0 {
-				lines = append(lines, "  "+string(job.current))
-			} else if len(job.lines) > 0 {
-				lines = append(lines, "  "+job.lines[len(job.lines)-1])
-			}
-		} else if job.failed {
-			start := len(job.lines) - reporter.options.WindowLines + 1
-			if start < 0 {
-				start = 0
-			}
-			for _, line := range job.lines[start:] {
-				lines = append(lines, "  "+line)
-			}
-			if len(job.current) > 0 {
-				lines = append(lines, "  "+string(job.current))
-			}
+		for _, line := range tail[max(0, len(tail)-jobTailLines):] {
+			lines = append(lines, "  "+line)
 		}
 	}
 	return lines
+}
+
+func (reporter *Reporter) persistTail(job *jobView, exitCode int) {
+	if job.printed || len(job.lines) == 0 && len(job.current) == 0 || reporter.windowLines() == 0 {
+		return
+	}
+	reporter.clearWindow()
+	allowed := reporter.graph != nil && reporter.graph.allowed(job.identity.JobID)
+	id := job.identity.AttemptID()
+	header := reporter.jobIcon(job.status, allowed) + " " + safeInline(job.identity.JobID) +
+		": " + shortID(id) + fmt.Sprintf("\n    %s (exit %d)", job.status, exitCode)
+	if job.identity.Attempt > 1 {
+		header += fmt.Sprintf(" · attempt %d", job.identity.Attempt)
+	}
+	if allowed {
+		header += " · allow failure"
+	}
+	header += "\n"
+	if err := writeFull(reporter.options.Stderr, []byte(header)); err != nil {
+		reporter.recordError(err)
+		return
+	}
+	lines := append([]string(nil), job.lines...)
+	if len(job.current) > 0 {
+		lines = append(lines, job.currentLine())
+	}
+	if len(lines) > jobTailLines || job.truncated {
+		hint := "… output truncated; use --verbose for full output"
+		if reporter.savedLogs[id] {
+			hint = "… earlier output saved in the log"
+		}
+		lines = append([]string{hint}, lines[max(0, len(lines)-jobTailLines):]...)
+	}
+	for _, line := range lines {
+		if err := writeFull(reporter.options.Stderr, []byte("  "+strings.ToValidUTF8(line, "�")+"\n")); err != nil {
+			reporter.recordError(err)
+			return
+		}
+	}
+	if reporter.savedLogs[id] {
+		if err := writeFull(reporter.options.Stderr, []byte("    log: nod log show "+shortID(id)+"\n")); err != nil {
+			reporter.recordError(err)
+		}
+	}
+	job.printed = true
+}
+
+// LogReady is called only after a job attempt's log is durably published.
+func (reporter *Reporter) LogReady(identity engine.JobIdentity) {
+	reporter.mu.Lock()
+	defer reporter.mu.Unlock()
+	id := identity.AttemptID()
+	if !reporter.savedLogs[id] {
+		reporter.savedLogs[id] = true
+		reporter.jobLogs[identity.JobID] = append(reporter.jobLogs[identity.JobID], id)
+	}
 }
 
 func (reporter *Reporter) terminalWidth() int {
@@ -599,17 +739,38 @@ func truncateLine(line string, maxBytes int) string {
 		return ""
 	}
 	line = strings.ToValidUTF8(line, "�")
-	if len(line) <= maxBytes {
+	if len(cleanBytes([]byte(line))) <= maxBytes {
 		return line
 	}
 	if maxBytes <= 3 {
 		return strings.Repeat(".", maxBytes)
 	}
-	end := maxBytes - 3
-	for end > 0 && !utf8.RuneStart(line[end]) {
-		end--
+	var output strings.Builder
+	visible := 0
+	colored := false
+	for len(line) > 0 {
+		if strings.HasPrefix(line, "\x1b[") {
+			end := strings.IndexByte(line, 'm')
+			if end >= 0 {
+				output.WriteString(line[:end+1])
+				line = line[end+1:]
+				colored = true
+				continue
+			}
+		}
+		_, size := utf8.DecodeRuneInString(line)
+		if visible+size > maxBytes-3 {
+			break
+		}
+		output.WriteString(line[:size])
+		line = line[size:]
+		visible += size
 	}
-	return line[:end] + "..."
+	output.WriteString("...")
+	if colored {
+		output.WriteString("\x1b[0m")
+	}
+	return output.String()
 }
 
 func (writer *streamWriter) Write(data []byte) (int, error) {
@@ -635,8 +796,32 @@ func (writer *streamWriter) Write(data []byte) (int, error) {
 			return 0, reporter.err
 		}
 	} else if reporter.tty {
+		var full strings.Builder
 		for _, value := range data {
-			writer.consume(value)
+			safe, ok := writer.sanitize(value)
+			if !ok {
+				continue
+			}
+			if safe == '\r' {
+				safe = '\n'
+			}
+			writer.consumeSafe(safe)
+			if reporter.viewer != nil && (safe >= 0x20 && safe != 0x7f || safe == '\n' || safe == '\t') {
+				if previous := reporter.viewerStream; previous != nil && previous != writer && !previous.viewerLineStart {
+					full.WriteByte('\n')
+					previous.viewerLineStart = true
+				}
+				reporter.viewerStream = writer
+				if writer.viewerLineStart {
+					fmt.Fprintf(&full, "[%s · attempt %d] ", safeInline(writer.job.identity.JobID), writer.job.identity.Attempt)
+				}
+				full.WriteByte(safe)
+				writer.viewerLineStart = safe == '\n'
+			}
+		}
+		if reporter.viewer != nil && full.Len() > 0 {
+			_, err := reporter.viewer.Write([]byte(full.String()))
+			reporter.recordError(err)
 		}
 		if reporter.err == nil && !reporter.options.Quiet {
 			reporter.render()
@@ -675,11 +860,26 @@ func (writer *streamWriter) writeSanitized(data []byte, retainTail bool) error {
 		if safe < 0x20 && safe != '\n' && safe != '\t' || safe == 0x7f {
 			continue
 		}
+		if reporter.options.Verbose && reporter.format == "text" {
+			if reporter.stream != nil && reporter.stream != writer {
+				chunk = append(chunk, '\n')
+				reporter.stream.lineStart = true
+				reporter.stream = nil
+			}
+			if writer.lineStart {
+				chunk = append(chunk, []byte(fmt.Sprintf("[%s · attempt %d] ", safeInline(writer.job.identity.JobID), writer.job.identity.Attempt))...)
+			}
+			reporter.stream = writer
+			if safe == '\n' {
+				reporter.stream = nil
+			}
+		}
+		writer.lineStart = safe == '\n'
 		if retainTail {
 			writer.consumeSafe(safe)
 		}
 		chunk = append(chunk, safe)
-		if len(chunk) == cap(chunk) {
+		if len(chunk) >= writeChunkBytes {
 			if err := flush(); err != nil {
 				return err
 			}
@@ -714,65 +914,11 @@ func (writer *streamWriter) consumeSafe(safe byte) {
 }
 
 func (writer *streamWriter) sanitize(value byte) (byte, bool) {
-	return sanitizeByte(&writer.escape, value)
-}
-
-func sanitizeByte(state *escapeState, value byte) (byte, bool) {
-	switch *state {
-	case escapeStart:
-		switch value {
-		case '[':
-			*state = escapeCSI
-		case ']':
-			*state = escapeOSC
-		default:
-			*state = escapeNormal
-		}
-		return 0, false
-	case escapeCSI:
-		if value >= 0x40 && value <= 0x7e {
-			*state = escapeNormal
-		}
-		return 0, false
-	case escapeOSC:
-		if value == 0x07 {
-			*state = escapeNormal
-		} else if value == 0x1b {
-			*state = escapeOSCEscape
-		}
-		return 0, false
-	case escapeOSCEscape:
-		if value == '\\' {
-			*state = escapeNormal
-		} else {
-			*state = escapeOSC
-		}
-		return 0, false
-	}
-	if value == 0x1b {
-		*state = escapeStart
-		return 0, false
-	}
-	return value, true
+	return writer.filter.Next(value)
 }
 
 func cleanBytes(data []byte) []byte {
-	clean := make([]byte, 0, len(data))
-	var state escapeState
-	for _, value := range data {
-		safe, ok := sanitizeByte(&state, value)
-		if !ok {
-			continue
-		}
-		if safe == '\r' {
-			safe = '\n'
-		}
-		if safe < 0x20 && safe != '\n' && safe != '\t' || safe == 0x7f {
-			continue
-		}
-		clean = append(clean, safe)
-	}
-	return clean
+	return termsafe.Clean(data)
 }
 
 func safeInline(value string) string {
@@ -788,16 +934,27 @@ func safeInline(value string) string {
 func (job *jobView) appendByte(value byte) {
 	if len(job.current) < maxLineBytes {
 		job.current = append(job.current, value)
+	} else {
+		job.truncated = true
+		job.lineTruncated = true
 	}
 }
 
-func (job *jobView) appendLine() {
+func (job *jobView) currentLine() string {
 	line := string(bytes.Clone(job.current))
-	job.lines = append(job.lines, line)
+	if job.lineTruncated {
+		line += "…"
+	}
+	return line
+}
+
+func (job *jobView) appendLine() {
+	job.lines = append(job.lines, job.currentLine())
 	if len(job.lines) > maxWindowLines {
 		job.lines = job.lines[len(job.lines)-maxWindowLines:]
 	}
 	job.current = job.current[:0]
+	job.lineTruncated = false
 }
 
 func writeFull(writer io.Writer, data []byte) error {

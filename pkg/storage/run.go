@@ -1,0 +1,30 @@
+package storage
+
+import (
+	"github.com/azinke/nodra/pkg/engine"
+	"github.com/azinke/nodra/pkg/workflow"
+)
+
+// RunSnapshot retains a resolved graph and, once available, its terminal result.
+// Result diagnostics are deliberately excluded by the recorder: diagnostic
+// messages may contain backend configuration or secret bindings.
+type RunSnapshot struct {
+	Version int               `json:"version"`
+	ID      string            `json:"id"`
+	Plan    PlanSnapshot      `json:"plan"`
+	Result  *engine.RunResult `json:"result,omitempty"`
+}
+
+// PlanSnapshot is the display-only portion of a resolved engine plan.
+type PlanSnapshot struct {
+	Jobs []JobSnapshot `json:"jobs"`
+}
+
+// JobSnapshot deliberately has no commands, environment, or secret bindings.
+type JobSnapshot struct {
+	ID           string                `json:"id"`
+	Dependencies []workflow.Dependency `json:"dependencies,omitempty"`
+	AllowFailure bool                  `json:"allow_failure,omitempty"`
+	Manual       bool                  `json:"manual,omitempty"`
+	Backend      string                `json:"backend"`
+}

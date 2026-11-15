@@ -99,6 +99,34 @@ func newWorkflow(t *testing.T, jobs ...workflow.Job) workflow.Workflow {
 	return result
 }
 
+func TestRunReportsDurationForEachRetry(t *testing.T) {
+	sink := &recordingSink{}
+	runner := newTestEngine(t, &fakeBackend{exitCodes: map[string][]int{"build": {1, 0}}}, Options{Events: sink})
+	resolved := plan(t, runner, newWorkflow(t, workflow.Job{ID: "build", Action: workflow.Command{Path: "build"}, Retries: 1}))
+	result, err := runner.Run(context.Background(), resolved, RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	attempts := result.Jobs[0].Attempts
+	if len(attempts) != 2 {
+		t.Fatalf("attempts = %#v", attempts)
+	}
+	var finished []Event
+	for _, event := range sink.events {
+		if event.Type == EventJobAttemptFinished {
+			finished = append(finished, event)
+		}
+	}
+	if len(finished) != len(attempts) {
+		t.Fatalf("attempt events = %#v", finished)
+	}
+	for index, attempt := range attempts {
+		if attempt.Duration <= 0 || attempt.Duration != finished[index].Duration {
+			t.Errorf("attempt duration %v, event duration %v", attempt.Duration, finished[index].Duration)
+		}
+	}
+}
+
 func plan(t *testing.T, engine Engine, graph workflow.Workflow, jobs ...string) *Plan {
 	t.Helper()
 	result, err := engine.Plan(context.Background(), PlanRequest{

@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/azinke/nodra/internal/cli/logs"
 	"github.com/azinke/nodra/internal/cli/settings"
 	"github.com/azinke/nodra/internal/cli/ui"
 	"github.com/azinke/nodra/pkg/backend/local"
@@ -41,10 +42,13 @@ type application struct {
 	root          *cobra.Command
 	failureFormat string
 	forcedFormat  bool
+	cancel        context.CancelFunc
 }
 
 // Execute owns parsing and reporting, returning a process-independent exit code.
 func Execute(ctx context.Context, args []string, options Options) int {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	if options.Stdout == nil {
 		options.Stdout = io.Discard
 	}
@@ -54,7 +58,7 @@ func Execute(ctx context.Context, args []string, options Options) int {
 	if options.LookupEnv == nil {
 		options.LookupEnv = os.LookupEnv
 	}
-	app := &application{options: options, outcome: ui.Outcome{Version: 1, Command: "nod"}}
+	app := &application{options: options, outcome: ui.Outcome{Version: 1, Command: "nod"}, cancel: cancel}
 	// Cobra can reject an unknown command before parsing persistent flags.
 	// Resolve only the reporting format independently so that failure is JSON too.
 	failureFormat := "text"
@@ -135,8 +139,8 @@ func (app *application) commands() *cobra.Command {
 	flags.Bool("quiet", false, "Disable progress; retain errors and job output")
 	flags.Bool("no-color", false, "Disable colors")
 	flags.Bool("non-interactive", false, "Forbid prompts (ordinary commands never prompt)")
-	flags.String("storage-root", "", "Private storage root setting (persistence is not enabled)")
-	for _, operation := range []string{"validate", "plan", "run"} {
+	flags.String("storage-root", "", "Private content-addressed storage root")
+	for _, operation := range []string{"validate", "plan", "run", "graph"} {
 		operation := operation
 		use := operation + " [JOB...]"
 		args := cobra.ArbitraryArgs
@@ -144,10 +148,18 @@ func (app *application) commands() *cobra.Command {
 			use = operation
 			args = cobra.NoArgs
 		}
+		if operation == "graph" {
+			use, args = "graph [RUN-ID]", cobra.MaximumNArgs(1)
+		}
 		cmd := &cobra.Command{
 			Use: use, Short: operation + " a provider-neutral workflow", Args: args,
 			Example: "  nod " + operation + " --file nod.workflow.json --format json",
-			RunE:    func(cmd *cobra.Command, jobs []string) error { return app.workflowCommand(cmd, operation, jobs) },
+			RunE: func(cmd *cobra.Command, jobs []string) error {
+				if operation == "graph" && len(jobs) > 0 {
+					return app.storedGraph(cmd, jobs[0])
+				}
+				return app.workflowCommand(cmd, operation, jobs)
+			},
 		}
 		cmd.Flags().String("file", "", "Workflow input file (not settings)")
 		cmd.Flags().String("frontend", "", "Workflow frontend (json or gitlab)")
@@ -159,6 +171,7 @@ func (app *application) commands() *cobra.Command {
 		cmd.Flags().StringArray("secret-grant", nil, "Approve a job binding: JOB/BINDING=SCOPE/NAME (repeatable)")
 		cmd.Flags().StringArray("env", nil, "Non-secret runtime variable NAME=VALUE (repeatable)")
 		if operation == "run" {
+			cmd.Flags().BoolP("verbose", "v", false, "Stream all job output permanently instead of animating a bounded tail")
 			cmd.Flags().Int("concurrency", 0, "Maximum parallel jobs; 0 uses GOMAXPROCS")
 			cmd.Flags().StringArray("approve", nil, "Explicitly approve manual jobs (repeatable)")
 			cmd.Flags().String("grace-period", "", "Termination grace period, e.g. 2s")
@@ -191,6 +204,8 @@ func (app *application) commands() *cobra.Command {
 		},
 	})
 	root.AddCommand(app.secretCommand())
+	root.AddCommand(app.logCommand())
+	root.AddCommand(app.runsCommand())
 	root.AddCommand(config, &cobra.Command{
 		Use: "version", Short: "Show the CLI result schema version", Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -241,10 +256,22 @@ func (app *application) configure(cmd *cobra.Command) (settings.Effective, error
 		return effective, app.failure(err, settings.IsInvalid(err))
 	}
 	s := effective.Settings
+	var verbose bool
+	var input io.Reader
+	if cmd.Name() == "run" {
+		if !s.NonInteractive {
+			input = app.options.Stdin
+		}
+		verbose, err = cmd.Flags().GetBool("verbose")
+		if err != nil {
+			return effective, app.failure(err, true)
+		}
+	}
 	app.reporter, err = ui.New(ui.Options{
 		Stdout: app.options.Stdout, Stderr: app.options.Stderr, Format: s.Format,
-		Quiet: s.Quiet, NoColor: s.NoColor,
+		Quiet: s.Quiet, NoColor: s.NoColor, Verbose: verbose,
 		Terminal: ui.IsTerminal(app.options.Stdout) && ui.IsTerminal(app.options.Stderr),
+		Stdin:    input, Cancel: app.cancel,
 	})
 	if err != nil {
 		return effective, app.failure(err, false)
@@ -328,10 +355,11 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 			return app.failure(err, false)
 		}
 	}
-	runner, err := engine.New(engine.Options{
+	runnerOptions := engine.Options{
 		Backends: map[string]engine.Backend{"local": backend}, Events: app.reporter, Output: app.reporter.Output,
 		Secrets: provider,
-	})
+	}
+	runner, err := engine.New(runnerOptions)
 	if err != nil {
 		return app.failure(err, false)
 	}
@@ -356,8 +384,30 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 		app.outcome.Data = map[string]any{"jobs": jobs, "sources": loaded.Sources}
 		return nil
 	}
+	if operation == "graph" {
+		return app.currentGraph(planned.Plan)
+	}
+	if err := app.reporter.SetPlan(planned.Plan); err != nil {
+		return app.failure(err, false)
+	}
+	store, err := app.openLogStore(s.StorageRoot)
+	if err != nil {
+		return app.failure(err, false)
+	}
+	recorder := logs.New(store, app.reporter, app.reporter.Output, app.reporter.LogReady)
+	recorder.SetPlan(planned.Plan)
+	runnerOptions.Events, runnerOptions.Output = recorder, recorder.Output
+	runner, err = engine.New(runnerOptions)
+	if err != nil {
+		return app.failure(errors.Join(err, recorder.Close(), store.Close()), false)
+	}
 	approved, _ := cmd.Flags().GetStringArray("approve")
 	result, err := runner.Run(cmd.Context(), planned.Plan, engine.RunOptions{Concurrency: s.Concurrency, ApprovedManualJobs: approved})
+	var saveErr error
+	if result.ID != "" {
+		saveErr = recorder.SaveRun(result)
+	}
+	err = errors.Join(err, saveErr, recorder.Close(), store.Close())
 	app.outcome.Data = result
 	app.outcome.Diagnostics = append(app.outcome.Diagnostics, result.Diagnostics...)
 	if err != nil {

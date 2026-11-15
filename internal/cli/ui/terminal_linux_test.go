@@ -58,8 +58,8 @@ func TestShortTTYWindowAndSingleRowStreaming(t *testing.T) {
 	rendered = reporter.renderedLines
 	tail := writer.String()
 	reporter.mu.Unlock()
-	if rendered != 1 {
-		t.Fatalf("two-row failure rendered %d window lines, want 1", rendered)
+	if rendered != 0 {
+		t.Fatalf("completed output should be permanent, got %d animated lines", rendered)
 	}
 	if !strings.Contains(tail, "second line") {
 		t.Fatalf("failed-job tail is missing: %q", tail)
@@ -114,7 +114,7 @@ func TestNarrowTTYWindowDoesNotWrap(t *testing.T) {
 			t.Fatalf("set terminal width: %v", err)
 		}
 		writer := &sizedWriter{file: file}
-		reporter, err := New(Options{Stderr: writer, Terminal: true})
+		reporter, err := New(Options{Stderr: writer, Terminal: true, NoColor: true})
 		if err != nil {
 			t.Fatal(err)
 		}

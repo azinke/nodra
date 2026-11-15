@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/azinke/nodra/pkg/engine"
 )
 
 func TestRuntimeProcessHelper(t *testing.T) {
@@ -51,7 +53,7 @@ func TestRuntimeBindingsHeadlessAndNoPlanningCredentialReads(t *testing.T) {
 	reads := 0
 	for _, operation := range []string{"validate", "plan", "run"} {
 		var stdout, stderr bytes.Buffer
-		code := Execute(context.Background(), []string{operation, "--secret-grant", "build/token=default/token", "--env", "FLAG=cli", "--env", "EMPTY=", "--format", "json"}, Options{
+		code := Execute(context.Background(), []string{operation, "--storage-root", filepath.Join(dir, "state"), "--secret-grant", "build/token=default/token", "--env", "FLAG=cli", "--env", "EMPTY=", "--format", "json"}, Options{
 			Dir: dir, UserConfig: user, Stdout: &stdout, Stderr: &stderr,
 			LookupEnv: func(name string) (string, bool) {
 				if name == "CI_TOKEN" {
@@ -78,6 +80,21 @@ func TestRuntimeBindingsHeadlessAndNoPlanningCredentialReads(t *testing.T) {
 			if reads != 1 || !strings.Contains(stderr.String(), "mode=workflow;flag=cli;empty=;token=[REDACTED];unrelated=") ||
 				strings.Contains(stderr.String(), "must-not-inherit") {
 				t.Fatalf("runtime bindings or inheritance failed: reads=%d %q", reads, stderr.String())
+			}
+			var result struct {
+				Data engine.RunResult `json:"data"`
+			}
+			if err := json.Unmarshal(stdout.Bytes(), &result); err != nil {
+				t.Fatal(err)
+			}
+			var replay bytes.Buffer
+			code := Execute(context.Background(), []string{
+				"log", "show", result.Data.Jobs[0].Attempts[0].ID[:8], "--storage-root", filepath.Join(dir, "state"),
+			}, Options{Dir: dir, UserConfig: user, Stdout: &replay, Stderr: &replay,
+				LookupEnv: func(string) (string, bool) { return "", false },
+			})
+			if code != 0 || !strings.Contains(replay.String(), "[REDACTED]") || strings.Contains(replay.String(), "private-credential") {
+				t.Fatalf("persisted log was not redacted: %d %q", code, replay.String())
 			}
 		}
 	}
