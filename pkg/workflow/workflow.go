@@ -1,0 +1,196 @@
+package workflow
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+)
+
+type Condition string
+
+const (
+	OnSuccess Condition = "success"
+	OnFailure Condition = "failure"
+	Always    Condition = "always"
+)
+
+type Dependency struct {
+	JobID     string
+	Condition Condition
+	Optional  bool
+}
+
+type Command struct {
+	Path string
+	Args []string
+	Dir  string
+}
+
+type Job struct {
+	ID           string
+	Action       Command
+	Dependencies []Dependency
+	AllowFailure bool
+	Manual       bool
+	Retries      int
+}
+
+type Workflow struct {
+	jobs []Job
+	byID map[string]int
+}
+
+// New validates jobs and returns an immutable workflow snapshot.
+func New(jobs []Job) (Workflow, error) {
+	copyOfJobs := cloneJobs(jobs)
+	diagnostics := validateJobs(copyOfJobs)
+	if len(diagnostics) > 0 {
+		return Workflow{}, newValidationError(diagnostics)
+	}
+
+	byID := make(map[string]int, len(copyOfJobs))
+	for i, job := range copyOfJobs {
+		byID[job.ID] = i
+	}
+	return Workflow{jobs: copyOfJobs, byID: byID}, nil
+}
+
+func (w Workflow) Jobs() []Job {
+	return cloneJobs(w.jobs)
+}
+
+func (w Workflow) Job(id string) (Job, bool) {
+	index, ok := w.byID[id]
+	if !ok {
+		return Job{}, false
+	}
+	return cloneJob(w.jobs[index]), true
+}
+
+func (w Workflow) Len() int {
+	return len(w.jobs)
+}
+
+func (w Workflow) Validate() []Diagnostic {
+	return validateJobs(cloneJobs(w.jobs))
+}
+
+func validateJobs(jobs []Job) []Diagnostic {
+	var diagnostics []Diagnostic
+	byID := make(map[string]Job, len(jobs))
+	for _, job := range jobs {
+		if strings.TrimSpace(job.ID) == "" {
+			diagnostics = append(diagnostics, diagnostic("workflow.job_id.empty", "job ID must not be empty", ""))
+			continue
+		}
+		if _, exists := byID[job.ID]; exists {
+			diagnostics = append(diagnostics, diagnostic("workflow.job_id.duplicate", fmt.Sprintf("duplicate job ID %q", job.ID), job.ID))
+			continue
+		}
+		byID[job.ID] = job
+		if strings.TrimSpace(job.Action.Path) == "" {
+			diagnostics = append(diagnostics, diagnostic("workflow.command.path.empty", "command path must not be empty", job.ID))
+		}
+		if job.Retries < 0 {
+			diagnostics = append(diagnostics, diagnostic("workflow.retries.negative", "retry count must not be negative", job.ID))
+		}
+	}
+
+	for _, job := range jobs {
+		seenDependencies := make(map[string]struct{}, len(job.Dependencies))
+		for _, dependency := range job.Dependencies {
+			if _, duplicate := seenDependencies[dependency.JobID]; duplicate {
+				diagnostics = append(diagnostics, diagnostic("workflow.dependency.duplicate", fmt.Sprintf("job %q has duplicate dependency %q", job.ID, dependency.JobID), job.ID))
+				continue
+			}
+			seenDependencies[dependency.JobID] = struct{}{}
+			if dependency.JobID == job.ID {
+				diagnostics = append(diagnostics, diagnostic("workflow.dependency.self", "job cannot depend on itself", job.ID))
+				continue
+			}
+			if _, exists := byID[dependency.JobID]; !exists && !dependency.Optional {
+				diagnostics = append(diagnostics, diagnostic("workflow.dependency.missing", fmt.Sprintf("dependency %q does not exist", dependency.JobID), job.ID))
+			}
+			if !validCondition(dependency.Condition) {
+				diagnostics = append(diagnostics, diagnostic("workflow.dependency.condition", fmt.Sprintf("unknown dependency condition %q", dependency.Condition), job.ID))
+			}
+		}
+	}
+
+	if hasErrors(diagnostics) {
+		return diagnostics
+	}
+	diagnostics = append(diagnostics, cycleDiagnostics(jobs, byID)...)
+	return diagnostics
+}
+
+func cycleDiagnostics(jobs []Job, byID map[string]Job) []Diagnostic {
+	indegree := make(map[string]int, len(jobs))
+	dependents := make(map[string][]string, len(jobs))
+	ready := make([]string, 0, len(jobs))
+	for _, job := range jobs {
+		for _, dependency := range job.Dependencies {
+			if _, exists := byID[dependency.JobID]; !exists {
+				continue
+			}
+			indegree[job.ID]++
+			dependents[dependency.JobID] = append(dependents[dependency.JobID], job.ID)
+		}
+		if indegree[job.ID] == 0 {
+			ready = append(ready, job.ID)
+		}
+	}
+	processed := 0
+	for head := 0; head < len(ready); head++ {
+		id := ready[head]
+		processed++
+		for _, dependent := range dependents[id] {
+			indegree[dependent]--
+			if indegree[dependent] == 0 {
+				ready = append(ready, dependent)
+			}
+		}
+	}
+	if processed == len(jobs) {
+		return nil
+	}
+	var cyclic []string
+	for _, job := range jobs {
+		if indegree[job.ID] > 0 {
+			cyclic = append(cyclic, job.ID)
+		}
+	}
+	sort.Strings(cyclic)
+	diagnostics := make([]Diagnostic, 0, len(cyclic))
+	for _, id := range cyclic {
+		diagnostics = append(diagnostics, diagnostic("workflow.cycle", fmt.Sprintf("job %q is part of or depends on a dependency cycle", id), id))
+	}
+	return diagnostics
+}
+
+func validCondition(condition Condition) bool {
+	return condition == OnSuccess || condition == OnFailure || condition == Always
+}
+
+func hasErrors(diagnostics []Diagnostic) bool {
+	for _, item := range diagnostics {
+		if item.Severity == SeverityError {
+			return true
+		}
+	}
+	return false
+}
+
+func cloneJobs(jobs []Job) []Job {
+	cloned := make([]Job, len(jobs))
+	for i, job := range jobs {
+		cloned[i] = cloneJob(job)
+	}
+	return cloned
+}
+
+func cloneJob(job Job) Job {
+	job.Action.Args = append([]string(nil), job.Action.Args...)
+	job.Dependencies = append([]Dependency(nil), job.Dependencies...)
+	return job
+}

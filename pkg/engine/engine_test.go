@@ -1,0 +1,533 @@
+package engine
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"reflect"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/azinke/nodra/pkg/workflow"
+)
+
+type fakeBackend struct {
+	mu            sync.Mutex
+	checkError    error
+	checkResult   []workflow.Diagnostic
+	executeErrors map[string]error
+	exitCodes     map[string][]int
+	executions    []string
+	started       chan string
+}
+
+func (backend *fakeBackend) Check(_ context.Context, job workflow.Job) ([]workflow.Diagnostic, error) {
+	return append([]workflow.Diagnostic(nil), backend.checkResult...), backend.checkError
+}
+
+func (backend *fakeBackend) Execute(ctx context.Context, invocation JobInvocation, output JobOutput) (JobResult, error) {
+	backend.mu.Lock()
+	backend.executions = append(backend.executions, invocation.Job.ID)
+	codes := backend.exitCodes[invocation.Job.ID]
+	exitCode := 0
+	if len(codes) >= invocation.Attempt {
+		exitCode = codes[invocation.Attempt-1]
+	}
+	executeErr := backend.executeErrors[invocation.Job.ID]
+	started := backend.started
+	backend.mu.Unlock()
+
+	if started != nil {
+		started <- invocation.Job.ID
+	}
+	if executeErr != nil {
+		return JobResult{}, executeErr
+	}
+	select {
+	case <-ctx.Done():
+		return JobResult{}, ctx.Err()
+	default:
+	}
+	if _, err := fmt.Fprintf(output.Stdout, "%s\n", invocation.Job.ID); err != nil {
+		return JobResult{}, err
+	}
+	return JobResult{ExitCode: exitCode}, nil
+}
+
+type recordingSink struct {
+	mu     sync.Mutex
+	events []Event
+	err    error
+}
+
+func (sink *recordingSink) Emit(_ context.Context, event Event) error {
+	sink.mu.Lock()
+	defer sink.mu.Unlock()
+	sink.events = append(sink.events, event)
+	return sink.err
+}
+
+type contextAwareSink struct{}
+
+func (contextAwareSink) Emit(ctx context.Context, _ Event) error {
+	return ctx.Err()
+}
+
+func newTestEngine(t *testing.T, backend Backend, options ...Options) Engine {
+	t.Helper()
+	engineOptions := Options{Backends: map[string]Backend{"fake": backend}}
+	if len(options) > 0 {
+		engineOptions.Events = options[0].Events
+		engineOptions.Output = options[0].Output
+	}
+	engine, err := New(engineOptions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return engine
+}
+
+func newWorkflow(t *testing.T, jobs ...workflow.Job) workflow.Workflow {
+	t.Helper()
+	result, err := workflow.New(jobs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return result
+}
+
+func plan(t *testing.T, engine Engine, graph workflow.Workflow, jobs ...string) *Plan {
+	t.Helper()
+	result, err := engine.Plan(context.Background(), PlanRequest{
+		Workflow: graph,
+		Jobs:     jobs,
+		Backend:  "fake",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Plan == nil {
+		t.Fatalf("Plan() returned no plan: %#v", result.Diagnostics)
+	}
+	return result.Plan
+}
+
+func TestPlanIncludesDependencyClosureInTopologicalOrder(t *testing.T) {
+	backend := &fakeBackend{}
+	engine := newTestEngine(t, backend)
+	graph := newWorkflow(t,
+		workflow.Job{ID: "deploy", Action: workflow.Command{Path: "deploy"}, Dependencies: []workflow.Dependency{{JobID: "test", Condition: workflow.OnSuccess}}},
+		workflow.Job{ID: "build", Action: workflow.Command{Path: "build"}},
+		workflow.Job{ID: "test", Action: workflow.Command{Path: "test"}, Dependencies: []workflow.Dependency{{JobID: "build", Condition: workflow.OnSuccess}}},
+	)
+
+	executionPlan := plan(t, engine, graph, "deploy")
+	jobs := executionPlan.Jobs()
+	got := make([]string, len(jobs))
+	for i, job := range jobs {
+		got[i] = job.Job().ID
+	}
+	want := []string{"build", "test", "deploy"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("planned jobs = %v, want %v", got, want)
+	}
+
+	jobs[0].job.Action.Path = "mutated"
+	if got := executionPlan.Jobs()[0].Job().Action.Path; got != "build" {
+		t.Fatalf("Plan.Jobs() exposed internal job; path = %q", got)
+	}
+}
+
+func TestPlanRequiresBackendCheckAndReturnsDiagnostics(t *testing.T) {
+	backend := &fakeBackend{checkResult: []workflow.Diagnostic{{
+		Severity: workflow.SeverityError,
+		Code:     "backend.unsupported",
+		Message:  "unsupported action",
+	}}}
+	engine := newTestEngine(t, backend)
+	graph := newWorkflow(t, workflow.Job{ID: "build", Action: workflow.Command{Path: "build"}})
+
+	result, err := engine.Plan(context.Background(), PlanRequest{Workflow: graph, Backend: "fake"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Plan != nil || len(result.Diagnostics) != 1 || result.Diagnostics[0].JobID != "build" {
+		t.Fatalf("Plan() result = %#v, want diagnostic and no plan", result)
+	}
+}
+
+func TestPlanReportsUnknownBackendOverridesDeterministically(t *testing.T) {
+	engine := newTestEngine(t, &fakeBackend{})
+	graph := newWorkflow(t, workflow.Job{ID: "build", Action: workflow.Command{Path: "build"}})
+	result, err := engine.Plan(context.Background(), PlanRequest{
+		Workflow: graph,
+		Backend:  "fake",
+		BackendOverrides: map[string]string{
+			"z-last":   "fake",
+			"a-first":  "fake",
+			"m-middle": "fake",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, diagnostic := range result.Diagnostics {
+		if diagnostic.Code == "plan.backend_override.job_missing" {
+			got = append(got, diagnostic.JobID)
+		}
+	}
+	want := []string{"a-first", "m-middle", "z-last"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("unknown override diagnostics = %v, want %v", got, want)
+	}
+}
+
+func TestRunRetriesAllowedFailureAndAppliesDependencyTruthTable(t *testing.T) {
+	backend := &fakeBackend{exitCodes: map[string][]int{"build": {1, 1}}}
+	sink := &recordingSink{}
+	engine := newTestEngine(t, backend, Options{Events: sink})
+	graph := newWorkflow(t,
+		workflow.Job{ID: "build", Action: workflow.Command{Path: "build"}, AllowFailure: true, Retries: 1},
+		workflow.Job{ID: "success_path", Action: workflow.Command{Path: "true"}, Dependencies: []workflow.Dependency{{JobID: "build", Condition: workflow.OnSuccess}}},
+		workflow.Job{ID: "failure_path", Action: workflow.Command{Path: "true"}, Dependencies: []workflow.Dependency{{JobID: "build", Condition: workflow.OnFailure}}},
+		workflow.Job{ID: "always_path", Action: workflow.Command{Path: "true"}, Dependencies: []workflow.Dependency{{JobID: "build", Condition: workflow.Always}}},
+	)
+
+	result, err := engine.Run(context.Background(), plan(t, engine, graph), RunOptions{Concurrency: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make(map[string]JobStatus, len(result.Jobs))
+	for _, job := range result.Jobs {
+		got[job.JobID] = job.Status
+	}
+	want := map[string]JobStatus{
+		"build":        StatusFailed,
+		"success_path": StatusSuccess,
+		"failure_path": StatusSkipped,
+		"always_path":  StatusSuccess,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("job statuses = %#v, want %#v", got, want)
+	}
+	if result.Outcome != OutcomeSuccess {
+		t.Fatalf("run outcome = %q, want success", result.Outcome)
+	}
+	for _, job := range result.Jobs {
+		if job.JobID == "build" && len(job.Attempts) != 2 {
+			t.Fatalf("build attempts = %d, want 2", len(job.Attempts))
+		}
+	}
+	for i, event := range sink.events {
+		if event.Sequence != uint64(i+1) {
+			t.Fatalf("event sequence at index %d = %d", i, event.Sequence)
+		}
+	}
+}
+
+func TestRunFailureConditionAndManualGate(t *testing.T) {
+	backend := &fakeBackend{exitCodes: map[string][]int{"build": {1}}}
+	engine := newTestEngine(t, backend)
+	graph := newWorkflow(t,
+		workflow.Job{ID: "build", Action: workflow.Command{Path: "build"}},
+		workflow.Job{ID: "recovery", Action: workflow.Command{Path: "recover"}, Dependencies: []workflow.Dependency{{JobID: "build", Condition: workflow.OnFailure}}},
+	)
+
+	result, err := engine.Run(context.Background(), plan(t, engine, graph), RunOptions{Concurrency: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make(map[string]JobStatus, len(result.Jobs))
+	for _, job := range result.Jobs {
+		got[job.JobID] = job.Status
+	}
+	if got["recovery"] != StatusSuccess {
+		t.Fatalf("job statuses = %#v", got)
+	}
+	if result.Outcome != OutcomeFailed {
+		t.Fatalf("run outcome = %q, want failed", result.Outcome)
+	}
+}
+
+func TestManualGateProducesIncompleteOutcome(t *testing.T) {
+	engine := newTestEngine(t, &fakeBackend{})
+	graph := newWorkflow(t,
+		workflow.Job{ID: "approval", Action: workflow.Command{Path: "approve"}, Manual: true},
+		workflow.Job{ID: "after_approval", Action: workflow.Command{Path: "after"}, Dependencies: []workflow.Dependency{{JobID: "approval", Condition: workflow.Always}}},
+	)
+	result, err := engine.Run(context.Background(), plan(t, engine, graph), RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Outcome != OutcomeIncomplete {
+		t.Fatalf("run outcome = %q, want incomplete", result.Outcome)
+	}
+	if result.Jobs[0].Status != StatusManual || result.Jobs[1].Status != StatusSuccess {
+		t.Fatalf("job statuses = %#v", result.Jobs)
+	}
+
+	approved, err := engine.Run(context.Background(), plan(t, engine, graph), RunOptions{
+		ApprovedManualJobs: []string{"approval"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if approved.Outcome != OutcomeSuccess || approved.Jobs[0].Status != StatusSuccess {
+		t.Fatalf("approved run = %#v, want successful approval", approved)
+	}
+}
+
+func TestRunCancellationAndOutputErrorsAreSurfaced(t *testing.T) {
+	t.Run("cancellation", func(t *testing.T) {
+		backend := &blockingBackend{started: make(chan struct{})}
+		engine := newTestEngine(t, backend, Options{Events: contextAwareSink{}})
+		graph := newWorkflow(t, workflow.Job{ID: "build", Action: workflow.Command{Path: "build"}})
+		executionPlan := plan(t, engine, graph)
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan RunResult, 1)
+		errs := make(chan error, 1)
+		go func() {
+			result, err := engine.Run(ctx, executionPlan, RunOptions{})
+			done <- result
+			errs <- err
+		}()
+		select {
+		case <-backend.started:
+		case <-time.After(time.Second):
+			cancel()
+			t.Fatal("backend did not start")
+		}
+		cancel()
+		select {
+		case result := <-done:
+			if result.Outcome != OutcomeCanceled {
+				t.Fatalf("run outcome = %q, want canceled", result.Outcome)
+			}
+			if err := <-errs; err != nil {
+				t.Fatalf("Run() error = %v, want nil for cancellation", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("Run() did not return after cancellation")
+		}
+	})
+
+	t.Run("writer error", func(t *testing.T) {
+		for _, returnContextError := range []bool{false, true} {
+			t.Run(fmt.Sprintf("return_context_error_%t", returnContextError), func(t *testing.T) {
+				writeErr := errors.New("disk full")
+				backend := &waitingForCancellationBackend{returnContextError: returnContextError}
+				engine := newTestEngine(t, backend, Options{Output: func(context.Context, JobIdentity) (JobOutput, error) {
+					return JobOutput{Stdout: failingWriter{err: writeErr}, Stderr: io.Discard}, nil
+				}})
+				graph := newWorkflow(t, workflow.Job{ID: "build", Action: workflow.Command{Path: "build"}})
+				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+				defer cancel()
+				result, err := engine.Run(ctx, plan(t, engine, graph), RunOptions{})
+				if !errors.Is(err, writeErr) {
+					t.Fatalf("Run() error = %v, want %v", err, writeErr)
+				}
+				if result.Outcome != OutcomeFailed {
+					t.Fatalf("run outcome = %q, want failed", result.Outcome)
+				}
+			})
+		}
+	})
+
+	t.Run("output failure cancels sibling jobs", func(t *testing.T) {
+		writeErr := errors.New("output sink failed")
+		backend := &siblingCancellationBackend{
+			ready:   make(chan string, 2),
+			release: make(chan struct{}),
+		}
+		engine := newTestEngine(t, backend, Options{Output: func(_ context.Context, identity JobIdentity) (JobOutput, error) {
+			if identity.JobID == "broken" {
+				return JobOutput{Stdout: failingWriter{err: writeErr}}, nil
+			}
+			return JobOutput{Stdout: io.Discard}, nil
+		}})
+		graph := newWorkflow(t,
+			workflow.Job{ID: "broken", Action: workflow.Command{Path: "broken"}},
+			workflow.Job{ID: "sibling", Action: workflow.Command{Path: "sibling"}},
+		)
+		executionPlan := plan(t, engine, graph)
+		resultCh := make(chan RunResult, 1)
+		errorCh := make(chan error, 1)
+		go func() {
+			result, err := engine.Run(context.Background(), executionPlan, RunOptions{Concurrency: 2})
+			resultCh <- result
+			errorCh <- err
+		}()
+		for range 2 {
+			select {
+			case <-backend.ready:
+			case <-time.After(time.Second):
+				t.Fatal("both jobs did not start")
+			}
+		}
+		close(backend.release)
+		select {
+		case result := <-resultCh:
+			if err := <-errorCh; !errors.Is(err, writeErr) {
+				t.Fatalf("Run() error = %v, want %v", err, writeErr)
+			}
+			if result.Outcome != OutcomeFailed {
+				t.Fatalf("run outcome = %q, want failed", result.Outcome)
+			}
+			if result.Jobs[0].Status != StatusFailed || result.Jobs[1].Status != StatusCanceled {
+				t.Fatalf("job statuses = %#v, want failed writer job and canceled sibling", result.Jobs)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("Run() did not return after output failure")
+		}
+	})
+}
+
+func TestDependencySatisfiedTruthTable(t *testing.T) {
+	tests := []struct {
+		condition workflow.Condition
+		status    JobStatus
+		allowed   bool
+		want      bool
+	}{
+		{workflow.OnSuccess, StatusSuccess, false, true},
+		{workflow.OnSuccess, StatusFailed, true, true},
+		{workflow.OnSuccess, StatusFailed, false, false},
+		{workflow.OnFailure, StatusFailed, false, true},
+		{workflow.OnFailure, StatusFailed, true, false},
+		{workflow.OnFailure, StatusSuccess, false, false},
+		{workflow.Always, StatusSkipped, false, true},
+		{workflow.Always, StatusManual, false, true},
+		{workflow.Always, StatusRunning, false, false},
+	}
+	for _, test := range tests {
+		if got := DependencySatisfied(test.condition, test.status, test.allowed); got != test.want {
+			t.Errorf("DependencySatisfied(%q, %q, %t) = %t, want %t", test.condition, test.status, test.allowed, got, test.want)
+		}
+	}
+}
+
+type blockingBackend struct {
+	started chan struct{}
+}
+
+func (backend *blockingBackend) Check(context.Context, workflow.Job) ([]workflow.Diagnostic, error) {
+	return nil, nil
+}
+
+func (backend *blockingBackend) Execute(ctx context.Context, _ JobInvocation, _ JobOutput) (JobResult, error) {
+	close(backend.started)
+	<-ctx.Done()
+	return JobResult{}, ctx.Err()
+}
+
+type waitingForCancellationBackend struct {
+	returnContextError bool
+}
+
+func (waitingForCancellationBackend) Check(context.Context, workflow.Job) ([]workflow.Diagnostic, error) {
+	return nil, nil
+}
+
+func (backend waitingForCancellationBackend) Execute(ctx context.Context, _ JobInvocation, output JobOutput) (JobResult, error) {
+	_, err := output.Stdout.Write([]byte("output"))
+	if err == nil {
+		return JobResult{}, errors.New("expected output writer failure")
+	}
+	<-ctx.Done()
+	if backend.returnContextError {
+		return JobResult{}, ctx.Err()
+	}
+	return JobResult{}, nil
+}
+
+type siblingCancellationBackend struct {
+	ready   chan string
+	release chan struct{}
+}
+
+func (backend *siblingCancellationBackend) Check(context.Context, workflow.Job) ([]workflow.Diagnostic, error) {
+	return nil, nil
+}
+
+func (backend *siblingCancellationBackend) Execute(ctx context.Context, invocation JobInvocation, output JobOutput) (JobResult, error) {
+	backend.ready <- invocation.Job.ID
+	<-backend.release
+	if invocation.Job.ID == "broken" {
+		_, _ = output.Stdout.Write([]byte("fail"))
+	}
+	<-ctx.Done()
+	return JobResult{}, ctx.Err()
+}
+
+type failingWriter struct {
+	err error
+}
+
+func (writer failingWriter) Write([]byte) (int, error) {
+	return 0, writer.err
+}
+
+func TestRunOutputsUseCallerWriters(t *testing.T) {
+	var stdout bytes.Buffer
+	backend := &fakeBackend{}
+	engine := newTestEngine(t, backend, Options{Output: func(context.Context, JobIdentity) (JobOutput, error) {
+		return JobOutput{Stdout: &stdout}, nil
+	}})
+	graph := newWorkflow(t, workflow.Job{ID: "build", Action: workflow.Command{Path: "build"}})
+	if _, err := engine.Run(context.Background(), plan(t, engine, graph), RunOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := stdout.String(); got != "build\n" {
+		t.Fatalf("stdout = %q, want %q", got, "build\n")
+	}
+}
+
+func TestRunCapsConcurrencyAtPlannedJobCount(t *testing.T) {
+	engine := newTestEngine(t, &fakeBackend{})
+	graph := newWorkflow(t, workflow.Job{ID: "build", Action: workflow.Command{Path: "build"}})
+	result, err := engine.Run(context.Background(), plan(t, engine, graph), RunOptions{
+		Concurrency: int(^uint(0) >> 1),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Outcome != OutcomeSuccess {
+		t.Fatalf("run outcome = %q, want success", result.Outcome)
+	}
+}
+
+func TestRunSurfacesEventAndBackendErrors(t *testing.T) {
+	t.Run("event sink", func(t *testing.T) {
+		sinkErr := errors.New("event consumer failed")
+		backend := &fakeBackend{}
+		engine := newTestEngine(t, backend, Options{Events: &recordingSink{err: sinkErr}})
+		graph := newWorkflow(t, workflow.Job{ID: "build", Action: workflow.Command{Path: "build"}})
+		result, err := engine.Run(context.Background(), plan(t, engine, graph), RunOptions{})
+		if !errors.Is(err, sinkErr) {
+			t.Fatalf("Run() error = %v, want %v", err, sinkErr)
+		}
+		if result.Outcome != OutcomeFailed || len(backend.executions) != 0 {
+			t.Fatalf("run result = %#v, executions = %v", result, backend.executions)
+		}
+	})
+
+	t.Run("backend infrastructure", func(t *testing.T) {
+		backendErr := errors.New("backend unavailable")
+		backend := &fakeBackend{
+			executeErrors: map[string]error{"build": backendErr},
+		}
+		engine := newTestEngine(t, backend)
+		graph := newWorkflow(t, workflow.Job{ID: "build", Action: workflow.Command{Path: "build"}, Retries: 3})
+		result, err := engine.Run(context.Background(), plan(t, engine, graph), RunOptions{})
+		if !errors.Is(err, backendErr) {
+			t.Fatalf("Run() error = %v, want %v", err, backendErr)
+		}
+		if result.Outcome != OutcomeFailed || len(result.Jobs[0].Attempts) != 1 {
+			t.Fatalf("run result = %#v, want a single failed attempt", result)
+		}
+	})
+}

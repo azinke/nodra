@@ -7,8 +7,9 @@ GitLab configuration, including supported includes, components, merges, inherita
 references. Go applications can also construct and execute workflows without YAML, GitLab,
 the CLI, or a terminal.
 
-This checkout has no Go source or `go.mod`. This document defines a target architecture,
-not an implementation or a claim that the listed commands already exist.
+The first implementation slice is the public Go library in `pkg/workflow` and `pkg/engine`.
+This document describes the target architecture; the CLI, CI frontends, and concrete
+execution adapters remain future work and the listed commands are not claimed to exist.
 
 Target users are developers running CI locally and Go projects embedding workflow execution.
 Their main needs are understandable compatibility, reusable workflows, predictable output,
@@ -76,8 +77,9 @@ per engine instance; no global registries or `init()` registration.
 
 Start with one Go module and a few cohesive public package families under `pkg/`.
 Do not put the library under `internal/`, which would prevent external Go consumers.
-The module import path is chosen before publishing; the product remains Nodra and the binary
-is `nod`. Paths below are relative to that module.
+The current module path is `github.com/azinke/nodra`; the product remains Nodra and the
+future binary is `nod`. Paths below are relative to that module. The module currently
+declares Go 1.24 as its minimum supported version.
 
 ```text
 cmd/nod/main.go                 process entry point; delegates to CLI
@@ -251,8 +253,9 @@ policy, manual approval decisions, cancellation, and aggregate outcome. Define l
 transitions centrally: created, pending, running, success, failed, skipped, canceled, manual.
 Manual jobs without explicit approval stay gated; non-interactive runs never prompt to
 change the plan. Required unresolved gates produce an incomplete outcome, not success.
-Job state, per-attempt state, and aggregate run outcome are separate enums. Retrying creates
-a new attempt and returns the job to pending; an incomplete run is not a job state.
+Job state, per-attempt state, and aggregate run outcome are separate enums. Run job states are
+pending, running, success, failed, skipped, canceled, and manual. Retrying creates a new
+attempt and returns the job to pending; an incomplete run is not a job state.
 Define dependency outcome predicates and legal policy transitions before phase 1 exits.
 
 The backend receives a prepared `JobInvocation`: job/attempt identity, action, workspace
@@ -266,6 +269,34 @@ tree, waits for cleanup, and reports exit status separately from launch/transpor
 Retries never happen silently inside an adapter; they are engine policy.
 Cancellation is context-driven, not a separate global cancel API. The local backend exposes
 a configured termination grace period; after it expires, it forcibly terminates the job.
+
+The initial public library uses this dependency-policy truth table. Each dependency waits
+until its predecessor reaches a terminal state; a condition mismatch skips the dependent job.
+An absent optional dependency adds no wait or predicate.
+
+| Condition | Predecessor state | Allowed failure | Matches |
+| --- | --- | --- | --- |
+| `success` | success | either | yes |
+| `success` | failed | yes | yes |
+| `success` | failed, skipped, canceled, manual | no, or any other state | no |
+| `failure` | failed | no | yes |
+| `failure` | failed | yes | no |
+| `failure` | success, skipped, canceled, manual | either | no |
+| `always` | any terminal state, including allowed failure | either | yes |
+| any condition | pending or running | either | not ready |
+
+`allowFailure` preserves the job's `failed` state while treating that failure as acceptable
+for aggregate run outcome and `success` dependencies. Retries are additional attempts after a
+nonzero command exit; backend/infrastructure errors are returned and are not retried. A
+manual job runs only when explicitly approved for that run; otherwise it ends in `manual`,
+and the aggregate outcome is `incomplete` unless a non-allowed failure takes precedence.
+`always` dependencies may proceed after a manual gate; `success` and `failure` do not match it.
+Zero concurrency selects `runtime.GOMAXPROCS(0)`; negative concurrency is invalid.
+
+The engine emits lifecycle events synchronously from its scheduler, assigning increasing
+per-run sequence numbers. This provides bounded backpressure without an unbounded event queue;
+event-sink and output-writer failures cancel active work and are returned. Backends must honor
+context cancellation and return after cleanup.
 
 Start with the local backend, which runs with the caller's permissions and is not isolated.
 Define workspace ownership and cleanup explicitly; never clean a user's working tree as
@@ -342,6 +373,9 @@ they do not each implement a loader or print their own status messages.
   per-stream ordering but have no promised cross-stream total order.
 - Bounded output delivery uses backpressure, not unlimited buffers or silent drops.
   Consumers must honor cancellation; sink/writer failures cancel the run and surface an error.
+  A sink returning the caller's context error during caller cancellation does not replace the
+  run's canceled outcome with an infrastructure failure. Injected backends and consumers must
+  be safe for concurrent calls from overlapping runs.
 - Text mode sends the command result to stdout and logs/progress/diagnostics to stderr.
   Non-TTY and quiet modes disable progress animation. Quiet still reports failures.
 - `--format json` reserves stdout for one versioned result document, including structured
@@ -507,6 +541,8 @@ Tests should verify the architecture, not just individual functions:
   does not require engine edits or provider/backend conditionals.
 - Graph/engine tests cover cycles, duplicate IDs, dependency closure, immutable reuse,
   cancellation, event ordering, bounded delivery, and writer/sink errors.
+- The public consumer contract is exercised with `go test ./...` and
+  `(cd examples/external && go test ./...)`; the latter imports only public packages.
 - Backend contract tests cover unsupported capabilities, environment/workspace handling,
   timeout, process-tree cleanup, exit status, and infrastructure failure.
 - CLI tests cover config precedence including false/zero, path origins, non-TTY operation,
@@ -532,8 +568,9 @@ Measure cancellation against configured grace periods in backend integration tes
 Estimates are rough engineering slices for one Go maintainer, not release commitments.
 All runtime features must ship with contract tests and directly related documentation.
 
-1. **Public library (1-2 weeks; no prerequisite).** Choose the module path; implement workflow
-   models, policy truth tables, planning, and a fake backend. Exit: external Go plan/run passes.
+1. **Public library (1-2 weeks; no prerequisite).** The initial slice is implemented:
+   module path, workflow models, policy truth tables, planning, execution lifecycle, and a
+   fake-backend external consumer test. Exit: external Go plan/run passes.
 2. **Local execution and CLI (1-2 weeks; after 1).** Implement cancellation, output routing,
    backend checks, `nod` commands, UI, and settings. Exit: custom workflows run; JSON stays clean.
 3. **Secrets (1 week; after 2).** Add keyring and explicit environment providers, keyring
@@ -587,7 +624,7 @@ The initial maintainer owns these roles until contributors are assigned.
 
 | Decision | Owner | Deadline |
 | --- | --- | --- |
-| Published module path and Go support floor | Maintainer | Before phase 1 |
+| Published module path and Go support floor | Maintainer | Resolved in phase 1 (`go.mod`) |
 | GitLab version, subset, lowering truth tables | Frontend maintainer | Before phase 4 |
 | Keyring library and Linux session requirements | CLI maintainer | Before phase 3 |
 | Storage retention defaults, quotas, and cleanup UX | Storage maintainer | Before phase 7 |
