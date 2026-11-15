@@ -10,7 +10,7 @@ the CLI, or a terminal.
 The first implementation slice is the public Go library in `pkg/workflow` and `pkg/engine`.
 Phase 2 adds the local backend, a strict neutral JSON frontend, and the shared `nod`
 CLI/settings/reporter. See [CLI documentation](cli.md) for implemented commands and
-contracts. This document also describes future architecture: GitLab, secrets, and
+contracts. This document also describes future architecture: GitLab and
 managed storage are not implemented yet.
 
 Target users are developers running CI locally and Go projects embedding workflow execution.
@@ -578,8 +578,9 @@ All runtime features must ship with contract tests and directly related document
    backend checks, neutral JSON loading through the public frontend port, `nod` commands,
    shared UI/reporting, and settings. Exit: custom workflows run; JSON stays clean.
    Platform limitations and currently available surfaces are documented in [CLI usage](cli.md).
-3. **Secrets (1 week; after 2).** Add keyring and explicit environment providers, keyring
-   commands, redaction, and trust bindings. Exit: local and headless CLI credential tests pass.
+3. **Secrets (implemented; after 2).** Keyring and explicit environment providers, keyring
+   commands, engine-owned redaction, and per-job trust bindings are available, alongside
+   non-secret runtime environment settings. See [CLI documentation](cli.md) for usage.
 4. **GitLab frontend (2-4 weeks; after 1).** Add the subset manifest, resolver, semantic passes,
    and lowering fixtures. Exit: supported YAML plans through the public API.
 5. **Integrated release (1-2 weeks; after 2-4).** Wire GitLab into the CLI; add offline fixtures

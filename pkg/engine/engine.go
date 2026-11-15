@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/azinke/nodra/pkg/secret"
 	"github.com/azinke/nodra/pkg/workflow"
 )
 
@@ -25,7 +26,8 @@ type Options struct {
 	Backends map[string]Backend
 	Events   EventSink
 	// Output may be called concurrently across runs and jobs.
-	Output func(context.Context, JobIdentity) (JobOutput, error)
+	Output  func(context.Context, JobIdentity) (JobOutput, error)
+	Secrets secret.Provider
 }
 
 type Engine interface {
@@ -37,6 +39,7 @@ type engine struct {
 	backends map[string]Backend
 	events   EventSink
 	output   func(context.Context, JobIdentity) (JobOutput, error)
+	secrets  secret.Provider
 }
 
 // New validates and copies backend bindings for an engine instance.
@@ -58,6 +61,7 @@ func New(options Options) (Engine, error) {
 		backends: backends,
 		events:   options.Events,
 		output:   options.Output,
+		secrets:  options.Secrets,
 	}, nil
 }
 
@@ -80,6 +84,11 @@ func (e *engine) Plan(ctx context.Context, request PlanRequest) (PlanResult, err
 		return PlanResult{Diagnostics: diagnostics}, nil
 	}
 	ordered := topologicalJobs(jobs, selected)
+	grants, grantDiagnostics := e.checkSecretGrants(request, jobs, ordered)
+	diagnostics = append(diagnostics, grantDiagnostics...)
+	if hasErrors(diagnostics) {
+		return PlanResult{Diagnostics: diagnostics}, nil
+	}
 
 	planned := make([]PlannedJob, 0, len(ordered))
 	for _, job := range ordered {
@@ -105,7 +114,7 @@ func (e *engine) Plan(ctx context.Context, request PlanRequest) (PlanResult, err
 			}
 			diagnostics = append(diagnostics, item)
 		}
-		planned = append(planned, PlannedJob{job: cloneWorkflowJob(job), backend: backendName})
+		planned = append(planned, PlannedJob{job: cloneWorkflowJob(job), backend: backendName, grants: cloneGrants(grants[job.ID])})
 	}
 	if hasErrors(diagnostics) {
 		return PlanResult{Diagnostics: diagnostics}, nil
@@ -222,6 +231,13 @@ func hasErrors(diagnostics []workflow.Diagnostic) bool {
 }
 
 func cloneWorkflowJob(job workflow.Job) workflow.Job {
+	if job.Secrets != nil {
+		bindings := make(map[string]string, len(job.Secrets))
+		for name, destination := range job.Secrets {
+			bindings[name] = destination
+		}
+		job.Secrets = bindings
+	}
 	job.Action.Args = append([]string(nil), job.Action.Args...)
 	if job.Action.Env != nil {
 		env := make(map[string]string, len(job.Action.Env))

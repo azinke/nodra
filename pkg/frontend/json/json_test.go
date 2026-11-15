@@ -29,7 +29,7 @@ func load(t *testing.T, input string) engine.LoadResult {
 
 func TestLoadPoliciesAndSourceManifest(t *testing.T) {
 	result := load(t, `{"version":1,"jobs":[
-		{"id":"build","command":{"path":"go","args":["test","./..."],"env":{"MODE":"test"},"timeout":"5s"},"retries":2},
+		{"id":"build","command":{"path":"go","args":["test","./..."],"env":{"MODE":"test"},"timeout":"5s"},"retries":2,"secrets":{"token":"API_TOKEN"}},
 		{"id":"report","command":{"path":"true","dir":"sub"},"dependencies":[{"job":"build","condition":"always"}],"manual":true,"allow_failure":true}
 	]}`)
 	if len(result.Diagnostics) != 0 || result.Workflow.Len() != 2 {
@@ -38,7 +38,7 @@ func TestLoadPoliciesAndSourceManifest(t *testing.T) {
 	build, _ := result.Workflow.Job("build")
 	report, _ := result.Workflow.Job("report")
 	if build.Action.Timeout != 5*time.Second || build.Action.Env["MODE"] != "test" || build.Retries != 2 ||
-		!report.Manual || !report.AllowFailure || report.Dependencies[0].Condition != workflow.Always {
+		build.Secrets["token"] != "API_TOKEN" || !report.Manual || !report.AllowFailure || report.Dependencies[0].Condition != workflow.Always {
 		t.Fatalf("lost policy or action: %#v %#v", build, report)
 	}
 	if len(result.Sources) != 1 || !filepath.IsAbs(result.Sources[0].Identity) || len(result.Sources[0].Digest) != 64 {
@@ -57,6 +57,9 @@ func TestRejectAmbiguousAndUnsupportedInput(t *testing.T) {
 		`{"version":1,"jobs":[{"id":"x","command":{"path":"true","PATH":"false"}}]}`,
 		`{"version":1,"jobs":[{"id":"x","command":{"path":"true"},"manual":null}]}`,
 		`{"version":1,"jobs":[{"id":"x","command":{"path":"true","env":{"MODE":null}}}]}`,
+		`{"version":1,"jobs":[{"id":"x","command":{"path":"true"},"secrets":{"token":null}}]}`,
+		`{"version":1,"jobs":[{"id":"x","command":{"path":"true"},"secrets":{"token":"TOKEN","token":"OTHER"}}]}`,
+		`{"version":1,"jobs":[{"id":"x","command":{"path":"true","env":{"TOKEN":"plain"}},"secrets":{"token":"TOKEN"}}]}`,
 		`{"version":1,"jobs":[{"id":"x","command":{"path":"true","path":"false"}}]}`,
 		`{"version":1,"jobs":[{"id":"x","command":{"path":"true","timeout":"-1s"}}]}`,
 		`{"version":1,"jobs":[{"id":"x","command":{"path":"true"},"dependencies":[{"job":"missing"}]}]}`,

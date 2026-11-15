@@ -145,6 +145,14 @@ func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvoca
 	if err := ctx.Err(); err != nil {
 		return engine.JobResult{}, fmt.Errorf("run local command: %w", err)
 	}
+	secretEnvironment := make(map[string]string, len(invocation.Secrets))
+	for name, value := range invocation.Secrets {
+		secretEnvironment[name] = string(value.Reveal())
+	}
+	if message := validateEnvironment(secretEnvironment); message != "" {
+		return engine.JobResult{}, errors.New("invalid secret environment binding (names must be valid and values must not contain NUL)")
+	}
+	environment = mergeEnvironment(environment, secretEnvironment)
 	if output.Stdout == nil {
 		output.Stdout = io.Discard
 	}

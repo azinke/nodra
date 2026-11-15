@@ -2,7 +2,7 @@
 
 Build with `go build ./cmd/nod`, or use `go run ./cmd/nod`. Go 1.24 or later is
 required. Phase 2 supports provider-neutral JSON workflows and local processes;
-it does **not** implement GitLab YAML, secrets, containers, artifact/cache
+it does **not** implement GitLab YAML, containers, artifact/cache
 transfer, or persistent logs. Unsupported settings and source fields fail closed.
 
 ```sh
@@ -71,7 +71,11 @@ permissions, runs in a caller-owned workspace, and never deletes that workspace.
 Only the backend's explicit base environment and each command's declared `env`
 are passed to children, not the CLI process's environment. The CLI explicitly
 copies only `PATH` into the base environment so installed tools can be located;
-declare required tool-specific variables in the workflow. Do not put secret
+declare required tool-specific variables in the workflow or the non-secret
+`environment` settings map (or repeatable `--env NAME=VALUE` flags). Workflow
+command values override this base environment; flags override settings of the
+same name. Empty non-secret values are allowed. Names must be portable environment
+identifiers, with no case-only duplicates, and values cannot contain NUL. Do not put secret
 values in workflows or non-secret settings. See the local backend package
 documentation for its default executable search path. Local process execution
 supports Linux, macOS, and Windows 10/Server 2016 or later. Windows resolves native
@@ -143,7 +147,7 @@ Exit codes:
 | 0 | Successful operation |
 | 1 | Failed or incomplete workflow |
 | 2 | Invalid arguments, settings, workflow, or unavailable executable |
-| 3 | Infrastructure, source IO, output, or cleanup failure |
+| 3 | Infrastructure, keyring access/unavailability, source IO, output, or cleanup failure |
 | 130 | Interruption |
 
 ## Settings
@@ -174,9 +178,13 @@ quiet: false
 no_color: false
 non_interactive: true
 grace_period: 2s
+environment:
+  MODE: development
+  TOOL_HOME: /opt/tools
 ```
 
-User-only settings may additionally include `storage: {root: /private/nod}`.
+User-only settings may additionally include `storage: {root: /private/nod}`,
+`secret_provider`, `secret_env`, and `secret_grants` (see below).
 Project configuration cannot select storage roots or grant credentials/trust.
 The root setting is preparatory: it creates no managed storage and enables no
 persistence, transfer, or retention. Changing it never migrates or deletes data.
@@ -185,7 +193,8 @@ package documentation for other platform defaults.
 
 Environment variables are `NOD_WORKSPACE`, `NOD_FRONTEND`, `NOD_FILE`,
 `NOD_BACKEND`, `NOD_CONCURRENCY`, `NOD_OFFLINE`, `NOD_FORMAT`, `NOD_QUIET`,
-`NOD_NO_COLOR`, `NOD_NON_INTERACTIVE`, `NOD_STORAGE_ROOT`, and `NOD_GRACE_PERIOD`.
+`NOD_NO_COLOR`, `NOD_NON_INTERACTIVE`, `NOD_STORAGE_ROOT`, `NOD_GRACE_PERIOD`,
+and `NOD_SECRET_PROVIDER`.
 
 `config show` reports effective values plus field origins, without running a
 backend or accessing credentials. `config set KEY VALUE` atomically updates
@@ -193,13 +202,106 @@ only the user configuration, with a cross-process lock protecting concurrent
 read-modify-write updates. Supported keys correspond to YAML fields, plus
 `storage.root`; paths supplied to `set` become absolute. It validates before
 publishing and uses restrictive permissions.
+Map settings replace the previous map as a field; `config set environment.NAME VALUE`
+updates one entry in the user map. The same entry-update syntax supports
+`secret_env.SCOPE/NAME` and `secret_grants.JOB/BINDING`.
+To replace a whole map, pass a JSON object, for example
+`nod config set environment '{"MODE":"development"}'`; `{}` clears the user map.
 
 Global flags are settings/output selection (`--config`, `--workspace`,
 `--format`, `--quiet`, `--no-color`, `--non-interactive`, `--storage-root`).
 Workflow commands alone accept `--file`, `--frontend`, `--backend`, `--offline`.
+They also accept repeatable `--env`, `--secret-env`, `--secret-grant`, and
+`--secret-provider`. Binding flags override the corresponding user settings entries;
+duplicate flag entries are errors.
 `run` alone accepts `--concurrency`, `--approve`, and `--grace-period`. All
 settings are shown by `config show`; settings unrelated to a command's operation
 have no execution effect (for example, concurrency never makes `plan` execute).
+
+## Secrets
+
+Credentials use macOS Keychain, Windows Credential Manager, or Linux Secret Service
+through the OS keyring. Linux needs a running session D-Bus and an unlocked
+Secret Service implementation (for example GNOME Keyring or KWallet). Locked,
+denied, or unavailable services fail explicitly: there is no plaintext or implicit
+environment fallback. Native credential services may request OS authorization.
+The adapter uses the MIT-licensed `github.com/zalando/go-keyring` library;
+macOS credential writes use `security -i` input, not password command-line arguments.
+
+```sh
+nod secret set token
+nod secret list
+nod secret remove token --yes
+# Short alias, with the same scope and confirmation options:
+nod secret rm token --yes
+# For a trusted headless input stream, never put the value in an argument:
+credential-producer | nod secret set token --stdin --yes --non-interactive
+```
+
+`--scope` selects a namespace (default `default`). Interactive secret entry is
+concealed. Overwrite/removal require confirmation or `--yes`; non-interactive
+set requires explicit `--stdin`. There is no command to print credentials.
+Listing reads an identifier-only inventory beside the user configuration, not
+the keyring, and does not guarantee entries still exist. Inventory updates are
+locked and atomic; if credential storage succeeds but inventory publication
+fails, the command reports the partial failure. Repeat set/remove to repair it.
+Changing `storage.root` does not relocate credentials or inventory.
+
+A workflow declares logical bindings and destination environment names, not
+credential references or values:
+
+```json
+{
+  "version": 1,
+  "jobs": [{
+    "id": "build",
+    "command": {"path": "/usr/bin/my-build-tool"},
+    "secrets": {"token": "API_TOKEN"}
+  }]
+}
+```
+
+Explicitly authorize each job binding:
+
+```sh
+nod run --secret-grant build/token=default/token
+# Explicit alternative for CI: read only this mapped variable, never probe keyring:
+nod run --secret-provider env --secret-env default/token=CI_JOB_TOKEN \
+  --secret-grant build/token=default/token
+```
+
+Equivalent persistent bindings belong **only** in trusted user settings:
+
+```yaml
+version: 1
+secret_provider: keyring
+secret_grants:
+  build/token: default/token
+# With secret_provider: env, also supply:
+secret_env:
+  default/token: CI_JOB_TOKEN
+```
+
+Project settings cannot grant secrets, map secret variables, or choose providers.
+Treat user grants as authority to run that job with the credential: they are not
+bound to a particular repository. Use invocation flags when grants should not
+persist across projects. Scopes, names, and bindings must be nonempty and cannot
+contain control characters, `/`, or `=`. Secret destinations cannot conflict
+with a command's ordinary environment bindings. `validate` and `plan` check
+grants without reading credentials. Only selected, runnable jobs resolve their
+approved values, immediately before each attempt. Missing/invalid secrets exit 2;
+keyring access/unavailability failures exit 3.
+
+The engine injects credentials separately from workflow/plan data and redacts
+registered literal values from stdout/stderr, including split writes and final
+tails, before forwarding to any caller's output writer. Redaction is best effort:
+encoded/transformed values and malicious scripts can still leak. Do not run
+untrusted workflows with valuable credentials; local execution is not isolated.
+Go cannot guarantee secure memory erasure.
+
+Library consumers inject `engine.Options.Secrets`, pass `engine.SecretGrant`
+entries in `PlanRequest.SecretGrants`, and declare `workflow.Job.Secrets`.
+Public contracts are in `pkg/secret`, with explicit `keyring` and `env` adapters.
 
 ## Validation
 

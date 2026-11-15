@@ -36,6 +36,8 @@ func TestCoreDoesNotDependOnAdaptersOrGlobalOutput(t *testing.T) {
 					"github.com/azinke/nodra/internal/",
 					"github.com/azinke/nodra/pkg/frontend/",
 					"github.com/azinke/nodra/pkg/backend/",
+					"github.com/azinke/nodra/pkg/secret/keyring",
+					"github.com/azinke/nodra/pkg/secret/env",
 					"github.com/spf13/",
 					"golang.org/x/term",
 					"gopkg.in/yaml",

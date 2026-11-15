@@ -4,10 +4,12 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -126,7 +128,7 @@ func TestSetRejectsInvalidWithoutChangingConfiguration(t *testing.T) {
 			t.Fatalf("failed Set changed config: %s, %v", data, err)
 		}
 	}
-	invalid := "version: 1\nsecret_provider: keyring\n"
+	invalid := "version: 1\nsecret_provider: invalid\n"
 	writeConfig(t, opts.UserConfig, invalid)
 	if err := Set(opts.UserConfig, "quiet", "true", opts.Dir); !IsInvalid(err) {
 		t.Fatalf("existing invalid config accepted: %v", err)
@@ -134,6 +136,171 @@ func TestSetRejectsInvalidWithoutChangingConfiguration(t *testing.T) {
 	data, err := os.ReadFile(opts.UserConfig)
 	if err != nil || string(data) != invalid {
 		t.Fatalf("invalid config rewritten: %s, %v", data, err)
+	}
+}
+
+func TestSetEnvironmentAndSecretMappingsPreservesEntries(t *testing.T) {
+	opts := testOptions(t)
+	writeConfig(t, opts.UserConfig, `version: 1
+format: json
+environment:
+  EXISTING: value
+secret_env:
+  release/OLD: OLD_TOKEN
+secret_grants:
+  deploy/old: release/OLD
+`)
+	for _, update := range []struct{ key, value string }{
+		{"environment.EMPTY", ""},
+		{"environment.NEW", "literal"},
+		{"secret_env.release/NEW", "NEW_TOKEN"},
+		{"secret_grants.deploy/new", "release/NEW"},
+		{"secret_provider", "env"},
+	} {
+		if err := Set(opts.UserConfig, update.key, update.value, opts.Dir); err != nil {
+			t.Fatalf("Set(%q) failed: %v", update.key, err)
+		}
+	}
+	got, err := Load(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Settings.Environment["EXISTING"] != "value" ||
+		got.Settings.Environment["EMPTY"] != "" || got.Settings.Environment["NEW"] != "literal" {
+		t.Fatalf("environment entries were not preserved: %#v", got.Settings.Environment)
+	}
+	if got.Settings.SecretEnv["release/OLD"] != "OLD_TOKEN" ||
+		got.Settings.SecretEnv["release/NEW"] != "NEW_TOKEN" ||
+		got.Settings.SecretGrants["deploy/old"] != "release/OLD" ||
+		got.Settings.SecretGrants["deploy/new"] != "release/NEW" ||
+		got.Settings.SecretProvider != "env" {
+		t.Fatalf("secret mappings were not preserved: %+v", got.Settings)
+	}
+	parsed, _, err := readConfig(opts.UserConfig, true, false)
+	if err != nil || parsed["environment"] == "" || parsed["secret_env"] == "" || parsed["secret_grants"] == "" {
+		t.Fatalf("mapping fields were not serialized: %v, %v", parsed, err)
+	}
+}
+
+func TestSetRejectsInvalidEnvironmentMappingWithoutChangingFile(t *testing.T) {
+	opts := testOptions(t)
+	original := "version: 1\nenvironment: {KEEP: value}\n"
+	writeConfig(t, opts.UserConfig, original)
+	for _, update := range []struct{ key, value string }{
+		{"environment.BAD-NAME", "x"},
+		{"environment.NUL", "a\x00b"},
+		{"environment.keep", "collision"},
+		{"secret_env.bad", "TOKEN"},
+		{"secret_env.release/TOKEN", "NOT-PORTABLE"},
+		{"secret_grants.bad", "release/TOKEN"},
+		{"secret_grants.deploy/job", "bad/ref/too-many"},
+		{"secret_provider", ""},
+		{"secret_provider", "vault"},
+		{"environment", `{"MODE":null}`},
+		{"environment", `{"MODE":false}`},
+		{"environment", `[]`},
+		{"environment", `{"MODE":"value"} {}`},
+		{"environment", `{"MODE":"first","MODE":"second"}`},
+		{"secret_env", `{"release/token":"FIRST","release/token":"SECOND"}`},
+		{"secret_grants", `{"deploy/token":"release/first","deploy/token":"release/second"}`},
+	} {
+		if err := Set(opts.UserConfig, update.key, update.value, opts.Dir); !IsInvalid(err) {
+			t.Errorf("Set(%q, ...) accepted invalid value: %v", update.key, err)
+		}
+		data, err := os.ReadFile(opts.UserConfig)
+		if err != nil || string(data) != original {
+			t.Fatalf("invalid Set changed configuration: %q, %v", data, err)
+		}
+	}
+}
+
+func TestSetReplacesMappingFieldsWithReloadableYAML(t *testing.T) {
+	for _, field := range []string{"environment", "secret_env", "secret_grants"} {
+		t.Run(field, func(t *testing.T) {
+			opts := testOptions(t)
+			writeConfig(t, opts.UserConfig, `version: 1
+format: json
+environment: {EXISTING: literal}
+secret_env: {release/OLD: OLD_TOKEN}
+secret_grants: {deploy/old: release/OLD}
+`)
+			want := map[string]string{"NEW": ""}
+			if field == "secret_env" {
+				want = map[string]string{"release/new": "NEW_TOKEN"}
+			} else if field == "secret_grants" {
+				want = map[string]string{"build-job/api-token": "release/new"}
+			}
+			for _, values := range []map[string]string{want, {}} {
+				encoded, err := json.Marshal(values)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := Set(opts.UserConfig, field, string(encoded), opts.Dir); err != nil {
+					t.Fatal(err)
+				}
+				loaded, err := Load(opts)
+				if err != nil {
+					t.Fatalf("Set produced unloadable mapping: %v", err)
+				}
+				got := loaded.Settings.Environment
+				if field == "secret_env" {
+					got = loaded.Settings.SecretEnv
+				} else if field == "secret_grants" {
+					got = loaded.Settings.SecretGrants
+				}
+				if !reflect.DeepEqual(got, values) || loaded.Settings.Format != "json" {
+					t.Fatalf("mapping replacement or unrelated setting changed: %+v", loaded.Settings)
+				}
+			}
+		})
+	}
+}
+
+func TestSetRejectsCrossMappingCollisionsBeforePublishing(t *testing.T) {
+	for _, update := range []struct{ key, value string }{
+		{"environment", `{"TOKEN":"literal"}`},
+		{"secret_env", `{"release/other":"EXISTING"}`},
+	} {
+		t.Run(update.key, func(t *testing.T) {
+			opts := testOptions(t)
+			original := "version: 1\nenvironment: {EXISTING: value}\nsecret_env: {release/token: TOKEN}\n"
+			writeConfig(t, opts.UserConfig, original)
+			if err := Set(opts.UserConfig, update.key, update.value, opts.Dir); !IsInvalid(err) {
+				t.Fatalf("cross-map collision accepted: %v", err)
+			}
+			data, err := os.ReadFile(opts.UserConfig)
+			if err != nil || string(data) != original {
+				t.Fatalf("invalid update changed configuration: %q, %v", data, err)
+			}
+		})
+	}
+}
+
+func TestSetHyphenatedMapFieldPreservesIdentifier(t *testing.T) {
+	opts := testOptions(t)
+	if err := Set(opts.UserConfig, "secret-grants.build-job/api-token", "release/api-token", opts.Dir); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Load(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got.Settings.SecretGrants, map[string]string{"build-job/api-token": "release/api-token"}) {
+		t.Fatalf("map key was rewritten: %v", got.Settings.SecretGrants)
+	}
+}
+
+func TestSetJSONMappingPreservesEscapedUnicode(t *testing.T) {
+	opts := testOptions(t)
+	if err := Set(opts.UserConfig, "environment", `{"LABEL":"\ud83d\ude00"}`, opts.Dir); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Load(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Settings.Environment["LABEL"] != "\U0001f600" {
+		t.Fatalf("escaped value was changed: %q", got.Settings.Environment["LABEL"])
 	}
 }
 

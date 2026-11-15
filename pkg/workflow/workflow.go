@@ -5,6 +5,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/azinke/nodra/pkg/secret"
 )
 
 type Condition string
@@ -36,6 +38,8 @@ type Job struct {
 	AllowFailure bool         `json:"allow_failure,omitempty"`
 	Manual       bool         `json:"manual,omitempty"`
 	Retries      int          `json:"retries,omitempty"`
+	// Secrets maps logical binding names to destination environment variable names.
+	Secrets map[string]string `json:"secrets,omitempty"`
 }
 
 type Workflow struct {
@@ -99,6 +103,22 @@ func validateJobs(jobs []Job) []Diagnostic {
 		}
 		if job.Action.Timeout < 0 {
 			diagnostics = append(diagnostics, diagnostic("workflow.timeout.negative", "command timeout must not be negative", job.ID))
+		}
+		destinations := make(map[string]bool)
+		for binding, destination := range job.Secrets {
+			if err := (secret.Ref{Scope: "default", Name: binding}).Validate(); err != nil {
+				diagnostics = append(diagnostics, diagnostic("workflow.secret.binding", "invalid secret binding name", job.ID))
+			}
+			key := strings.ToUpper(destination)
+			if !secret.ValidEnvName(destination) || destinations[key] {
+				diagnostics = append(diagnostics, diagnostic("workflow.secret.environment", "secret destinations must be valid, distinct environment names", job.ID))
+			}
+			destinations[key] = true
+			for name := range job.Action.Env {
+				if strings.EqualFold(name, destination) {
+					diagnostics = append(diagnostics, diagnostic("workflow.secret.conflict", "secret destination conflicts with command environment", job.ID))
+				}
+			}
 		}
 	}
 
@@ -196,6 +216,13 @@ func cloneJobs(jobs []Job) []Job {
 }
 
 func cloneJob(job Job) Job {
+	if job.Secrets != nil {
+		bindings := make(map[string]string, len(job.Secrets))
+		for name, destination := range job.Secrets {
+			bindings[name] = destination
+		}
+		job.Secrets = bindings
+	}
 	job.Action.Args = append([]string(nil), job.Action.Args...)
 	if job.Action.Env != nil {
 		env := make(map[string]string, len(job.Action.Env))

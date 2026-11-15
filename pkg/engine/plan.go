@@ -1,19 +1,28 @@
 package engine
 
 import (
+	"github.com/azinke/nodra/pkg/secret"
 	"github.com/azinke/nodra/pkg/workflow"
 )
+
+type SecretGrant struct {
+	JobID   string
+	Binding string
+	Ref     secret.Ref
+}
 
 type PlanRequest struct {
 	Workflow         workflow.Workflow
 	Jobs             []string
 	Backend          string
 	BackendOverrides map[string]string
+	SecretGrants     []SecretGrant
 }
 
 type PlannedJob struct {
 	job     workflow.Job
 	backend string
+	grants  map[string]secret.Ref
 }
 
 func (job PlannedJob) Job() workflow.Job {
@@ -39,7 +48,7 @@ func (plan *Plan) Jobs() []PlannedJob {
 	}
 	jobs := make([]PlannedJob, len(plan.jobs))
 	for i, job := range plan.jobs {
-		jobs[i] = PlannedJob{job: cloneWorkflowJob(job.job), backend: job.backend}
+		jobs[i] = PlannedJob{job: cloneWorkflowJob(job.job), backend: job.backend, grants: cloneGrants(job.grants)}
 	}
 	return jobs
 }

@@ -4,6 +4,7 @@ import (
 	"io"
 	"sync"
 
+	"github.com/azinke/nodra/pkg/secret"
 	"github.com/azinke/nodra/pkg/workflow"
 )
 
@@ -21,6 +22,8 @@ type JobOutput struct {
 type JobInvocation struct {
 	Job     workflow.Job
 	Attempt int
+	// Secrets contains only approved environment bindings for this attempt.
+	Secrets map[string]secret.Value
 }
 
 type JobResult struct {

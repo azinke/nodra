@@ -47,7 +47,8 @@ func TestLoadDefaultsAndNoStorageCreation(t *testing.T) {
 	if s.Version != 1 || s.Workspace != opts.Dir || s.Frontend != "json" ||
 		s.File != filepath.Join(opts.Dir, "nod.workflow.json") || s.Backend != "local" ||
 		s.Concurrency != 0 || s.Offline || s.Format != "text" || s.Quiet || s.NoColor ||
-		s.NonInteractive || s.GracePeriod != 2*time.Second {
+		s.NonInteractive || s.GracePeriod != 2*time.Second || s.SecretProvider != "keyring" ||
+		len(s.Environment) != 0 || len(s.SecretEnv) != 0 || len(s.SecretGrants) != 0 {
 		t.Fatalf("unexpected defaults: %+v", s)
 	}
 	if runtime.GOOS != "darwin" && runtime.GOOS != "windows" && s.StorageRoot != filepath.Join(state, "nod") {
@@ -240,7 +241,8 @@ func TestInvalidYAMLAndProjectTrust(t *testing.T) {
 	}
 	for _, setting := range []string{
 		"storage: {root: state}", "storage.root: state", "trust: true",
-		"secrets: {}", "secret_provider: keyring", "keyring_scope: project", "secret_variables: {}",
+		"secrets: {}", "secret_provider: keyring", "secret_env: {}", "secret_grants: {}",
+		"keyring_scope: project", "secret_variables: {}",
 	} {
 		t.Run(setting, func(t *testing.T) {
 			opts := testOptions(t)
@@ -249,6 +251,89 @@ func TestInvalidYAMLAndProjectTrust(t *testing.T) {
 				t.Fatalf("project setting %q accepted: %v", setting, err)
 			}
 		})
+	}
+}
+
+func TestEnvironmentSettingsAndMapLayerReplacement(t *testing.T) {
+	opts := testOptions(t)
+	writeConfig(t, opts.UserConfig, `version: 1
+environment:
+  USER_ONLY: user
+  SHARED: user
+secret_provider: env
+secret_env:
+  release/TOKEN: TOKEN_FROM_ENV
+secret_grants:
+  deploy/package: release/TOKEN
+`)
+	writeConfig(t, filepath.Join(opts.Dir, ".nod.yaml"), `version: 1
+environment:
+  SHARED: project
+  PROJECT_ONLY: ""
+`)
+	opts.LookupEnv = environment(map[string]string{"NOD_SECRET_PROVIDER": "keyring"})
+	opts.Overrides = map[string]string{
+		"environment.SHARED":           "flag",
+		"environment.FLAG_ONLY":        "flag-value",
+		"secret_env.release/FLAG":      "FLAG_TOKEN",
+		"secret_grants.deploy/flagged": "release/FLAG",
+	}
+	got, err := Load(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Settings.SecretProvider != "keyring" || got.Sources["secret_provider"] != "env" {
+		t.Fatalf("secret provider override not applied: %+v", got)
+	}
+	want := map[string]string{"SHARED": "flag", "PROJECT_ONLY": "", "FLAG_ONLY": "flag-value"}
+	if len(got.Settings.Environment) != len(want) {
+		t.Fatalf("project map did not replace user map: %#v", got.Settings.Environment)
+	}
+	for key, value := range want {
+		if got.Settings.Environment[key] != value {
+			t.Errorf("environment[%q] = %q, want %q", key, got.Settings.Environment[key], value)
+		}
+	}
+	if got.Settings.SecretEnv["release/TOKEN"] != "TOKEN_FROM_ENV" ||
+		got.Settings.SecretGrants["deploy/package"] != "release/TOKEN" ||
+		got.Settings.SecretEnv["release/FLAG"] != "FLAG_TOKEN" ||
+		got.Settings.SecretGrants["deploy/flagged"] != "release/FLAG" {
+		t.Fatalf("user secret mappings not loaded: %+v", got.Settings)
+	}
+}
+
+func TestEnvironmentMappingValidation(t *testing.T) {
+	for _, doc := range []string{
+		"version: 1\nenvironment: null\n",
+		"version: 1\nenvironment: {A: value, A: other}\n",
+		"version: 1\nenvironment: {A: value, a: other}\n",
+		"version: 1\nenvironment: {A-B: value}\n",
+		"version: 1\nenvironment: {A: null}\n",
+		"version: 1\nenvironment: {A: \"bad\\0value\"}\n",
+		"version: 1\nsecret_env: {bad: TOKEN}\n",
+		"version: 1\nsecret_env: {release/TOKEN: bad-name}\n",
+		"version: 1\nsecret_env: {release/TOKEN: TOKEN, other/KEY: token}\n",
+		"version: 1\nsecret_grants: {bad: release/TOKEN}\n",
+		"version: 1\nsecret_grants: {deploy/package: bad/ref/too-many}\n",
+		"version: 1\nsecret_provider: vault\n",
+	} {
+		opts := testOptions(t)
+		writeConfig(t, opts.UserConfig, doc)
+		if _, err := Load(opts); !IsInvalid(err) {
+			t.Errorf("invalid mappings accepted (%q): %v", doc, err)
+		}
+	}
+	for _, field := range []string{"secret_provider", "secret_env", "secret_grants"} {
+		opts := testOptions(t)
+		writeConfig(t, filepath.Join(opts.Dir, ".nod.yaml"), "version: 1\n"+field+": {}\n")
+		if _, err := Load(opts); !IsInvalid(err) {
+			t.Errorf("project setting %s accepted: %v", field, err)
+		}
+	}
+	opts := testOptions(t)
+	writeConfig(t, opts.UserConfig, "version: 1\nenvironment: {TOKEN: literal}\nsecret_env: {release/TOKEN: TOKEN}\n")
+	if _, err := Load(opts); !IsInvalid(err) {
+		t.Fatalf("cross-map environment name collision accepted: %v", err)
 	}
 }
 

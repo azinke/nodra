@@ -27,12 +27,13 @@ type document struct {
 }
 
 type job struct {
-	ID           string       `json:"id"`
-	Command      command      `json:"command"`
-	Dependencies []dependency `json:"dependencies"`
-	AllowFailure bool         `json:"allow_failure"`
-	Manual       bool         `json:"manual"`
-	Retries      int          `json:"retries"`
+	ID           string            `json:"id"`
+	Command      command           `json:"command"`
+	Dependencies []dependency      `json:"dependencies"`
+	AllowFailure bool              `json:"allow_failure"`
+	Manual       bool              `json:"manual"`
+	Retries      int               `json:"retries"`
+	Secrets      map[string]string `json:"secrets"`
 }
 
 type command struct {
@@ -125,6 +126,7 @@ func (Frontend) Load(ctx context.Context, request engine.LoadRequest) (engine.Lo
 			ID: item.ID, Action: workflow.Command{Path: item.Command.Path, Args: item.Command.Args,
 				Dir: item.Command.Dir, Env: item.Command.Env, Timeout: timeout},
 			Dependencies: deps, AllowFailure: item.AllowFailure, Manual: item.Manual, Retries: item.Retries,
+			Secrets: item.Secrets,
 		})
 	}
 	wf, err := workflow.New(jobs)
@@ -196,6 +198,8 @@ func validateMembers(data []byte) error {
 					child = "dependency"
 				case "env":
 					child = "env"
+				case "secrets":
+					child = "env"
 				}
 				if err := value(child, depth+1); err != nil {
 					return err
@@ -231,7 +235,7 @@ func knownMember(kind, key string) bool {
 		return key == "version" || key == "jobs"
 	case "job":
 		switch key {
-		case "id", "command", "dependencies", "allow_failure", "manual", "retries":
+		case "id", "command", "dependencies", "allow_failure", "manual", "retries", "secrets":
 			return true
 		}
 	case "command":

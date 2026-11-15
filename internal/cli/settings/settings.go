@@ -10,23 +10,28 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // Settings contains only non-secret settings supported by schema version 1.
 type Settings struct {
-	Version        int           `json:"version"`
-	Workspace      string        `json:"workspace"`
-	Frontend       string        `json:"frontend"`
-	File           string        `json:"file"`
-	Backend        string        `json:"backend"`
-	Concurrency    int           `json:"concurrency"`
-	Offline        bool          `json:"offline"`
-	Format         string        `json:"format"`
-	Quiet          bool          `json:"quiet"`
-	NoColor        bool          `json:"no_color"`
-	NonInteractive bool          `json:"non_interactive"`
-	StorageRoot    string        `json:"storage_root"`
-	GracePeriod    time.Duration `json:"grace_period"`
+	Version        int               `json:"version"`
+	Workspace      string            `json:"workspace"`
+	Frontend       string            `json:"frontend"`
+	File           string            `json:"file"`
+	Backend        string            `json:"backend"`
+	Concurrency    int               `json:"concurrency"`
+	Offline        bool              `json:"offline"`
+	Format         string            `json:"format"`
+	Quiet          bool              `json:"quiet"`
+	NoColor        bool              `json:"no_color"`
+	NonInteractive bool              `json:"non_interactive"`
+	StorageRoot    string            `json:"storage_root"`
+	GracePeriod    time.Duration     `json:"grace_period"`
+	Environment    map[string]string `json:"environment"`
+	SecretProvider string            `json:"secret_provider"`
+	SecretEnv      map[string]string `json:"secret_env"`
+	SecretGrants   map[string]string `json:"secret_grants"`
 }
 
 // MarshalJSON renders durations using the same human-readable syntax as YAML.
@@ -86,9 +91,17 @@ var fields = []struct{ key, env string }{
 	{"non_interactive", "NOD_NON_INTERACTIVE"},
 	{"storage.root", "NOD_STORAGE_ROOT"},
 	{"grace_period", "NOD_GRACE_PERIOD"},
+	{"secret_provider", "NOD_SECRET_PROVIDER"},
 }
 
 func canonicalKey(key string) string {
+	if field, name, ok := strings.Cut(key, "."); ok {
+		field = strings.ReplaceAll(field, "-", "_")
+		switch field {
+		case "environment", "secret_env", "secret_grants":
+			return field + "." + name
+		}
+	}
 	key = strings.ReplaceAll(key, "-", "_")
 	if key == "storage_root" {
 		return "storage.root"
@@ -174,6 +187,8 @@ func Load(opts Options) (Effective, error) {
 			Version: 1, Workspace: dir, Frontend: "json",
 			File: filepath.Join(dir, "nod.workflow.json"), Backend: "local",
 			Format: "text", StorageRoot: storage, GracePeriod: 2 * time.Second,
+			Environment: make(map[string]string), SecretProvider: "keyring",
+			SecretEnv: make(map[string]string), SecretGrants: make(map[string]string),
 		},
 		Sources: map[string]string{"version": "default"},
 	}
@@ -252,6 +267,9 @@ func Load(opts Options) (Effective, error) {
 	if err := validateStorage(effective.Settings.StorageRoot); err != nil {
 		return fail(err)
 	}
+	if err := validateEffectiveEnvNames(effective.Settings); err != nil {
+		return fail(err)
+	}
 	return effective, nil
 }
 
@@ -266,8 +284,56 @@ func apply(effective *Effective, values map[string]string, dir, source string) e
 }
 
 func assign(s *Settings, key, value, dir string) error {
-	if strings.TrimSpace(value) == "" {
+	if strings.TrimSpace(value) == "" && !strings.HasPrefix(key, "environment.") {
 		return invalidf("value must not be empty")
+	}
+	if strings.HasPrefix(key, "environment.") {
+		name := strings.TrimPrefix(key, "environment.")
+		if err := validateEnvName(name); err != nil {
+			return err
+		}
+		if strings.ContainsRune(value, 0) {
+			return invalidf("environment values must not contain NUL")
+		}
+		if s.Environment == nil {
+			s.Environment = make(map[string]string)
+		}
+		if hasCaseFoldCollision(s.Environment, name) {
+			return invalidf("environment names must not collide ignoring case")
+		}
+		s.Environment[name] = value
+		return nil
+	}
+	if strings.HasPrefix(key, "secret_env.") {
+		ref := strings.TrimPrefix(key, "secret_env.")
+		if err := validateRef(ref); err != nil {
+			return invalidf("secret_env key must be SCOPE/NAME")
+		}
+		if err := validateEnvName(value); err != nil {
+			return invalidf("secret_env values must be environment variable names")
+		}
+		if s.SecretEnv == nil {
+			s.SecretEnv = make(map[string]string)
+		}
+		if hasValueCaseFoldCollision(s.SecretEnv, value, ref) {
+			return invalidf("secret_env environment names must not collide ignoring case")
+		}
+		s.SecretEnv[ref] = value
+		return nil
+	}
+	if strings.HasPrefix(key, "secret_grants.") {
+		binding := strings.TrimPrefix(key, "secret_grants.")
+		if err := validateGrantKey(binding); err != nil {
+			return invalidf("secret_grants key must be JOB/BINDING")
+		}
+		if err := validateRef(value); err != nil {
+			return invalidf("secret_grants values must be SCOPE/NAME")
+		}
+		if s.SecretGrants == nil {
+			s.SecretGrants = make(map[string]string)
+		}
+		s.SecretGrants[binding] = value
+		return nil
 	}
 	switch key {
 	case "version":
@@ -302,6 +368,38 @@ func assign(s *Settings, key, value, dir string) error {
 			return invalidf("grace_period must be a positive duration")
 		}
 		s.GracePeriod = duration
+	case "secret_provider":
+		if value != "env" && value != "keyring" {
+			return invalidf("secret_provider must be env or keyring")
+		}
+		s.SecretProvider = value
+	case "environment":
+		values, err := parseStringMappingJSON(key, value)
+		if err != nil {
+			return err
+		}
+		if err := validateEnvironment(values); err != nil {
+			return err
+		}
+		s.Environment = values
+	case "secret_env":
+		values, err := parseStringMappingJSON(key, value)
+		if err != nil {
+			return err
+		}
+		if err := validateSecretEnv(values); err != nil {
+			return err
+		}
+		s.SecretEnv = values
+	case "secret_grants":
+		values, err := parseStringMappingJSON(key, value)
+		if err != nil {
+			return err
+		}
+		if err := validateSecretGrants(values); err != nil {
+			return err
+		}
+		s.SecretGrants = values
 	case "offline", "quiet", "no_color", "non_interactive":
 		b, err := strconv.ParseBool(value)
 		if err != nil {
@@ -319,6 +417,130 @@ func assign(s *Settings, key, value, dir string) error {
 		}
 	default:
 		return invalidf("unknown setting %q", key)
+	}
+	return nil
+}
+
+func validateEnvironment(values map[string]string) error {
+	seen := make(map[string]string, len(values))
+	for name, value := range values {
+		if err := validateEnvName(name); err != nil {
+			return err
+		}
+		if strings.ContainsRune(value, 0) {
+			return invalidf("environment values must not contain NUL")
+		}
+		folded := strings.ToUpper(name)
+		if _, ok := seen[folded]; ok {
+			return invalidf("environment names must not collide ignoring case")
+		}
+		seen[folded] = name
+	}
+	return nil
+}
+
+func validateSecretEnv(values map[string]string) error {
+	seen := make(map[string]string, len(values))
+	for ref, name := range values {
+		if err := validateRef(ref); err != nil {
+			return invalidf("secret_env keys must be SCOPE/NAME")
+		}
+		if err := validateEnvName(name); err != nil {
+			return invalidf("secret_env values must be environment variable names")
+		}
+		folded := strings.ToUpper(name)
+		if _, ok := seen[folded]; ok {
+			return invalidf("secret_env environment names must not collide ignoring case")
+		}
+		seen[folded] = ref
+	}
+	return nil
+}
+
+func validateSecretGrants(values map[string]string) error {
+	for binding, ref := range values {
+		if err := validateGrantKey(binding); err != nil {
+			return invalidf("secret_grants keys must be JOB/BINDING")
+		}
+		if err := validateRef(ref); err != nil {
+			return invalidf("secret_grants values must be SCOPE/NAME")
+		}
+	}
+	return nil
+}
+
+func validateGrantKey(value string) error {
+	parts := strings.Split(value, "/")
+	if len(parts) != 2 || validateIdentifier(parts[0]) != nil || validateIdentifier(parts[1]) != nil {
+		return invalidf("invalid grant key")
+	}
+	return nil
+}
+
+func validateRef(value string) error {
+	parts := strings.Split(value, "/")
+	if len(parts) != 2 || validateIdentifier(parts[0]) != nil || validateIdentifier(parts[1]) != nil {
+		return invalidf("invalid secret reference")
+	}
+	return nil
+}
+
+func validateIdentifier(value string) error {
+	if value == "" {
+		return invalidf("identifier must not be empty")
+	}
+	for _, r := range value {
+		if r == '/' || r == '=' || unicode.IsControl(r) {
+			return invalidf("invalid identifier")
+		}
+	}
+	return nil
+}
+
+func validateEnvName(name string) error {
+	if name == "" || !((name[0] >= 'A' && name[0] <= 'Z') ||
+		(name[0] >= 'a' && name[0] <= 'z') || name[0] == '_') {
+		return invalidf("environment variable name is not portable")
+	}
+	for i := 1; i < len(name); i++ {
+		c := name[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+			(c >= '0' && c <= '9') || c == '_') {
+			return invalidf("environment variable name is not portable")
+		}
+	}
+	return nil
+}
+
+func hasCaseFoldCollision(values map[string]string, name string) bool {
+	for current := range values {
+		if current != name && strings.EqualFold(current, name) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasValueCaseFoldCollision(values map[string]string, name, key string) bool {
+	for current, value := range values {
+		if current != key && strings.EqualFold(value, name) {
+			return true
+		}
+	}
+	return false
+}
+
+func validateEffectiveEnvNames(s Settings) error {
+	names := make(map[string]bool)
+	for name := range s.Environment {
+		names[strings.ToUpper(name)] = true
+	}
+	for _, name := range s.SecretEnv {
+		folded := strings.ToUpper(name)
+		if names[folded] {
+			return invalidf("environment variable names must not collide ignoring case")
+		}
+		names[folded] = true
 	}
 	return nil
 }

@@ -109,6 +109,7 @@ func (e *engine) recheckBackends(ctx context.Context, plan *Plan) ([]workflow.Di
 }
 
 func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, runID string) (RunResult, error) {
+	registry := &redactions{}
 	limit := setup.limit
 	plannedByID := setup.plannedByID
 	approved := setup.approved
@@ -243,6 +244,12 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 				}
 
 				attempt := len(result.Jobs[resultIndex[id]].Attempts) + 1
+				secrets, err := e.resolveSecrets(runCtx, planned, registry)
+				if err != nil {
+					recordError(err)
+					finishWithoutAttempt(id, StatusFailed)
+					continue
+				}
 				output := JobOutput{}
 				if e.output != nil {
 					preparedOutput, err := e.output(runCtx, JobIdentity{RunID: runID, JobID: id, Attempt: attempt})
@@ -256,6 +263,7 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 				wrappedOutput, tracked := outputWriters(output, func(err error) {
 					recordError(fmt.Errorf("write output for job %q: %w", id, err))
 				})
+				wrappedOutput, finalizeOutput := registry.wrap(wrappedOutput)
 				if err := emit(Event{Type: EventJobStarted, JobID: id, Attempt: attempt, Status: StatusRunning}); err != nil {
 					recordError(err)
 					break
@@ -264,10 +272,10 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 				result.Jobs[resultIndex[id]].Status = StatusRunning
 				running++
 				backend := e.backends[planned.backend]
-				invocation := JobInvocation{Job: cloneWorkflowJob(planned.job), Attempt: attempt}
-				go func(jobID string, number int, backend Backend, invocation JobInvocation, output JobOutput, tracked runOutput) {
+				invocation := JobInvocation{Job: cloneWorkflowJob(planned.job), Attempt: attempt, Secrets: secrets}
+				go func(jobID string, number int, backend Backend, invocation JobInvocation, output JobOutput, tracked runOutput, finalize func() error) {
 					jobResult, executeErr := backend.Execute(runCtx, invocation, output)
-					outputErr := errors.Join(tracked.stdout.Error(), tracked.stderr.Error())
+					outputErr := errors.Join(finalize(), tracked.stdout.Error(), tracked.stderr.Error())
 					executions <- executionResult{
 						jobID:     jobID,
 						attempt:   number,
@@ -275,7 +283,7 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 						err:       executeErr,
 						outputErr: outputErr,
 					}
-				}(id, attempt, backend, invocation, wrappedOutput, tracked)
+				}(id, attempt, backend, invocation, wrappedOutput, tracked, finalizeOutput)
 			}
 		}
 
@@ -321,7 +329,7 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 		recordError(err)
 		result.Outcome = OutcomeFailed
 	}
-	return result, getError()
+	return result, registry.sanitize(getError())
 }
 
 func processExecution(

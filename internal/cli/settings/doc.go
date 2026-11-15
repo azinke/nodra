@@ -1,8 +1,17 @@
-// Package settings loads version 1, non-secret CLI settings.
+// Package settings loads version 1 CLI settings. Environment contains literal,
+// non-secret child-process environment values. SecretProvider selects "env" or
+// "keyring" (default); SecretEnv maps SCOPE/NAME references to portable
+// environment variable names, and SecretGrants maps JOB/BINDING pairs to
+// SCOPE/NAME references. Secret mapping fields and secret_provider are accepted
+// only in user configuration; secret_provider may also be overridden with
+// NOD_SECRET_PROVIDER. Project configuration may set environment.
 //
 // Precedence is flags, NOD_* environment variables, project configuration, user
 // configuration, then defaults. Sources uses the labels "flag", "env", "project",
 // "user", and "default", keyed by the YAML field name (including "storage.root").
+// Maps are replaced as a whole when a higher-precedence layer provides that
+// field. Individual environment and secret mapping entries can be updated with
+// Set using field.NAME or field.SCOPE/NAME keys.
 // Paths declared in configuration are relative to that file's directory; flag
 // and environment paths are relative to Options.Dir. The default workspace is
 // Options.Dir; the default workflow file is nod.workflow.json in the effective

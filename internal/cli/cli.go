@@ -14,19 +14,22 @@ import (
 	"github.com/azinke/nodra/pkg/backend/local"
 	"github.com/azinke/nodra/pkg/engine"
 	jsonfrontend "github.com/azinke/nodra/pkg/frontend/json"
+	"github.com/azinke/nodra/pkg/secret"
 	"github.com/azinke/nodra/pkg/workflow"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 )
 
 type Options struct {
+	Stdin      io.Reader
 	Stdout     io.Writer
 	Stderr     io.Writer
 	Dir        string
 	UserConfig string
 	LookupEnv  func(string) (string, bool)
 	// Frontends replaces the default bindings; registration is per invocation.
-	Frontends map[string]engine.Frontend
+	Frontends   map[string]engine.Frontend
+	SecretStore secret.Store
 }
 
 type application struct {
@@ -148,6 +151,10 @@ func (app *application) commands() *cobra.Command {
 		cmd.Flags().String("frontend", "", "Workflow frontend (json)")
 		cmd.Flags().String("backend", "", "Execution backend (local)")
 		cmd.Flags().Bool("offline", false, "Forbid source fetching (JSON always reads only local input)")
+		cmd.Flags().String("secret-provider", "", "Secret provider: keyring or env (no fallback)")
+		cmd.Flags().StringArray("secret-env", nil, "Map an approved reference: SCOPE/NAME=ENV_VAR (repeatable)")
+		cmd.Flags().StringArray("secret-grant", nil, "Approve a job binding: JOB/BINDING=SCOPE/NAME (repeatable)")
+		cmd.Flags().StringArray("env", nil, "Non-secret runtime variable NAME=VALUE (repeatable)")
 		if operation == "run" {
 			cmd.Flags().Int("concurrency", 0, "Maximum parallel jobs; 0 uses GOMAXPROCS")
 			cmd.Flags().StringArray("approve", nil, "Explicitly approve manual jobs (repeatable)")
@@ -180,6 +187,7 @@ func (app *application) commands() *cobra.Command {
 			return nil
 		},
 	})
+	root.AddCommand(app.secretCommand())
 	root.AddCommand(config, &cobra.Command{
 		Use: "version", Short: "Show the CLI result schema version", Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -200,7 +208,7 @@ func (app *application) configure(cmd *cobra.Command) (settings.Effective, error
 	overrides := make(map[string]string)
 	cmd.Flags().Visit(func(flag *pflag.Flag) {
 		switch flag.Name {
-		case "workspace", "file", "frontend", "backend", "concurrency", "offline", "format", "quiet", "no-color", "non-interactive", "storage-root", "grace-period":
+		case "workspace", "file", "frontend", "backend", "concurrency", "offline", "format", "quiet", "no-color", "non-interactive", "storage-root", "grace-period", "secret-provider":
 			key := strings.ReplaceAll(flag.Name, "-", "_")
 			if flag.Name == "storage-root" {
 				key = "storage.root"
@@ -263,6 +271,10 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 		return err
 	}
 	s := effective.Settings
+	provider, grants, environment, err := app.runtimeBindings(cmd, s)
+	if err != nil {
+		return app.failure(err, true)
+	}
 	frontends := app.options.Frontends
 	if frontends == nil {
 		frontends = map[string]engine.Frontend{"json": jsonfrontend.Frontend{}}
@@ -284,17 +296,26 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 	if path, present := app.options.LookupEnv("PATH"); present {
 		baseEnv["PATH"] = path
 	}
+	for name, value := range environment {
+		for existing := range baseEnv {
+			if strings.EqualFold(name, existing) {
+				delete(baseEnv, existing)
+			}
+		}
+		baseEnv[name] = value
+	}
 	backend, err := local.New(local.Options{Workspace: s.Workspace, GracePeriod: s.GracePeriod, Environment: baseEnv})
 	if err != nil {
 		return app.failure(err, false)
 	}
 	runner, err := engine.New(engine.Options{
 		Backends: map[string]engine.Backend{"local": backend}, Events: app.reporter, Output: app.reporter.Output,
+		Secrets: provider,
 	})
 	if err != nil {
 		return app.failure(err, false)
 	}
-	planned, err := runner.Plan(cmd.Context(), engine.PlanRequest{Workflow: loaded.Workflow, Jobs: selected, Backend: s.Backend})
+	planned, err := runner.Plan(cmd.Context(), engine.PlanRequest{Workflow: loaded.Workflow, Jobs: selected, Backend: s.Backend, SecretGrants: grants})
 	app.outcome.Diagnostics = append(app.outcome.Diagnostics, planned.Diagnostics...)
 	if err != nil {
 		return app.failure(err, false)
@@ -320,7 +341,7 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 	app.outcome.Data = result
 	app.outcome.Diagnostics = append(app.outcome.Diagnostics, result.Diagnostics...)
 	if err != nil {
-		return app.failure(err, false)
+		return app.failure(err, errors.Is(err, secret.ErrNotFound) || errors.Is(err, secret.ErrInvalid))
 	}
 	switch {
 	case diagnosticErrors(result.Diagnostics):

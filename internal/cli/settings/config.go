@@ -2,6 +2,7 @@ package settings
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -9,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 )
@@ -77,13 +79,32 @@ func configValues(document *yaml.Node, project bool) (map[string]string, error) 
 			key = "storage.root"
 			valueNode = valueNode.Content[1]
 		}
+		switch key {
+		case "secret_provider", "secret_env", "secret_grants":
+			if project {
+				return nil, invalidf("project configuration cannot set %s", key)
+			}
+		}
+		switch key {
+		case "environment", "secret_env", "secret_grants":
+			value, err := stringMappingJSON(key, valueNode)
+			if err != nil {
+				return nil, err
+			}
+			var validation Settings
+			if err := assign(&validation, key, value, "."); err != nil {
+				return nil, fmt.Errorf("%s: %w", key, err)
+			}
+			values[key] = value
+			continue
+		}
 		tag := "!!str"
 		switch key {
 		case "version", "concurrency":
 			tag = "!!int"
 		case "offline", "quiet", "no_color", "non_interactive":
 			tag = "!!bool"
-		case "workspace", "frontend", "file", "backend", "format", "storage.root", "grace_period":
+		case "workspace", "frontend", "file", "backend", "format", "storage.root", "grace_period", "secret_provider":
 		default:
 			return nil, invalidf("unknown setting %q", key)
 		}
@@ -149,6 +170,27 @@ func Set(userConfig, key, value, dir string) (err error) {
 	if err != nil {
 		return err
 	}
+	field, name, entry := mapEntryKey(key)
+	switch key {
+	case "environment", "secret_env", "secret_grants":
+		field = key
+	}
+	if field != "" {
+		var current Settings
+		for _, mapField := range []string{"environment", "secret_env", "secret_grants"} {
+			if encoded, exists := values[mapField]; exists {
+				if err := assign(&current, mapField, encoded, dir); err != nil {
+					return err
+				}
+			}
+		}
+		if err := assign(&current, key, value, dir); err != nil {
+			return err
+		}
+		if err := validateEffectiveEnvNames(current); err != nil {
+			return err
+		}
+	}
 	if storage, ok := values["storage.root"]; ok && key != "storage.root" {
 		if err := validateStorage(resolvePath(storage, filepath.Dir(path))); err != nil {
 			return err
@@ -162,7 +204,29 @@ func Set(userConfig, key, value, dir string) (err error) {
 		put(document.Content[0], "version", scalar("version", "1"))
 	}
 	mapping := document.Content[0]
-	if key == "storage.root" {
+	if entry {
+		fieldNode := lookupNode(mapping, field)
+		if fieldNode == nil {
+			fieldNode = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+			put(mapping, field, fieldNode)
+		}
+		put(fieldNode, name, scalar(key, value))
+	} else if field != "" {
+		var entries map[string]string
+		switch field {
+		case "environment":
+			entries = setting.Environment
+		case "secret_env":
+			entries = setting.SecretEnv
+		case "secret_grants":
+			entries = setting.SecretGrants
+		}
+		var fieldNode yaml.Node
+		if err := fieldNode.Encode(entries); err != nil {
+			return fmt.Errorf("encode %s setting: %w", field, err)
+		}
+		put(mapping, field, &fieldNode)
+	} else if key == "storage.root" {
 		storage := lookupNode(mapping, "storage")
 		if storage == nil {
 			storage = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
@@ -182,6 +246,77 @@ func Set(userConfig, key, value, dir string) (err error) {
 		return fmt.Errorf("encode user configuration: %w", err)
 	}
 	return atomicWrite(path, encoded.Bytes())
+}
+
+func stringMappingJSON(field string, node *yaml.Node) (string, error) {
+	if node.Kind != yaml.MappingNode {
+		return "", invalidf("%s must be a mapping", field)
+	}
+	values := make(map[string]string, len(node.Content)/2)
+	for i := 0; i < len(node.Content); i += 2 {
+		key, value := node.Content[i], node.Content[i+1]
+		if key.Kind != yaml.ScalarNode || key.Tag != "!!str" {
+			return "", invalidf("%s keys must be strings", field)
+		}
+		if _, exists := values[key.Value]; exists {
+			return "", invalidf("duplicate %s key", field)
+		}
+		if value.Kind != yaml.ScalarNode || value.Tag != "!!str" {
+			return "", invalidf("%s values must be strings", field)
+		}
+		values[key.Value] = value.Value
+	}
+	encoded, err := json.Marshal(values)
+	if err != nil {
+		return "", invalidf("%s must be a string mapping", field)
+	}
+	return string(encoded), nil
+}
+
+func parseStringMappingJSON(field, value string) (map[string]string, error) {
+	decoder := json.NewDecoder(strings.NewReader(value))
+	invalid := invalidf("%s must be a JSON string mapping", field)
+	token, err := decoder.Token()
+	if err != nil || token != json.Delim('{') {
+		return nil, invalid
+	}
+	values := make(map[string]string)
+	for decoder.More() {
+		token, err := decoder.Token()
+		if err != nil {
+			return nil, invalid
+		}
+		name, ok := token.(string)
+		if !ok {
+			return nil, invalid
+		}
+		if _, exists := values[name]; exists {
+			return nil, invalidf("duplicate %s key", field)
+		}
+		token, err = decoder.Token()
+		text, ok := token.(string)
+		if err != nil || !ok {
+			return nil, invalid
+		}
+		values[name] = text
+	}
+	if token, err := decoder.Token(); err != nil || token != json.Delim('}') {
+		return nil, invalid
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		return nil, invalid
+	}
+	return values, nil
+}
+
+func mapEntryKey(key string) (field, name string, ok bool) {
+	for _, field := range []string{"environment", "secret_env", "secret_grants"} {
+		prefix := field + "."
+		if strings.HasPrefix(key, prefix) {
+			return field, strings.TrimPrefix(key, prefix), true
+		}
+	}
+	return "", "", false
 }
 
 func scalar(key, value string) *yaml.Node {

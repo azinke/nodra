@@ -1,11 +1,15 @@
 // Package local implements the local process execution backend.
 //
 // The backend runs commands in the configured workspace with an explicit
-// environment made only from Options.Environment and the action's Env values;
+// environment made only from Options.Environment, the action's Env values,
+// and the invocation's explicitly approved secret environment bindings;
 // the backend process environment is never inherited. If PATH is absent from
 // both maps, a platform default is used only to locate the executable; the
 // process still receives only the explicitly configured environment. Relative
 // command directories and executable paths are resolved from the workspace.
+// Secrets are injected only after executable lookup and never placed in the
+// workflow command, arguments, or backend diagnostics. Call through the engine
+// to obtain its shared output redaction; direct backend use does not redact.
 //
 // # Platform support
 //
