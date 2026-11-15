@@ -18,7 +18,7 @@ func (reporter *Reporter) writeGraph(content GraphContent) error {
 	for _, job := range content.Plan.Jobs {
 		jobs = append(jobs, workflow.Job{
 			ID: job.ID, Dependencies: job.Dependencies,
-			AllowFailure: job.AllowFailure, Manual: job.Manual,
+			AllowFailure: job.AllowFailure, Manual: job.Manual, Group: job.Group,
 		})
 	}
 	graph := graphForJobs(jobs)
@@ -47,9 +47,14 @@ type graphRow struct {
 }
 
 type runGraph struct {
-	jobs    map[string]*graphJob
-	rows    []graphRow
-	compact bool
+	jobs     map[string]*graphJob
+	rows     []graphRow
+	compact  bool
+	groups   []*graphGroup
+	cursor   int
+	top      int
+	page     int
+	browsing bool
 }
 
 const maxGraphLanes = 12
@@ -65,6 +70,12 @@ func (reporter *Reporter) SetPlan(plan *engine.Plan) error {
 		return reporter.err
 	}
 	reporter.graph = newRunGraph(plan)
+	if reporter.viewer != nil {
+		reporter.viewer.onKey = nil
+		if len(reporter.graph.groups) > 0 {
+			reporter.viewer.onKey = reporter.graph.navigate
+		}
+	}
 	return reporter.err
 }
 
@@ -87,6 +98,9 @@ func graphForJobs(jobs []workflow.Job) *runGraph {
 		}
 		graph.jobs[job.ID] = view
 		pending = append(pending, view)
+	}
+	if graph.setGroups(jobs) {
+		return graph
 	}
 	for _, job := range pending {
 		for _, dependency := range job.dependencies {
@@ -295,6 +309,9 @@ func (graph *runGraph) progress() string {
 }
 
 func (graph *runGraph) lines(reporter *Reporter, final bool) []string {
+	if len(graph.groups) > 0 {
+		return graph.groupedLines(reporter, final, false)
+	}
 	rows := graph.rows
 	hidden := 0
 	if !final {
@@ -430,6 +447,9 @@ func (graph *runGraph) jobState(job *graphJob) string {
 }
 
 func (graph *runGraph) runLines(reporter *Reporter, final bool) []string {
+	if len(graph.groups) > 0 {
+		return graph.groupedLines(reporter, final, true)
+	}
 	width := graph.nameWidth()
 	var lines []string
 	active := -1
@@ -443,34 +463,40 @@ func (graph *runGraph) runLines(reporter *Reporter, final bool) []string {
 		}
 		lines = append(lines, reporter.jobIcon(job.status, job.allowFailure)+"  "+
 			fmt.Sprintf("%-*s  %s", width, safeInline(job.id), graph.jobState(job)))
-		if !final || job.status == string(engine.StatusFailed) {
-			var tail *jobView
-			for _, view := range reporter.jobs {
-				if view.identity.JobID == job.id && (tail == nil || view.identity.Attempt > tail.identity.Attempt) {
-					tail = view
-				}
-			}
-			if tail != nil {
-				output := append([]string(nil), tail.lines...)
-				if len(tail.current) > 0 {
-					output = append(output, tail.currentLine())
-				}
-				for _, text := range output[max(0, len(output)-jobTailLines):] {
-					lines = append(lines, "   "+text)
-				}
-			}
-		}
-		if final && job.status != string(engine.StatusSuccess) {
-			for _, id := range reporter.jobLogs[job.id] {
-				lines = append(lines, "   log: nod log show "+shortID(id))
-			}
-		}
+		lines = append(lines, graph.jobOutput(reporter, job, final)...)
 	}
 	if !final {
 		limit := max(1, reporter.windowLines()-2)
 		if len(lines) > limit {
 			start := min(max(0, active), len(lines)-limit)
 			lines = lines[start : start+limit]
+		}
+	}
+	return lines
+}
+
+func (graph *runGraph) jobOutput(reporter *Reporter, job *graphJob, final bool) []string {
+	var lines []string
+	if !final || job.status == string(engine.StatusFailed) {
+		var tail *jobView
+		for _, view := range reporter.jobs {
+			if view.identity.JobID == job.id && (tail == nil || view.identity.Attempt > tail.identity.Attempt) {
+				tail = view
+			}
+		}
+		if tail != nil {
+			output := append([]string(nil), tail.lines...)
+			if len(tail.current) > 0 {
+				output = append(output, tail.currentLine())
+			}
+			for _, text := range output[max(0, len(output)-jobTailLines):] {
+				lines = append(lines, "   "+text)
+			}
+		}
+	}
+	if final && job.status != string(engine.StatusSuccess) {
+		for _, id := range reporter.jobLogs[job.id] {
+			lines = append(lines, "   log: nod log show "+shortID(id))
 		}
 	}
 	return lines

@@ -121,6 +121,9 @@ func TestRunSnapshotPersistsInitialGraphAndTerminalResultsWithoutSecrets(t *test
 					if snapshot.ID != event.RunID || snapshot.Result != nil || len(snapshot.Plan.Jobs) != 2 {
 						t.Fatalf("initial plan missing before run: %+v", snapshot)
 					}
+					if group := snapshot.Plan.Jobs[1].Group; group == nil || *group != (workflow.Group{Name: "Deploy:Blue", Order: 3}) {
+						t.Fatalf("initial plan stage group = %#v", group)
+					}
 					if mode == "canceled" {
 						cancel()
 					}
@@ -156,6 +159,7 @@ func TestRunSnapshotPersistsInitialGraphAndTerminalResultsWithoutSecrets(t *test
 				{
 					ID: "deploy", Action: workflow.Command{Path: "sensitive-deploy"},
 					Dependencies: []workflow.Dependency{{JobID: "build", Condition: workflow.OnSuccess}},
+					Group:        &workflow.Group{Name: "Deploy:Blue", Order: 3},
 					Manual:       true, AllowFailure: true,
 				},
 			})
@@ -199,8 +203,12 @@ func TestRunSnapshotPersistsInitialGraphAndTerminalResultsWithoutSecrets(t *test
 			}
 			deploy := snapshot.Plan.Jobs[1]
 			if deploy.ID != "deploy" || !deploy.AllowFailure || !deploy.Manual || deploy.Backend != "secondary" ||
-				len(deploy.Dependencies) != 1 || deploy.Dependencies[0].JobID != "build" {
+				len(deploy.Dependencies) != 1 || deploy.Dependencies[0].JobID != "build" ||
+				deploy.Group == nil || *deploy.Group != (workflow.Group{Name: "Deploy:Blue", Order: 3}) {
 				t.Fatalf("resolved display fields missing: %+v", deploy)
+			}
+			if snapshot.Plan.Jobs[0].Group != nil {
+				t.Fatalf("no-group snapshot unexpectedly has group metadata: %+v", snapshot.Plan.Jobs[0])
 			}
 			for _, sensitive := range []string{"sensitive-", "SENSITIVE_", `"command"`, `"env"`, `"secrets"`, `"diagnostics"`} {
 				if strings.Contains(raw, sensitive) {

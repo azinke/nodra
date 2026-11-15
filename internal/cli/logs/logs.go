@@ -70,7 +70,7 @@ func (recorder *Recorder) SetPlan(plan *engine.Plan) {
 	for _, planned := range jobs {
 		job := planned.Job()
 		snapshot.Jobs = append(snapshot.Jobs, storage.JobSnapshot{
-			ID: job.ID, Dependencies: job.Dependencies, AllowFailure: job.AllowFailure,
+			ID: job.ID, Group: job.Group, Dependencies: job.Dependencies, AllowFailure: job.AllowFailure,
 			Manual: job.Manual, Backend: planned.Backend(),
 		})
 	}

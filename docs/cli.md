@@ -184,8 +184,19 @@ text glyphs, not emoji: `○` waiting, `⠋` running, and `●` finished.
 Pending, manual, skipped, and canceled jobs
 have distinct status labels; dependency conditions other than success are
 annotated on the graph.
+GitLab runs group jobs vertically by their declared stages, using the exact stage
+names and stage order from the CI YAML (or GitLab's default stages when omitted).
+Group summaries count all members, including jobs outside the visible window.
+On interactive terminals, arrow keys, Page Up/Down, and Home/End navigate the
+bounded job list; Enter collapses or expands the selected job's stage. Hidden
+children are not rendered. Navigation keeps the selected viewport stable as job
+statuses change instead of continuing to follow running jobs automatically.
+Stage groups show membership, not execution barriers:
+explicit `needs` still controls eligibility independently of stage grouping.
+Grouped live views show status rows rather than inline log tails; use F2 for
+full output. Final summaries retain failed-job output and log commands.
 Text terminals use a bounded live job/output window with the spinner
-`⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏`. Running jobs show up to five recent log
+`⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏`. Ungrouped running jobs show up to five recent log
 lines. Each successful job's output window clears automatically, leaving its
 name and final status visible, including in the final run summary. Failures retain
 the last five output lines and log commands; skipped/blocked, manual, and canceled
@@ -259,6 +270,23 @@ needing the original workflow file or executables. Jobs that have not been
 attempted have no execution ID.
 Both support `--format json`; graph JSON contains a versioned display plan and,
 for an executed run, its result.
+
+GitLab graphs show an expanded, vertical list grouped by stage. Stage names and
+job names are preserved without title-casing. Each job lists its actual `needs`;
+tree branches indicate group membership, not additional dependencies.
+Plain graph output and final run summaries include all jobs, without interactive
+controls or hidden-row placeholders. Stage metadata is retained in new stored
+runs; older snapshots without it continue to use dependency rails.
+
+```text
+○ build  0/2 passed · 2 waiting
+  ╭─ ○ build:linux    Waiting
+  ╰─ ○ build:windows  Waiting
+○ test  0/1 passed · 1 waiting
+  ╰─ ○ test           Waiting · needs build:linux
+```
+
+Workflows without stage metadata retain the dependency diagram:
 
 ```text
 ●  build  Done · 1.4s · id 5e6f7a8b

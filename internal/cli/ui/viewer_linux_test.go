@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/azinke/nodra/pkg/engine"
+	"github.com/azinke/nodra/pkg/workflow"
 	"golang.org/x/sys/unix"
 )
 
@@ -177,6 +178,7 @@ func TestReporterViewerPTYIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	var stdout bytes.Buffer
 	stderr := &sizedWriter{file: slave}
 	reporter, err := New(Options{Stdin: slave, Stdout: &stdout, Stderr: stderr, Terminal: true, NoColor: true})
@@ -267,5 +269,62 @@ func TestReporterViewerPTYIntegration(t *testing.T) {
 	}
 	if text := strings.ToLower(stdout.String() + rendered[exit:]); strings.Contains(text, "failed") {
 		t.Fatalf("successful run leaked a failure summary: %q", text)
+	}
+}
+
+func TestReporterStageGroupsPTYNavigation(t *testing.T) {
+	master, slave := viewerPTY(t)
+	reporter, err := New(Options{Stdin: slave, Stderr: &sizedWriter{file: slave}, Terminal: true, NoColor: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := reporter.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := reporter.SetPlan(graphPlan(t,
+		workflow.Job{ID: "build:linux", Group: &workflow.Group{Name: "build"}},
+		workflow.Job{ID: "build:windows", Group: &workflow.Group{Name: "build"}},
+		workflow.Job{ID: "test", Group: &workflow.Group{Name: "test", Order: 1}},
+	)); err != nil {
+		t.Fatal(err)
+	}
+	waitFor := func(description string, predicate func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			reporter.mu.Lock()
+			done := predicate()
+			reporter.mu.Unlock()
+			if done {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %s", description)
+	}
+	if _, err := master.Write([]byte("\r")); err != nil {
+		t.Fatal(err)
+	}
+	waitFor("collapsed build group", func() bool {
+		return reporter.graph.groups[0].collapsed &&
+			!strings.Contains(strings.Join(reporter.displayLines(), "\n"), "build:linux")
+	})
+	if _, err := master.Write([]byte("\x1bOQ\r")); err != nil {
+		t.Fatal(err)
+	}
+	waitFor("full output without toggling group", func() bool {
+		return reporter.viewer.Active() && reporter.graph.groups[0].collapsed
+	})
+	if _, err := master.Write([]byte("\x1bOQ\r\x1b[F")); err != nil {
+		t.Fatal(err)
+	}
+	waitFor("expanded groups and last job selected", func() bool {
+		return !reporter.viewer.Active() && !reporter.graph.groups[0].collapsed &&
+			reporter.graph.cursor == reporter.graph.groupRowCount(true)-1
+	})
+	if err := reporter.Finish(Outcome{}); err != nil {
+		t.Fatal(err)
 	}
 }

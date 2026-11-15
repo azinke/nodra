@@ -148,7 +148,7 @@ func TestPlanIncludesDependencyClosureInTopologicalOrder(t *testing.T) {
 	engine := newTestEngine(t, backend)
 	graph := newWorkflow(t,
 		workflow.Job{ID: "deploy", Action: workflow.Command{Path: "deploy"}, Dependencies: []workflow.Dependency{{JobID: "test", Condition: workflow.OnSuccess}}},
-		workflow.Job{ID: "build", Action: workflow.Command{Path: "build", Env: map[string]string{"MODE": "original"}}},
+		workflow.Job{ID: "build", Action: workflow.Command{Path: "build", Env: map[string]string{"MODE": "original"}}, Group: &workflow.Group{Name: "Build!", Order: 4}},
 		workflow.Job{ID: "test", Action: workflow.Command{Path: "test"}, Dependencies: []workflow.Dependency{{JobID: "build", Condition: workflow.OnSuccess}}},
 	)
 
@@ -165,11 +165,15 @@ func TestPlanIncludesDependencyClosureInTopologicalOrder(t *testing.T) {
 
 	jobs[0].job.Action.Path = "mutated"
 	jobs[0].job.Action.Env["MODE"] = "mutated"
+	jobs[0].job.Group.Name = "mutated"
 	if got := executionPlan.Jobs()[0].Job().Action.Path; got != "build" {
 		t.Fatalf("Plan.Jobs() exposed internal job; path = %q", got)
 	}
 	if got := executionPlan.Jobs()[0].Job().Action.Env["MODE"]; got != "original" {
 		t.Fatalf("Plan.Jobs() exposed internal environment: %q", got)
+	}
+	if got := executionPlan.Jobs()[0].Job().Group; got == nil || *got != (workflow.Group{Name: "Build!", Order: 4}) {
+		t.Fatalf("Plan.Jobs() exposed internal group: %#v", got)
 	}
 }
 

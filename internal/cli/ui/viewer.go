@@ -33,6 +33,7 @@ type logViewer struct {
 	page        int
 	follow      bool
 	revision    uint64
+	onKey       func(string)
 }
 
 func newLogViewer(input io.Reader) (*logViewer, error) {
@@ -119,6 +120,8 @@ func (v *logViewer) key(b byte) {
 		case "\x1b[A", "\x1b[B", "\x1b[5~", "\x1b[6~", "\x1b[H", "\x1b[F", "\x1b[1~", "\x1b[4~", "\x1b[7~", "\x1b[8~", "\x1bOH", "\x1bOF":
 			if v.active {
 				v.navigate(seq)
+			} else if v.onKey != nil {
+				v.onKey(seq)
 			}
 		default:
 			for _, known := range []string{"\x1bOQ", "\x1b[12~", "\x1b[A", "\x1b[B", "\x1b[5~", "\x1b[6~", "\x1b[H", "\x1b[F", "\x1b[1~", "\x1b[4~", "\x1b[7~", "\x1b[8~", "\x1bOH", "\x1bOF"} {
@@ -140,6 +143,8 @@ func (v *logViewer) key(b byte) {
 	} else if b == 'q' && v.active {
 		v.active = false
 		v.revision++
+	} else if (b == '\r' || b == '\n') && !v.active && v.onKey != nil {
+		v.onKey(string(b))
 	}
 }
 

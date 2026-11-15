@@ -231,6 +231,10 @@ func hasErrors(diagnostics []workflow.Diagnostic) bool {
 }
 
 func cloneWorkflowJob(job workflow.Job) workflow.Job {
+	if job.Group != nil {
+		group := *job.Group
+		job.Group = &group
+	}
 	if job.Secrets != nil {
 		bindings := make(map[string]string, len(job.Secrets))
 		for name, destination := range job.Secrets {

@@ -62,6 +62,134 @@ func TestDependencyGraphForkJoinAndDisconnectedJob(t *testing.T) {
 	}
 }
 
+func TestStageGroupsPreserveNamesOrderAndActualDependencies(t *testing.T) {
+	plan := graphPlan(t,
+		workflow.Job{ID: "test", Group: &workflow.Group{Name: "a:test+Now", Order: 2}, Dependencies: []workflow.Dependency{{JobID: "build:linux", Condition: workflow.OnSuccess}}},
+		workflow.Job{ID: "build:linux", Group: &workflow.Group{Name: "z-build", Order: 1}},
+		workflow.Job{ID: "build:windows", Group: &workflow.Group{Name: "z-build", Order: 1}},
+	)
+	graph := newRunGraph(plan)
+	got := strings.Join(graph.lines(&Reporter{}, true), "\n")
+	want := "○ z-build  0/2 passed · 2 waiting\n" +
+		"  ╭─ ○ build:linux    Waiting\n" +
+		"  ╰─ ○ build:windows  Waiting\n" +
+		"○ a:test+Now  0/1 passed · 1 waiting\n" +
+		"  ╰─ ○ test           Waiting · needs build:linux"
+	if got != want {
+		t.Fatalf("grouped graph:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestStageGroupsBoundVisibleJobsAndRetainAllStatusCounts(t *testing.T) {
+	var jobs []workflow.Job
+	for i := 0; i < 10; i++ {
+		jobs = append(jobs, workflow.Job{ID: fmt.Sprintf("Unit %02d", i+1), Group: &workflow.Group{Name: "Checks"}})
+	}
+	graph := newRunGraph(graphPlan(t, jobs...))
+	for i := 1; i <= 7; i++ {
+		graph.update(engine.Event{Type: engine.EventJobFinished, JobID: fmt.Sprintf("Unit %02d", i), Status: engine.StatusSuccess})
+	}
+	graph.update(engine.Event{Type: engine.EventJobFinished, JobID: "Unit 08", Status: engine.StatusFailed, ExitCode: 1, Attempt: 1})
+	graph.update(engine.Event{Type: engine.EventJobStarted, JobID: "Unit 09", Attempt: 1})
+	graph.update(engine.Event{Type: engine.EventJobStarted, JobID: "Unit 10", Attempt: 1})
+	viewer := &logViewer{onKey: graph.navigate}
+	reporter := &Reporter{graph: graph, viewer: viewer, runID: "run", options: Options{WindowLines: 8}}
+	lines := reporter.displayLines()
+	got := strings.Join(lines, "\n")
+	if len(lines) > 8 || !strings.Contains(got, "7/10 passed · 2 running · 1 failed") ||
+		!strings.Contains(got, "Unit 09") || strings.Contains(got, "Unit 01") || !strings.Contains(got, "more jobs") {
+		t.Fatalf("bounded live groups: %q", lines)
+	}
+	viewerKeys(viewer, "\r")
+	got = strings.Join(reporter.displayLines(), "\n")
+	if !strings.Contains(got, "7/10 passed · 2 running · 1 failed") ||
+		strings.Contains(got, "Unit ") || !strings.Contains(got, "Enter to expand") {
+		t.Fatalf("collapsed group renders children or loses aggregate counts: %q", got)
+	}
+	viewerKeys(viewer, "\n\x1b[F")
+	got = strings.Join(reporter.displayLines(), "\n")
+	if !strings.Contains(got, "Unit 10") || !strings.Contains(got, "Checks") {
+		t.Fatalf("End did not reveal last job with its group: %q", got)
+	}
+	viewerKeys(viewer, "\x1b[H")
+	got = strings.Join(reporter.displayLines(), "\n")
+	if !strings.Contains(got, "Unit 01") || strings.Contains(got, "Unit 10") {
+		t.Fatalf("Home did not reveal first jobs: %q", got)
+	}
+	graph.update(engine.Event{Type: engine.EventJobFinished, JobID: "Unit 09", Status: engine.StatusSuccess})
+	got = strings.Join(reporter.displayLines(), "\n")
+	if !strings.Contains(got, "Unit 01") || strings.Contains(got, "Unit 10") {
+		t.Fatalf("status update changed user's viewport: %q", got)
+	}
+	viewerKeys(viewer, "\r")
+	plain := strings.Join(graph.lines(reporter, true), "\n")
+	if strings.Contains(plain, "Enter to") || strings.Contains(plain, "more jobs") ||
+		!strings.Contains(plain, "Unit 01") || !strings.Contains(plain, "Unit 10") {
+		t.Fatalf("plain graph must expand all jobs without interactive controls: %q", plain)
+	}
+}
+
+func TestStageGroupNavigationStaysWithinWindowAcrossGroups(t *testing.T) {
+	var jobs []workflow.Job
+	for i := 0; i < 30; i++ {
+		jobs = append(jobs, workflow.Job{ID: fmt.Sprintf("job-%02d", i), Group: &workflow.Group{Name: fmt.Sprintf("stage-%d", i/3), Order: i / 3}})
+	}
+	for height := 1; height <= 12; height++ {
+		graph := newRunGraph(graphPlan(t, jobs...))
+		reporter := &Reporter{graph: graph, viewer: &logViewer{}, options: Options{WindowLines: height}}
+		for i := 0; i < 50; i++ {
+			lines := reporter.displayLines()
+			if len(lines) > height {
+				t.Fatalf("height %d, cursor %d: rendered %d rows: %q", height, graph.cursor, len(lines), lines)
+			}
+			// A one-line window has only room for the input help.
+			if height > 1 {
+				group, child := graph.groupRow(graph.cursor, true)
+				name := group.label.Name
+				if child >= 0 {
+					name = group.jobs[child].id
+				}
+				if !strings.Contains(strings.Join(lines, "\n"), name) {
+					t.Fatalf("height %d: selected %q is hidden: %q", height, name, lines)
+				}
+			}
+			graph.navigate("\x1b[B")
+		}
+		graph.navigate("\x1b[H")
+		graph.navigate("\r")
+		lines := strings.Join(reporter.displayLines(), "\n")
+		if strings.Contains(lines, "job-00") || strings.Contains(lines, "job-01") {
+			t.Fatalf("height %d: collapsed jobs rendered: %q", height, lines)
+		}
+	}
+}
+
+func TestStageGroupSummariesRetainTerminalStatesAndFailureOutput(t *testing.T) {
+	group := &workflow.Group{Name: "Checks"}
+	graph := newRunGraph(graphPlan(t,
+		workflow.Job{ID: "fail", Group: group},
+		workflow.Job{ID: "skip", Group: group},
+		workflow.Job{ID: "cancel", Group: group},
+		workflow.Job{ID: "manual", Group: group},
+	))
+	for id, status := range map[string]engine.JobStatus{
+		"fail": engine.StatusFailed, "skip": engine.StatusSkipped,
+		"cancel": engine.StatusCanceled, "manual": engine.StatusManual,
+	} {
+		graph.update(engine.Event{Type: engine.EventJobFinished, JobID: id, Status: status})
+	}
+	reporter := &Reporter{
+		jobs:    map[string]*jobView{"fail": {identity: engine.JobIdentity{JobID: "fail", Attempt: 1}, lines: []string{"failure details"}}},
+		jobLogs: map[string][]string{"fail": {"1234567890abcdef"}},
+	}
+	got := strings.Join(graph.runLines(reporter, true), "\n")
+	for _, want := range []string{"1 failed", "1 skipped", "1 canceled", "1 manual", "failure details", "log: nod log show 12345678"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in %q", want, got)
+		}
+	}
+}
+
 func TestDependencyGraphFinalStatusesAndColors(t *testing.T) {
 	plan := graphPlan(t,
 		workflow.Job{ID: "build"},

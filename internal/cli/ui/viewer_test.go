@@ -39,6 +39,15 @@ func TestViewerNonTerminal(t *testing.T) {
 	}
 }
 
+func TestViewerRoutesJobKeysOnlyOutsideFullOutput(t *testing.T) {
+	var keys []string
+	v := &logViewer{onKey: func(key string) { keys = append(keys, key) }}
+	viewerKeys(v, "\x1b[B\r\x1bOQ\x1b[A\r\x1bOQ\x1b[H\n")
+	if got := strings.Join(keys, "|"); got != "\x1b[B|\r|\x1b[H|\n" {
+		t.Fatalf("job navigation keys = %q", got)
+	}
+}
+
 func TestViewerNavigationAndCompleteSpool(t *testing.T) {
 	v := testLogViewer(t)
 	for i := 0; i < 5000; i++ {

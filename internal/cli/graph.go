@@ -20,7 +20,7 @@ func (app *application) currentGraph(plan *engine.Plan) error {
 	for _, planned := range plan.Jobs() {
 		job := planned.Job()
 		snapshot.Plan.Jobs = append(snapshot.Plan.Jobs, storage.JobSnapshot{
-			ID: job.ID, Dependencies: job.Dependencies, AllowFailure: job.AllowFailure,
+			ID: job.ID, Group: job.Group, Dependencies: job.Dependencies, AllowFailure: job.AllowFailure,
 			Manual: job.Manual, Backend: planned.Backend(),
 		})
 	}

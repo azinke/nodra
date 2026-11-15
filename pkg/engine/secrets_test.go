@@ -24,7 +24,7 @@ func (p *testSecrets) Resolve(_ context.Context, ref secret.Ref) (secret.Value, 
 	if p.err != nil {
 		return secret.Value{}, p.err
 	}
-	return secret.NewValue([]byte(fmt.Sprintf("credential-%d", len(p.calls))))
+	return secret.NewValue(fmt.Appendf(nil, "credential-%d", len(p.calls)))
 }
 
 type credentialBackend struct {

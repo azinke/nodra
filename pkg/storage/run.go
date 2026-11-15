@@ -23,6 +23,7 @@ type PlanSnapshot struct {
 // JobSnapshot deliberately has no commands, environment, or secret bindings.
 type JobSnapshot struct {
 	ID           string                `json:"id"`
+	Group        *workflow.Group       `json:"group,omitempty"`
 	Dependencies []workflow.Dependency `json:"dependencies,omitempty"`
 	AllowFailure bool                  `json:"allow_failure,omitempty"`
 	Manual       bool                  `json:"manual,omitempty"`

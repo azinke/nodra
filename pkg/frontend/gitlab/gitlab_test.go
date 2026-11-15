@@ -163,6 +163,49 @@ verify:
 	}
 }
 
+func TestLoadAssignsExactStageGroupingMetadata(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, ".gitlab-ci.yml", `stages: ["Zulu-Stage", "Build+QA", "MiXeD.Stage"]
+later:
+  stage: MiXeD.Stage
+  script: echo later
+earlier:
+  stage: Zulu-Stage
+  script: echo earlier
+middle:
+  stage: Build+QA
+  script: echo middle
+`)
+	result := load(t, root, ".gitlab-ci.yml")
+	if len(result.Diagnostics) != 0 {
+		t.Fatalf("load diagnostics: %#v", result.Diagnostics)
+	}
+	for _, test := range []struct {
+		job   string
+		stage string
+		order int
+	}{
+		{job: "later", stage: "MiXeD.Stage", order: 3},
+		{job: "earlier", stage: "Zulu-Stage", order: 1},
+		{job: "middle", stage: "Build+QA", order: 2},
+	} {
+		job, ok := result.Workflow.Job(test.job)
+		if !ok || job.Group == nil || job.Group.Name != test.stage || job.Group.Order != test.order {
+			t.Errorf("%s group = %#v, want name %q order %d", test.job, job.Group, test.stage, test.order)
+		}
+	}
+
+	write(t, root, ".gitlab-ci.yml", "job:\n  script: echo default\n")
+	result = load(t, root, ".gitlab-ci.yml")
+	if len(result.Diagnostics) != 0 {
+		t.Fatalf("implicit-stage load diagnostics: %#v", result.Diagnostics)
+	}
+	job, ok := result.Workflow.Job("job")
+	if !ok || job.Group == nil || job.Group.Name != "test" || job.Group.Order != 2 {
+		t.Fatalf("implicit default stage group = %#v, want test at order 2", job.Group)
+	}
+}
+
 func TestLoadLowersStageBarriersAndFailureAnyOf(t *testing.T) {
 	root := t.TempDir()
 	write(t, root, ".gitlab-ci.yml", `stages: [build, test]

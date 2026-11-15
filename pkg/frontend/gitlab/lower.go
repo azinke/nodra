@@ -229,7 +229,8 @@ func lower(config map[string]any, workspace string, suppliedVariables map[string
 		}
 		command.Timeout = timeout
 		included = append(included, workflow.Job{
-			ID: name, Action: command, AllowFailure: allowFailure, Manual: when == "manual",
+			ID: name, Action: command, Group: &workflow.Group{Name: stage, Order: stageIndex[stage]},
+			AllowFailure: allowFailure, Manual: when == "manual",
 			Retries: retries,
 		})
 		includedNames[name] = true

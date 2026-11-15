@@ -10,6 +10,7 @@ import (
 
 	"github.com/azinke/nodra/pkg/engine"
 	"github.com/azinke/nodra/pkg/storage"
+	"github.com/azinke/nodra/pkg/workflow"
 )
 
 func TestGraphResolvesCurrentPlanWithoutRunningAndReplaysStoredRun(t *testing.T) {
@@ -66,6 +67,75 @@ func TestGraphResolvesCurrentPlanWithoutRunningAndReplaysStoredRun(t *testing.T)
 	if snapshot.Data.ID != result.Data.ID || snapshot.Data.Result == nil || len(snapshot.Data.Plan.Jobs) != 2 ||
 		strings.Contains(stdout, `"command":{`) || strings.Contains(stdout, "NODRA_CLI_HELPER") {
 		t.Fatalf("invalid or sensitive stored graph: %s", stdout)
+	}
+}
+
+func TestCurrentGraphSnapshotIncludesGitLabStageGroups(t *testing.T) {
+	dir := t.TempDir()
+	config := `stages: ["Finish+Now", "build-First"]
+later:
+  stage: build-First
+  script: echo later
+earlier:
+  stage: Finish+Now
+  script: echo earlier
+`
+	if err := os.WriteFile(filepath.Join(dir, ".gitlab-ci.yml"), []byte(config), 0600); err != nil {
+		t.Fatal(err)
+	}
+	code, stdout, stderr := logInvocation(t, dir, "graph", "--frontend", "gitlab", "--file", ".gitlab-ci.yml", "--format", "json")
+	if code != 0 || stderr != "" {
+		t.Fatalf("current graph: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	var snapshot struct {
+		Data storage.RunSnapshot `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &snapshot); err != nil {
+		t.Fatal(err)
+	}
+	if len(snapshot.Data.Plan.Jobs) != 2 {
+		t.Fatalf("current graph jobs = %#v", snapshot.Data.Plan.Jobs)
+	}
+	for _, want := range []storage.JobSnapshot{
+		{ID: "later", Group: &workflow.Group{Name: "build-First", Order: 2}},
+		{ID: "earlier", Group: &workflow.Group{Name: "Finish+Now", Order: 1}},
+	} {
+		var found *storage.JobSnapshot
+		for i := range snapshot.Data.Plan.Jobs {
+			if snapshot.Data.Plan.Jobs[i].ID == want.ID {
+				found = &snapshot.Data.Plan.Jobs[i]
+			}
+		}
+		if found == nil || found.Group == nil || *found.Group != *want.Group {
+			t.Errorf("current graph group for %s = %#v, want %#v", want.ID, found, want.Group)
+		}
+	}
+	code, stdout, stderr = logInvocation(t, dir, "graph", "--frontend", "gitlab", "--file", ".gitlab-ci.yml")
+	if code != 0 || stderr != "" || !strings.Contains(stdout, "○ Finish+Now  0/1 passed") ||
+		!strings.Contains(stdout, "○ build-First  0/1 passed") ||
+		strings.Index(stdout, "○ Finish+Now") > strings.Index(stdout, "○ build-First") ||
+		!strings.Contains(stdout, "· needs earlier") || strings.Contains(stdout, "Enter to") {
+		t.Fatalf("grouped graph: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	code, stdout, stderr = logInvocation(t, dir, "run", "--frontend", "gitlab", "--file", ".gitlab-ci.yml", "--format", "json")
+	if code != 0 {
+		t.Fatalf("grouped run: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	var result struct {
+		Data engine.RunResult `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &result); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(dir, ".gitlab-ci.yml")); err != nil {
+		t.Fatal(err)
+	}
+	code, stdout, stderr = logInvocation(t, dir, "graph", result.Data.ID)
+	if code != 0 || stderr != "" || !strings.Contains(stdout, "● Finish+Now  1/1 passed") ||
+		!strings.Contains(stdout, "● build-First  1/1 passed") ||
+		strings.Index(stdout, "● Finish+Now") > strings.Index(stdout, "● build-First") ||
+		strings.Count(stdout, "Done") != 2 || !strings.Contains(stdout, "· needs earlier") {
+		t.Fatalf("stored grouped graph: code=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}
 }
 

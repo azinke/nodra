@@ -34,9 +34,15 @@ type Command struct {
 	Image   string            `json:"image,omitempty"`
 }
 
+type Group struct {
+	Name  string `json:"name"`
+	Order int    `json:"order"`
+}
+
 type Job struct {
 	ID           string       `json:"id"`
 	Action       Command      `json:"command"`
+	Group        *Group       `json:"group,omitempty"`
 	Dependencies []Dependency `json:"dependencies,omitempty"`
 	AllowFailure bool         `json:"allow_failure,omitempty"`
 	Manual       bool         `json:"manual,omitempty"`
@@ -219,6 +225,10 @@ func cloneJobs(jobs []Job) []Job {
 }
 
 func cloneJob(job Job) Job {
+	if job.Group != nil {
+		group := *job.Group
+		job.Group = &group
+	}
 	if job.Secrets != nil {
 		bindings := make(map[string]string, len(job.Secrets))
 		for name, destination := range job.Secrets {
