@@ -1,0 +1,361 @@
+package ui
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/azinke/nodra/pkg/engine"
+	"github.com/azinke/nodra/pkg/workflow"
+)
+
+func TestJSONOutputIsOneDocumentAndKeepsJobBytesOffStdout(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	reporter, err := New(Options{Stdout: &stdout, Stderr: &stderr, Format: "json", Terminal: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	output, err := reporter.Output(context.Background(), engine.JobIdentity{RunID: "r", JobID: "build", Attempt: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(output.Stdout, "job output\n"); err != nil {
+		t.Fatal(err)
+	}
+	_ = reporter.Emit(context.Background(), engine.Event{Type: engine.EventRunStarted})
+	_ = reporter.Emit(context.Background(), engine.Event{Type: engine.EventJobFinished, JobID: "build", Status: engine.StatusFailed})
+	outcome := Outcome{
+		Version: 1, Command: "run", ExitCode: 1,
+		Data:        map[string]string{"status": "failed"},
+		Diagnostics: []workflow.Diagnostic{{Severity: workflow.SeverityError, Code: "run.failed", Message: "job failed"}},
+		Error:       "execution failed",
+	}
+	if err := reporter.Finish(outcome); err != nil {
+		t.Fatal(err)
+	}
+	if err := reporter.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(stdout.String(), "job output") || strings.Contains(stdout.String(), "\x1b") {
+		t.Fatalf("stdout contains stream output or terminal escapes: %q", stdout.String())
+	}
+	if strings.Count(stdout.String(), "\n") != 1 {
+		t.Fatalf("expected exactly one JSON document, got %q", stdout.String())
+	}
+	var decoded Outcome
+	if err := jsonUnmarshal(stdout.Bytes(), &decoded); err != nil {
+		t.Fatalf("invalid result document: %v", err)
+	}
+	if decoded.Version != 1 || decoded.ExitCode != 1 || decoded.Error != outcome.Error {
+		t.Fatalf("unexpected result: %#v", decoded)
+	}
+	if !strings.Contains(stderr.String(), "job output") {
+		t.Fatalf("job output was not routed to stderr: %q", stderr.String())
+	}
+	if strings.Contains(stderr.String(), "\x1b") {
+		t.Fatalf("JSON mode emitted terminal control sequences: %q", stderr.String())
+	}
+}
+
+func TestQuietNonTTYStreamsOutputButSuppressesProgress(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	reporter, err := New(Options{Stdout: &stdout, Stderr: &stderr, Quiet: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = reporter.Emit(context.Background(), engine.Event{Type: engine.EventRunStarted})
+	_ = reporter.Emit(context.Background(), engine.Event{Type: engine.EventJobStarted, JobID: "build", Attempt: 1})
+	output, err := reporter.Output(context.Background(), engine.JobIdentity{RunID: "r", JobID: "build", Attempt: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(output.Stderr, "\x1b[31mimportant\x07\b failure\x1b[0m\n"); err != nil {
+		t.Fatal(err)
+	}
+	_ = reporter.Emit(context.Background(), engine.Event{Type: engine.EventJobFinished, JobID: "build", Status: engine.StatusFailed})
+	if err := reporter.Finish(Outcome{Version: 1, Command: "run", Error: "failed"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reporter.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := stderr.String(); !strings.Contains(got, "important failure") || strings.Contains(got, "\x1b") || strings.Contains(got, "started build") {
+		t.Fatalf("unexpected quiet stderr: %q", got)
+	}
+	if !strings.Contains(stderr.String(), "error: failed") {
+		t.Fatalf("quiet mode hid the command error: %q", stderr.String())
+	}
+	if stdout.Len() != 0 {
+		t.Fatalf("quiet mode unexpectedly rendered output data: %q", stdout.String())
+	}
+}
+
+func TestQuietTTYStreamsSuccessfulAndFailedOutput(t *testing.T) {
+	var stderr bytes.Buffer
+	reporter, err := New(Options{Stderr: &stderr, Quiet: true, Terminal: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	for _, job := range []struct {
+		name   string
+		status engine.JobStatus
+	}{
+		{"success", engine.StatusSuccess},
+		{"failure", engine.StatusFailed},
+	} {
+		identity := engine.JobIdentity{RunID: "r", JobID: job.name, Attempt: 1}
+		output, err := reporter.Output(ctx, identity)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := reporter.Emit(ctx, engine.Event{Type: engine.EventJobStarted, RunID: "r", JobID: job.name, Attempt: 1}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(output.Stdout, "\x1b[31m"+job.name+" output\x1b[0m\n"); err != nil {
+			t.Fatal(err)
+		}
+		if err := reporter.Emit(ctx, engine.Event{Type: engine.EventJobFinished, RunID: "r", JobID: job.name, Attempt: 1, Status: job.status}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := reporter.Finish(Outcome{Version: 1, Command: "run"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reporter.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := stderr.String(), "success output\nfailure output\n"; got != want {
+		t.Fatalf("quiet TTY stderr = %q, want %q", got, want)
+	}
+}
+
+func TestTextRunResultUsesTypedDomainFields(t *testing.T) {
+	var stdout bytes.Buffer
+	reporter, err := New(Options{Stdout: &stdout})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := engine.RunResult{
+		ID:      "run-123",
+		Outcome: engine.OutcomeFailed,
+		Jobs: []engine.JobRunResult{{
+			JobID:  "build",
+			Status: engine.StatusFailed,
+			Attempts: []engine.AttemptResult{{
+				Number: 2, ExitCode: 7,
+			}},
+		}},
+	}
+	if err := reporter.Finish(Outcome{Version: 1, Command: "run", Data: &run}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reporter.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, expected := range []string{"Run run-123: failed", "build: failed (attempt 2, exit 7)"} {
+		if !strings.Contains(stdout.String(), expected) {
+			t.Errorf("text result %q does not include %q", stdout.String(), expected)
+		}
+	}
+}
+
+func TestHelpTextIsRenderedWithoutJSONEncoding(t *testing.T) {
+	const help = "Usage:\n  nodra [flags]\n\nFlags:\n  --help  show help\n"
+	var stdout bytes.Buffer
+	reporter, err := New(Options{Stdout: &stdout})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reporter.Finish(Outcome{Version: 1, Command: "help", Data: map[string]string{"help": help}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reporter.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := stdout.String(); got != help {
+		t.Fatalf("help output = %q, want %q", got, help)
+	}
+}
+
+func TestHelpJSONRetainsEnvelope(t *testing.T) {
+	var stdout bytes.Buffer
+	reporter, err := New(Options{Stdout: &stdout, Format: "json"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reporter.Finish(Outcome{Version: 1, Command: "help", Data: map[string]string{"help": "Usage:\n  nodra\n"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reporter.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var document struct {
+		Version int               `json:"version"`
+		Command string            `json:"command"`
+		Data    map[string]string `json:"data"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &document); err != nil {
+		t.Fatal(err)
+	}
+	if document.Version != 1 || document.Command != "help" || document.Data["help"] != "Usage:\n  nodra\n" {
+		t.Fatalf("unexpected help envelope: %#v", document)
+	}
+}
+
+func TestJSONRunResultUsesTaggedDomainFields(t *testing.T) {
+	var stdout bytes.Buffer
+	reporter, err := New(Options{Stdout: &stdout, Format: "json"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := engine.RunResult{
+		ID: "run-123", Outcome: engine.OutcomeSuccess,
+		Jobs: []engine.JobRunResult{{JobID: "build", Status: engine.StatusSuccess}},
+	}
+	if err := reporter.Finish(Outcome{Version: 1, Command: "run", Data: run}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reporter.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var document map[string]any
+	if err := json.Unmarshal(stdout.Bytes(), &document); err != nil {
+		t.Fatal(err)
+	}
+	data, ok := document["data"].(map[string]any)
+	if !ok || data["id"] != "run-123" || data["outcome"] != "success" {
+		t.Fatalf("run result is missing lower_snake_case fields: %#v", document["data"])
+	}
+	jobs, ok := data["jobs"].([]any)
+	if !ok || len(jobs) != 1 {
+		t.Fatalf("run jobs are missing lower_snake_case fields: %#v", data["jobs"])
+	}
+	job, ok := jobs[0].(map[string]any)
+	if !ok || job["job_id"] != "build" {
+		t.Fatalf("run job is missing the job_id field: %#v", jobs[0])
+	}
+}
+
+func TestTTYWindowAndFailureTailAreBoundedAndSanitized(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	reporter, err := New(Options{Stdout: &stdout, Stderr: &stderr, Terminal: true, WindowLines: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if err := reporter.Emit(ctx, engine.Event{Type: engine.EventRunStarted, RunID: "r"}); err != nil {
+		t.Fatal(err)
+	}
+	identity := engine.JobIdentity{RunID: "r", JobID: "compile", Attempt: 1}
+	output, err := reporter.Output(ctx, identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	longLine := strings.Repeat("x", 10000)
+	if _, err := io.WriteString(output.Stdout, "\x1b[31msafe\x1b[0m\n"+longLine); err != nil {
+		t.Fatal(err)
+	}
+	if err := reporter.Emit(ctx, engine.Event{Type: engine.EventJobStarted, RunID: "r", JobID: "compile", Attempt: 1, Sequence: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reporter.Emit(ctx, engine.Event{Type: engine.EventJobFinished, RunID: "r", JobID: "compile", Attempt: 1, Status: engine.StatusFailed, Sequence: 2}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reporter.Emit(ctx, engine.Event{Type: engine.EventRunFinished, RunID: "r", Outcome: engine.OutcomeFailed}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reporter.Finish(Outcome{Version: 1, Command: "run"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reporter.Close(); err != nil {
+		t.Fatal(err)
+	}
+	job := reporter.jobs[jobKey(identity)]
+	if job == nil || len(job.current) > maxLineBytes || len(job.lines) > maxWindowLines {
+		t.Fatalf("unbounded job output retained: %#v", job)
+	}
+	if !strings.Contains(stderr.String(), "safe") || strings.Contains(stderr.String(), "\x1b[31m") {
+		t.Fatalf("failed-job tail was missing or unsafe: %q", stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "\x1b[1A\r\x1b[2K") {
+		t.Fatalf("TTY window was not cleared between renders: %q", stderr.String())
+	}
+}
+
+func TestConcurrentWritesAndCloseLifecycle(t *testing.T) {
+	var stderr bytes.Buffer
+	reporter, err := New(Options{Stderr: &stderr})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const workers = 8
+	var group sync.WaitGroup
+	for worker := 0; worker < workers; worker++ {
+		output, err := reporter.Output(context.Background(), engine.JobIdentity{JobID: "job", Attempt: worker + 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		group.Add(1)
+		go func(output engine.JobOutput, index int) {
+			defer group.Done()
+			for line := 0; line < 20; line++ {
+				if _, err := io.WriteString(output.Stdout, strings.Repeat("x", 64)+string(rune('A'+index))+"\n"); err != nil {
+					t.Errorf("write failed: %v", err)
+					return
+				}
+			}
+		}(output, worker)
+	}
+	group.Wait()
+	if err := reporter.Finish(Outcome{Version: 1, Command: "test"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reporter.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := reporter.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Count(stderr.String(), "\n"); got != workers*20 {
+		t.Fatalf("expected all serialized writes, got %d lines", got)
+	}
+}
+
+func TestOutputAndLifecyclePropagateWriterFailures(t *testing.T) {
+	failure := errors.New("writer broke")
+	reporter, err := New(Options{Stderr: errorWriter{err: failure}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	output, err := reporter.Output(context.Background(), engine.JobIdentity{JobID: "build"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(output.Stdout, "output"); !errors.Is(err, failure) {
+		t.Fatalf("Write error = %v, want %v", err, failure)
+	}
+	if err := reporter.Finish(Outcome{Version: 1, Command: "run"}); !errors.Is(err, failure) {
+		t.Fatalf("Finish error = %v, want %v", err, failure)
+	}
+	if err := reporter.Close(); !errors.Is(err, failure) {
+		t.Fatalf("Close error = %v, want %v", err, failure)
+	}
+}
+
+type errorWriter struct {
+	err error
+}
+
+func (writer errorWriter) Write([]byte) (int, error) {
+	return 0, writer.err
+}
+
+func jsonUnmarshal(data []byte, target any) error {
+	return json.Unmarshal(data, target)
+}

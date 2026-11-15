@@ -54,22 +54,22 @@ type Event struct {
 }
 
 type AttemptResult struct {
-	Number   int
-	ExitCode int
+	Number   int `json:"number"`
+	ExitCode int `json:"exit_code"`
 }
 
 type JobRunResult struct {
-	JobID          string
-	Status         JobStatus
-	AllowedFailure bool
-	Attempts       []AttemptResult
+	JobID          string          `json:"job_id"`
+	Status         JobStatus       `json:"status"`
+	AllowedFailure bool            `json:"allowed_failure"`
+	Attempts       []AttemptResult `json:"attempts"`
 }
 
 type RunResult struct {
-	ID          string
-	Outcome     RunOutcome
-	Jobs        []JobRunResult
-	Diagnostics []workflow.Diagnostic
+	ID          string                `json:"id"`
+	Outcome     RunOutcome            `json:"outcome"`
+	Jobs        []JobRunResult        `json:"jobs"`
+	Diagnostics []workflow.Diagnostic `json:"diagnostics,omitempty"`
 }
 
 type executionResult struct {

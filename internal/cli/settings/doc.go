@@ -1,0 +1,37 @@
+// Package settings loads version 1, non-secret CLI settings.
+//
+// Precedence is flags, NOD_* environment variables, project configuration, user
+// configuration, then defaults. Sources uses the labels "flag", "env", "project",
+// "user", and "default", keyed by the YAML field name (including "storage.root").
+// Paths declared in configuration are relative to that file's directory; flag
+// and environment paths are relative to Options.Dir. The default workspace is
+// Options.Dir; the default workflow file is nod.workflow.json in the effective
+// workspace. The project file is selected using workspace
+// from flags, environment, or user configuration before loading project settings.
+//
+// The default user file is os.UserConfigDir()/nod/config.yaml. On Linux and other
+// Unix systems the storage default is $XDG_STATE_HOME/nod, or
+// $HOME/.local/state/nod when XDG_STATE_HOME is unset. On macOS it is
+// $HOME/Library/Application Support/nod; on Windows it is
+// os.UserConfigDir()/nod/state. XDG_STATE_HOME must be absolute when supplied.
+// Loading never creates storage or retrieves credentials.
+// When loading fails after defaults are initialized, the returned Effective
+// retains settings from fully validated earlier documents and any valid format
+// override from environment or flags. It is suitable only for formatting the
+// error, not execution. Malformed documents do not contribute settings.
+//
+// Set writes only user configuration, using an atomic replacement with file mode
+// 0600 and configuration-directory mode 0700. Relative paths passed to Set are
+// stored absolute, resolved against the invocation directory. Version is required
+// in existing configuration and cannot be changed with Set.
+//
+// A kernel-managed exclusive lock serializes the entire Set read-modify-write
+// transaction across goroutines and processes. The private .nod-config.lock file
+// persists in the configuration directory and must not be removed while writers
+// may be running. Locks release automatically when the owning process exits.
+// Configuration directories and lock files must belong to the current user and
+// must not be symlinks; lock files must also have exactly one hard link. Unix uses
+// flock and owner-only permissions; Windows uses LockFileEx and an owner-only DACL.
+// Unsupported platforms return an explicit infrastructure error rather than
+// performing an unlocked update.
+package settings

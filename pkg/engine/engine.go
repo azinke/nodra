@@ -223,6 +223,13 @@ func hasErrors(diagnostics []workflow.Diagnostic) bool {
 
 func cloneWorkflowJob(job workflow.Job) workflow.Job {
 	job.Action.Args = append([]string(nil), job.Action.Args...)
+	if job.Action.Env != nil {
+		env := make(map[string]string, len(job.Action.Env))
+		for key, value := range job.Action.Env {
+			env[key] = value
+		}
+		job.Action.Env = env
+	}
 	job.Dependencies = append([]workflow.Dependency(nil), job.Dependencies...)
 	return job
 }

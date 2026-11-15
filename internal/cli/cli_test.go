@@ -1,0 +1,306 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/azinke/nodra/pkg/engine"
+	"github.com/azinke/nodra/pkg/workflow"
+)
+
+func testCommand(t *testing.T, mode string) string {
+	t.Helper()
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(map[string]any{
+		"path": executable,
+		"args": []string{"-test.run=^TestCLIProcessHelper$"},
+		"env": map[string]string{
+			"NODRA_CLI_HELPER": mode,
+			"GORACE":           "atexit_sleep_ms=0",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(encoded)
+}
+
+func testSource(t *testing.T, mode string) string {
+	t.Helper()
+	return fmt.Sprintf(`{"version":1,"jobs":[{"id":"x","command":%s}]}`, testCommand(t, mode))
+}
+
+func TestCLIProcessHelper(t *testing.T) {
+	switch os.Getenv("NODRA_CLI_HELPER") {
+	case "success":
+	case "output":
+		fmt.Fprintln(os.Stdout, "tool-output")
+		fmt.Fprintln(os.Stderr, "tool-error")
+	case "failure":
+		os.Exit(7)
+	case "stderr":
+		fmt.Fprintln(os.Stderr, "stream")
+	case "sleep":
+		time.Sleep(30 * time.Second)
+	default:
+		return
+	}
+	os.Exit(0)
+}
+
+func invocation(t *testing.T, content string, args ...string) (int, string, string) {
+	t.Helper()
+	dir := t.TempDir()
+	if content != "" {
+		if err := os.WriteFile(filepath.Join(dir, "nod.workflow.json"), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var stdout, stderr bytes.Buffer
+	code := Execute(context.Background(), args, Options{
+		Dir: dir, UserConfig: filepath.Join(dir, "user.yaml"), Stdout: &stdout, Stderr: &stderr,
+		LookupEnv: func(string) (string, bool) { return "", false },
+	})
+	return code, stdout.String(), stderr.String()
+}
+
+func document(t *testing.T, output string, code int) map[string]any {
+	t.Helper()
+	decoder := json.NewDecoder(strings.NewReader(output))
+	var doc map[string]any
+	if err := decoder.Decode(&doc); err != nil {
+		t.Fatalf("not JSON: %q (%v)", output, err)
+	}
+	if doc["version"] != float64(1) || doc["exit_code"] != float64(code) {
+		t.Fatalf("wrong envelope: %v", doc)
+	}
+	if err := decoder.Decode(new(any)); err != io.EOF {
+		t.Fatalf("extra stdout: %q (%v)", output, err)
+	}
+	return doc
+}
+
+func TestJSONCommandsAndFailures(t *testing.T) {
+	source := fmt.Sprintf(`{"version":1,"jobs":[{"id":"build","command":%s}]}`, testCommand(t, "output"))
+	for _, operation := range []string{"validate", "plan", "run"} {
+		t.Run(operation, func(t *testing.T) {
+			code, out, stderr := invocation(t, source, operation, "--format", "json")
+			if code != 0 {
+				t.Fatalf("code=%d stdout=%s stderr=%s", code, out, stderr)
+			}
+			document(t, out, code)
+			if strings.Contains(out, "tool-output\n") || strings.Contains(out, "\x1b") {
+				t.Fatalf("job output contaminated stdout: %q", out)
+			}
+			if operation == "run" && (!strings.Contains(stderr, "tool-output") || !strings.Contains(stderr, "tool-error")) {
+				t.Fatalf("missing routed streams: %q", stderr)
+			}
+			if operation != "run" && strings.Contains(stderr, "tool-output") {
+				t.Fatal("validation/planning executed command")
+			}
+		})
+	}
+	for _, test := range []struct {
+		source string
+		args   []string
+		code   int
+	}{
+		{source, []string{"run", "unknown", "--format", "json"}, 2},
+		{source, []string{"run", "--concurrency=-1", "--format", "json"}, 2},
+		{source, []string{"run", "--approve", "build", "--format", "json"}, 2},
+		{testSource(t, "failure"), []string{"run", "--format", "json"}, 1},
+		{fmt.Sprintf(`{"version":1,"jobs":[{"id":"x","command":%s,"manual":true}]}`, testCommand(t, "success")), []string{"run", "--format", "json"}, 1},
+		{`{"version":1,"jobs":[{"id":"x","command":{"path":"nod-command-does-not-exist"}}]}`, []string{"plan", "--format", "json"}, 2},
+		{`{"version":1,"jobs":[]}`, []string{"validate", "--format", "json"}, 2},
+		{"", []string{"run", "--format", "json"}, 3},
+		{"", []string{"unknown", "--format", "json"}, 2},
+		{"", []string{"help", "unknown", "--format", "json"}, 2},
+		{"", []string{"config", "set", "unknown", "x", "--format", "json"}, 2},
+	} {
+		t.Run(strings.Join(test.args, " "), func(t *testing.T) {
+			code, out, stderr := invocation(t, test.source, test.args...)
+			if code != test.code {
+				t.Fatalf("code=%d want=%d out=%s err=%s", code, test.code, out, stderr)
+			}
+			document(t, out, code)
+		})
+	}
+}
+
+func TestSelectionClosureAndManualApproval(t *testing.T) {
+	source := fmt.Sprintf(`{"version":1,"jobs":[
+		{"id":"build","command":%s},
+		{"id":"test","command":%s,"dependencies":[{"job":"build"}],"manual":true},
+		{"id":"unrelated","command":%s}
+	]}`, testCommand(t, "success"), testCommand(t, "success"), testCommand(t, "failure"))
+	code, out, err := invocation(t, source, "run", "test", "--approve", "test", "--format", "json")
+	if code != 0 {
+		t.Fatalf("code=%d out=%s err=%s", code, out, err)
+	}
+	doc := document(t, out, code)
+	jobs := doc["data"].(map[string]any)["jobs"].([]any)
+	if len(jobs) != 2 {
+		t.Fatalf("selection did not preserve closure: %v", jobs)
+	}
+}
+
+func TestManualApprovalPreservesLiteralJobID(t *testing.T) {
+	code, out, stderr := invocation(t,
+		fmt.Sprintf(`{"version":1,"jobs":[{"id":"review,deploy","command":%s,"manual":true}]}`, testCommand(t, "success")),
+		"run", "review,deploy", "--approve", "review,deploy", "--format", "json")
+	if code != 0 {
+		t.Fatalf("literal approval failed: code=%d out=%s err=%s", code, out, stderr)
+	}
+	document(t, out, code)
+}
+
+func TestConfigAndHelpJSON(t *testing.T) {
+	for _, args := range [][]string{
+		{"config", "show", "--format", "json"},
+		{"--help", "--format", "json"},
+		{"run", "--help", "--format", "json"},
+		{"help", "run", "--format", "json"},
+		{"version", "--format", "json"},
+	} {
+		code, out, stderr := invocation(t, "", args...)
+		if code != 0 {
+			t.Fatalf("code=%d out=%s err=%s", code, out, stderr)
+		}
+		document(t, out, code)
+	}
+}
+
+func TestSettingsFailureKeepsConfiguredJSONFormat(t *testing.T) {
+	for _, project := range []string{"version: 1\nconcurrency: -1\n", "version: 1\nunknown: true\n"} {
+		dir := t.TempDir()
+		userConfig := filepath.Join(dir, "user.yaml")
+		if err := os.WriteFile(userConfig, []byte("version: 1\nformat: json\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, ".nod.yaml"), []byte(project), 0600); err != nil {
+			t.Fatal(err)
+		}
+		var stdout bytes.Buffer
+		code := Execute(context.Background(), []string{"config", "show"}, Options{
+			Dir: dir, UserConfig: userConfig, Stdout: &stdout, Stderr: io.Discard,
+			LookupEnv: func(string) (string, bool) { return "", false },
+		})
+		if code != 2 {
+			t.Fatalf("settings failure code=%d output=%s", code, stdout.String())
+		}
+		document(t, stdout.String(), code)
+	}
+}
+
+func TestCLIInterruptedRun(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "nod.workflow.json"), []byte(testSource(t, "sleep")), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	timer := time.AfterFunc(150*time.Millisecond, cancel)
+	defer timer.Stop()
+	defer cancel()
+	var stdout, stderr bytes.Buffer
+	start := time.Now()
+	code := Execute(ctx, []string{"run", "--format", "json", "--grace-period", "100ms"}, Options{
+		Dir: dir, UserConfig: filepath.Join(dir, "user.yaml"), Stdout: &stdout, Stderr: &stderr,
+		LookupEnv: func(string) (string, bool) { return "", false },
+	})
+	if code != 130 || time.Since(start) > 2*time.Second {
+		t.Fatalf("interrupted code=%d duration=%v output=%s error=%s", code, time.Since(start), stdout.String(), stderr.String())
+	}
+	document(t, stdout.String(), code)
+}
+
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("broken output") }
+
+func TestCLIOutputFailure(t *testing.T) {
+	code := Execute(context.Background(), []string{"config", "show"}, Options{
+		Dir: t.TempDir(), UserConfig: filepath.Join(t.TempDir(), "missing"),
+		Stdout: failingWriter{}, Stderr: io.Discard, LookupEnv: func(string) (string, bool) { return "", false },
+	})
+	if code != 3 {
+		t.Fatalf("output failure exit=%d", code)
+	}
+}
+
+func TestStderrFailureStillProducesJSONDocument(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "nod.workflow.json"),
+		[]byte(testSource(t, "stderr")), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var stdout bytes.Buffer
+	code := Execute(context.Background(), []string{"run", "--format", "json"}, Options{
+		Dir: dir, UserConfig: filepath.Join(dir, "missing"), Stdout: &stdout, Stderr: failingWriter{},
+		LookupEnv: func(string) (string, bool) { return "", false },
+	})
+	if code != 3 {
+		t.Fatalf("stderr failure code=%d output=%s", code, stdout.String())
+	}
+	document(t, stdout.String(), code)
+}
+
+type programmaticFrontend struct{ command workflow.Command }
+
+func (frontend programmaticFrontend) Load(context.Context, engine.LoadRequest) (engine.LoadResult, error) {
+	graph, err := workflow.New([]workflow.Job{{ID: "custom", Action: frontend.command}})
+	return engine.LoadResult{Workflow: graph}, err
+}
+
+func TestDefaultWorkflowFollowsSelectedWorkspace(t *testing.T) {
+	dir, workspace := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(workspace, "nod.workflow.json"),
+		[]byte(testSource(t, "success")), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var stdout bytes.Buffer
+	code := Execute(context.Background(), []string{"run", "--workspace", workspace, "--format", "json"}, Options{
+		Dir: dir, UserConfig: filepath.Join(dir, "missing"), Stdout: &stdout, Stderr: io.Discard,
+		LookupEnv: func(string) (string, bool) { return "", false },
+	})
+	if code != 0 {
+		t.Fatalf("default source did not follow workspace: code=%d output=%s", code, stdout.String())
+	}
+	document(t, stdout.String(), code)
+}
+
+func TestCLIFrontendBindingIsPerInvocation(t *testing.T) {
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	var stdout bytes.Buffer
+	code := Execute(context.Background(), []string{"run", "--frontend", "custom", "--format", "json"}, Options{
+		Dir: dir, UserConfig: filepath.Join(dir, "user.yaml"), Stdout: &stdout, Stderr: io.Discard,
+		LookupEnv: func(string) (string, bool) { return "", false },
+		Frontends: map[string]engine.Frontend{"custom": programmaticFrontend{command: workflow.Command{
+			Path: executable, Args: []string{"-test.run=^TestCLIProcessHelper$"},
+			Env: map[string]string{"NODRA_CLI_HELPER": "success", "GORACE": "atexit_sleep_ms=0"},
+		}}},
+	})
+	if code != 0 {
+		t.Fatalf("custom frontend code=%d output=%s", code, stdout.String())
+	}
+	document(t, stdout.String(), code)
+	code, out, _ := invocation(t, "", "run", "--frontend", "custom", "--format", "json")
+	if code != 2 {
+		t.Fatalf("frontend binding leaked between CLI instances: code=%d output=%s", code, out)
+	}
+}

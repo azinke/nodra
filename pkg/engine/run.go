@@ -343,13 +343,13 @@ func processExecution(
 
 	status := StatusSuccess
 	switch {
-	case execution.err != nil && !errors.Is(execution.err, context.Canceled):
+	case execution.err != nil && !errors.Is(execution.err, context.Canceled) && !errors.Is(execution.err, context.DeadlineExceeded):
 		status = StatusFailed
 		recordError(fmt.Errorf("execute job %q: %w", execution.jobID, execution.err))
 	case execution.outputErr != nil:
 		status = StatusFailed
 		recordError(fmt.Errorf("write output for job %q: %w", execution.jobID, execution.outputErr))
-	case execution.err != nil && errors.Is(execution.err, context.Canceled):
+	case execution.err != nil && (errors.Is(execution.err, context.Canceled) || errors.Is(execution.err, context.DeadlineExceeded)):
 		status = StatusCanceled
 	case canceled:
 		status = StatusCanceled

@@ -8,8 +8,10 @@ references. Go applications can also construct and execute workflows without YAM
 the CLI, or a terminal.
 
 The first implementation slice is the public Go library in `pkg/workflow` and `pkg/engine`.
-This document describes the target architecture; the CLI, CI frontends, and concrete
-execution adapters remain future work and the listed commands are not claimed to exist.
+Phase 2 adds the local backend, a strict neutral JSON frontend, and the shared `nod`
+CLI/settings/reporter. See [CLI documentation](cli.md) for implemented commands and
+contracts. This document also describes future architecture: GitLab, secrets, and
+managed storage are not implemented yet.
 
 Target users are developers running CI locally and Go projects embedding workflow execution.
 Their main needs are understandable compatibility, reusable workflows, predictable output,
@@ -88,6 +90,7 @@ internal/cli/ui/               terminal detection, prompts, renderers, progress
 pkg/workflow/                  public graph, policies, diagnostics, composition
 pkg/engine/                    public Plan/Run API, ports, events, results
 pkg/frontend/gitlab/           public GitLab loader and compatibility contract
+pkg/frontend/json/             strict phase-2 neutral workflow loader
 pkg/frontend/gitlab/internal/  source trees, parsing, semantic passes, resolution
 pkg/backend/local/             public local-process execution backend
 pkg/secret/                    public reference/value/provider contracts
@@ -571,8 +574,10 @@ All runtime features must ship with contract tests and directly related document
 1. **Public library (1-2 weeks; no prerequisite).** The initial slice is implemented:
    module path, workflow models, policy truth tables, planning, execution lifecycle, and a
    fake-backend external consumer test. Exit: external Go plan/run passes.
-2. **Local execution and CLI (1-2 weeks; after 1).** Implement cancellation, output routing,
-   backend checks, `nod` commands, UI, and settings. Exit: custom workflows run; JSON stays clean.
+2. **Local execution and CLI (1-2 weeks; after 1).** Implemented: cancellation, output routing,
+   backend checks, neutral JSON loading through the public frontend port, `nod` commands,
+   shared UI/reporting, and settings. Exit: custom workflows run; JSON stays clean.
+   Platform limitations and currently available surfaces are documented in [CLI usage](cli.md).
 3. **Secrets (1 week; after 2).** Add keyring and explicit environment providers, keyring
    commands, redaction, and trust bindings. Exit: local and headless CLI credential tests pass.
 4. **GitLab frontend (2-4 weeks; after 1).** Add the subset manifest, resolver, semantic passes,

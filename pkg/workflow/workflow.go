@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 )
 
 type Condition string
@@ -15,24 +16,26 @@ const (
 )
 
 type Dependency struct {
-	JobID     string
-	Condition Condition
-	Optional  bool
+	JobID     string    `json:"job"`
+	Condition Condition `json:"condition"`
+	Optional  bool      `json:"optional,omitempty"`
 }
 
 type Command struct {
-	Path string
-	Args []string
-	Dir  string
+	Path    string            `json:"path"`
+	Args    []string          `json:"args,omitempty"`
+	Dir     string            `json:"dir,omitempty"`
+	Env     map[string]string `json:"env,omitempty"`
+	Timeout time.Duration     `json:"timeout_ns,omitempty"`
 }
 
 type Job struct {
-	ID           string
-	Action       Command
-	Dependencies []Dependency
-	AllowFailure bool
-	Manual       bool
-	Retries      int
+	ID           string       `json:"id"`
+	Action       Command      `json:"command"`
+	Dependencies []Dependency `json:"dependencies,omitempty"`
+	AllowFailure bool         `json:"allow_failure,omitempty"`
+	Manual       bool         `json:"manual,omitempty"`
+	Retries      int          `json:"retries,omitempty"`
 }
 
 type Workflow struct {
@@ -93,6 +96,9 @@ func validateJobs(jobs []Job) []Diagnostic {
 		}
 		if job.Retries < 0 {
 			diagnostics = append(diagnostics, diagnostic("workflow.retries.negative", "retry count must not be negative", job.ID))
+		}
+		if job.Action.Timeout < 0 {
+			diagnostics = append(diagnostics, diagnostic("workflow.timeout.negative", "command timeout must not be negative", job.ID))
 		}
 	}
 
@@ -191,6 +197,13 @@ func cloneJobs(jobs []Job) []Job {
 
 func cloneJob(job Job) Job {
 	job.Action.Args = append([]string(nil), job.Action.Args...)
+	if job.Action.Env != nil {
+		env := make(map[string]string, len(job.Action.Env))
+		for key, value := range job.Action.Env {
+			env[key] = value
+		}
+		job.Action.Env = env
+	}
 	job.Dependencies = append([]Dependency(nil), job.Dependencies...)
 	return job
 }

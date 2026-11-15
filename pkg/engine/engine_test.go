@@ -120,7 +120,7 @@ func TestPlanIncludesDependencyClosureInTopologicalOrder(t *testing.T) {
 	engine := newTestEngine(t, backend)
 	graph := newWorkflow(t,
 		workflow.Job{ID: "deploy", Action: workflow.Command{Path: "deploy"}, Dependencies: []workflow.Dependency{{JobID: "test", Condition: workflow.OnSuccess}}},
-		workflow.Job{ID: "build", Action: workflow.Command{Path: "build"}},
+		workflow.Job{ID: "build", Action: workflow.Command{Path: "build", Env: map[string]string{"MODE": "original"}}},
 		workflow.Job{ID: "test", Action: workflow.Command{Path: "test"}, Dependencies: []workflow.Dependency{{JobID: "build", Condition: workflow.OnSuccess}}},
 	)
 
@@ -136,8 +136,12 @@ func TestPlanIncludesDependencyClosureInTopologicalOrder(t *testing.T) {
 	}
 
 	jobs[0].job.Action.Path = "mutated"
+	jobs[0].job.Action.Env["MODE"] = "mutated"
 	if got := executionPlan.Jobs()[0].Job().Action.Path; got != "build" {
 		t.Fatalf("Plan.Jobs() exposed internal job; path = %q", got)
+	}
+	if got := executionPlan.Jobs()[0].Job().Action.Env["MODE"]; got != "original" {
+		t.Fatalf("Plan.Jobs() exposed internal environment: %q", got)
 	}
 }
 
@@ -282,6 +286,17 @@ func TestManualGateProducesIncompleteOutcome(t *testing.T) {
 }
 
 func TestRunCancellationAndOutputErrorsAreSurfaced(t *testing.T) {
+	t.Run("caller deadline", func(t *testing.T) {
+		backend := &blockingBackend{started: make(chan struct{})}
+		runner := newTestEngine(t, backend, Options{Events: contextAwareSink{}})
+		executionPlan := plan(t, runner, newWorkflow(t, workflow.Job{ID: "build", Action: workflow.Command{Path: "build"}}))
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		result, err := runner.Run(ctx, executionPlan, RunOptions{})
+		if err != nil || result.Outcome != OutcomeCanceled || result.Jobs[0].Status != StatusCanceled {
+			t.Fatalf("caller deadline is cancellation, not infrastructure failure: %#v %v", result, err)
+		}
+	})
 	t.Run("cancellation", func(t *testing.T) {
 		backend := &blockingBackend{started: make(chan struct{})}
 		engine := newTestEngine(t, backend, Options{Events: contextAwareSink{}})

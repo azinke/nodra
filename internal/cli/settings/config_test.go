@@ -1,0 +1,393 @@
+package settings
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestSetPreservesFieldsAndSecuresAtomicReplacement(t *testing.T) {
+	opts := testOptions(t)
+	writeConfig(t, opts.UserConfig, `# user preferences
+version: 1
+format: json
+offline: true
+concurrency: 3 # jobs
+storage:
+  root: state
+`)
+	beforeInfo, err := os.Stat(opts.UserConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(opts.UserConfig, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Dir(opts.UserConfig), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := Set(opts.UserConfig, "concurrency", "0", opts.Dir); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Load(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Settings.Concurrency != 0 || !got.Settings.Offline || got.Settings.Format != "json" ||
+		got.Settings.StorageRoot != filepath.Join(filepath.Dir(opts.UserConfig), "state") {
+		t.Fatalf("other fields not preserved: %+v", got.Settings)
+	}
+	afterInfo, err := os.Stat(opts.UserConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.SameFile(beforeInfo, afterInfo) {
+		t.Fatal("config was overwritten in place rather than atomically replaced")
+	}
+	dirInfo, err := os.Stat(filepath.Dir(opts.UserConfig))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" && (afterInfo.Mode().Perm() != 0600 || dirInfo.Mode().Perm() != 0700) {
+		t.Fatalf("insecure permissions: file %o, dir %o", afterInfo.Mode().Perm(), dirInfo.Mode().Perm())
+	}
+	data, err := os.ReadFile(opts.UserConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "# user preferences") || !strings.Contains(string(data), "# jobs") {
+		t.Fatalf("comments lost: %s", data)
+	}
+	entries, err := os.ReadDir(filepath.Dir(opts.UserConfig))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 2 || entries[0].Name() != lockName || entries[1].Name() != filepath.Base(opts.UserConfig) {
+		t.Fatalf("replacement files leaked: %v", entries)
+	}
+}
+
+func TestSetEverySettingAndPathResolution(t *testing.T) {
+	values := map[string]string{
+		"workspace": "workspace", "frontend": "custom", "file": "custom.json", "backend": "remote",
+		"concurrency": "0", "offline": "false", "format": "json", "quiet": "false",
+		"no_color": "false", "non_interactive": "false", "storage.root": "state", "grace_period": "500ms",
+	}
+	for key, value := range values {
+		t.Run(key, func(t *testing.T) {
+			opts := testOptions(t)
+			if err := Set(opts.UserConfig, key, value, opts.Dir); err != nil {
+				t.Fatal(err)
+			}
+			parsed, _, err := readConfig(opts.UserConfig, true, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := value
+			if key == "workspace" || key == "file" || key == "storage.root" {
+				want = filepath.Join(opts.Dir, value)
+			}
+			if parsed[key] != want || parsed["version"] != "1" {
+				t.Fatalf("stored values = %v, want %s=%s", parsed, key, want)
+			}
+			if _, err := Load(opts); err != nil {
+				t.Fatalf("set created unloadable settings: %v", err)
+			}
+			if key == "storage.root" {
+				if _, err := os.Stat(want); !os.IsNotExist(err) {
+					t.Fatalf("Set created storage root: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestSetRejectsInvalidWithoutChangingConfiguration(t *testing.T) {
+	opts := testOptions(t)
+	original := "version: 1\nformat: json\n"
+	writeConfig(t, opts.UserConfig, original)
+	for key, value := range map[string]string{
+		"version": "1", "unknown": "value", "file": "", "storage.root": "",
+		"concurrency": "-1", "grace_period": "0s", "format": "yaml", "quiet": "invalid",
+	} {
+		if err := Set(opts.UserConfig, key, value, opts.Dir); !IsInvalid(err) {
+			t.Errorf("%s should be invalid: %v", key, err)
+		}
+		data, err := os.ReadFile(opts.UserConfig)
+		if err != nil || string(data) != original {
+			t.Fatalf("failed Set changed config: %s, %v", data, err)
+		}
+	}
+	invalid := "version: 1\nsecret_provider: keyring\n"
+	writeConfig(t, opts.UserConfig, invalid)
+	if err := Set(opts.UserConfig, "quiet", "true", opts.Dir); !IsInvalid(err) {
+		t.Fatalf("existing invalid config accepted: %v", err)
+	}
+	data, err := os.ReadFile(opts.UserConfig)
+	if err != nil || string(data) != invalid {
+		t.Fatalf("invalid config rewritten: %s, %v", data, err)
+	}
+}
+
+func TestSetRenameFailureLeavesNoReplacementFile(t *testing.T) {
+	opts := testOptions(t)
+	// A path whose parent is a regular file fails before replacing any content.
+	parent := filepath.Join(opts.Dir, "blocked")
+	writeConfig(t, parent, "original")
+	path := filepath.Join(parent, "config.yaml")
+	err := Set(path, "quiet", "true", opts.Dir)
+	if err == nil || IsInvalid(err) {
+		t.Fatalf("filesystem failure must be infrastructure error: %v", err)
+	}
+	data, err := os.ReadFile(parent)
+	if err != nil || string(data) != "original" {
+		t.Fatalf("filesystem failure modified existing file: %s, %v", data, err)
+	}
+}
+
+func TestSetDefaultConfigAndEmptyDir(t *testing.T) {
+	opts := testOptions(t)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(opts.Dir, "xdg"))
+	t.Setenv("HOME", opts.Dir)
+	t.Setenv("APPDATA", filepath.Join(opts.Dir, "appdata"))
+	if err := Set("", "storage.root", "private-state", ""); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.UserConfigDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	values, _, err := readConfig(filepath.Join(root, "nod", "config.yaml"), true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if values["storage.root"] != filepath.Join(cwd, "private-state") {
+		t.Fatalf("default config path resolution failed: %v", values)
+	}
+}
+
+func TestSetDoesNotCreateConfigOnInvalidInput(t *testing.T) {
+	opts := testOptions(t)
+	for _, key := range []string{"version", "trust", "storage.root"} {
+		if err := Set(opts.UserConfig, key, "", opts.Dir); !IsInvalid(err) {
+			t.Fatalf("invalid %s accepted: %v", key, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Dir(opts.UserConfig)); !os.IsNotExist(err) {
+		t.Fatalf("invalid input created config directory: %v", err)
+	}
+}
+
+func TestSetRootAndNonDirectoryStorage(t *testing.T) {
+	opts := testOptions(t)
+	file := filepath.Join(opts.Dir, "file")
+	writeConfig(t, file, "content")
+	for i, root := range []string{filepath.VolumeName(opts.Dir) + string(filepath.Separator), file} {
+		t.Run(fmt.Sprint(i), func(t *testing.T) {
+			if err := Set(opts.UserConfig, "storage.root", root, opts.Dir); !IsInvalid(err) {
+				t.Fatalf("unsafe storage %q accepted: %v", root, err)
+			}
+		})
+	}
+}
+
+func TestSetConcurrentProcessesPreserveEveryUpdate(t *testing.T) {
+	opts := testOptions(t)
+	writeConfig(t, opts.UserConfig, "version: 1\n")
+	unlock, err := lockUserConfig(opts.UserConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if unlock != nil {
+			if err := unlock(); err != nil {
+				t.Error(err)
+			}
+		}
+	}()
+	updates := map[string]string{
+		"concurrency": "7", "quiet": "true", "format": "json",
+		"offline": "true", "no_color": "true", "grace_period": "500ms",
+	}
+	var helpers []*configHelper
+	for key, value := range updates {
+		helpers = append(helpers, startConfigHelper(t, opts.UserConfig, "set", key, value))
+	}
+	type result struct {
+		helper *configHelper
+		err    error
+	}
+	results := make(chan result, len(helpers))
+	for _, helper := range helpers {
+		go func() { results <- result{helper, <-helper.done} }()
+	}
+	timer := time.NewTimer(150 * time.Millisecond)
+	defer timer.Stop()
+	// All helpers have reached Set. None may complete before the parent releases
+	// the lock; this also catches locking only the final atomic replacement.
+	select {
+	case completed := <-results:
+		t.Fatalf("Set bypassed transaction lock: %v (%s)", completed.err, completed.helper.stderr.String())
+	case <-timer.C:
+	}
+	if err := unlock(); err != nil {
+		t.Fatal(err)
+	}
+	unlock = nil
+	for range helpers {
+		completed := <-results
+		if completed.err != nil {
+			t.Fatalf("concurrent Set failed: %v (%s)", completed.err, completed.helper.stderr.String())
+		}
+	}
+	values, _, err := readConfig(opts.UserConfig, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for key, value := range updates {
+		if values[key] != value {
+			t.Errorf("lost concurrent update %s: got %q, want %q", key, values[key], value)
+		}
+	}
+}
+
+func TestConfigLockReleasedOnProcessDeath(t *testing.T) {
+	opts := testOptions(t)
+	holder := startConfigHelper(t, opts.UserConfig, "hold", "", "")
+	if err := holder.cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	<-holder.done
+	writer := startConfigHelper(t, opts.UserConfig, "set", "quiet", "true")
+	if err := <-writer.done; err != nil {
+		t.Fatalf("process death left a stale lock: %v (%s)", err, writer.stderr.String())
+	}
+	values, _, err := readConfig(opts.UserConfig, true, false)
+	if err != nil || values["quiet"] != "true" {
+		t.Fatalf("update after process death failed: %v, %v", values, err)
+	}
+}
+
+type configHelper struct {
+	cmd    *exec.Cmd
+	done   chan error
+	stderr bytes.Buffer
+}
+
+func startConfigHelper(t *testing.T, path, operation, key, value string) *configHelper {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	t.Cleanup(cancel)
+	helper := &configHelper{done: make(chan error, 1)}
+	helper.cmd = exec.CommandContext(ctx, os.Args[0], "-test.run=^TestConfigProcessHelper$")
+	helper.cmd.Env = append(os.Environ(),
+		"NOD_SETTINGS_TEST_OPERATION="+operation, "NOD_SETTINGS_TEST_PATH="+path,
+		"NOD_SETTINGS_TEST_KEY="+key, "NOD_SETTINGS_TEST_VALUE="+value)
+	helper.cmd.Stderr = &helper.stderr
+	stdout, err := helper.cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := helper.cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	line, err := bufio.NewReader(stdout).ReadString('\n')
+	if err != nil || line != "ready\n" {
+		cancel()
+		helper.cmd.Wait()
+		t.Fatalf("configuration helper failed to start: %q, %v (%s)", line, err, helper.stderr.String())
+	}
+	go func() { helper.done <- helper.cmd.Wait() }()
+	return helper
+}
+
+func TestConfigProcessHelper(t *testing.T) {
+	operation := os.Getenv("NOD_SETTINGS_TEST_OPERATION")
+	if operation == "" {
+		return
+	}
+	path := os.Getenv("NOD_SETTINGS_TEST_PATH")
+	if operation == "hold" {
+		unlock, err := lockUserConfig(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if err := unlock(); err != nil {
+				t.Error(err)
+			}
+		}()
+		fmt.Println("ready")
+		for {
+			time.Sleep(time.Hour)
+		}
+	}
+	fmt.Println("ready")
+	if err := Set(path, os.Getenv("NOD_SETTINGS_TEST_KEY"), os.Getenv("NOD_SETTINGS_TEST_VALUE"), filepath.Dir(path)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestConfigLockRejectsUnsafePaths(t *testing.T) {
+	for _, kind := range []string{"symlink", "hardlink", "directory"} {
+		t.Run(kind, func(t *testing.T) {
+			opts := testOptions(t)
+			writeConfig(t, opts.UserConfig, "version: 1\n")
+			lock := filepath.Join(filepath.Dir(opts.UserConfig), lockName)
+			target := filepath.Join(opts.Dir, "target")
+			writeConfig(t, target, "original")
+			var err error
+			switch kind {
+			case "symlink":
+				err = os.Symlink(target, lock)
+			case "hardlink":
+				err = os.Link(target, lock)
+			case "directory":
+				err = os.Mkdir(lock, 0700)
+			}
+			if err != nil {
+				t.Skipf("cannot create test path: %v", err)
+			}
+			if err := Set(opts.UserConfig, "quiet", "true", opts.Dir); err == nil || IsInvalid(err) {
+				t.Fatalf("unsafe lock should be an explicit infrastructure failure: %v", err)
+			}
+			data, err := os.ReadFile(target)
+			if err != nil || string(data) != "original" {
+				t.Fatalf("lock target changed: %q, %v", data, err)
+			}
+			data, err = os.ReadFile(opts.UserConfig)
+			if err != nil || string(data) != "version: 1\n" {
+				t.Fatalf("unsafe lock modified configuration: %q, %v", data, err)
+			}
+		})
+	}
+	t.Run("directory-symlink", func(t *testing.T) {
+		opts := testOptions(t)
+		target := filepath.Join(opts.Dir, "target")
+		if err := os.Mkdir(target, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, filepath.Dir(opts.UserConfig)); err != nil {
+			t.Skipf("cannot create directory symlink: %v", err)
+		}
+		if err := Set(opts.UserConfig, "quiet", "true", opts.Dir); err == nil || IsInvalid(err) {
+			t.Fatalf("symlink configuration directory accepted: %v", err)
+		}
+		entries, err := os.ReadDir(target)
+		if err != nil || len(entries) != 0 {
+			t.Fatalf("symlink target modified: %v, %v", entries, err)
+		}
+	})
+}

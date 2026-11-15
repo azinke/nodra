@@ -1,0 +1,101 @@
+package json_test
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/azinke/nodra/pkg/engine"
+	frontend "github.com/azinke/nodra/pkg/frontend/json"
+	"github.com/azinke/nodra/pkg/workflow"
+)
+
+func load(t *testing.T, input string) engine.LoadResult {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "workflow.json"), []byte(input), 0600); err != nil {
+		t.Fatal(err)
+	}
+	result, err := (frontend.Frontend{}).Load(context.Background(), engine.LoadRequest{File: "workflow.json", Workspace: dir, Offline: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return result
+}
+
+func TestLoadPoliciesAndSourceManifest(t *testing.T) {
+	result := load(t, `{"version":1,"jobs":[
+		{"id":"build","command":{"path":"go","args":["test","./..."],"env":{"MODE":"test"},"timeout":"5s"},"retries":2},
+		{"id":"report","command":{"path":"true","dir":"sub"},"dependencies":[{"job":"build","condition":"always"}],"manual":true,"allow_failure":true}
+	]}`)
+	if len(result.Diagnostics) != 0 || result.Workflow.Len() != 2 {
+		t.Fatalf("load: %#v", result)
+	}
+	build, _ := result.Workflow.Job("build")
+	report, _ := result.Workflow.Job("report")
+	if build.Action.Timeout != 5*time.Second || build.Action.Env["MODE"] != "test" || build.Retries != 2 ||
+		!report.Manual || !report.AllowFailure || report.Dependencies[0].Condition != workflow.Always {
+		t.Fatalf("lost policy or action: %#v %#v", build, report)
+	}
+	if len(result.Sources) != 1 || !filepath.IsAbs(result.Sources[0].Identity) || len(result.Sources[0].Digest) != 64 {
+		t.Fatalf("missing manifest: %#v", result.Sources)
+	}
+}
+
+func TestRejectAmbiguousAndUnsupportedInput(t *testing.T) {
+	for _, input := range []string{
+		`{"version":2,"jobs":[]}`,
+		`{"version":1,"jobs":[]}`,
+		`{"version":1,"jobs":[{"id":"x","image":"alpine","command":{"path":"true"}}]}`,
+		`{"version":1,"version":1,"jobs":[{"id":"x","command":{"path":"true"}}]}`,
+		`{"VERSION":1,"jobs":[{"id":"x","command":{"path":"true"}}]}`,
+		`{"version":1,"jobs":[{"ID":"x","command":{"path":"true"}}]}`,
+		`{"version":1,"jobs":[{"id":"x","command":{"path":"true","PATH":"false"}}]}`,
+		`{"version":1,"jobs":[{"id":"x","command":{"path":"true"},"manual":null}]}`,
+		`{"version":1,"jobs":[{"id":"x","command":{"path":"true","env":{"MODE":null}}}]}`,
+		`{"version":1,"jobs":[{"id":"x","command":{"path":"true","path":"false"}}]}`,
+		`{"version":1,"jobs":[{"id":"x","command":{"path":"true","timeout":"-1s"}}]}`,
+		`{"version":1,"jobs":[{"id":"x","command":{"path":"true"},"dependencies":[{"job":"missing"}]}]}`,
+		`{"version":1,"jobs":[{"id":"x","command":{"path":"true"}}]} {}`,
+		`{"version":1,"jobs":[{"id":"x","command":{"path":"true"}}]} trailing`,
+		strings.Repeat(" ", frontend.MaxSourceBytes+1),
+	} {
+		t.Run(input[:min(len(input), 65)], func(t *testing.T) {
+			result := load(t, input)
+			if len(result.Diagnostics) == 0 || result.Workflow.Len() != 0 {
+				t.Fatalf("unsupported input accepted: %#v", result)
+			}
+		})
+	}
+}
+
+func TestNestingLimitReturnsActionableDiagnostic(t *testing.T) {
+	for _, input := range []string{
+		strings.Repeat("[", 17) + "0" + strings.Repeat("]", 17),
+		strings.Repeat("[", 1<<20),
+	} {
+		result := load(t, input)
+		if len(result.Diagnostics) != 1 || !strings.Contains(result.Diagnostics[0].Message, "nesting exceeds 16 levels") {
+			t.Fatalf("missing depth-limit diagnostic: %#v", result.Diagnostics)
+		}
+	}
+}
+
+func TestLoadCancellationAndMissingFile(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := (frontend.Frontend{}).Load(ctx, engine.LoadRequest{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancellation: %v", err)
+	}
+	if _, err := (frontend.Frontend{}).Load(context.Background(), engine.LoadRequest{File: filepath.Join(t.TempDir(), "missing")}); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing input: %v", err)
+	}
+	result, err := (frontend.Frontend{}).Load(context.Background(), engine.LoadRequest{File: t.TempDir()})
+	if err != nil || len(result.Diagnostics) == 0 {
+		t.Fatalf("non-regular source accepted: %#v %v", result, err)
+	}
+}

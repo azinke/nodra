@@ -7,9 +7,10 @@ import (
 
 func TestNewDefensivelyCopiesJobs(t *testing.T) {
 	args := []string{"-c", "echo hello"}
+	env := map[string]string{"MODE": "original"}
 	dependencies := []Dependency{{JobID: "build", Condition: OnSuccess}}
 	jobs := []Job{
-		{ID: "build", Action: Command{Path: "sh", Args: args}},
+		{ID: "build", Action: Command{Path: "sh", Args: args, Env: env}},
 		{ID: "test", Action: Command{Path: "go"}, Dependencies: dependencies},
 	}
 
@@ -18,6 +19,7 @@ func TestNewDefensivelyCopiesJobs(t *testing.T) {
 		t.Fatal(err)
 	}
 	args[1] = "changed"
+	env["MODE"] = "changed"
 	dependencies[0].JobID = "changed"
 	jobs[0].Action.Path = "changed"
 
@@ -26,6 +28,7 @@ func TestNewDefensivelyCopiesJobs(t *testing.T) {
 		t.Fatal("expected build job")
 	}
 	returned.Action.Args[0] = "changed"
+	returned.Action.Env["MODE"] = "returned"
 	returnedDependencies, ok := workflow.Job("test")
 	if !ok {
 		t.Fatal("expected test job")
@@ -34,7 +37,7 @@ func TestNewDefensivelyCopiesJobs(t *testing.T) {
 
 	original, _ := workflow.Job("build")
 	testJob, _ := workflow.Job("test")
-	if original.Action.Path != "sh" || original.Action.Args[1] != "echo hello" {
+	if original.Action.Path != "sh" || original.Action.Args[1] != "echo hello" || original.Action.Env["MODE"] != "original" {
 		t.Fatalf("workflow retained caller-owned command data: %#v", original.Action)
 	}
 	if testJob.Dependencies[0].JobID != "build" {
@@ -48,6 +51,11 @@ func TestNewRejectsInvalidGraph(t *testing.T) {
 		jobs []Job
 		code string
 	}{
+		{
+			name: "negative timeout",
+			jobs: []Job{{ID: "build", Action: Command{Path: "go", Timeout: -1}}},
+			code: "workflow.timeout.negative",
+		},
 		{
 			name: "duplicate IDs",
 			jobs: []Job{

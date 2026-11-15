@@ -1,0 +1,343 @@
+// Package cli provides the single command frontend for nod.
+package cli
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+
+	"github.com/azinke/nodra/internal/cli/settings"
+	"github.com/azinke/nodra/internal/cli/ui"
+	"github.com/azinke/nodra/pkg/backend/local"
+	"github.com/azinke/nodra/pkg/engine"
+	jsonfrontend "github.com/azinke/nodra/pkg/frontend/json"
+	"github.com/azinke/nodra/pkg/workflow"
+	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
+)
+
+type Options struct {
+	Stdout     io.Writer
+	Stderr     io.Writer
+	Dir        string
+	UserConfig string
+	LookupEnv  func(string) (string, bool)
+	// Frontends replaces the default bindings; registration is per invocation.
+	Frontends map[string]engine.Frontend
+}
+
+type application struct {
+	options       Options
+	outcome       ui.Outcome
+	reporter      *ui.Reporter
+	root          *cobra.Command
+	failureFormat string
+	forcedFormat  bool
+}
+
+// Execute owns parsing and reporting, returning a process-independent exit code.
+func Execute(ctx context.Context, args []string, options Options) int {
+	if options.Stdout == nil {
+		options.Stdout = io.Discard
+	}
+	if options.Stderr == nil {
+		options.Stderr = io.Discard
+	}
+	if options.LookupEnv == nil {
+		options.LookupEnv = os.LookupEnv
+	}
+	app := &application{options: options, outcome: ui.Outcome{Version: 1, Command: "nod"}}
+	// Cobra can reject an unknown command before parsing persistent flags.
+	// Resolve only the reporting format independently so that failure is JSON too.
+	failureFormat := "text"
+	if value, present := options.LookupEnv("NOD_FORMAT"); present {
+		failureFormat = value
+		app.forcedFormat = true
+	}
+	for i := 0; i < len(args) && args[i] != "--"; i++ {
+		if args[i] == "--format" && i+1 < len(args) {
+			i++
+			failureFormat = args[i]
+			app.forcedFormat = true
+		} else if strings.HasPrefix(args[i], "--format=") {
+			failureFormat = strings.TrimPrefix(args[i], "--format=")
+			app.forcedFormat = true
+		}
+	}
+	app.failureFormat = failureFormat
+	app.root = app.commands()
+	app.root.InitDefaultHelpFlag()
+	app.root.SetArgs(args)
+	app.root.SetOut(options.Stdout)
+	app.root.SetErr(options.Stderr)
+	app.root.SetHelpFunc(func(cmd *cobra.Command, _ []string) {
+		app.outcome.Command = cmd.CommandPath()
+		app.outcome.Data = map[string]string{"help": cmd.UsageString()}
+	})
+	cmd, err := app.root.ExecuteContextC(ctx)
+	if cmd != nil {
+		app.outcome.Command = cmd.CommandPath()
+	}
+	if err != nil {
+		app.outcome.Error = err.Error()
+		if app.outcome.ExitCode == 0 {
+			app.outcome.ExitCode = 2
+		}
+	}
+	if app.reporter == nil {
+		// Parsing may fail before settings are available. Explicit output flags
+		// still govern the one failure document.
+		format := failureFormat
+		if format != "json" {
+			format = "text"
+		}
+		app.reporter, err = ui.New(ui.Options{Stdout: options.Stdout, Stderr: options.Stderr, Format: format})
+		if err != nil {
+			return 3
+		}
+	}
+	if err := errors.Join(app.reporter.Finish(app.outcome), app.reporter.Close()); err != nil {
+		return 3
+	}
+	return app.outcome.ExitCode
+}
+
+func (app *application) commands() *cobra.Command {
+	root := &cobra.Command{
+		Use: "nod", Short: "Validate, plan, and run local workflows",
+		Long:         "Nodra runs explicit provider-neutral workflows. Local commands execute with your permissions, without sandboxing.",
+		Example:      "  nod validate --file nod.workflow.json\n  nod plan test --format json\n  nod run test --concurrency 4\n  nod config show",
+		SilenceUsage: true, SilenceErrors: true,
+	}
+	root.CompletionOptions.DisableDefaultCmd = true
+	root.SetHelpCommand(&cobra.Command{
+		Use: "help [COMMAND...]", Short: "Show command help and quick examples",
+		RunE: func(_ *cobra.Command, args []string) error {
+			target, _, err := root.Find(args)
+			if err != nil {
+				return app.failure(err, true)
+			}
+			return target.Help()
+		},
+	})
+	flags := root.PersistentFlags()
+	flags.String("config", "", "Replace project settings with this YAML file")
+	flags.String("workspace", "", "Workspace root (default current directory)")
+	flags.String("format", "text", "Result format: text or json")
+	flags.Bool("quiet", false, "Disable progress; retain errors and job output")
+	flags.Bool("no-color", false, "Disable colors")
+	flags.Bool("non-interactive", false, "Forbid prompts (ordinary commands never prompt)")
+	flags.String("storage-root", "", "Private storage root setting (persistence is not enabled)")
+	for _, operation := range []string{"validate", "plan", "run"} {
+		operation := operation
+		use := operation + " [JOB...]"
+		args := cobra.ArbitraryArgs
+		if operation == "validate" {
+			use = operation
+			args = cobra.NoArgs
+		}
+		cmd := &cobra.Command{
+			Use: use, Short: operation + " a provider-neutral workflow", Args: args,
+			Example: "  nod " + operation + " --file nod.workflow.json --format json",
+			RunE:    func(cmd *cobra.Command, jobs []string) error { return app.workflowCommand(cmd, operation, jobs) },
+		}
+		cmd.Flags().String("file", "", "Workflow input file (not settings)")
+		cmd.Flags().String("frontend", "", "Workflow frontend (json)")
+		cmd.Flags().String("backend", "", "Execution backend (local)")
+		cmd.Flags().Bool("offline", false, "Forbid source fetching (JSON always reads only local input)")
+		if operation == "run" {
+			cmd.Flags().Int("concurrency", 0, "Maximum parallel jobs; 0 uses GOMAXPROCS")
+			cmd.Flags().StringArray("approve", nil, "Explicitly approve manual jobs (repeatable)")
+			cmd.Flags().String("grace-period", "", "Termination grace period, e.g. 2s")
+		}
+		root.AddCommand(cmd)
+	}
+	config := &cobra.Command{Use: "config", Short: "Inspect or update non-secret settings"}
+	config.AddCommand(&cobra.Command{
+		Use: "show", Short: "Show effective settings and field origins", Args: cobra.NoArgs,
+		Example: "  nod config show --format json",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			effective, err := app.configure(cmd)
+			if err == nil {
+				app.outcome.Data = effective
+			}
+			return err
+		},
+	}, &cobra.Command{
+		Use: "set KEY VALUE", Short: "Atomically update user settings, never project settings", Args: cobra.ExactArgs(2),
+		Example: "  nod config set concurrency 4\n  nod config set storage.root /private/nod",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if _, err := app.configure(cmd); err != nil {
+				return err
+			}
+			if err := settings.Set(app.options.UserConfig, args[0], args[1], app.options.Dir); err != nil {
+				return app.failure(err, settings.IsInvalid(err))
+			}
+			app.outcome.Data = map[string]string{"key": args[0], "value": args[1], "updated": "user"}
+			return nil
+		},
+	})
+	root.AddCommand(config, &cobra.Command{
+		Use: "version", Short: "Show the CLI result schema version", Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if _, err := app.configure(cmd); err != nil {
+				return err
+			}
+			app.outcome.Data = map[string]int{"schema_version": 1}
+			return nil
+		},
+	})
+	root.RunE = func(cmd *cobra.Command, _ []string) error {
+		return cmd.Help()
+	}
+	return root
+}
+
+func (app *application) configure(cmd *cobra.Command) (settings.Effective, error) {
+	overrides := make(map[string]string)
+	cmd.Flags().Visit(func(flag *pflag.Flag) {
+		switch flag.Name {
+		case "workspace", "file", "frontend", "backend", "concurrency", "offline", "format", "quiet", "no-color", "non-interactive", "storage-root", "grace-period":
+			key := strings.ReplaceAll(flag.Name, "-", "_")
+			if flag.Name == "storage-root" {
+				key = "storage.root"
+			}
+			overrides[key] = flag.Value.String()
+		}
+	})
+	configPath, _ := cmd.Flags().GetString("config")
+	effective, err := settings.Load(settings.Options{
+		Dir: app.options.Dir, UserConfig: app.options.UserConfig, ProjectConfig: configPath,
+		ExplicitConfig: cmd.Flags().Changed("config"), LookupEnv: app.options.LookupEnv, Overrides: overrides,
+	})
+	if err != nil {
+		format := effective.Settings.Format
+		if app.forcedFormat {
+			format = app.failureFormat
+		}
+		if format == "text" || format == "json" {
+			var reportErr error
+			app.reporter, reportErr = ui.New(ui.Options{
+				Stdout: app.options.Stdout, Stderr: app.options.Stderr, Format: format,
+			})
+			if reportErr != nil {
+				return effective, app.failure(errors.Join(err, reportErr), false)
+			}
+		}
+		return effective, app.failure(err, settings.IsInvalid(err))
+	}
+	s := effective.Settings
+	app.reporter, err = ui.New(ui.Options{
+		Stdout: app.options.Stdout, Stderr: app.options.Stderr, Format: s.Format,
+		Quiet: s.Quiet, NoColor: s.NoColor,
+		Terminal: ui.IsTerminal(app.options.Stdout) && ui.IsTerminal(app.options.Stderr),
+	})
+	if err != nil {
+		return effective, app.failure(err, false)
+	}
+	return effective, nil
+}
+
+func (app *application) failure(err error, invalid bool) error {
+	app.outcome.ExitCode = 3
+	if invalid {
+		app.outcome.ExitCode = 2
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		app.outcome.ExitCode = 130
+	}
+	return err
+}
+
+type plannedJob struct {
+	Job     workflow.Job `json:"job"`
+	Backend string       `json:"backend"`
+}
+
+func (app *application) workflowCommand(cmd *cobra.Command, operation string, selected []string) error {
+	effective, err := app.configure(cmd)
+	if err != nil {
+		return err
+	}
+	s := effective.Settings
+	frontends := app.options.Frontends
+	if frontends == nil {
+		frontends = map[string]engine.Frontend{"json": jsonfrontend.Frontend{}}
+	}
+	frontend, exists := frontends[s.Frontend]
+	if !exists || frontend == nil {
+		return app.failure(fmt.Errorf("frontend %q is not configured", s.Frontend), true)
+	}
+	loaded, err := frontend.Load(cmd.Context(), engine.LoadRequest{File: s.File, Workspace: s.Workspace, Offline: s.Offline})
+	if err != nil {
+		return app.failure(err, false)
+	}
+	app.outcome.Diagnostics = append(app.outcome.Diagnostics, loaded.Diagnostics...)
+	if diagnosticErrors(app.outcome.Diagnostics) {
+		app.outcome.ExitCode = 2
+		return nil
+	}
+	baseEnv := make(map[string]string)
+	if path, present := app.options.LookupEnv("PATH"); present {
+		baseEnv["PATH"] = path
+	}
+	backend, err := local.New(local.Options{Workspace: s.Workspace, GracePeriod: s.GracePeriod, Environment: baseEnv})
+	if err != nil {
+		return app.failure(err, false)
+	}
+	runner, err := engine.New(engine.Options{
+		Backends: map[string]engine.Backend{"local": backend}, Events: app.reporter, Output: app.reporter.Output,
+	})
+	if err != nil {
+		return app.failure(err, false)
+	}
+	planned, err := runner.Plan(cmd.Context(), engine.PlanRequest{Workflow: loaded.Workflow, Jobs: selected, Backend: s.Backend})
+	app.outcome.Diagnostics = append(app.outcome.Diagnostics, planned.Diagnostics...)
+	if err != nil {
+		return app.failure(err, false)
+	}
+	if diagnosticErrors(app.outcome.Diagnostics) {
+		app.outcome.ExitCode = 2
+		return nil
+	}
+	if operation == "validate" {
+		app.outcome.Data = map[string]any{"valid": true, "jobs": loaded.Workflow.Len(), "sources": loaded.Sources}
+		return nil
+	}
+	if operation == "plan" {
+		jobs := make([]plannedJob, 0, len(planned.Plan.Jobs()))
+		for _, job := range planned.Plan.Jobs() {
+			jobs = append(jobs, plannedJob{Job: job.Job(), Backend: job.Backend()})
+		}
+		app.outcome.Data = map[string]any{"jobs": jobs, "sources": loaded.Sources}
+		return nil
+	}
+	approved, _ := cmd.Flags().GetStringArray("approve")
+	result, err := runner.Run(cmd.Context(), planned.Plan, engine.RunOptions{Concurrency: s.Concurrency, ApprovedManualJobs: approved})
+	app.outcome.Data = result
+	app.outcome.Diagnostics = append(app.outcome.Diagnostics, result.Diagnostics...)
+	if err != nil {
+		return app.failure(err, false)
+	}
+	switch {
+	case diagnosticErrors(result.Diagnostics):
+		app.outcome.ExitCode = 2
+	case result.Outcome == engine.OutcomeCanceled:
+		app.outcome.ExitCode = 130
+	case result.Outcome != engine.OutcomeSuccess:
+		app.outcome.ExitCode = 1
+	}
+	return nil
+}
+
+func diagnosticErrors(diagnostics []workflow.Diagnostic) bool {
+	for _, item := range diagnostics {
+		if item.Severity == workflow.SeverityError {
+			return true
+		}
+	}
+	return false
+}

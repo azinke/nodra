@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "jobs": [
+    {
+      "id": "test",
+      "command": {
+        "path": "go",
+        "args": ["version"],
+        "timeout": "5m"
+      }
+    },
+    {
+      "id": "report",
+      "command": {
+        "path": "go",
+        "args": ["version"]
+      },
+      "dependencies": [
+        {"job": "test", "condition": "always"}
+      ]
+    }
+  ]
+}

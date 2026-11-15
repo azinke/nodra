@@ -12,10 +12,10 @@ const (
 )
 
 type Diagnostic struct {
-	Severity Severity
-	Code     string
-	Message  string
-	JobID    string
+	Severity Severity `json:"severity"`
+	Code     string   `json:"code"`
+	Message  string   `json:"message"`
+	JobID    string   `json:"job_id,omitempty"`
 }
 
 type ValidationError struct {

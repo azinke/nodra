@@ -1,0 +1,248 @@
+package json
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	stdjson "encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/azinke/nodra/pkg/engine"
+	"github.com/azinke/nodra/pkg/workflow"
+)
+
+const MaxSourceBytes = 8 << 20
+
+type Frontend struct{}
+
+type document struct {
+	Version int   `json:"version"`
+	Jobs    []job `json:"jobs"`
+}
+
+type job struct {
+	ID           string       `json:"id"`
+	Command      command      `json:"command"`
+	Dependencies []dependency `json:"dependencies"`
+	AllowFailure bool         `json:"allow_failure"`
+	Manual       bool         `json:"manual"`
+	Retries      int          `json:"retries"`
+}
+
+type command struct {
+	Path    string            `json:"path"`
+	Args    []string          `json:"args"`
+	Dir     string            `json:"dir"`
+	Env     map[string]string `json:"env"`
+	Timeout string            `json:"timeout"`
+}
+
+type dependency struct {
+	JobID     string             `json:"job"`
+	Condition workflow.Condition `json:"condition"`
+	Optional  bool               `json:"optional"`
+}
+
+func (Frontend) Load(ctx context.Context, request engine.LoadRequest) (engine.LoadResult, error) {
+	if err := ctx.Err(); err != nil {
+		return engine.LoadResult{}, err
+	}
+	path := request.File
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(request.Workspace, path)
+	}
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return engine.LoadResult{}, fmt.Errorf("resolve workflow file: %w", err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return engine.LoadResult{}, fmt.Errorf("inspect workflow: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return invalid("frontend.source.type", "workflow must be a regular local file", ""), nil
+	}
+	if info.Size() > MaxSourceBytes {
+		return invalid("frontend.source.size", "workflow exceeds 8 MiB", ""), nil
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return engine.LoadResult{}, fmt.Errorf("open workflow: %w", err)
+	}
+	data, readErr := io.ReadAll(io.LimitReader(file, MaxSourceBytes+1))
+	closeErr := file.Close()
+	if err := errors.Join(readErr, closeErr); err != nil {
+		return engine.LoadResult{}, fmt.Errorf("read workflow: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return engine.LoadResult{}, err
+	}
+	if len(data) > MaxSourceBytes {
+		return invalid("frontend.source.size", "workflow exceeds 8 MiB", ""), nil
+	}
+	if err := validateMembers(data); err != nil {
+		return invalid("frontend.json.invalid", err.Error(), ""), nil
+	}
+	var doc document
+	decoder := stdjson.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&doc); err != nil {
+		return invalid("frontend.json.invalid", err.Error(), ""), nil
+	}
+	if doc.Version != 1 {
+		return invalid("frontend.version", "workflow version must be 1", ""), nil
+	}
+	if len(doc.Jobs) == 0 {
+		return invalid("frontend.jobs.empty", "workflow must contain at least one job", ""), nil
+	}
+	jobs := make([]workflow.Job, 0, len(doc.Jobs))
+	for _, item := range doc.Jobs {
+		if err := ctx.Err(); err != nil {
+			return engine.LoadResult{}, err
+		}
+		var timeout time.Duration
+		if item.Command.Timeout != "" {
+			timeout, err = time.ParseDuration(item.Command.Timeout)
+			if err != nil || timeout < 0 {
+				return invalid("frontend.timeout", "timeout must be a non-negative Go duration", item.ID), nil
+			}
+		}
+		deps := make([]workflow.Dependency, len(item.Dependencies))
+		for i, dep := range item.Dependencies {
+			condition := dep.Condition
+			if condition == "" {
+				condition = workflow.OnSuccess
+			}
+			deps[i] = workflow.Dependency{JobID: dep.JobID, Condition: condition, Optional: dep.Optional}
+		}
+		jobs = append(jobs, workflow.Job{
+			ID: item.ID, Action: workflow.Command{Path: item.Command.Path, Args: item.Command.Args,
+				Dir: item.Command.Dir, Env: item.Command.Env, Timeout: timeout},
+			Dependencies: deps, AllowFailure: item.AllowFailure, Manual: item.Manual, Retries: item.Retries,
+		})
+	}
+	wf, err := workflow.New(jobs)
+	if err != nil {
+		var validation *workflow.ValidationError
+		if errors.As(err, &validation) {
+			return engine.LoadResult{Diagnostics: validation.Diagnostics()}, nil
+		}
+		return engine.LoadResult{}, err
+	}
+	digest := sha256.Sum256(data)
+	if err := ctx.Err(); err != nil {
+		return engine.LoadResult{}, err
+	}
+	return engine.LoadResult{Workflow: wf, Sources: []engine.Source{{Identity: path, Digest: hex.EncodeToString(digest[:])}}}, nil
+}
+
+func invalid(code, message, jobID string) engine.LoadResult {
+	return engine.LoadResult{Diagnostics: []workflow.Diagnostic{{
+		Severity: workflow.SeverityError, Code: code, Message: message, JobID: jobID,
+	}}}
+}
+
+// Check exact schema spelling as encoding/json also accepts case-folded names.
+func validateMembers(data []byte) error {
+	decoder := stdjson.NewDecoder(bytes.NewReader(data))
+	var value func(string, int) error
+	value = func(kind string, depth int) error {
+		if depth > 16 {
+			return errors.New("workflow JSON nesting exceeds 16 levels")
+		}
+		token, err := decoder.Token()
+		if err != nil {
+			return err
+		}
+		if token == nil {
+			return errors.New("workflow JSON values must not be null; omit optional fields instead")
+		}
+		delim, ok := token.(stdjson.Delim)
+		if !ok {
+			return nil
+		}
+		switch delim {
+		case '{':
+			seen := make(map[string]bool)
+			for decoder.More() {
+				key, err := decoder.Token()
+				if err != nil {
+					return err
+				}
+				name, ok := key.(string)
+				if !ok {
+					return errors.New("object key must be a string")
+				}
+				if seen[name] {
+					return fmt.Errorf("duplicate JSON member %q", name)
+				}
+				if !knownMember(kind, name) {
+					return fmt.Errorf("unknown JSON member %q in %s", name, kind)
+				}
+				seen[name] = true
+				child := "scalar"
+				switch name {
+				case "jobs":
+					child = "job"
+				case "command":
+					child = "command"
+				case "dependencies":
+					child = "dependency"
+				case "env":
+					child = "env"
+				}
+				if err := value(child, depth+1); err != nil {
+					return err
+				}
+			}
+		case '[':
+			for decoder.More() {
+				if err := value(kind, depth+1); err != nil {
+					return err
+				}
+			}
+		default:
+			return errors.New("unexpected JSON delimiter")
+		}
+		_, err = decoder.Token()
+		return err
+	}
+	if err := value("document", 0); err != nil {
+		return err
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		if err == nil {
+			return errors.New("workflow must contain exactly one JSON document")
+		}
+		return err
+	}
+	return nil
+}
+
+func knownMember(kind, key string) bool {
+	switch kind {
+	case "document":
+		return key == "version" || key == "jobs"
+	case "job":
+		switch key {
+		case "id", "command", "dependencies", "allow_failure", "manual", "retries":
+			return true
+		}
+	case "command":
+		switch key {
+		case "path", "args", "dir", "env", "timeout":
+			return true
+		}
+	case "dependency":
+		return key == "job" || key == "condition" || key == "optional"
+	case "env":
+		return true
+	}
+	return false
+}
