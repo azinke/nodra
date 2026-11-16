@@ -212,7 +212,11 @@ type Engine interface {
 }
 ```
 
-`LoadResult` contains a workflow, diagnostics, and resolved-source manifest. `PlanRequest`
+`LoadResult` contains a workflow, diagnostics, and resolved-source manifest. Diagnostics
+may include source identity and line/column marks when a frontend can preserve them.
+`LoadRequest` also carries explicit, provider-neutral invocation context and typed
+inputs; repository-dependent source frontends must distinguish unavailable context
+from an explicitly empty result. `PlanRequest`
 accepts that workflow or one built in Go; it does not require a frontend. `PlanResult`
 contains a plan and diagnostics. Error-severity diagnostics mean no executable workflow/plan
 is returned. Fatal source, transport, or infrastructure failures use `error`; command failure

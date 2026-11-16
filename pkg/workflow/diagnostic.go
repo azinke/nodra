@@ -16,6 +16,9 @@ type Diagnostic struct {
 	Code     string   `json:"code"`
 	Message  string   `json:"message"`
 	JobID    string   `json:"job_id,omitempty"`
+	Source   string   `json:"source,omitempty"`
+	Line     int      `json:"line,omitempty"`
+	Column   int      `json:"column,omitempty"`
 }
 
 type ValidationError struct {

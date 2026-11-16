@@ -24,14 +24,41 @@ func evaluateExpression(expression string, environment map[string]string) (bool,
 	return value, nil
 }
 
+func validateExpression(expression string) error {
+	tokens, err := tokenizeExpression(expression)
+	if err != nil {
+		return err
+	}
+	for _, token := range tokens {
+		if token.kind != "regex" {
+			continue
+		}
+		pattern := strings.TrimPrefix(token.text, "(?i)")
+		if len(pattern) <= 1 {
+			return errors.New("rules:if regular expressions must contain more than one character")
+		}
+		if _, err := regexp.Compile(token.text); err != nil {
+			return fmt.Errorf("invalid rules:if regular expression: %w", err)
+		}
+	}
+	_, err = evaluateExpression(expression, nil)
+	return err
+}
+
 type expressionToken struct {
 	kind string
 	text string
 }
 
 func tokenizeExpression(expression string) ([]expressionToken, error) {
+	if len(expression) > 4096 {
+		return nil, errors.New("rules:if expression exceeds 4096 bytes")
+	}
 	var tokens []expressionToken
 	for i := 0; i < len(expression); {
+		if len(tokens) >= 1024 {
+			return nil, errors.New("rules:if expression exceeds 1024 tokens")
+		}
 		if expression[i] == ' ' || expression[i] == '\t' || expression[i] == '\n' {
 			i++
 			continue

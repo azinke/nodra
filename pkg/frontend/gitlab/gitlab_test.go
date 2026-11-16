@@ -404,8 +404,8 @@ func TestClassifiesGitLabKeywordsByConfigLevel(t *testing.T) {
 		code string
 	}{
 		{
-			name: "spec header",
-			yaml: "spec:\n  inputs: {}\n---\njob:\n  script: echo x\n",
+			name: "spec must use a supported separated header",
+			yaml: "spec: {component: ./component}\njob:\n  script: echo x\n",
 			code: "gitlab.keyword.unsupported",
 		},
 		{
@@ -496,11 +496,14 @@ func TestSchemaAnnotationAndReferenceTagHandling(t *testing.T) {
 		t.Fatalf("invalid $schema diagnostics: %#v", result.Diagnostics)
 	}
 
-	write(t, root, ".gitlab-ci.yml", "job:\n  script: !reference [.base, script]\n")
+	write(t, root, ".gitlab-ci.yml", ".base:\n  script: [echo, ok]\njob:\n  script: !reference [.base, script]\n")
 	result = load(t, root, ".gitlab-ci.yml")
-	if len(result.Diagnostics) != 1 || result.Diagnostics[0].Code != "gitlab.config.invalid" ||
-		!strings.Contains(result.Diagnostics[0].Message, "!reference") {
+	if len(result.Diagnostics) != 0 {
 		t.Fatalf("!reference tag diagnostics: %#v", result.Diagnostics)
+	}
+	job, ok := result.Workflow.Job("job")
+	if !ok || !strings.Contains(strings.Join(job.Action.Args, " "), "echo\nok") {
+		t.Fatalf("!reference script was not expanded: %#v", job.Action)
 	}
 
 	for _, test := range []struct {

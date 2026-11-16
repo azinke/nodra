@@ -21,6 +21,7 @@ import (
 	"github.com/azinke/nodra/pkg/workflow"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
+	"gopkg.in/yaml.v3"
 )
 
 type Options struct {
@@ -170,6 +171,11 @@ func (app *application) commands() *cobra.Command {
 		cmd.Flags().StringArray("secret-env", nil, "Map an approved reference: SCOPE/NAME=ENV_VAR (repeatable)")
 		cmd.Flags().StringArray("secret-grant", nil, "Approve a job binding: JOB/BINDING=SCOPE/NAME (repeatable)")
 		cmd.Flags().StringArray("env", nil, "Non-secret runtime variable NAME=VALUE (repeatable)")
+		cmd.Flags().StringArray("input", nil, "GitLab pipeline input NAME=YAML_VALUE (repeatable)")
+		cmd.Flags().String("ref", "", "GitLab ref for context-dependent rules")
+		cmd.Flags().String("event", "", "GitLab event source for context-dependent rules")
+		cmd.Flags().StringArray("changed-path", nil, "Changed repository path for rules:changes (repeatable)")
+		cmd.Flags().StringArray("compare-to-changes", nil, "Changed path for a compare_to ref: REF=PATH (repeatable)")
 		if operation == "run" {
 			cmd.Flags().BoolP("verbose", "v", false, "Stream all job output permanently instead of animating a bounded tail")
 			cmd.Flags().Int("concurrency", 0, "Maximum parallel jobs; 0 uses GOMAXPROCS")
@@ -305,6 +311,13 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 	if err != nil {
 		return app.failure(err, true)
 	}
+	if s.Frontend == "json" {
+		for _, name := range []string{"input", "ref", "event", "changed-path", "compare-to-changes"} {
+			if cmd.Flags().Changed(name) {
+				return app.failure(fmt.Errorf("--%s is only supported by compatible source frontends", name), true)
+			}
+		}
+	}
 	frontends := app.options.Frontends
 	if frontends == nil {
 		shell, err := cmd.Flags().GetString("shell")
@@ -319,8 +332,17 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 	if !exists || frontend == nil {
 		return app.failure(fmt.Errorf("frontend %q is not configured", s.Frontend), true)
 	}
+	inputs, err := parseInputs(cmd)
+	if err != nil {
+		return app.failure(err, true)
+	}
+	invocationContext, err := parseInvocationContext(cmd)
+	if err != nil {
+		return app.failure(err, true)
+	}
 	loaded, err := frontend.Load(cmd.Context(), engine.LoadRequest{
 		File: s.File, Workspace: s.Workspace, Offline: s.Offline, Variables: environment,
+		Inputs: inputs, Context: invocationContext,
 	})
 	if err != nil {
 		return app.failure(err, false)
@@ -436,6 +458,74 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 		app.outcome.ExitCode = 1
 	}
 	return nil
+}
+
+func parseInputs(cmd *cobra.Command) (map[string]any, error) {
+	values, err := cmd.Flags().GetStringArray("input")
+	if err != nil {
+		return nil, fmt.Errorf("read input flags: %w", err)
+	}
+	result := make(map[string]any, len(values))
+	for _, entry := range values {
+		name, value, ok := strings.Cut(entry, "=")
+		if !ok || strings.TrimSpace(name) == "" {
+			return nil, fmt.Errorf("input %q must be NAME=YAML_VALUE", entry)
+		}
+		if _, duplicate := result[name]; duplicate {
+			return nil, fmt.Errorf("input %q was provided more than once", name)
+		}
+		var decoded any
+		if err := yaml.Unmarshal([]byte(value), &decoded); err != nil {
+			return nil, fmt.Errorf("parse input %q: %w", name, err)
+		}
+		result[name] = decoded
+	}
+	return result, nil
+}
+
+func parseInvocationContext(cmd *cobra.Command) (engine.InvocationContext, error) {
+	ref, err := cmd.Flags().GetString("ref")
+	if err != nil {
+		return engine.InvocationContext{}, fmt.Errorf("read ref flag: %w", err)
+	}
+	event, err := cmd.Flags().GetString("event")
+	if err != nil {
+		return engine.InvocationContext{}, fmt.Errorf("read event flag: %w", err)
+	}
+	changed, err := cmd.Flags().GetStringArray("changed-path")
+	if err != nil {
+		return engine.InvocationContext{}, fmt.Errorf("read changed-path flags: %w", err)
+	}
+	var changedPaths []string
+	if cmd.Flags().Changed("changed-path") {
+		if len(changed) == 1 && changed[0] == "" {
+			changedPaths = []string{}
+		} else {
+			changedPaths = changed
+		}
+	}
+	byRef := make(map[string][]string)
+	entries, err := cmd.Flags().GetStringArray("compare-to-changes")
+	if err != nil {
+		return engine.InvocationContext{}, fmt.Errorf("read compare-to-changes flags: %w", err)
+	}
+	for _, entry := range entries {
+		refName, paths, ok := strings.Cut(entry, "=")
+		if !ok || strings.TrimSpace(refName) == "" {
+			return engine.InvocationContext{}, fmt.Errorf("compare-to-changes %q must be REF=PATH", entry)
+		}
+		if paths == "" {
+			if _, exists := byRef[refName]; !exists {
+				byRef[refName] = []string{}
+			}
+		} else {
+			byRef[refName] = append(byRef[refName], paths)
+		}
+	}
+	if len(entries) == 0 {
+		byRef = nil
+	}
+	return engine.InvocationContext{Ref: ref, Event: event, ChangedPaths: changedPaths, ChangesByRef: byRef}, nil
 }
 
 func diagnosticErrors(diagnostics []workflow.Diagnostic) bool {

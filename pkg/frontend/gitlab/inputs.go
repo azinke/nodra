@@ -1,0 +1,575 @@
+package gitlab
+
+import (
+	"errors"
+	"fmt"
+	"math"
+	"math/big"
+	"reflect"
+	"regexp"
+	"strconv"
+	"strings"
+
+	"gopkg.in/yaml.v3"
+)
+
+const (
+	maxInputs           = 20
+	maxInputValueBytes  = 1_000_000
+	maxInputExpression  = 1024
+	maxInterpolatedSize = 8 << 20
+)
+
+var inputNamePattern = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+
+type inputDefinition struct {
+	name        string
+	kind        string
+	defaultVal  any
+	hasDefault  bool
+	options     []any
+	regex       *regexp.Regexp
+	description string
+}
+
+func parseInputDefinitions(value any) (map[string]inputDefinition, error) {
+	raw := configMap(value)
+	if value != nil && raw == nil {
+		return nil, errors.New("spec:inputs must be a mapping")
+	}
+	if len(raw) > maxInputs {
+		return nil, fmt.Errorf("spec:inputs exceeds the maximum of %d inputs", maxInputs)
+	}
+	definitions := make(map[string]inputDefinition, len(raw))
+	for name, value := range raw {
+		if !inputNamePattern.MatchString(name) {
+			return nil, fmt.Errorf("input name %q must contain only letters, digits, or underscores", name)
+		}
+		entry := configMap(value)
+		if entry == nil {
+			return nil, fmt.Errorf("input %q must be a mapping", name)
+		}
+		for key := range entry {
+			if key != "type" && key != "default" && key != "options" && key != "regex" && key != "description" {
+				return nil, fmt.Errorf("input %q keyword %q is not supported", name, key)
+			}
+		}
+		definition := inputDefinition{name: name, kind: "string"}
+		if rawKind, exists := entry["type"]; exists {
+			kind, ok := rawKind.(string)
+			if !ok || (kind != "string" && kind != "number" && kind != "boolean" && kind != "array") {
+				return nil, fmt.Errorf("input %q type must be string, number, boolean, or array", name)
+			}
+			definition.kind = kind
+		}
+		if rawDefault, exists := entry["default"]; exists {
+			definition.defaultVal, definition.hasDefault = rawDefault, true
+		}
+		if rawOptions, exists := entry["options"]; exists {
+			options, ok := rawOptions.([]any)
+			if !ok || len(options) == 0 || len(options) > 100 {
+				return nil, fmt.Errorf("input %q options must be a non-empty list of at most 100 values", name)
+			}
+			definition.options = options
+		}
+		if rawRegex, exists := entry["regex"]; exists {
+			pattern, ok := rawRegex.(string)
+			if !ok || len(pattern) > 1024 {
+				return nil, fmt.Errorf("input %q regex must be a string of at most 1024 bytes", name)
+			}
+			compiled, err := regexp.Compile(pattern)
+			if err != nil {
+				return nil, fmt.Errorf("input %q regex is invalid: %w", name, err)
+			}
+			if definition.kind != "string" {
+				return nil, fmt.Errorf("input %q regex is only supported for string inputs", name)
+			}
+			definition.regex = compiled
+		}
+		if rawDescription, exists := entry["description"]; exists {
+			description, ok := rawDescription.(string)
+			if !ok || len(description) > 1024 {
+				return nil, fmt.Errorf("input %q description must be a string of at most 1024 bytes", name)
+			}
+			definition.description = description
+		}
+		for _, option := range definition.options {
+			if !inputOptionMatchesType(definition.kind, option) {
+				return nil, fmt.Errorf("input %q options must match the declared %s type", name, definition.kind)
+			}
+			if definition.regex != nil {
+				text, ok := option.(string)
+				if !ok || !definition.regex.MatchString(text) {
+					return nil, fmt.Errorf("input %q option does not match its declared regex", name)
+				}
+			}
+		}
+		definitions[name] = definition
+	}
+	return definitions, nil
+}
+
+func resolveInputs(definitions map[string]inputDefinition, provided map[string]any) (map[string]any, error) {
+	for name := range provided {
+		if _, exists := definitions[name]; !exists {
+			return nil, fmt.Errorf("unknown input %q", name)
+		}
+	}
+	values := make(map[string]any, len(definitions))
+	for name, definition := range definitions {
+		value, exists := provided[name]
+		if !exists {
+			if !definition.hasDefault {
+				return nil, fmt.Errorf("required input %q was not provided", name)
+			}
+			value = definition.defaultVal
+		}
+		converted, err := validateInputValue(definition, value)
+		if err != nil {
+			return nil, err
+		}
+		values[name] = converted
+	}
+	return values, nil
+}
+
+func validateInputValue(definition inputDefinition, value any) (any, error) {
+	if text, ok := value.(string); ok {
+		switch definition.kind {
+		case "number":
+			if integer, err := strconv.ParseInt(text, 10, 64); err == nil {
+				value = integer
+			} else if decimal, parseErr := strconv.ParseFloat(text, 64); parseErr == nil && !math.IsInf(decimal, 0) && !math.IsNaN(decimal) {
+				value = decimal
+			}
+		case "boolean":
+			if parsed, err := strconv.ParseBool(text); err == nil {
+				value = parsed
+			}
+		case "array":
+			var parsed any
+			if err := yaml.Unmarshal([]byte(text), &parsed); err == nil {
+				value = parsed
+			}
+		}
+	}
+	switch definition.kind {
+	case "string":
+		if _, ok := value.(string); !ok {
+			return nil, fmt.Errorf("input %q must be a string", definition.name)
+		}
+	case "number":
+		if _, ok := inputNumber(value); !ok {
+			return nil, fmt.Errorf("input %q must be a number", definition.name)
+		}
+	case "boolean":
+		if _, ok := value.(bool); !ok {
+			return nil, fmt.Errorf("input %q must be a boolean", definition.name)
+		}
+	case "array":
+		if _, ok := value.([]any); !ok {
+			return nil, fmt.Errorf("input %q must be an array", definition.name)
+		}
+	}
+	if len(definition.options) > 0 {
+		values := []any{value}
+		if definition.kind == "array" {
+			values = value.([]any)
+		}
+		for _, selected := range values {
+			valid := false
+			for _, option := range definition.options {
+				if (definition.kind == "number" && numericInputsEqual(selected, option)) ||
+					(definition.kind != "number" && reflect.DeepEqual(selected, option)) {
+					valid = true
+					break
+				}
+			}
+			if !valid {
+				return nil, fmt.Errorf("input %q contains a value not listed in its declared options", definition.name)
+			}
+		}
+	}
+	if definition.regex != nil {
+		text := value.(string)
+		if !definition.regex.MatchString(text) {
+			return nil, fmt.Errorf("input %q does not match its declared regex", definition.name)
+		}
+	}
+	if size := estimatedValueSize(value, 0); size >= maxInputValueBytes {
+		return nil, fmt.Errorf("input %q must be smaller than %d bytes", definition.name, maxInputValueBytes)
+	}
+	return value, nil
+}
+
+func inputOptionMatchesType(kind string, value any) bool {
+	switch kind {
+	case "string":
+		_, ok := value.(string)
+		return ok
+	case "number":
+		_, ok := inputNumber(value)
+		return ok
+	case "boolean":
+		_, ok := value.(bool)
+		return ok
+	case "array":
+		return true
+	default:
+		return false
+	}
+}
+
+func inputNumber(value any) (*big.Rat, bool) {
+	number := new(big.Rat)
+	switch value := value.(type) {
+	case int:
+		number.SetInt64(int64(value))
+	case int8:
+		number.SetInt64(int64(value))
+	case int16:
+		number.SetInt64(int64(value))
+	case int32:
+		number.SetInt64(int64(value))
+	case int64:
+		number.SetInt64(value)
+	case uint:
+		number.SetUint64(uint64(value))
+	case uint8:
+		number.SetUint64(uint64(value))
+	case uint16:
+		number.SetUint64(uint64(value))
+	case uint32:
+		number.SetUint64(uint64(value))
+	case uint64:
+		number.SetUint64(value)
+	case float32:
+		return inputFloatNumber(float64(value))
+	case float64:
+		return inputFloatNumber(value)
+	default:
+		return nil, false
+	}
+	return number, true
+}
+
+func inputFloatNumber(value float64) (*big.Rat, bool) {
+	if math.IsInf(value, 0) || math.IsNaN(value) {
+		return nil, false
+	}
+	return new(big.Rat).SetFloat64(value), true
+}
+
+func numericInputsEqual(left, right any) bool {
+	leftNumber, leftOK := inputNumber(left)
+	rightNumber, rightOK := inputNumber(right)
+	return leftOK && rightOK && leftNumber.Cmp(rightNumber) == 0
+}
+
+func estimatedValueSize(value any, depth int) int {
+	if depth > 16 {
+		return maxInputValueBytes + 1
+	}
+	switch current := value.(type) {
+	case string:
+		return len(current)
+	case []any:
+		size := 0
+		for _, item := range current {
+			size += estimatedValueSize(item, depth+1)
+			if size > maxInputValueBytes {
+				return size
+			}
+		}
+		return size
+	case map[string]any:
+		size := 0
+		for key, item := range current {
+			size += len(key) + estimatedValueSize(item, depth+1)
+			if size > maxInputValueBytes {
+				return size
+			}
+		}
+		return size
+	default:
+		return 16
+	}
+}
+
+func interpolateInputs(value any, inputs map[string]any, variables map[string]string) (any, error) {
+	budget := 0
+	return interpolateInputsBounded(value, inputs, variables, &budget)
+}
+
+func interpolateInputsBounded(value any, inputs map[string]any, variables map[string]string, budget *int) (any, error) {
+	switch current := value.(type) {
+	case string:
+		interpolated, err := interpolateInputString(current, inputs, variables)
+		if err != nil {
+			return nil, err
+		}
+		if strings.Contains(current, "$[[") {
+			*budget += estimatedValueSize(interpolated, 0)
+			if *budget > maxInterpolatedSize {
+				return nil, errors.New("input interpolation exceeds the 8 MiB per-source limit")
+			}
+		}
+		return interpolated, nil
+	case []any:
+		result := make([]any, 0, len(current))
+		for _, child := range current {
+			interpolated, err := interpolateInputsBounded(child, inputs, variables, budget)
+			if err != nil {
+				return nil, err
+			}
+			original, isExpression := child.(string)
+			if values, ok := interpolated.([]any); isExpression && wholeInputExpression(original) && ok {
+				result = append(result, values...)
+			} else {
+				result = append(result, interpolated)
+			}
+		}
+		return result, nil
+	case map[string]any:
+		result := make(map[string]any, len(current))
+		for key, child := range current {
+			interpolatedKey, err := interpolateInputString(key, inputs, variables)
+			if err != nil {
+				return nil, err
+			}
+			finalKey, ok := interpolatedKey.(string)
+			if !ok {
+				return nil, errors.New("input interpolation in mapping keys must produce strings")
+			}
+			if _, duplicate := result[finalKey]; duplicate {
+				return nil, fmt.Errorf("input interpolation produces duplicate mapping key %q", finalKey)
+			}
+			if strings.Contains(key, "$[[") {
+				*budget += len(finalKey)
+				if *budget > maxInterpolatedSize {
+					return nil, errors.New("input interpolation exceeds the 8 MiB per-source limit")
+				}
+			}
+			interpolated, err := interpolateInputsBounded(child, inputs, variables, budget)
+			if err != nil {
+				return nil, err
+			}
+			result[finalKey] = interpolated
+		}
+		return result, nil
+	default:
+		return value, nil
+	}
+}
+
+func wholeInputExpression(value string) bool {
+	value = strings.TrimSpace(value)
+	if !strings.HasPrefix(value, "$[[") || !strings.HasSuffix(value, "]]") {
+		return false
+	}
+	return strings.Index(value[len("$[["):], "]]") == len(value)-len("$[[")-2
+}
+
+func interpolateInputString(value string, inputs map[string]any, variables map[string]string) (any, error) {
+	const marker = "$[["
+	if !strings.Contains(value, marker) {
+		return value, nil
+	}
+	wholeValue := wholeInputExpression(value)
+	var result strings.Builder
+	result.Grow(len(value))
+	for len(value) > 0 {
+		start := strings.Index(value, marker)
+		if start < 0 {
+			result.WriteString(value)
+			break
+		}
+		result.WriteString(value[:start])
+		end := strings.Index(value[start+len(marker):], "]]")
+		if end < 0 {
+			return nil, errors.New("unterminated input interpolation")
+		}
+		end += start + len(marker)
+		expression := strings.TrimSpace(value[start+len(marker) : end])
+		if len(expression) >= maxInputExpression {
+			return nil, fmt.Errorf("input interpolation expression exceeds %d bytes", maxInputExpression-1)
+		}
+		name, selectors, functions, err := parseInputExpression(expression)
+		if err != nil {
+			return nil, err
+		}
+		input, exists := inputs[name]
+		if !exists {
+			return nil, fmt.Errorf("input %q is not defined", name)
+		}
+		for _, selector := range selectors {
+			if selector.index == nil {
+				mapping, ok := input.(map[string]any)
+				if !ok {
+					return nil, fmt.Errorf("input %q selector %q requires a mapping", name, selector.key)
+				}
+				var exists bool
+				input, exists = mapping[selector.key]
+				if !exists {
+					return nil, fmt.Errorf("input %q has no field %q", name, selector.key)
+				}
+				continue
+			}
+			array, ok := input.([]any)
+			if !ok {
+				return nil, fmt.Errorf("input %q selector [%d] requires an array", name, *selector.index)
+			}
+			if *selector.index >= len(array) {
+				return nil, fmt.Errorf("input %q index %d is out of range", name, *selector.index)
+			}
+			input = array[*selector.index]
+		}
+		if wholeValue && len(functions) == 0 {
+			return input, nil
+		}
+		text, ok := input.(string)
+		if !ok {
+			switch typed := input.(type) {
+			case bool, int, int64, float64:
+				text = fmt.Sprint(typed)
+				ok = true
+			}
+		}
+		if !ok {
+			return nil, fmt.Errorf("input %q must be a string or scalar when embedded in text", name)
+		}
+		for _, function := range functions {
+			text, err = applyInputFunction(function, text, variables)
+			if err != nil {
+				return nil, fmt.Errorf("input %q: %w", name, err)
+			}
+		}
+		result.WriteString(text)
+		if result.Len() >= maxInputValueBytes {
+			return nil, fmt.Errorf("interpolated string must be shorter than %d bytes", maxInputValueBytes)
+		}
+		value = value[end+2:]
+		if result.Len() > maxInterpolatedSize {
+			return nil, errors.New("interpolated configuration exceeds the maximum size")
+		}
+	}
+	return result.String(), nil
+}
+
+type inputSelector struct {
+	key   string
+	index *int
+}
+
+func parseInputExpression(expression string) (string, []inputSelector, []string, error) {
+	parts := strings.Split(expression, "|")
+	input := strings.TrimSpace(parts[0])
+	rest, ok := strings.CutPrefix(input, "inputs.")
+	if !ok {
+		return "", nil, nil, fmt.Errorf("unsupported interpolation expression %q", expression)
+	}
+	nameEnd := strings.IndexAny(rest, ".[")
+	name := rest
+	if nameEnd >= 0 {
+		name = rest[:nameEnd]
+		rest = rest[nameEnd:]
+	} else {
+		rest = ""
+	}
+	if !inputNamePattern.MatchString(name) {
+		return "", nil, nil, fmt.Errorf("unsupported interpolation expression %q", expression)
+	}
+	var selectors []inputSelector
+	for len(rest) > 0 {
+		if rest[0] == '.' {
+			rest = rest[1:]
+			end := strings.IndexAny(rest, ".[")
+			key := rest
+			if end >= 0 {
+				key, rest = rest[:end], rest[end:]
+			} else {
+				rest = ""
+			}
+			if !inputNamePattern.MatchString(key) {
+				return "", nil, nil, fmt.Errorf("invalid input field selector in %q", expression)
+			}
+			selectors = append(selectors, inputSelector{key: key})
+			continue
+		}
+		if rest[0] != '[' {
+			return "", nil, nil, fmt.Errorf("invalid input selector in %q", expression)
+		}
+		end := strings.IndexByte(rest, ']')
+		if end < 0 {
+			return "", nil, nil, fmt.Errorf("unterminated input index in %q", expression)
+		}
+		index, err := strconv.Atoi(rest[1:end])
+		if err != nil || index < 0 {
+			return "", nil, nil, fmt.Errorf("input indices must be non-negative integers in %q", expression)
+		}
+		selectors = append(selectors, inputSelector{index: &index})
+		rest = rest[end+1:]
+	}
+	if countInputIndices(selectors) > 5 {
+		return "", nil, nil, errors.New("input expressions support no more than five array indices")
+	}
+	functions := make([]string, 0, len(parts)-1)
+	for _, raw := range parts[1:] {
+		function := strings.TrimSpace(raw)
+		if function != "expand_vars" && !strings.HasPrefix(function, "truncate(") {
+			return "", nil, nil, fmt.Errorf("input interpolation function %q is not supported", function)
+		}
+		if strings.HasPrefix(function, "truncate(") && !strings.HasSuffix(function, ")") {
+			return "", nil, nil, fmt.Errorf("invalid truncate function %q", function)
+		}
+		functions = append(functions, function)
+	}
+	return name, selectors, functions, nil
+}
+
+func countInputIndices(selectors []inputSelector) int {
+	count := 0
+	for _, selector := range selectors {
+		if selector.index != nil {
+			count++
+		}
+	}
+	return count
+}
+
+func applyInputFunction(function, value string, variables map[string]string) (string, error) {
+	if function == "expand_vars" {
+		return expandInputVariables(value, variables), nil
+	}
+	args := strings.TrimSuffix(strings.TrimPrefix(function, "truncate("), ")")
+	parts := strings.Split(args, ",")
+	if len(parts) != 2 {
+		return "", fmt.Errorf("truncate expects offset and length")
+	}
+	offset, err := strconv.Atoi(strings.TrimSpace(parts[0]))
+	if err != nil || offset < 0 {
+		return "", fmt.Errorf("truncate offset must be a non-negative integer")
+	}
+	length, err := strconv.Atoi(strings.TrimSpace(parts[1]))
+	if err != nil || length < 0 {
+		return "", fmt.Errorf("truncate length must be a non-negative integer")
+	}
+	runes := []rune(value)
+	if offset >= len(runes) {
+		return "", nil
+	}
+	end := offset + min(length, len(runes)-offset)
+	return string(runes[offset:end]), nil
+}
+
+var inputVariablePattern = regexp.MustCompile(`\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?`)
+
+func expandInputVariables(value string, variables map[string]string) string {
+	return inputVariablePattern.ReplaceAllStringFunc(value, func(reference string) string {
+		match := inputVariablePattern.FindStringSubmatch(reference)
+		if replacement, exists := variables[match[1]]; exists {
+			return replacement
+		}
+		return reference
+	})
+}

@@ -1,0 +1,596 @@
+package gitlab_test
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/azinke/nodra/pkg/engine"
+	frontend "github.com/azinke/nodra/pkg/frontend/gitlab"
+)
+
+func loadWithRequest(t *testing.T, root string, request engine.LoadRequest) engine.LoadResult {
+	t.Helper()
+	request.File = ".gitlab-ci.yml"
+	request.Workspace = root
+	result, err := (frontend.Frontend{}).Load(context.Background(), request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return result
+}
+
+func TestSpecInputsPreserveTypesAndValidateValues(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, ".gitlab-ci.yml", `spec:
+  inputs:
+    command:
+      type: array
+      default: [echo, default]
+    target:
+      type: string
+      options: [test, production]
+      regex: '^(test|production)$'
+    release:
+      default: $TAG
+    retries:
+      type: number
+      options: [1, 2.0]
+      default: 1
+    prefix:
+      default: deploy
+    first:
+      default: x
+    second:
+      default: y
+---
+"$[[ inputs.prefix ]]":
+  script:
+    - "$[[ inputs.command ]]"
+    - echo "$[[ inputs.target | truncate(0, 4) ]]"
+    - echo "$[[ inputs.command[1] ]]"
+    - echo "$[[ inputs.release | expand_vars ]]"
+job:
+  image: "registry.example/$[[ inputs.target ]]"
+  script:
+    - "$[[ inputs.command ]]"
+    - echo $[[ inputs.retries ]]
+joined:
+  script: "echo $[[ inputs.first ]]$[[ inputs.second ]]"
+`)
+	result := loadWithRequest(t, root, engine.LoadRequest{
+		Inputs:    map[string]any{"command": []any{"echo", "typed"}, "target": "production", "retries": int64(2)},
+		Variables: map[string]string{"TAG": "verified"},
+	})
+	if len(result.Diagnostics) != 0 {
+		t.Fatalf("load diagnostics: %#v", result.Diagnostics)
+	}
+	job, ok := result.Workflow.Job("job")
+	if !ok || job.Action.Image != "registry.example/production" ||
+		!strings.Contains(strings.Join(job.Action.Args, " "), "echo\ntyped") ||
+		!strings.Contains(strings.Join(job.Action.Args, " "), "echo 2") {
+		t.Fatalf("typed inputs were not interpolated: %#v", job.Action)
+	}
+	joined, ok := result.Workflow.Job("joined")
+	if !ok || !strings.Contains(strings.Join(joined.Action.Args, " "), "echo xy") {
+		t.Fatalf("adjacent string inputs were not preserved: %#v", joined.Action)
+	}
+	deploy, ok := result.Workflow.Job("deploy")
+	if !ok || !strings.Contains(strings.Join(deploy.Action.Args, " "), "echo\ntyped") ||
+		!strings.Contains(strings.Join(deploy.Action.Args, " "), "prod") ||
+		!strings.Contains(strings.Join(deploy.Action.Args, " "), `"verified"`) {
+		t.Fatalf("array splice, key interpolation, or truncate failed: %#v", deploy.Action)
+	}
+
+	for name, inputs := range map[string]map[string]any{
+		"missing required": {"command": []any{"echo"}},
+		"bad option":       {"target": "staging"},
+		"wrong type":       {"target": true},
+		"unknown input":    {"not_declared": "value"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			invalid := loadWithRequest(t, root, engine.LoadRequest{Inputs: inputs})
+			if len(invalid.Diagnostics) != 1 || invalid.Diagnostics[0].Code != "gitlab.config.invalid" {
+				t.Fatalf("diagnostics = %#v", invalid.Diagnostics)
+			}
+		})
+	}
+}
+
+func TestConditionalIncludesAndOccurrenceScopedInputs(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, ".gitlab-ci.yml", `include:
+  - local: .ci/param.yml
+    inputs: {which: first}
+  - local: .ci/param.yml
+    inputs: {which: second}
+  - local: .ci/does-not-exist.yml
+    rules:
+      - if: '$ENABLE == "yes"'
+job:
+  script: echo root
+`)
+	write(t, root, ".ci/param.yml", `spec:
+  inputs:
+    which:
+      type: string
+---
+include:
+  - local: ".ci/$[[ inputs.which ]].yml"
+`)
+	write(t, root, ".ci/first.yml", "first:\n  script: echo first\n")
+	write(t, root, ".ci/second.yml", "second:\n  script: echo second\n")
+	result := loadWithRequest(t, root, engine.LoadRequest{Variables: map[string]string{"ENABLE": "no"}})
+	if len(result.Diagnostics) != 0 || result.Workflow.Len() != 3 {
+		t.Fatalf("load diagnostics=%#v jobs=%d", result.Diagnostics, result.Workflow.Len())
+	}
+	for _, name := range []string{"first", "second", "job"} {
+		if _, ok := result.Workflow.Job(name); !ok {
+			t.Errorf("job %q missing", name)
+		}
+	}
+	if len(result.Sources) != 4 {
+		t.Fatalf("source manifest = %#v, want the root, parameterized include, and two selected children", result.Sources)
+	}
+	for i := 1; i < len(result.Sources); i++ {
+		if result.Sources[i-1].Identity >= result.Sources[i].Identity {
+			t.Fatalf("source manifest is not sorted: %#v", result.Sources)
+		}
+	}
+}
+
+func TestConditionalIncludeRulesValidateAllEntriesBeforeMatching(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, ".gitlab-ci.yml", `include:
+  - local: .ci/missing.yml
+    rules:
+      - when: always
+      - unsupported: true
+job:
+  script: echo root
+`)
+	result := load(t, root, ".gitlab-ci.yml")
+	if len(result.Diagnostics) != 1 || result.Diagnostics[0].Code != "gitlab.config.invalid" ||
+		!strings.Contains(result.Diagnostics[0].Message, `include rule keyword "unsupported"`) {
+		t.Fatalf("later include-rule validation diagnostics: %#v", result.Diagnostics)
+	}
+}
+
+func TestReferenceResolutionAcrossIncludesAndCycles(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, ".gitlab-ci.yml", `include: .ci/base.yml
+job:
+  extends: .base
+  script:
+    - echo before
+    - !reference [.base, script]
+`)
+	write(t, root, ".ci/base.yml", `.commands:
+  script: [echo nested, echo command]
+.base:
+  script:
+    - !reference [.commands, script]
+`)
+	result := load(t, root, ".gitlab-ci.yml")
+	if len(result.Diagnostics) != 0 {
+		t.Fatalf("load diagnostics: %#v", result.Diagnostics)
+	}
+	job, ok := result.Workflow.Job("job")
+	if !ok || !strings.Contains(strings.Join(job.Action.Args, " "), "echo before\necho nested\necho command") {
+		t.Fatalf("referenced commands were not spliced: %#v", job.Action.Args)
+	}
+
+	write(t, root, ".gitlab-ci.yml", `.a:
+  script: !reference [.b, script]
+.b:
+  script: !reference [.a, script]
+job:
+  script: echo ok
+`)
+	cycle := load(t, root, ".gitlab-ci.yml")
+	if len(cycle.Diagnostics) != 1 || cycle.Diagnostics[0].Code != "gitlab.reference.invalid" ||
+		!strings.Contains(cycle.Diagnostics[0].Message, "cycle") {
+		t.Fatalf("reference cycle diagnostics: %#v", cycle.Diagnostics)
+	}
+}
+
+func TestReferenceExpansionHasByteLimit(t *testing.T) {
+	root := t.TempDir()
+	var config strings.Builder
+	config.WriteString(".base:\n  value: ")
+	config.WriteString(strings.Repeat("x", 1<<20))
+	config.WriteString("\njob:\n  script: echo ok\n  variables:\n")
+	for index := 0; index < 9; index++ {
+		fmt.Fprintf(&config, "    COPY_%d: !reference [.base, value]\n", index)
+	}
+	write(t, root, ".gitlab-ci.yml", config.String())
+
+	result := load(t, root, ".gitlab-ci.yml")
+	if len(result.Diagnostics) != 1 || result.Diagnostics[0].Code != "gitlab.reference.invalid" ||
+		!strings.Contains(result.Diagnostics[0].Message, "expansion exceeds") {
+		t.Fatalf("oversized reference expansion diagnostics: %#v", result.Diagnostics)
+	}
+}
+
+func TestSpecHeaderGrammarRejectsUnrelatedDocuments(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, ".gitlab-ci.yml", `first:
+  script: echo one
+---
+second:
+  script: echo two
+`)
+	result := load(t, root, ".gitlab-ci.yml")
+	if len(result.Diagnostics) != 1 || result.Diagnostics[0].Code != "gitlab.config.invalid" {
+		t.Fatalf("unrelated multi-document config diagnostics: %#v", result.Diagnostics)
+	}
+}
+
+func TestYAMLAliasExpansionIsBounded(t *testing.T) {
+	root := t.TempDir()
+	var config strings.Builder
+	for level := 0; level < 7; level++ {
+		fmt.Fprintf(&config, "values_%d: &values_%d [", level, level)
+		for item := 0; item < 10; item++ {
+			if item > 0 {
+				config.WriteString(", ")
+			}
+			if level == 0 {
+				config.WriteString("x")
+			} else {
+				fmt.Fprintf(&config, "*values_%d", level-1)
+			}
+		}
+		config.WriteString("]\n")
+	}
+	config.WriteString("job:\n  script: echo safe\n")
+	write(t, root, ".gitlab-ci.yml", config.String())
+
+	result := load(t, root, ".gitlab-ci.yml")
+	if len(result.Diagnostics) != 1 || result.Diagnostics[0].Code != "gitlab.config.invalid" ||
+		!strings.Contains(result.Diagnostics[0].Message, "YAML alias expansion exceeds") {
+		t.Fatalf("alias expansion diagnostics: %#v", result.Diagnostics)
+	}
+}
+
+func TestYAMLAliasExpansionHasByteLimit(t *testing.T) {
+	root := t.TempDir()
+	var config strings.Builder
+	config.WriteString("payload: &payload ")
+	config.WriteString(strings.Repeat("x", 1<<20))
+	config.WriteString("\nexpanded: [")
+	for index := 0; index < 9; index++ {
+		if index > 0 {
+			config.WriteString(", ")
+		}
+		config.WriteString("*payload")
+	}
+	config.WriteString("]\njob:\n  script: echo safe\n")
+	write(t, root, ".gitlab-ci.yml", config.String())
+
+	result := load(t, root, ".gitlab-ci.yml")
+	if len(result.Diagnostics) != 1 || result.Diagnostics[0].Code != "gitlab.config.invalid" ||
+		!strings.Contains(result.Diagnostics[0].Message, "YAML alias expansion exceeds") ||
+		!strings.Contains(result.Diagnostics[0].Message, "bytes") {
+		t.Fatalf("alias byte expansion diagnostics: %#v", result.Diagnostics)
+	}
+}
+
+func TestRulesChangesMatchesLiteralSpecialCharactersInPaths(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, ".gitlab-ci.yml", `job:
+  rules:
+    - changes: ["src/**"]
+  script: echo selected
+`)
+	result := loadWithRequest(t, root, engine.LoadRequest{
+		Context: engine.InvocationContext{ChangedPaths: []string{"src/feature@(x).go"}},
+	})
+	if len(result.Diagnostics) != 0 {
+		t.Fatal(result.Diagnostics)
+	}
+	if _, ok := result.Workflow.Job("job"); !ok {
+		t.Fatal("a legal path containing extglob characters was not matched")
+	}
+
+	if os.PathSeparator == '\\' {
+		return
+	}
+	write(t, root, ".gitlab-ci.yml", `job:
+  rules:
+    - changes: ['src/a\\b.go']
+  script: echo selected
+`)
+	result = loadWithRequest(t, root, engine.LoadRequest{
+		Context: engine.InvocationContext{ChangedPaths: []string{`src/a\b.go`}},
+	})
+	if len(result.Diagnostics) != 0 {
+		t.Fatal(result.Diagnostics)
+	}
+	if _, ok := result.Workflow.Job("job"); !ok {
+		t.Fatal("backslash escape in a glob did not match a literal backslash in the path")
+	}
+}
+
+func TestRulesNeedsReplacesJobNeeds(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, ".gitlab-ci.yml", `stages: [build, test]
+first:
+  stage: build
+  script: echo first
+second:
+  stage: build
+  script: echo second
+consumer:
+  stage: test
+  needs: [first]
+  rules:
+    - if: '$PICK == "second"'
+      needs: [second]
+  script: echo consumer
+`)
+	result := loadWithRequest(t, root, engine.LoadRequest{Variables: map[string]string{"PICK": "second"}})
+	if len(result.Diagnostics) != 0 {
+		t.Fatal(result.Diagnostics)
+	}
+	consumer, ok := result.Workflow.Job("consumer")
+	if !ok || len(consumer.Dependencies) != 1 || consumer.Dependencies[0].JobID != "second" {
+		t.Fatalf("rules:needs did not replace job needs: %#v", consumer.Dependencies)
+	}
+
+	write(t, root, ".gitlab-ci.yml", `stages: [build, test]
+first:
+  stage: build
+  script: echo first
+consumer:
+  stage: test
+  needs: [first]
+  rules:
+    - needs: []
+  script: echo consumer
+`)
+	result = load(t, root, ".gitlab-ci.yml")
+	consumer, ok = result.Workflow.Job("consumer")
+	if len(result.Diagnostics) != 0 || !ok || len(consumer.Dependencies) != 0 {
+		t.Fatalf("empty rules:needs did not replace dependencies: diagnostics=%#v dependencies=%#v", result.Diagnostics, consumer.Dependencies)
+	}
+}
+
+func TestRulesNeedsRetainsOptionalAndStageValidation(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, ".gitlab-ci.yml", `stages: [build, test]
+omitted:
+  stage: build
+  rules:
+    - when: never
+  script: echo omitted
+consumer:
+  stage: test
+  rules:
+    - needs:
+        - job: omitted
+          optional: true
+        - job: absent
+          optional: true
+  script: echo consumer
+`)
+	result := load(t, root, ".gitlab-ci.yml")
+	consumer, ok := result.Workflow.Job("consumer")
+	if len(result.Diagnostics) != 0 || !ok || len(consumer.Dependencies) != 0 {
+		t.Fatalf("optional effective needs diagnostics=%#v dependencies=%#v", result.Diagnostics, consumer.Dependencies)
+	}
+
+	write(t, root, ".gitlab-ci.yml", `stages: [build, test]
+later:
+  stage: test
+  script: echo later
+consumer:
+  stage: build
+  rules:
+    - needs: [later]
+  script: echo consumer
+`)
+	result = load(t, root, ".gitlab-ci.yml")
+	if len(result.Diagnostics) != 1 || result.Diagnostics[0].Code != "gitlab.needs.stage" {
+		t.Fatalf("effective needs stage diagnostics: %#v", result.Diagnostics)
+	}
+}
+
+func TestRulesChangesRequireExplicitContextAndMatchGlobs(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, ".gitlab-ci.yml", `changed:
+  rules:
+    - changes: ["src/**/*.go", "docs/{guide,readme}.md"]
+  script: echo changed
+fallback:
+  script: echo fallback
+`)
+	missing := load(t, root, ".gitlab-ci.yml")
+	if len(missing.Diagnostics) != 1 || !strings.Contains(missing.Diagnostics[0].Message, "explicit changed-path context") {
+		t.Fatalf("missing diff context diagnostics: %#v", missing.Diagnostics)
+	}
+	changed := loadWithRequest(t, root, engine.LoadRequest{
+		Context: engine.InvocationContext{ChangedPaths: []string{"src/pkg/main.go"}},
+	})
+	if len(changed.Diagnostics) != 0 {
+		t.Fatal(changed.Diagnostics)
+	}
+	if _, ok := changed.Workflow.Job("changed"); !ok {
+		t.Fatal("changed job was not selected")
+	}
+	unchanged := loadWithRequest(t, root, engine.LoadRequest{Context: engine.InvocationContext{ChangedPaths: []string{}}})
+	if len(unchanged.Diagnostics) != 0 {
+		t.Fatal(unchanged.Diagnostics)
+	}
+	if _, ok := unchanged.Workflow.Job("changed"); ok {
+		t.Fatal("changed job unexpectedly matched an empty diff")
+	}
+}
+
+func TestRulesExistsObjectUsesRepositoryGlobAndRejectsEscapes(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "docs"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	write(t, root, "docs/guide.md", "guide")
+	write(t, root, ".gitlab-ci.yml", `directory:
+  rules:
+    - exists:
+        paths: [docs]
+  script: echo directory
+glob:
+  rules:
+    - exists:
+        paths: ["docs/{guide,readme}.md"]
+  script: echo glob
+`)
+	result := load(t, root, ".gitlab-ci.yml")
+	if len(result.Diagnostics) != 0 || result.Workflow.Len() != 2 {
+		t.Fatalf("exists diagnostics=%#v jobs=%d", result.Diagnostics, result.Workflow.Len())
+	}
+
+	write(t, root, ".gitlab-ci.yml", `job:
+  rules:
+    - exists: ["../outside"]
+  script: echo unsafe
+`)
+	result = load(t, root, ".gitlab-ci.yml")
+	if len(result.Diagnostics) != 1 || result.Diagnostics[0].Code != "gitlab.rules.invalid" {
+		t.Fatalf("unsafe exists pattern diagnostics: %#v", result.Diagnostics)
+	}
+
+	write(t, root, ".gitlab-ci.yml", `job:
+  rules:
+    - exists: ["src/@(app|lib).go"]
+  script: echo unsupported
+`)
+	result = load(t, root, ".gitlab-ci.yml")
+	if len(result.Diagnostics) != 1 || !strings.Contains(result.Diagnostics[0].Message, "extglob") {
+		t.Fatalf("unsupported extglob diagnostics: %#v", result.Diagnostics)
+	}
+}
+
+func TestInvocationRefAndEventDriveGitLabRuleVariables(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, ".gitlab-ci.yml", `job:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_REF_NAME == "main"'
+  script: echo contextual
+`)
+	result := loadWithRequest(t, root, engine.LoadRequest{
+		Context: engine.InvocationContext{Ref: "main", Event: "push"},
+	})
+	if len(result.Diagnostics) != 0 {
+		t.Fatal(result.Diagnostics)
+	}
+	if _, ok := result.Workflow.Job("job"); !ok {
+		t.Fatal("explicit ref/event context was not used for rules:if")
+	}
+	missing := load(t, root, ".gitlab-ci.yml")
+	if len(missing.Diagnostics) != 1 || !strings.Contains(missing.Diagnostics[0].Message, "explicit invocation context") {
+		t.Fatalf("missing ref/event context diagnostics: %#v", missing.Diagnostics)
+	}
+}
+
+func TestDiagnosticsRetainIncludedSourceMarks(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, ".gitlab-ci.yml", "include: .ci/job.yml\n")
+	write(t, root, ".ci/job.yml", "bad:\n  tags: [runner]\n  script: echo invalid\n")
+	result := load(t, root, ".gitlab-ci.yml")
+	if len(result.Diagnostics) != 1 {
+		t.Fatalf("diagnostics: %#v", result.Diagnostics)
+	}
+	diagnostic := result.Diagnostics[0]
+	if diagnostic.JobID != "bad" || diagnostic.Source != filepath.Join(root, ".ci/job.yml") ||
+		diagnostic.Line != 1 || diagnostic.Column != 1 {
+		t.Fatalf("diagnostic source mark = %#v", diagnostic)
+	}
+}
+
+func TestRulesChangesCompareToUsesDistinctDiffContext(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, ".gitlab-ci.yml", `job:
+  rules:
+    - changes:
+        paths: [src/**]
+        compare_to: main
+  script: echo matched
+fallback:
+  script: echo fallback
+`)
+	missing := loadWithRequest(t, root, engine.LoadRequest{Context: engine.InvocationContext{ChangesByRef: map[string][]string{}}})
+	if len(missing.Diagnostics) != 1 || !strings.Contains(missing.Diagnostics[0].Message, `compare_to "main"`) {
+		t.Fatalf("missing compare_to context diagnostics: %#v", missing.Diagnostics)
+	}
+	matched := loadWithRequest(t, root, engine.LoadRequest{
+		Context: engine.InvocationContext{ChangesByRef: map[string][]string{"main": {"src/a.go"}}},
+	})
+	if len(matched.Diagnostics) != 0 {
+		t.Fatal(matched.Diagnostics)
+	}
+	if _, ok := matched.Workflow.Job("job"); !ok {
+		t.Fatal("compare_to diff did not match")
+	}
+}
+
+func TestSourceResolutionRejectsSymlinkEscape(t *testing.T) {
+	root := t.TempDir()
+	outside := filepath.Join(t.TempDir(), "outside.yml")
+	if err := os.WriteFile(outside, []byte("job:\n  script: echo outside\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root, "linked.yml")); err != nil {
+		t.Skipf("symlinks are unavailable: %v", err)
+	}
+	write(t, root, ".gitlab-ci.yml", "include: linked.yml\n")
+	result := load(t, root, ".gitlab-ci.yml")
+	if len(result.Diagnostics) != 1 || !strings.Contains(result.Diagnostics[0].Message, "escapes the workspace") {
+		t.Fatalf("symlink escape diagnostics: %#v", result.Diagnostics)
+	}
+}
+
+func BenchmarkLoadLargeIncludeGraphRulesAndReferences(b *testing.B) {
+	root := b.TempDir()
+	for i := 0; i < 16; i++ {
+		writeBenchmarkFile(b, root, filepath.Join(".ci", "include-"+strconv.Itoa(i)+".yml"),
+			".commands:\n  script: [echo base, echo shared]\njob"+strconv.Itoa(i)+":\n  script: !reference [.commands, script]\n")
+	}
+	var config strings.Builder
+	config.WriteString("include:\n")
+	for i := 0; i < 16; i++ {
+		config.WriteString("  - local: .ci/include-" + strconv.Itoa(i) + ".yml\n")
+	}
+	config.WriteString("selected:\n  rules:\n")
+	for i := 0; i < 40; i++ {
+		config.WriteString("    - exists: [.missing-" + strconv.Itoa(i) + "]\n")
+	}
+	config.WriteString("    - when: always\n  script: echo selected\n")
+	writeBenchmarkFile(b, root, ".gitlab-ci.yml", config.String())
+	frontend := frontend.Frontend{}
+	request := engine.LoadRequest{
+		File: ".gitlab-ci.yml", Workspace: root, Variables: map[string]string{"SELECT": "no"},
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		result, err := frontend.Load(context.Background(), request)
+		if err != nil || len(result.Diagnostics) != 0 {
+			b.Fatalf("load failed: err=%v diagnostics=%#v", err, result.Diagnostics)
+		}
+	}
+}
+
+func writeBenchmarkFile(b *testing.B, root, name, contents string) {
+	b.Helper()
+	file := filepath.Join(root, name)
+	if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
+		b.Fatal(err)
+	}
+	if err := os.WriteFile(file, []byte(contents), 0600); err != nil {
+		b.Fatal(err)
+	}
+}

@@ -4,11 +4,14 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"unicode/utf8"
+
+	"github.com/azinke/nodra/pkg/engine"
 )
 
 var (
-	jobRuleKeys      = set("if", "exists", "changes", "when", "allow_failure", "variables")
+	jobRuleKeys      = set("if", "exists", "changes", "needs", "when", "allow_failure", "variables")
 	workflowRuleKeys = set("if", "exists", "changes", "when", "variables")
 )
 
@@ -27,8 +30,50 @@ func validateRuleDefinitions(rules []any, workflowRule bool) error {
 				return fmt.Errorf("rule keyword %q is not supported", key)
 			}
 		}
-		if _, exists := rule["changes"]; exists {
-			return errors.New("rules:changes requires Git diff context, which is not yet available")
+		if condition, exists := rule["if"]; exists {
+			expression, ok := condition.(string)
+			if !ok {
+				return errors.New("rules:if must be a string")
+			}
+			if err := validateExpression(expression); err != nil {
+				return err
+			}
+		}
+		if rawExists, exists := rule["exists"]; exists {
+			if _, err := existencePatterns(rawExists); err != nil {
+				return err
+			}
+		}
+		if rawChanges, exists := rule["changes"]; exists {
+			if _, _, err := changeDefinition(rawChanges); err != nil {
+				return err
+			}
+		}
+		if rawNeeds, exists := rule["needs"]; exists {
+			if rawNeeds == nil {
+				return errors.New("rules:needs must be a list")
+			}
+			if _, _, err := needs(rawNeeds); err != nil {
+				return fmt.Errorf("rules:needs: %w", err)
+			}
+		}
+		if rawWhen, exists := rule["when"]; exists {
+			when, ok := rawWhen.(string)
+			if !ok {
+				return errors.New("rules:when must be a string")
+			}
+			valid := set("on_success", "on_failure", "always", "never", "manual")
+			if workflowRule {
+				valid = set("always", "never")
+			}
+			if !valid[when] {
+				return fmt.Errorf("rules:when %q is not supported", when)
+			}
+		}
+		if allowFailure, exists := rule["allow_failure"]; exists {
+			if _, ok := allowFailure.(bool); !ok {
+				return errors.New("rules:allow_failure must be a boolean")
+			}
 		}
 		if _, err := variables(rule["variables"], ruleScope); err != nil {
 			return err
@@ -37,7 +82,14 @@ func validateRuleDefinitions(rules []any, workflowRule bool) error {
 	return nil
 }
 
-func jobPolicy(job map[string]any, env map[string]string, workspace string) (string, bool, bool, map[string]variable, error) {
+func jobPolicy(
+	job map[string]any,
+	env map[string]string,
+	workspace string,
+	invocation engine.InvocationContext,
+	index func() (*repositoryIndex, error),
+	globChecks *globCheckBudget,
+) (string, bool, bool, map[string]variable, any, bool, error) {
 	when := "on_success"
 	jobWhen := when
 	allowFailure := false
@@ -45,53 +97,36 @@ func jobPolicy(job map[string]any, env map[string]string, workspace string) (str
 	if raw, exists := job["when"]; exists {
 		text, ok := raw.(string)
 		if !ok {
-			return "", false, false, nil, errors.New("when must be a string")
+			return "", false, false, nil, nil, false, errors.New("when must be a string")
 		}
-		when = text
-		jobWhen = text
+		when, jobWhen = text, text
 	}
 	if raw, exists := job["allow_failure"]; exists {
 		value, ok := raw.(bool)
 		if !ok {
-			return "", false, false, nil, errors.New("allow_failure must be a boolean")
+			return "", false, false, nil, nil, false, errors.New("allow_failure must be a boolean")
 		}
-		allowFailure = value
-		jobAllowFailureSet = true
+		allowFailure, jobAllowFailureSet = value, true
 	}
 	if !jobAllowFailureSet {
 		allowFailure = jobWhen == "manual"
 	}
 	rulesValue, hasRules := job["rules"]
 	if !hasRules {
-		return when, allowFailure, true, nil, nil
+		return when, allowFailure, true, nil, nil, false, nil
 	}
 	rules, ok := rulesValue.([]any)
 	if !ok {
-		return "", false, false, nil, errors.New("rules must be a list")
+		return "", false, false, nil, nil, false, errors.New("rules must be a list")
 	}
 	if err := validateRuleDefinitions(rules, false); err != nil {
-		return "", false, false, nil, err
+		return "", false, false, nil, nil, false, err
 	}
 	for _, rawRule := range rules {
 		rule := configMap(rawRule)
-		matched := true
-		if condition, exists := rule["if"]; exists {
-			expression, ok := condition.(string)
-			if !ok {
-				return "", false, false, nil, errors.New("rules:if must be a string")
-			}
-			var evaluateErr error
-			matched, evaluateErr = evaluateExpression(expression, env)
-			if evaluateErr != nil {
-				return "", false, false, nil, evaluateErr
-			}
-		}
-		if pattern, exists := rule["exists"]; exists {
-			existsMatch, err := existsPaths(pattern, workspace)
-			if err != nil {
-				return "", false, false, nil, err
-			}
-			matched = matched && existsMatch
+		matched, err := evaluateRuleConditions(rule, env, workspace, invocation, index, globChecks)
+		if err != nil {
+			return "", false, false, nil, nil, false, err
 		}
 		if !matched {
 			continue
@@ -100,15 +135,14 @@ func jobPolicy(job map[string]any, env map[string]string, workspace string) (str
 		if raw, exists := rule["when"]; exists {
 			value, ok := raw.(string)
 			if !ok {
-				return "", false, false, nil, errors.New("rules:when must be a string")
+				return "", false, false, nil, nil, false, errors.New("rules:when must be a string")
 			}
-			when = value
-			ruleWhenSet = true
+			when, ruleWhenSet = value, true
 		}
 		if raw, exists := rule["allow_failure"]; exists {
 			value, ok := raw.(bool)
 			if !ok {
-				return "", false, false, nil, errors.New("rules:allow_failure must be a boolean")
+				return "", false, false, nil, nil, false, errors.New("rules:allow_failure must be a boolean")
 			}
 			allowFailure = value
 		} else if !jobAllowFailureSet {
@@ -116,37 +150,30 @@ func jobPolicy(job map[string]any, env map[string]string, workspace string) (str
 		}
 		ruleVariables, err := variables(rule["variables"], ruleScope)
 		if err != nil {
-			return "", false, false, nil, err
+			return "", false, false, nil, nil, false, err
 		}
-		return when, allowFailure, true, ruleVariables, nil
+		ruleNeeds, needsSet := rule["needs"]
+		return when, allowFailure, true, ruleVariables, ruleNeeds, needsSet, nil
 	}
-	return when, allowFailure, false, nil, nil
+	return when, allowFailure, false, nil, nil, false, nil
 }
 
-func evaluateRules(rules []any, env map[string]string, workspace string) (bool, map[string]variable, error) {
+func evaluateRules(
+	rules []any,
+	env map[string]string,
+	workspace string,
+	invocation engine.InvocationContext,
+	index func() (*repositoryIndex, error),
+	globChecks *globCheckBudget,
+) (bool, map[string]variable, error) {
 	if err := validateRuleDefinitions(rules, true); err != nil {
 		return false, nil, err
 	}
 	for _, raw := range rules {
 		rule := configMap(raw)
-		matched := true
-		if raw, exists := rule["if"]; exists {
-			expression, ok := raw.(string)
-			if !ok {
-				return false, nil, errors.New("workflow:rules:if must be a string")
-			}
-			var err error
-			matched, err = evaluateExpression(expression, env)
-			if err != nil {
-				return false, nil, err
-			}
-		}
-		if raw, exists := rule["exists"]; exists {
-			existsMatch, err := existsPaths(raw, workspace)
-			if err != nil {
-				return false, nil, err
-			}
-			matched = matched && existsMatch
+		matched, err := evaluateRuleConditions(rule, env, workspace, invocation, index, globChecks)
+		if err != nil {
+			return false, nil, err
 		}
 		if !matched {
 			continue
@@ -166,6 +193,185 @@ func evaluateRules(rules []any, env map[string]string, workspace string) (bool, 
 		return true, values, err
 	}
 	return false, nil, nil
+}
+
+func evaluateRuleConditions(
+	rule map[string]any,
+	env map[string]string,
+	_ string,
+	invocation engine.InvocationContext,
+	index func() (*repositoryIndex, error),
+	globChecks *globCheckBudget,
+) (bool, error) {
+	if condition, exists := rule["if"]; exists {
+		expression := condition.(string)
+		if err := requireContextVariables(expression, env); err != nil {
+			return false, err
+		}
+		matched, err := evaluateExpression(expression, env)
+		if err != nil || !matched {
+			return matched, err
+		}
+	}
+	if condition, exists := rule["exists"]; exists {
+		patterns, err := existencePatterns(condition)
+		if err != nil {
+			return false, err
+		}
+		repository, err := index()
+		if err != nil {
+			return false, err
+		}
+		matched := false
+		for _, pattern := range patterns {
+			exists, err := repository.exists(pattern, globChecks)
+			if err != nil {
+				return false, err
+			}
+			if exists {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false, nil
+		}
+	}
+	if condition, exists := rule["changes"]; exists {
+		matched, err := changesMatch(condition, invocation, globChecks)
+		if err != nil || !matched {
+			return matched, err
+		}
+	}
+	return true, nil
+}
+
+func requireContextVariables(expression string, environment map[string]string) error {
+	tokens, err := tokenizeExpression(expression)
+	if err != nil {
+		return err
+	}
+	for _, token := range tokens {
+		if token.kind != "variable" || !requiresInvocationContext(token.text) {
+			continue
+		}
+		if _, exists := environment[token.text]; !exists {
+			return fmt.Errorf("rules:if variable $%s requires explicit invocation context", token.text)
+		}
+	}
+	return nil
+}
+
+func requiresInvocationContext(name string) bool {
+	return strings.HasPrefix(name, "CI_COMMIT_") ||
+		strings.HasPrefix(name, "CI_PIPELINE_") ||
+		strings.HasPrefix(name, "CI_MERGE_REQUEST_") ||
+		strings.HasPrefix(name, "CI_PROJECT_") ||
+		name == "CI_DEFAULT_BRANCH" || name == "CI_OPEN_MERGE_REQUESTS"
+}
+
+func existencePatterns(value any) ([]string, error) {
+	if mapping := configMap(value); mapping != nil {
+		for key := range mapping {
+			if key != "paths" && key != "project" && key != "ref" {
+				return nil, fmt.Errorf("rules:exists keyword %q is not supported", key)
+			}
+			if key == "project" || key == "ref" {
+				return nil, fmt.Errorf("rules:exists:%s requires remote repository context, which is not supported", key)
+			}
+		}
+		value = mapping["paths"]
+	}
+	patterns, err := stringList(value, "exists")
+	if err != nil {
+		return nil, err
+	}
+	if len(patterns) == 0 || len(patterns) > 100 {
+		return nil, errors.New("rules:exists must contain from 1 to 100 paths")
+	}
+	for i, pattern := range patterns {
+		pattern = filepathToSlash(pattern)
+		if _, err := compileGitLabGlob(pattern); err != nil {
+			return nil, fmt.Errorf("rules:exists: %w", err)
+		}
+		patterns[i] = pattern
+	}
+	return patterns, nil
+}
+
+func changeDefinition(value any) ([]string, string, error) {
+	var compareTo string
+	if mapping := configMap(value); mapping != nil {
+		for key := range mapping {
+			if key != "paths" && key != "compare_to" {
+				return nil, "", fmt.Errorf("rules:changes keyword %q is not supported", key)
+			}
+		}
+		if rawCompare, exists := mapping["compare_to"]; exists {
+			var ok bool
+			compareTo, ok = rawCompare.(string)
+			if !ok || compareTo == "" || len(compareTo) > 1024 {
+				return nil, "", errors.New("rules:changes:compare_to must be a non-empty string of at most 1024 bytes")
+			}
+		}
+		value = mapping["paths"]
+	}
+	patterns, err := stringList(value, "changes")
+	if err != nil {
+		return nil, "", err
+	}
+	if len(patterns) == 0 || len(patterns) > 100 {
+		return nil, "", errors.New("rules:changes must contain from 1 to 100 paths")
+	}
+	for i, pattern := range patterns {
+		pattern = filepathToSlash(pattern)
+		if _, err := compileGitLabGlob(pattern); err != nil {
+			return nil, "", fmt.Errorf("rules:changes: %w", err)
+		}
+		patterns[i] = pattern
+	}
+	return patterns, compareTo, nil
+}
+
+func changesMatch(value any, invocation engine.InvocationContext, globChecks *globCheckBudget) (bool, error) {
+	patterns, compareTo, err := changeDefinition(value)
+	if err != nil {
+		return false, err
+	}
+	paths := invocation.ChangedPaths
+	if compareTo != "" {
+		var ok bool
+		paths, ok = invocation.ChangesByRef[compareTo]
+		if !ok || paths == nil {
+			return false, fmt.Errorf("rules:changes compare_to %q requires explicit diff context", compareTo)
+		}
+	} else if paths == nil {
+		return false, errors.New("rules:changes requires explicit changed-path context")
+	}
+	globChecks.scaleForEntries(len(paths))
+	globs := make([]gitLabGlob, len(patterns))
+	for i, pattern := range patterns {
+		globs[i], err = compileGitLabGlob(filepathToSlash(pattern))
+		if err != nil {
+			return false, err
+		}
+	}
+	for _, changed := range paths {
+		candidate := filepathToSlash(changed)
+		if err := validateChangedPath(changed); err != nil {
+			return false, fmt.Errorf("invalid changed path %q: %w", changed, err)
+		}
+		for _, glob := range globs {
+			matched, err := glob.match(candidate, globChecks)
+			if err != nil {
+				return false, err
+			}
+			if matched {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
 }
 
 func validateWorkflow(value any) error {
@@ -194,22 +400,6 @@ func validateWorkflow(value any) error {
 	return nil
 }
 
-func existsPaths(value any, workspace string) (bool, error) {
-	patterns, err := stringList(value, "exists")
-	if err != nil {
-		return false, err
-	}
-	for _, pattern := range patterns {
-		if filepath.IsAbs(pattern) {
-			return false, errors.New("rules:exists paths must be relative to the workspace")
-		}
-		matches, err := filepath.Glob(filepath.Join(workspace, filepath.FromSlash(pattern)))
-		if err != nil {
-			return false, fmt.Errorf("invalid rules:exists pattern %q: %w", pattern, err)
-		}
-		if len(matches) > 0 {
-			return true, nil
-		}
-	}
-	return false, nil
+func filepathToSlash(value string) string {
+	return filepath.ToSlash(value)
 }

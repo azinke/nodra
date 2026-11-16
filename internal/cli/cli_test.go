@@ -95,6 +95,69 @@ test:
 	}
 }
 
+func TestGitLabContextFlagsReachRulesEvaluation(t *testing.T) {
+	dir := t.TempDir()
+	config := `job:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_REF_NAME == "main"'
+      changes:
+        paths: ["src/**/*.go"]
+        compare_to: base
+  script: echo selected
+`
+	if err := os.WriteFile(filepath.Join(dir, ".gitlab-ci.yml"), []byte(config), 0600); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{
+		"validate", "--frontend", "gitlab", "--file", ".gitlab-ci.yml", "--format", "json",
+		"--ref", "main", "--event", "push", "--compare-to-changes", "base=src/main.go",
+	}
+	var stdout, stderr bytes.Buffer
+	code := Execute(context.Background(), args, Options{
+		Dir: dir, UserConfig: filepath.Join(dir, "user.yaml"), Stdout: &stdout, Stderr: &stderr,
+		LookupEnv: func(string) (string, bool) { return "", false },
+	})
+	if code != 0 || !strings.Contains(stdout.String(), `"valid":true`) {
+		t.Fatalf("context-enabled validation code=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	args = args[:len(args)-2]
+	code = Execute(context.Background(), args, Options{
+		Dir: dir, UserConfig: filepath.Join(dir, "user.yaml"), Stdout: &stdout, Stderr: &stderr,
+		LookupEnv: func(string) (string, bool) { return "", false },
+	})
+	if code != 2 || !strings.Contains(stdout.String(), "requires explicit diff context") {
+		t.Fatalf("missing diff context code=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	}
+}
+
+func TestGitLabInputFlagReachesFrontend(t *testing.T) {
+	dir := t.TempDir()
+	config := `spec:
+  inputs:
+    job-name:
+      type: string
+---
+"$[[ inputs.job-name ]]":
+  script: echo input
+`
+	if err := os.WriteFile(filepath.Join(dir, ".gitlab-ci.yml"), []byte(config), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	code := Execute(context.Background(), []string{
+		"validate", "--frontend", "gitlab", "--file", ".gitlab-ci.yml", "--format", "json", "--input", "job-name=custom",
+	}, Options{
+		Dir: dir, UserConfig: filepath.Join(dir, "user.yaml"), Stdout: &stdout, Stderr: &stderr,
+		LookupEnv: func(string) (string, bool) { return "", false },
+	})
+	if code != 0 || !strings.Contains(stdout.String(), `"jobs":1`) {
+		t.Fatalf("input validation code=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	}
+}
+
 func TestCLIProcessHelper(t *testing.T) {
 	switch os.Getenv("NODRA_CLI_HELPER") {
 	case "success":

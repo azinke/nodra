@@ -8,6 +8,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/azinke/nodra/pkg/engine"
 	"github.com/azinke/nodra/pkg/workflow"
 )
 
@@ -73,7 +74,16 @@ type lowerMetadata struct {
 	variables []workflow.VariableDefinition
 }
 
-func lower(config map[string]any, workspace string, suppliedVariables map[string]string, shell string, metadata *lowerMetadata) ([]workflow.Job, []workflow.Diagnostic) {
+func lower(
+	config map[string]any,
+	workspace string,
+	suppliedVariables map[string]string,
+	invocation engine.InvocationContext,
+	repositoryIndex func() (*repositoryIndex, error),
+	globChecks *globCheckBudget,
+	shell string,
+	metadata *lowerMetadata,
+) ([]workflow.Job, []workflow.Diagnostic) {
 	for key := range config {
 		if isTopLevelKeyword(config, key) {
 			if key == "$schema" {
@@ -189,7 +199,7 @@ func lower(config map[string]any, workspace string, suppliedVariables map[string
 	workflowEnv := rawVariables(workflowVariables)
 	if value := configMap(config["workflow"]); value != nil {
 		if rules, exists := value["rules"]; exists {
-			matched, ruleVariables, err := evaluateRules(rules.([]any), workflowEnv, workspace)
+			matched, ruleVariables, err := evaluateRules(rules.([]any), workflowEnv, workspace, invocation, repositoryIndex, globChecks)
 			if err != nil {
 				return nil, []workflow.Diagnostic{diagnostic("gitlab.workflow.rules", err.Error(), "")}
 			}
@@ -288,7 +298,7 @@ func lower(config map[string]any, workspace string, suppliedVariables map[string
 			jobDefinitions["CI_JOB_STAGE"] = variable{value: stage, expand: false}
 		}
 		env := rawVariables(jobDefinitions)
-		when, allowFailure, includedByRules, ruleVars, err := jobPolicy(resolvedJob, env, workspace)
+		when, allowFailure, includedByRules, ruleVars, ruleNeeds, ruleNeedsSet, err := jobPolicy(resolvedJob, env, workspace, invocation, repositoryIndex, globChecks)
 		if err != nil {
 			return nil, []workflow.Diagnostic{diagnostic("gitlab.rules.invalid", err.Error(), name)}
 		}
@@ -348,7 +358,7 @@ func lower(config map[string]any, workspace string, suppliedVariables map[string
 			Retries: retries,
 		})
 		includedNames[name] = true
-		jobRules[name] = ruleResult{when: when}
+		jobRules[name] = ruleResult{when: when, needs: ruleNeeds, needsSet: ruleNeedsSet}
 	}
 
 	hasRegularStageJob := false
@@ -370,7 +380,14 @@ func lower(config map[string]any, workspace string, suppliedVariables map[string
 		job := &included[i]
 		when := jobRules[job.ID].when
 		raw := resolved[job.ID]
-		needs, present, err := needs(raw["needs"])
+		needsValue := raw["needs"]
+		if rawNeeds, exists := raw["needs"]; exists && rawNeeds == nil {
+			return nil, []workflow.Diagnostic{diagnostic("gitlab.needs.invalid", "needs must be a list", job.ID)}
+		}
+		if rule := jobRules[job.ID]; rule.needsSet {
+			needsValue = rule.needs
+		}
+		needs, present, err := needs(needsValue)
 		if err != nil {
 			return nil, []workflow.Diagnostic{diagnostic("gitlab.needs.invalid", err.Error(), job.ID)}
 		}
@@ -435,7 +452,11 @@ func lower(config map[string]any, workspace string, suppliedVariables map[string
 	return included, nil
 }
 
-type ruleResult struct{ when string }
+type ruleResult struct {
+	when     string
+	needs    any
+	needsSet bool
+}
 
 func stages(value any) ([]string, error) {
 	if value == nil {

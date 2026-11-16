@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -28,6 +29,10 @@ func (frontend Frontend) Load(ctx context.Context, request engine.LoadRequest) (
 	if err := ctx.Err(); err != nil {
 		return engine.LoadResult{}, err
 	}
+	if err := validateInvocationContext(request.Context); err != nil {
+		return invalid("gitlab.context.invalid", err.Error(), ""), nil
+	}
+	variables := gitLabVariables(request.Variables, request.Context)
 	path := request.File
 	if !filepath.IsAbs(path) {
 		path = filepath.Join(request.Workspace, path)
@@ -47,11 +52,21 @@ func (frontend Frontend) Load(ctx context.Context, request engine.LoadRequest) (
 	if resolvedRoot, resolveErr := filepath.EvalSymlinks(root); resolveErr == nil {
 		root = resolvedRoot
 	}
+	if _, exists := variables["CI_PROJECT_DIR"]; !exists {
+		variables["CI_PROJECT_DIR"] = root
+	}
+	rootFS, err := os.OpenRoot(root)
+	if err != nil {
+		return engine.LoadResult{}, fmt.Errorf("open GitLab workspace %q: %w", root, err)
+	}
+	defer rootFS.Close()
 
 	loader := sourceLoader{
-		ctx: ctx, root: root, stack: make(map[string]bool), sources: make(map[string]engine.Source),
+		ctx: ctx, root: root, rootFS: rootFS, variables: variables, invocation: request.Context,
+		stack: make(map[string]bool), sources: make(map[string]engine.Source), origins: make(map[string]sourceMark),
+		globChecks: globCheckBudget{limit: minGlobChecks},
 	}
-	config, err := loader.load(path)
+	config, err := loader.load(path, request.Inputs)
 	if err != nil {
 		var unsupported *unsupportedTopLevelKeywordError
 		if errors.As(err, &unsupported) {
@@ -66,6 +81,11 @@ func (frontend Frontend) Load(ctx context.Context, request engine.LoadRequest) (
 	if err := ctx.Err(); err != nil {
 		return engine.LoadResult{}, err
 	}
+	configValue, err := resolveReferences(config)
+	if err != nil {
+		return invalid("gitlab.reference.invalid", err.Error(), ""), nil
+	}
+	config = configValue.(map[string]any)
 	shell := frontend.Shell
 	if shell == "" {
 		shell = "sh"
@@ -74,8 +94,9 @@ func (frontend Frontend) Load(ctx context.Context, request engine.LoadRequest) (
 		return invalid("gitlab.shell.invalid", "shell executable must be non-empty and contain no NUL bytes", ""), nil
 	}
 	var metadata lowerMetadata
-	jobs, diagnostics := lower(config, root, request.Variables, shell, &metadata)
+	jobs, diagnostics := lower(config, root, variables, request.Context, loader.repositoryIndex, &loader.globChecks, shell, &metadata)
 	if len(diagnostics) > 0 {
+		attachSourceMarks(diagnostics, loader.origins, path)
 		return engine.LoadResult{Diagnostics: diagnostics}, nil
 	}
 	if len(jobs) == 0 {
@@ -85,7 +106,9 @@ func (frontend Frontend) Load(ctx context.Context, request engine.LoadRequest) (
 	if err != nil {
 		var validation *workflow.ValidationError
 		if errors.As(err, &validation) {
-			return engine.LoadResult{Diagnostics: validation.Diagnostics()}, nil
+			diagnostics := validation.Diagnostics()
+			attachSourceMarks(diagnostics, loader.origins, path)
+			return engine.LoadResult{Diagnostics: diagnostics}, nil
 		}
 		return engine.LoadResult{}, err
 	}
@@ -95,6 +118,99 @@ func (frontend Frontend) Load(ctx context.Context, request engine.LoadRequest) (
 	}
 	sort.Slice(sources, func(i, j int) bool { return sources[i].Identity < sources[j].Identity })
 	return engine.LoadResult{Workflow: graph, Sources: sources}, nil
+}
+
+func attachSourceMarks(diagnostics []workflow.Diagnostic, origins map[string]sourceMark, root string) {
+	for index := range diagnostics {
+		diagnostic := &diagnostics[index]
+		key := diagnostic.JobID
+		if key == "" {
+			switch {
+			case strings.HasPrefix(diagnostic.Code, "gitlab.workflow"):
+				key = "workflow"
+			case strings.HasPrefix(diagnostic.Code, "gitlab.stages"):
+				key = "stages"
+			case strings.HasPrefix(diagnostic.Code, "gitlab.variables"):
+				key = "variables"
+			case strings.HasPrefix(diagnostic.Code, "gitlab.default"):
+				key = "default"
+			case strings.HasPrefix(diagnostic.Code, "gitlab.schema"):
+				key = "$schema"
+			}
+		}
+		mark, exists := origins[key]
+		if !exists {
+			diagnostic.Source = root
+			diagnostic.Line = 1
+			continue
+		}
+		diagnostic.Source = mark.file
+		diagnostic.Line = mark.line
+		diagnostic.Column = mark.column
+	}
+}
+
+func gitLabVariables(supplied map[string]string, invocation engine.InvocationContext) map[string]string {
+	variables := make(map[string]string, len(supplied)+2)
+	for key, value := range supplied {
+		variables[key] = value
+	}
+	if invocation.Ref != "" {
+		if _, exists := variables["CI_COMMIT_REF_NAME"]; !exists {
+			variables["CI_COMMIT_REF_NAME"] = invocation.Ref
+		}
+	}
+	if invocation.Event != "" {
+		if _, exists := variables["CI_PIPELINE_SOURCE"]; !exists {
+			variables["CI_PIPELINE_SOURCE"] = invocation.Event
+		}
+	}
+	return variables
+}
+
+func validateInvocationContext(invocation engine.InvocationContext) error {
+	if len(invocation.Ref) > 1024 || len(invocation.Event) > 128 ||
+		strings.IndexByte(invocation.Ref, 0) >= 0 || strings.IndexByte(invocation.Event, 0) >= 0 {
+		return errors.New("ref and event context must be NUL-free and within their size limits")
+	}
+	if len(invocation.ChangedPaths) > maxRepositoryEntries || len(invocation.ChangesByRef) > 100 {
+		return errors.New("diff context exceeds its path or ref limit")
+	}
+	total := 0
+	for _, path := range invocation.ChangedPaths {
+		if err := validateChangedPath(path); err != nil {
+			return err
+		}
+		total += len(path)
+	}
+	for ref, paths := range invocation.ChangesByRef {
+		if ref == "" || len(ref) > 1024 || strings.IndexByte(ref, 0) >= 0 || len(paths) > maxRepositoryEntries {
+			return errors.New("compare_to diff context contains an invalid ref or too many paths")
+		}
+		for _, path := range paths {
+			if err := validateChangedPath(path); err != nil {
+				return err
+			}
+			total += len(path)
+		}
+	}
+	if total > MaxSourceBytes {
+		return errors.New("diff context exceeds 8 MiB")
+	}
+	return nil
+}
+
+func validateChangedPath(value string) error {
+	if value == "" || len(value) > 4096 || strings.IndexByte(value, 0) >= 0 ||
+		strings.HasPrefix(filepathToSlash(value), "/") {
+		return fmt.Errorf("changed path %q must be relative, non-empty, NUL-free, and at most 4096 bytes", value)
+	}
+	for _, part := range strings.Split(filepathToSlash(value), "/") {
+		if part == ".." {
+			return fmt.Errorf("changed path %q escapes the workspace", value)
+		}
+	}
+	return nil
 }
 
 func invalid(code, message, jobID string) engine.LoadResult {

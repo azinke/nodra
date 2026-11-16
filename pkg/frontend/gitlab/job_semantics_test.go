@@ -241,7 +241,7 @@ func BenchmarkFlattenNestedStringList(b *testing.B) {
 }
 
 func BenchmarkTimeoutValue(b *testing.B) {
-	for range b.N {
+	for b.Loop() {
 		if _, err := timeoutValue("1h 30m 12s"); err != nil {
 			b.Fatal(err)
 		}

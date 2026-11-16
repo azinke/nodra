@@ -52,10 +52,11 @@ runtime specification. Only the forms below are implemented:
 
 | Area | Supported behavior |
 | --- | --- |
-| Loading and merge | Local `include` paths/globs under the workspace; include files merge in order and the root file wins. YAML anchors/aliases, map merge keys, hidden job templates, and `extends` deep merges are supported. Arrays are replaced. |
+| Loading and merge | Local `include` paths/globs under the workspace, conditional `include:rules`, and per-occurrence `include:inputs`; include files merge in order and the root file wins. YAML anchors/aliases, map merge keys, hidden job templates, and `extends` deep merges are supported. Alias expansion is bounded to 100,000 decoded nodes and 8 MiB of repeated scalar/key data. `!reference` resolves paths across the merged local source graph, including nested references and array splicing, before `extends` and defaults; expansion is bounded to 100,000 references and 8 MiB. Arrays are replaced by merge operations. |
+| Inputs | A separated `spec:inputs` header supports `string`, `number`, `boolean`, and `array` types, required/default values, options, regex, and descriptions (up to 20 inputs per file). `include:inputs` is scoped to that include occurrence. `$[[ inputs.name ]]` preserves a whole value's type and splices array inputs in lists; embedded interpolation produces strings. The supported functions are `expand_vars` and `truncate(offset, length)`. Input rules and component contexts remain unsupported. Job-level `inputs` is rejected: although the pinned editor schema has a job-keyword shape for it, the supported runtime input scopes here are only `spec:inputs` and `include:inputs`. This does not imply support for `trigger:inputs` or `run`-step inputs. |
 | Defaults and variables | `default` keys `image`, `before_script`, `after_script`, `retry`, and `timeout`; `inherit:default` and `inherit:variables`; top-level, job, workflow-rule, and job-rule variables. Root variables support `value`, `description`, `options`, and `expand`; job variables support `value` and `expand`. Scalar YAML values are converted to strings. `--env NAME=VALUE` supplies higher-precedence pipeline variables. `default:variables` and rule variable `{value: ...}` mappings are Nodra extensions. |
 | Pipeline and jobs | `stages`, `workflow:name`, `workflow:rules`, job `description`, `stage`, `script`, `before_script`, `after_script`, `image`/`image:name`, `extends`, and `variables`. Script and stage arrays can be nested up to 10 levels (including the outer array), with at most 100,000 values. The default stages are `.pre`, `build`, `test`, `deploy`, `.post`. |
-| Eligibility and graph | Ordered first-match `rules` with `if`, `exists`, `when`, `allow_failure`, and `variables`; `needs` job lists, `optional`, `needs: []`, and `needs:artifacts: false`; implicit prior-stage barriers. `rules:if` supports variables, parentheses, `!`, `&&`, `||`, `==`, `!=`, `=~`, and `!~`. |
+| Eligibility and graph | Ordered first-match `rules` with `if`, `exists`, `changes`, `needs`, `when`, `allow_failure`, and `variables`; `rules:needs` replaces job-level needs (including with `[]`). `needs` lists, `optional`, `needs: []`, and `needs:artifacts: false` remain supported, along with implicit prior-stage barriers. `rules:if` supports variables, parentheses, `!`, `&&`, `||`, `==`, `!=`, `=~`, and `!~`. |
 | Policies | `when: on_success`, `on_failure`, `always`, or `manual`; boolean `allow_failure`; retry is limited to zero retries (positive retry counts are not available); positive Go-duration or GitLab-style human-readable `timeout` values. Top-level `retry` and `timeout` are Nodra extensions. |
 | Image execution | `image` names run as OCI containers using the first available `podman` or `docker` on the explicitly configured `PATH`. The workspace is mounted read-write at `/workspace`; `--offline` disables image pulls. |
 
@@ -71,14 +72,14 @@ reserved global keywords and unsupported, while names such as `environment`,
 `parallel`, and `description` remain available for ordinary jobs. `$schema` is
 accepted as a string metadata field and has no execution effect. `pages` is a
 reserved top-level special job and is rejected because GitLab Pages semantics
-are not implemented. YAML `!reference` tags are also rejected; they are YAML
-tag semantics, not an accepted keyword.
+are not implemented. YAML `!reference` is supported as a source-composition
+tag, not as a general YAML custom-tag mechanism.
 
 | Compatibility status | Forms |
 | --- | --- |
 | Supported | `$schema` string metadata (ignored during execution). |
 | Partial | The forms in the feature table above; the frontend deliberately supports only a strict subset of each schema keyword's GitLab behavior. |
-| Unsupported | Root `cache`, `services`, and `spec`; the special `pages` job; job keywords `artifacts`, `cache`, `coverage`, `dast_configuration`, `dependencies`, `environment`, `except`, `hooks`, `id_tokens`, `identity`, `inputs`, `interruptible`, `manual_confirmation`, `only`, `pages`, `parallel`, `publish`, `release`, `resource_group`, `run`, `secrets`, `services`, `start_in`, `tags`, and `trigger`; and YAML `!reference` tags. Unsupported behavior is rejected, not ignored. |
+| Unsupported | Root `cache` and `services`; `spec` except the separated `spec:inputs` header described above; the special `pages` job; job keywords `artifacts`, `cache`, `coverage`, `dast_configuration`, `dependencies`, `environment`, `except`, `hooks`, `id_tokens`, `identity`, `inputs`, `interruptible`, `manual_confirmation`, `only`, `pages`, `parallel`, `publish`, `release`, `resource_group`, `run`, `secrets`, `services`, `start_in`, `tags`, and `trigger`; and other YAML custom tags. Unsupported behavior is rejected, not ignored. |
 
 The root `retry` and `timeout` keywords, `default:variables`, and rule
 variable `{value: ...}` mappings are existing Nodra extensions outside this
@@ -86,6 +87,19 @@ pinned schema baseline; their supported forms remain restricted as described
 above. A mapping-valued `timeout`, or a
 `retry` mapping containing job fields, is classified as a job with that name;
 the root extension forms remain available.
+
+The `spec` header is accepted only as a separated first YAML document containing
+`spec:inputs`; other header keys (including `spec:component`, `spec:include`,
+and conditional input rules) are rejected. Inputs are evaluated in the file
+that defines them. Values supplied with `--input NAME=YAML_VALUE` apply only
+to the root file; each `include:inputs` mapping applies only to that particular
+include occurrence. `--input` values are parsed as YAML, so quote string values
+(for example, `--input 'release="2024"'`); an unquoted `2024` is a number.
+Input values are interpolated before include path/rule
+evaluation, then included sources are merged, `!reference` tags are resolved,
+and `extends`/defaults are applied. An input may be interpolated as an entire
+YAML value (preserving its type) or embedded in a string. Input expressions are
+limited to 1023 bytes and interpolated input values to less than 1 MB.
 
 Workflow names are expanded using pipeline and matched workflow-rule variables,
 trimmed, and truncated to 255 characters after expansion. Job descriptions are
@@ -125,14 +139,31 @@ test:
     - go test ./...
 ```
 
-`rules:exists` checks workspace-relative paths/globs. Supply GitLab/predefined
-pipeline variables explicitly when evaluating rules that depend on repository
-or pipeline context. `CI_PROJECT_DIR`, `CI_JOB_NAME`, and `CI_JOB_STAGE` are
-provided for lowered jobs. `before_script` and `script` share a shell;
+`rules:exists` checks workspace-relative file and directory paths and supports
+`*`, `?`, character classes, `**` path segments, and comma-separated brace
+alternatives. `rules:exists:{project,ref}` and extglob patterns are rejected.
+`rules:changes` accepts path lists or `{paths, compare_to}` objects; it matches
+the explicit changed-path set against those glob patterns. Pass `--changed-path
+PATH` for each changed path, or repeat `--compare-to-changes REF=PATH` for each
+path associated with a `compare_to` ref. Include and rule glob comparisons use
+a per-load budget of at least one million, scaled to 100 comparisons per
+repository-index or explicit diff path, and capped at 10 million. A supplied
+empty set is distinct from missing context (`--changed-path=` or
+`--compare-to-changes REF=` supplies an empty set). Nodra does not invoke Git
+or guess a diff. The API uses
+`engine.InvocationContext`; a nil `ChangedPaths` slice means unavailable, while
+an empty non-nil slice means no changes. `--ref` and `--event` populate
+`CI_COMMIT_REF_NAME` and `CI_PIPELINE_SOURCE` unless overridden by `--env`.
+References to other `CI_COMMIT_*`, `CI_PIPELINE_*`, `CI_MERGE_REQUEST_*`, or
+`CI_PROJECT_*` variables in `rules:if` require explicit values via `--env`;
+missing contextual variables produce an error rather than being treated as an
+empty value. `CI_PROJECT_DIR` is derived from the workspace (or `/workspace`
+for image jobs). `CI_JOB_NAME` and `CI_JOB_STAGE` are provided for lowered
+jobs. `before_script` and `script` share a shell;
 `after_script` runs in a fresh shell and does not change the job exit status.
 
-The frontend rejects remote/project/template/component includes, include
-conditions, `rules:changes`, and the unsupported keywords listed above.
+The frontend rejects remote/project/template/component includes, unsupported
+include rule keys and input forms, and the unsupported keywords listed above.
 Artifact/cache transfer, service containers, runner tags, delayed/manual
 interaction parity, and external GitLab integrations are not implemented in
 this milestone. `needs:artifacts: true`, retry policies other than script

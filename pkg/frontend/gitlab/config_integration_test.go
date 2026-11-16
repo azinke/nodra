@@ -255,7 +255,7 @@ func TestConfigurationMetadataValidation(t *testing.T) {
 		"job variable description": {"job:\n  variables:\n    X: {value: one, description: no}\n  script: echo x\n", "gitlab.variables.invalid"},
 		"rule expand":              {"job:\n  script: echo x\n  rules:\n    - variables:\n        X: {value: one, expand: false}\n", "gitlab.rules.invalid"},
 		"unmatched rule expand":    {"job:\n  script: echo x\n  rules:\n    - when: always\n    - variables:\n        X: {value: one, expand: false}\n", "gitlab.rules.invalid"},
-		"unmatched rule changes":   {"job:\n  script: echo x\n  rules:\n    - when: always\n    - changes: [x]\n", "gitlab.rules.invalid"},
+		"unmatched rule changes":   {"job:\n  script: echo x\n  rules:\n    - when: always\n    - changes: [[x]]\n", "gitlab.rules.invalid"},
 		"cycle":                    {"variables:\n  X: '$Y'\n  Y: '$X'\njob:\n  script: echo x\n", "gitlab.variables.invalid"},
 		"unsupported workflow":     {"workflow: {auto_cancel: {on_new_commit: none}}\njob:\n  script: echo x\n", "gitlab.workflow.invalid"},
 		"bad workflow name":        {"workflow: {name: 42}\njob:\n  script: echo x\n", "gitlab.workflow.invalid"},

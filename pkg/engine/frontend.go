@@ -18,6 +18,21 @@ type LoadRequest struct {
 	Offline   bool
 	// Variables supplies caller-provided pipeline variables to frontends.
 	Variables map[string]string
+	// Inputs supplies typed source inputs to frontends.
+	Inputs map[string]any
+	// Context contains explicit repository and event data required by source
+	// frontends to evaluate repository-dependent conditions.
+	Context InvocationContext
+}
+
+// InvocationContext is provider-neutral repository and event data for loading
+// a workflow. A nil ChangedPaths slice means unavailable; an empty, non-nil
+// slice means the caller knows there are no changed paths.
+type InvocationContext struct {
+	Ref          string
+	Event        string
+	ChangedPaths []string
+	ChangesByRef map[string][]string
 }
 
 type Source struct {
