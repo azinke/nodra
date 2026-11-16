@@ -164,6 +164,83 @@ verify:
 	}
 }
 
+func TestLoadRespectsScriptDefaultInheritance(t *testing.T) {
+	for _, defaults := range []struct {
+		name string
+		yaml string
+	}{
+		{"default", "default:\n  before_script: [echo default-before]\n  after_script: [echo default-after]\n"},
+		{"top-level", "before_script: [echo default-before]\nafter_script: [echo default-after]\n"},
+	} {
+		t.Run(defaults.name, func(t *testing.T) {
+			root := t.TempDir()
+			write(t, root, ".gitlab-ci.yml", defaults.yaml+`
+.common:
+  script: echo main
+normal:
+  extends: .common
+without_defaults:
+  extends: .common
+  inherit:
+    default: false
+without_any:
+  extends: .common
+  inherit: false
+only_before:
+  extends: .common
+  inherit:
+    default: [before_script]
+only_after:
+  extends: .common
+  inherit:
+    default: [after_script]
+own_hooks:
+  extends: .common
+  inherit:
+    default: false
+  before_script: [echo own-before]
+  after_script: [echo own-after]
+empty_hooks:
+  extends: .common
+  before_script: []
+  after_script: []
+`)
+			result := load(t, root, ".gitlab-ci.yml")
+			if len(result.Diagnostics) != 0 {
+				t.Fatal(result.Diagnostics)
+			}
+			for _, test := range []struct {
+				name   string
+				before string
+				after  string
+			}{
+				{"normal", "echo default-before", "echo default-after"},
+				{"without_defaults", "", ""},
+				{"without_any", "", ""},
+				{"only_before", "echo default-before", ""},
+				{"only_after", "", "echo default-after"},
+				{"own_hooks", "echo own-before", "echo own-after"},
+				{"empty_hooks", "", ""},
+			} {
+				job, ok := result.Workflow.Job(test.name)
+				if !ok {
+					t.Errorf("job %q missing", test.name)
+					continue
+				}
+				args := strings.Join(job.Action.Args, " ")
+				for _, hook := range []string{"echo default-before", "echo default-after", "echo own-before", "echo own-after"} {
+					if got, want := strings.Contains(args, hook), hook == test.before || hook == test.after; got != want {
+						t.Errorf("%s: hook %q present = %t, want %t; args = %#v", test.name, hook, got, want, job.Action.Args)
+					}
+				}
+				if !strings.Contains(args, "echo main") {
+					t.Errorf("%s: missing main script: %#v", test.name, job.Action.Args)
+				}
+			}
+		})
+	}
+}
+
 func TestLoadAssignsExactStageGroupingMetadata(t *testing.T) {
 	root := t.TempDir()
 	write(t, root, ".gitlab-ci.yml", `stages: ["Zulu-Stage", "Build+QA", "MiXeD.Stage"]

@@ -9,7 +9,6 @@ import (
 	"testing"
 
 	"github.com/azinke/nodra/pkg/engine"
-	"github.com/azinke/nodra/pkg/storage"
 	"github.com/azinke/nodra/pkg/workflow"
 )
 
@@ -59,7 +58,7 @@ func TestGraphResolvesCurrentPlanWithoutRunningAndReplaysStoredRun(t *testing.T)
 		t.Fatalf("JSON graph: code=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}
 	var snapshot struct {
-		Data storage.RunSnapshot `json:"data"`
+		Data engine.RunSnapshot `json:"data"`
 	}
 	if err := json.Unmarshal([]byte(stdout), &snapshot); err != nil {
 		t.Fatal(err)
@@ -89,7 +88,7 @@ earlier:
 		t.Fatalf("current graph: code=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}
 	var snapshot struct {
-		Data storage.RunSnapshot `json:"data"`
+		Data engine.RunSnapshot `json:"data"`
 	}
 	if err := json.Unmarshal([]byte(stdout), &snapshot); err != nil {
 		t.Fatal(err)
@@ -97,11 +96,11 @@ earlier:
 	if len(snapshot.Data.Plan.Jobs) != 2 {
 		t.Fatalf("current graph jobs = %#v", snapshot.Data.Plan.Jobs)
 	}
-	for _, want := range []storage.JobSnapshot{
+	for _, want := range []engine.JobSnapshot{
 		{ID: "later", Group: &workflow.Group{Name: "build-First", Order: 2}},
 		{ID: "earlier", Group: &workflow.Group{Name: "Finish+Now", Order: 1}},
 	} {
-		var found *storage.JobSnapshot
+		var found *engine.JobSnapshot
 		for i := range snapshot.Data.Plan.Jobs {
 			if snapshot.Data.Plan.Jobs[i].ID == want.ID {
 				found = &snapshot.Data.Plan.Jobs[i]
@@ -163,7 +162,7 @@ job:
 		t.Fatalf("plan graph: code=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}
 	var snapshot struct {
-		Data storage.RunSnapshot `json:"data"`
+		Data engine.RunSnapshot `json:"data"`
 	}
 	if err := json.Unmarshal([]byte(stdout), &snapshot); err != nil {
 		t.Fatal(err)

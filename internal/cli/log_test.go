@@ -27,6 +27,18 @@ func logInvocation(t *testing.T, dir string, args ...string) (int, string, strin
 	return code, stdout.String(), stderr.String()
 }
 
+func expireStoredRecord(t *testing.T, root string, record storage.Record, expiry time.Time) {
+	t.Helper()
+	record.Expires = expiry
+	data, err := json.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "store", "records", record.Kind, record.ID+".json"), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestRunPersistsDistinctAttemptIDsAndReplaysLogs(t *testing.T) {
 	dir := t.TempDir()
 	source := fmt.Sprintf(`{"version":1,"jobs":[{"id":"build","retries":1,"command":%s}]}`, testCommand(t, "output-failure"))
@@ -93,9 +105,9 @@ func TestLogShowReportsMissingInvalidAndExpiredLogs(t *testing.T) {
 		t.Fatal(err)
 	}
 	id := strings.Repeat("a", 64)
-	_, err = storage.Publish(store, storage.Record{
+	record, err := storage.Publish(store, storage.Record{
 		Version: 1, Kind: "logs", ID: id,
-		Created: time.Now().Add(-31 * 24 * time.Hour), Expires: time.Now().Add(-time.Hour),
+		Created: time.Now().Add(-31 * 24 * time.Hour), Expires: time.Now().Add(time.Hour),
 	}, strings.NewReader("expired"))
 	if err != nil {
 		t.Fatal(err)
@@ -103,6 +115,7 @@ func TestLogShowReportsMissingInvalidAndExpiredLogs(t *testing.T) {
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
+	expireStoredRecord(t, filepath.Join(dir, "state"), record, time.Now().Add(-time.Hour))
 	code, stdout, _ := logInvocation(t, dir, "log", "show", id[:8], "--format", "json")
 	if code != 2 {
 		t.Fatalf("expired log available: %d %s", code, stdout)

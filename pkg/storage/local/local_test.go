@@ -44,6 +44,7 @@ func testRecord(name string, expires time.Time) storage.Record {
 func TestDeduplicationExpirationAndSharedBlobs(t *testing.T) {
 	store := testStore(t)
 	now := time.Now()
+	store.now = func() time.Time { return now.Add(-2 * time.Minute) }
 	expired, err := storage.Publish(store, testRecord("old", now.Add(-time.Minute)), strings.NewReader("same content"))
 	if err != nil {
 		t.Fatal(err)
@@ -55,6 +56,7 @@ func TestDeduplicationExpirationAndSharedBlobs(t *testing.T) {
 	if expired.Blob != retained.Blob || retained.Blob != testID("same content") {
 		t.Fatalf("identical bytes did not deduplicate: %v %v", expired, retained)
 	}
+	store.now = func() time.Time { return now }
 	if err := store.Prune(now); err != nil {
 		t.Fatal(err)
 	}
@@ -132,6 +134,7 @@ func TestAmbiguousAndInvalidPrefixes(t *testing.T) {
 func TestShortPrefixesIgnoreExpiredRecords(t *testing.T) {
 	store := testStore(t)
 	now := time.Now()
+	store.now = func() time.Time { return now.Add(-time.Minute) }
 	live := testRecord("live", now.Add(time.Hour))
 	live.ID = strings.Repeat("a", 64)
 	expired := testRecord("expired", now)
@@ -152,6 +155,7 @@ func TestShortPrefixesIgnoreExpiredRecords(t *testing.T) {
 func TestListFiltersExpiryAndKindAndOrdersRecords(t *testing.T) {
 	store := testStore(t)
 	now := time.Now()
+	store.now = func() time.Time { return now.Add(-time.Minute) }
 	created := now.Add(-time.Hour)
 	var published []storage.Record
 	for index, item := range []struct {
@@ -198,6 +202,7 @@ func TestListFiltersExpiryAndKindAndOrdersRecords(t *testing.T) {
 func TestListEmptyAndInvalidKinds(t *testing.T) {
 	store := testStore(t)
 	now := time.Now()
+	store.now = func() time.Time { return now.Add(-time.Minute) }
 	for _, kind := range []string{"runs", "logs"} {
 		if kind == "logs" {
 			if err := store.directory(filepath.Join("records", kind)); err != nil {
@@ -461,13 +466,15 @@ func TestRunUpdatePreservesActiveReplayLease(t *testing.T) {
 func TestUpdateDoesNotResurrectExpiredOrMissingRecord(t *testing.T) {
 	store := testStore(t)
 	now := time.Now()
+	store.now = func() time.Time { return now.Add(-time.Minute) }
 	record := testRecord("expired-run", now)
 	record.Kind, record.ID = "runs", strings.Repeat("d", 32)
 	expired, err := storage.Publish(store, record, strings.NewReader("expired"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.Update(expired, strings.NewReader("resurrected")); !errors.Is(err, storage.ErrNotFound) {
+	store.now = func() time.Time { return now }
+	if _, err := store.Update(expired, strings.NewReader("resurrected")); !errors.Is(err, storage.ErrExpired) {
 		t.Fatalf("expired update: %v", err)
 	}
 	if err := store.Prune(now); err != nil {

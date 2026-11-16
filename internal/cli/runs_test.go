@@ -23,15 +23,19 @@ func TestRunsListsStoredSnapshots(t *testing.T) {
 	now := time.Now().UTC()
 	publish := func(id string, created time.Time, result *engine.RunResult) {
 		t.Helper()
-		data, err := json.Marshal(storage.RunSnapshot{Version: 1, ID: id, Result: result})
+		data, err := json.Marshal(engine.RunSnapshot{Version: 1, ID: id, Result: result})
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = storage.Publish(store, storage.Record{
-			Version: 1, Kind: "runs", ID: id, Created: created, Expires: created.Add(30 * 24 * time.Hour),
+		expiry := created.Add(30 * 24 * time.Hour)
+		record, err := storage.Publish(store, storage.Record{
+			Version: 1, Kind: "runs", ID: id, Created: created, Expires: now.Add(30 * 24 * time.Hour),
 		}, strings.NewReader(string(data)))
 		if err != nil {
 			t.Fatal(err)
+		}
+		if !expiry.After(now) {
+			expireStoredRecord(t, filepath.Join(dir, "state"), record, expiry)
 		}
 	}
 	old := strings.Repeat("a", 32)

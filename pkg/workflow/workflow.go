@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/azinke/nodra/pkg/artifact"
 	"github.com/azinke/nodra/pkg/secret"
 )
 
@@ -80,6 +81,14 @@ type Group struct {
 	Order int    `json:"order"`
 }
 
+// ArtifactSpec keeps artifact selection separate from ordering dependencies.
+// Paths are exact relative file names, not patterns or directories.
+type ArtifactSpec struct {
+	Paths     []string      `json:"paths,omitempty"`
+	When      artifact.When `json:"when,omitempty"`
+	Producers []string      `json:"producers,omitempty"`
+}
+
 type Job struct {
 	ID                    string        `json:"id"`
 	Description           string        `json:"description,omitempty"`
@@ -96,7 +105,8 @@ type Job struct {
 	ResourceGroup         string        `json:"resource_group,omitempty"`
 	Interruptible         bool          `json:"interruptible,omitempty"`
 	// Secrets maps logical binding names to destination environment variable names.
-	Secrets map[string]string `json:"secrets,omitempty"`
+	Secrets   map[string]string `json:"secrets,omitempty"`
+	Artifacts *ArtifactSpec     `json:"artifacts,omitempty"`
 }
 
 // VariableDefinition contains public workflow metadata, never a variable value.
@@ -228,6 +238,19 @@ func validateJobs(jobs []Job) []Diagnostic {
 		if job.RetryPolicy != nil {
 			diagnostics = append(diagnostics, validateRetryPolicy(job.ID, *job.RetryPolicy)...)
 		}
+		if job.Artifacts != nil {
+			spec := job.Artifacts
+			if len(spec.Paths) != 0 {
+				if _, err := artifact.NewOutput(spec.Paths, spec.When); err != nil {
+					diagnostics = append(diagnostics, diagnostic("workflow.artifact.output", err.Error(), job.ID))
+				}
+			} else if spec.When != "" {
+				diagnostics = append(diagnostics, diagnostic("workflow.artifact.output", "artifact condition requires output paths", job.ID))
+			}
+			if _, err := artifact.NewInput(spec.Producers); err != nil {
+				diagnostics = append(diagnostics, diagnostic("workflow.artifact.input", err.Error(), job.ID))
+			}
+		}
 		if job.Action.Timeout < 0 {
 			diagnostics = append(diagnostics, diagnostic("workflow.timeout.negative", "command timeout must not be negative", job.ID))
 		}
@@ -266,6 +289,25 @@ func validateJobs(jobs []Job) []Diagnostic {
 			}
 			if !validCondition(dependency.Condition) {
 				diagnostics = append(diagnostics, diagnostic("workflow.dependency.condition", fmt.Sprintf("unknown dependency condition %q", dependency.Condition), job.ID))
+			}
+		}
+		if job.Artifacts != nil {
+			for _, producer := range job.Artifacts.Producers {
+				source, exists := byID[producer]
+				if !exists || source.Artifacts == nil || len(source.Artifacts.Paths) == 0 {
+					diagnostics = append(diagnostics, diagnostic("workflow.artifact.producer", fmt.Sprintf("artifact producer %q has no output", producer), job.ID))
+					continue
+				}
+				ordered := false
+				for _, dependency := range job.Dependencies {
+					if dependency.JobID == producer && !dependency.Optional && !dependency.AnyOf {
+						ordered = true
+						break
+					}
+				}
+				if !ordered {
+					diagnostics = append(diagnostics, diagnostic("workflow.artifact.order", fmt.Sprintf("artifact producer %q requires a mandatory ordering dependency", producer), job.ID))
+				}
 			}
 		}
 	}
@@ -381,6 +423,12 @@ func cloneJobs(jobs []Job) []Job {
 }
 
 func cloneJob(job Job) Job {
+	if job.Artifacts != nil {
+		spec := *job.Artifacts
+		spec.Paths = append([]string(nil), spec.Paths...)
+		spec.Producers = append([]string(nil), spec.Producers...)
+		job.Artifacts = &spec
+	}
 	if job.Group != nil {
 		group := *job.Group
 		job.Group = &group

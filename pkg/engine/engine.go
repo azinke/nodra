@@ -95,6 +95,12 @@ func (e *engine) Plan(ctx context.Context, request PlanRequest) (PlanResult, err
 		if err := ctx.Err(); err != nil {
 			return PlanResult{}, err
 		}
+		// Transfer cannot run safely until the backend provides isolated
+		// workspaces and race-safe, non-clobbering materialization.
+		if job.Artifacts != nil && (len(job.Artifacts.Paths) > 0 || len(job.Artifacts.Producers) > 0) {
+			diagnostics = append(diagnostics, errorDiagnostic("plan.artifact.unsupported", "artifact transfer requires isolated workspaces and safe materialization, which are not available", job.ID))
+			continue
+		}
 		backendName := request.Backend
 		if override, ok := request.BackendOverrides[job.ID]; ok {
 			backendName = override
@@ -231,6 +237,12 @@ func hasErrors(diagnostics []workflow.Diagnostic) bool {
 }
 
 func cloneWorkflowJob(job workflow.Job) workflow.Job {
+	if job.Artifacts != nil {
+		spec := *job.Artifacts
+		spec.Paths = append([]string(nil), spec.Paths...)
+		spec.Producers = append([]string(nil), spec.Producers...)
+		job.Artifacts = &spec
+	}
 	if job.Group != nil {
 		group := *job.Group
 		job.Group = &group

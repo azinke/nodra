@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/azinke/nodra/pkg/engine"
 	"github.com/azinke/nodra/pkg/storage"
 	storelocal "github.com/azinke/nodra/pkg/storage/local"
 	"golang.org/x/sys/unix"
@@ -60,7 +61,7 @@ func TestAutomaticPagingAndNonInteractiveOutput(t *testing.T) {
 		t.Fatal(err)
 	}
 	runID := strings.Repeat("b", 32)
-	data, err := json.Marshal(storage.RunSnapshot{Version: 1, ID: runID})
+	data, err := json.Marshal(engine.RunSnapshot{Version: 1, ID: runID})
 	if err != nil {
 		t.Fatal(err)
 	}

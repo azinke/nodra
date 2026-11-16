@@ -26,6 +26,7 @@ const maxRecordBytes = 64 * 1024
 type Store struct {
 	root *os.Root
 	path string
+	now  func() time.Time
 }
 
 type writer struct {
@@ -54,7 +55,7 @@ func Open(root string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	store := &Store{root: directory, path: path}
+	store := &Store{root: directory, path: path, now: time.Now}
 	for _, name := range []string{".", "blobs", "records", "tmp"} {
 		if err := store.directory(name); err != nil {
 			return nil, errors.Join(err, directory.Close())
@@ -64,6 +65,9 @@ func Open(root string) (*Store, error) {
 }
 
 func (store *Store) Close() error { return store.root.Close() }
+
+// Now is the clock used for publication expiry and replay.
+func (store *Store) Now() time.Time { return store.now() }
 
 func (store *Store) publish(oldName, newName string) error {
 	if err := os.Rename(filepath.Join(store.path, oldName), filepath.Join(store.path, newName)); err != nil {
@@ -211,6 +215,7 @@ func (writer *writer) discard() error {
 func validateRecord(record storage.Record) error {
 	if record.Version != 1 || !validKind(record.Kind) || !validRecordID(record.Kind, record.ID) ||
 		record.Created.IsZero() || !record.Expires.IsZero() && !record.Expires.After(record.Created) ||
+		len(record.Revision) > 128 ||
 		len(record.Metadata) > maxRecordBytes/2 || len(record.Metadata) > 0 && !json.Valid(record.Metadata) {
 		return fmt.Errorf("invalid storage record")
 	}
@@ -218,12 +223,28 @@ func validateRecord(record storage.Record) error {
 }
 
 func (writer *writer) Commit(record storage.Record) (storage.Record, error) {
-	return writer.commit(record, false)
+	return writer.commit(record, createRecord, time.Time{})
 }
 
 // Update publishes a replacement blob without exposing an unretained interval.
 // Readers already replaying the old blob keep their leases until replay ends.
 func (store *Store) Update(record storage.Record, source io.Reader) (result storage.Record, err error) {
+	return store.replace(record, time.Time{}, source, updateRecord)
+}
+
+// ReplaceExpired conditionally replaces one expired record without
+// pruning any other records. A changed or pruned record returns ErrConflict.
+func (store *Store) ReplaceExpired(record storage.Record, expiry time.Time, source io.Reader) (result storage.Record, err error) {
+	if expiry.IsZero() {
+		return result, errors.New("invalid expired record replacement")
+	}
+	return store.replace(record, expiry.UTC(), source, replaceExpiredRecord)
+}
+
+func (store *Store) replace(record storage.Record, expiry time.Time, source io.Reader, mode recordWriteMode) (result storage.Record, err error) {
+	if source == nil {
+		return result, errors.New("record replacement requires a source")
+	}
 	staged, err := store.NewWriter()
 	if err != nil {
 		return result, err
@@ -232,10 +253,18 @@ func (store *Store) Update(record storage.Record, source io.Reader) (result stor
 	if _, err := io.Copy(staged, source); err != nil {
 		return result, err
 	}
-	return staged.(*writer).commit(record, true)
+	return staged.(*writer).commit(record, mode, expiry)
 }
 
-func (writer *writer) commit(record storage.Record, replace bool) (storage.Record, error) {
+type recordWriteMode uint8
+
+const (
+	createRecord recordWriteMode = iota
+	updateRecord
+	replaceExpiredRecord
+)
+
+func (writer *writer) commit(record storage.Record, mode recordWriteMode, expiry time.Time) (storage.Record, error) {
 	if writer.done {
 		return storage.Record{}, os.ErrClosed
 	}
@@ -248,7 +277,29 @@ func (writer *writer) commit(record storage.Record, replace bool) (storage.Recor
 			return err
 		}
 		recordPath := filepath.Join("records", record.Kind, record.ID+".json")
-		if replace {
+		var oldExpiry time.Time
+		if mode == replaceExpiredRecord {
+			previous, err := store.record(record.Kind, record.ID)
+			if errors.Is(err, os.ErrNotExist) {
+				return storage.ErrConflict
+			}
+			if err != nil {
+				return err
+			}
+			if previous.Blob != record.Blob || previous.Revision != record.Revision {
+				return storage.ErrConflict
+			}
+			now := store.now().UTC()
+			if previous.Expires.IsZero() || now.Before(previous.Expires) {
+				return storage.ErrConflict
+			}
+			if !expiry.After(now) {
+				return storage.ErrExpired
+			}
+			oldExpiry = previous.Expires
+			record = previous
+			record.Created, record.Expires = now, expiry
+		} else if mode == updateRecord {
 			previous, err := store.record(record.Kind, record.ID)
 			if errors.Is(err, os.ErrNotExist) {
 				return storage.ErrNotFound
@@ -256,19 +307,24 @@ func (writer *writer) commit(record storage.Record, replace bool) (storage.Recor
 			if err != nil {
 				return err
 			}
-			if !previous.Expires.IsZero() && !time.Now().Before(previous.Expires) {
-				return storage.ErrNotFound
+			if !previous.Expires.IsZero() && !store.now().Before(previous.Expires) {
+				return storage.ErrExpired
 			}
-			if previous.Blob != record.Blob {
+			if previous.Blob != record.Blob || previous.Revision != record.Revision {
 				return storage.ErrConflict
 			}
 			record.Created, record.Expires = previous.Created, previous.Expires
 		} else if _, err := store.root.Lstat(recordPath); !errors.Is(err, os.ErrNotExist) {
 			if err == nil {
-				err = fmt.Errorf("record %s already exists", record.ID)
+				err = fmt.Errorf("record %s already exists: %w", record.ID, storage.ErrConflict)
 			}
 			return err
 		}
+		var revision [32]byte
+		if _, err := rand.Read(revision[:]); err != nil {
+			return err
+		}
+		record.Revision = hex.EncodeToString(revision[:])
 		if err := writer.file.Sync(); err != nil {
 			return err
 		}
@@ -315,7 +371,15 @@ func (writer *writer) commit(record storage.Record, replace bool) (storage.Recor
 		_, writeErr := file.Write(encoded)
 		err = errors.Join(writeErr, file.Sync(), file.Close())
 		if err == nil {
-			err = store.publish(name, recordPath)
+			now := store.now()
+			if !record.Expires.IsZero() && !now.Before(record.Expires) {
+				err = storage.ErrExpired
+			} else if mode == replaceExpiredRecord && now.Before(oldExpiry) {
+				err = storage.ErrConflict
+			}
+			if err == nil {
+				err = store.publish(name, recordPath)
+			}
 		}
 		if err != nil {
 			return errors.Join(err, store.root.Remove(name))
@@ -418,6 +482,29 @@ func (store *Store) Lookup(kind, prefix string, now time.Time) (record storage.R
 		return record, storage.ErrInvalidID
 	}
 	err = store.locked(func() error {
+		if len(prefix) == sha256.Size*2 {
+			directory, err := store.open(filepath.Join("records", kind), os.O_RDONLY, true)
+			if errors.Is(err, os.ErrNotExist) {
+				return storage.ErrNotFound
+			}
+			if err != nil {
+				return err
+			}
+			if err := directory.Close(); err != nil {
+				return err
+			}
+			record, err = store.record(kind, prefix)
+			if errors.Is(err, os.ErrNotExist) {
+				return storage.ErrNotFound
+			}
+			if err != nil {
+				return err
+			}
+			if !record.Expires.IsZero() && !now.Before(record.Expires) {
+				return storage.ErrNotFound
+			}
+			return nil
+		}
 		entries, err := store.entries(filepath.Join("records", kind))
 		if errors.Is(err, os.ErrNotExist) {
 			return storage.ErrNotFound
@@ -461,10 +548,14 @@ func (store *Store) Read(record storage.Record, destination io.Writer) (err erro
 	var file *os.File
 	err = store.locked(func() error {
 		stored, err := store.record(record.Kind, record.ID)
+		if errors.Is(err, os.ErrNotExist) {
+			return storage.ErrNotFound
+		}
 		if err != nil {
 			return err
 		}
-		if stored.Blob != record.Blob || !stored.Expires.IsZero() && !time.Now().Before(stored.Expires) {
+		if stored.Blob != record.Blob || stored.Revision != record.Revision ||
+			!stored.Expires.IsZero() && !store.now().Before(stored.Expires) {
 			return storage.ErrNotFound
 		}
 		file, err = store.open(filepath.Join("blobs", stored.Blob), os.O_RDONLY, false)

@@ -19,7 +19,7 @@ const (
 	gitLabHumanTimeoutLimit = 30 * 24 * time.Hour
 )
 
-func lowerCommand(job, defaults map[string]any, environment map[string]string, workspace, shell string) (workflow.Command, error) {
+func lowerCommand(job map[string]any, environment map[string]string, workspace, shell string) (workflow.Command, error) {
 	script, err := flattenNestedStringList(job["script"], "script", maxNestedScriptDepth)
 	if err != nil {
 		return workflow.Command{}, err
@@ -27,11 +27,11 @@ func lowerCommand(job, defaults map[string]any, environment map[string]string, w
 	if len(script) == 0 {
 		return workflow.Command{}, errors.New("job requires a non-empty script")
 	}
-	before, err := scriptLines(job, defaults, "before_script")
+	before, err := flattenNestedStringList(job["before_script"], "before_script", maxNestedScriptDepth)
 	if err != nil {
 		return workflow.Command{}, err
 	}
-	after, err := scriptLines(job, defaults, "after_script")
+	after, err := flattenNestedStringList(job["after_script"], "after_script", maxNestedScriptDepth)
 	if err != nil {
 		return workflow.Command{}, err
 	}
@@ -53,17 +53,6 @@ func lowerCommand(job, defaults map[string]any, environment map[string]string, w
 	return workflow.Command{
 		Path: shell, Args: args, Dir: workspace, Env: environment, Image: image,
 	}, nil
-}
-
-func scriptLines(job, defaults map[string]any, key string) ([]string, error) {
-	value, exists := job[key]
-	if !exists {
-		value = defaults[key]
-	}
-	if value == nil {
-		return nil, nil
-	}
-	return flattenNestedStringList(value, key, maxNestedScriptDepth)
 }
 
 func flattenNestedStringList(value any, field string, maxDepth int) ([]string, error) {

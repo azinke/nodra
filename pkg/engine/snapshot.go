@@ -1,9 +1,8 @@
-package storage
+package engine
 
 import (
 	"time"
 
-	"github.com/azinke/nodra/pkg/engine"
 	"github.com/azinke/nodra/pkg/workflow"
 )
 
@@ -11,10 +10,10 @@ import (
 // Result diagnostics are deliberately excluded by the recorder: diagnostic
 // messages may contain backend configuration or secret bindings.
 type RunSnapshot struct {
-	Version int               `json:"version"`
-	ID      string            `json:"id"`
-	Plan    PlanSnapshot      `json:"plan"`
-	Result  *engine.RunResult `json:"result,omitempty"`
+	Version int          `json:"version"`
+	ID      string       `json:"id"`
+	Plan    PlanSnapshot `json:"plan"`
+	Result  *RunResult   `json:"result,omitempty"`
 }
 
 // PlanSnapshot is the display-only portion of a resolved engine plan.

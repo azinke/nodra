@@ -1,6 +1,7 @@
 package gitlab_test
 
 import (
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -8,6 +9,186 @@ import (
 
 	"github.com/azinke/nodra/pkg/workflow"
 )
+
+func TestDefaultInheritanceForAllSupportedKeywords(t *testing.T) {
+	root := t.TempDir()
+	config := `variables:
+  GLOBAL: global
+default:
+  image: alpine:3.20
+  before_script: [echo default-before]
+  after_script: [echo default-after]
+  retry: 1
+  timeout: 1 minute
+  interruptible: true
+  variables:
+    DEFAULT_VAR: default
+.common:
+  script: echo main
+all:
+  extends: .common
+explicit_all:
+  extends: .common
+  inherit:
+    default: true
+none:
+  extends: .common
+  inherit:
+    default: false
+empty:
+  extends: .common
+  inherit:
+    default: []
+multiple:
+  extends: .common
+  inherit:
+    default: [image, timeout, variables]
+own:
+  extends: .common
+  image: own:image
+  before_script: [echo own-before]
+  after_script: [echo own-after]
+  retry: 2
+  timeout: 2 minutes
+  interruptible: true
+  variables:
+    OWN_VAR: own
+`
+	keywords := []string{"image", "before_script", "after_script", "retry", "timeout", "interruptible", "variables"}
+	for _, key := range keywords {
+		config += fmt.Sprintf("only_%s:\n  extends: .common\n  inherit:\n    default: [%s]\n", key, key)
+		config += fmt.Sprintf("scalar_%s:\n  extends: .common\n  inherit:\n    default: %s\n", key, key)
+	}
+	write(t, root, ".gitlab-ci.yml", config)
+	result := load(t, root, ".gitlab-ci.yml")
+	if len(result.Diagnostics) != 0 {
+		t.Fatal(result.Diagnostics)
+	}
+	if got, want := result.Workflow.Len(), 6+2*len(keywords); got != want {
+		t.Fatalf("job count = %d, want %d", got, want)
+	}
+
+	for _, job := range result.Workflow.Jobs() {
+		args := strings.Join(job.Action.Args, " ")
+		actual := map[string]bool{
+			"image":         job.Action.Image == "alpine:3.20",
+			"before_script": strings.Contains(args, "echo default-before"),
+			"after_script":  strings.Contains(args, "echo default-after"),
+			"retry":         job.Retries == 1,
+			"timeout":       job.Action.Timeout == time.Minute,
+			"interruptible": job.Interruptible && job.ID != "own",
+			"variables":     job.Action.Env["DEFAULT_VAR"] == "default",
+		}
+		for _, key := range keywords {
+			want := job.ID == "all" || job.ID == "explicit_all" || job.ID == "only_"+key ||
+				job.ID == "scalar_"+key || job.ID == "multiple" && (key == "image" || key == "timeout" || key == "variables")
+			if actual[key] != want {
+				t.Errorf("%s: inherited %s = %t, want %t", job.ID, key, actual[key], want)
+			}
+		}
+		if job.Action.Env["GLOBAL"] != "global" {
+			t.Errorf("%s: inherit:default should not affect global variables", job.ID)
+		}
+	}
+	own, ok := result.Workflow.Job("own")
+	if !ok || own.Action.Image != "own:image" || own.Retries != 2 || own.Action.Timeout != 2*time.Minute ||
+		!own.Interruptible || own.Action.Env["OWN_VAR"] != "own" ||
+		!strings.Contains(strings.Join(own.Action.Args, " "), "echo own-before") ||
+		!strings.Contains(strings.Join(own.Action.Args, " "), "echo own-after") {
+		t.Fatalf("explicit job keywords were not preserved: %#v", own)
+	}
+}
+
+func TestVariableInheritanceScalarSelector(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, ".gitlab-ci.yml", `variables:
+  KEEP: kept
+  DROP: dropped
+job:
+  inherit:
+    variables: KEEP
+  script: echo main
+`)
+	result := load(t, root, ".gitlab-ci.yml")
+	if len(result.Diagnostics) != 0 {
+		t.Fatal(result.Diagnostics)
+	}
+	job, ok := result.Workflow.Job("job")
+	if !ok || job.Action.Env["KEEP"] != "kept" {
+		t.Fatalf("selected variable missing: %#v", job.Action.Env)
+	}
+	if _, ok := job.Action.Env["DROP"]; ok {
+		t.Fatal("unselected variable inherited")
+	}
+}
+
+func TestDefaultAndGlobalVariableInheritanceAreIndependent(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, ".gitlab-ci.yml", `variables:
+  KEEP: global
+  DROP: global
+default:
+  variables:
+    FROM_DEFAULT: default
+.base:
+  script: echo main
+all:
+  extends: .base
+no_defaults:
+  extends: .base
+  inherit:
+    default: false
+no_globals:
+  extends: .base
+  inherit:
+    variables: false
+selected:
+  extends: .base
+  inherit:
+    variables: [KEEP]
+empty:
+  extends: .base
+  inherit:
+    variables: []
+none:
+  extends: .base
+  inherit: false
+own:
+  extends: .base
+  inherit: false
+  variables:
+    OWN: job
+`)
+	result := loadWithVariables(t, root, ".gitlab-ci.yml", map[string]string{"SUPPLIED": "pipeline"})
+	if len(result.Diagnostics) != 0 {
+		t.Fatal(result.Diagnostics)
+	}
+	for _, test := range []struct {
+		name                 string
+		keep, drop, def, own bool
+	}{
+		{"all", true, true, true, false},
+		{"no_defaults", true, true, false, false},
+		{"no_globals", false, false, true, false},
+		{"selected", true, false, true, false},
+		{"empty", false, false, true, false},
+		{"none", false, false, false, false},
+		{"own", false, false, false, true},
+	} {
+		job, ok := result.Workflow.Job(test.name)
+		if !ok {
+			t.Errorf("%s: job missing", test.name)
+			continue
+		}
+		for key, want := range map[string]bool{
+			"KEEP": test.keep, "DROP": test.drop, "FROM_DEFAULT": test.def, "OWN": test.own, "SUPPLIED": true,
+		} {
+			if _, got := job.Action.Env[key]; got != want {
+				t.Errorf("%s: variable %s present = %t, want %t", test.name, key, got, want)
+			}
+		}
+	}
+}
 
 func TestRuntimePoliciesLowerWithInheritanceAndRuleOverrides(t *testing.T) {
 	root := t.TempDir()

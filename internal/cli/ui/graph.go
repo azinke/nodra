@@ -7,11 +7,10 @@ import (
 	"time"
 
 	"github.com/azinke/nodra/pkg/engine"
-	"github.com/azinke/nodra/pkg/storage"
 	"github.com/azinke/nodra/pkg/workflow"
 )
 
-type GraphContent storage.RunSnapshot
+type GraphContent engine.RunSnapshot
 
 func (reporter *Reporter) writeGraph(content GraphContent) error {
 	jobs := make([]workflow.Job, 0, len(content.Plan.Jobs))

@@ -40,26 +40,29 @@ func inheritsVariables(value any) bool {
 	return true
 }
 
-func inheritedVariableNames(value any) (map[string]bool, bool) {
+func inheritedNames(value any, key string) (map[string]bool, bool) {
 	mapping := configMap(value)
 	if mapping == nil {
 		return nil, false
 	}
-	raw, exists := mapping["variables"]
+	raw, exists := mapping[key]
 	if !exists {
 		return nil, false
 	}
-	list, ok := raw.([]any)
-	if !ok {
+	switch list := raw.(type) {
+	case string:
+		return map[string]bool{list: true}, true
+	case []any:
+		result := make(map[string]bool, len(list))
+		for _, name := range list {
+			if text, ok := name.(string); ok {
+				result[text] = true
+			}
+		}
+		return result, true
+	default:
 		return nil, false
 	}
-	result := make(map[string]bool, len(list))
-	for _, name := range list {
-		if text, ok := name.(string); ok {
-			result[text] = true
-		}
-	}
-	return result, true
 }
 
 func resolveJob(name string, jobs, cache map[string]map[string]any, visiting map[string]bool, depth int) (map[string]any, error) {
@@ -109,19 +112,9 @@ func applyDefaults(job, defaults map[string]any, inheritValue any) {
 	if inherit["default"] == false {
 		return
 	}
-	var allowed map[string]bool
-	if value, exists := inherit["default"]; exists {
-		if names, ok := value.([]any); ok {
-			allowed = make(map[string]bool, len(names))
-			for _, name := range names {
-				if text, ok := name.(string); ok {
-					allowed[text] = true
-				}
-			}
-		}
-	}
+	allowed, restricted := inheritedNames(inheritValue, "default")
 	for key, value := range defaults {
-		if allowed != nil && !allowed[key] {
+		if restricted && !allowed[key] {
 			continue
 		}
 		if _, exists := job[key]; !exists {

@@ -54,7 +54,7 @@ runtime specification. Only the forms below are implemented:
 | --- | --- |
 | Loading and merge | Local `include` paths/globs under the workspace, conditional `include:rules`, and per-occurrence `include:inputs`; include files merge in order and the root file wins. YAML anchors/aliases, map merge keys, hidden job templates, and `extends` deep merges are supported. Alias expansion is bounded to 100,000 decoded nodes and 8 MiB of repeated scalar/key data. `!reference` resolves paths across the merged local source graph, including nested references and array splicing, before `extends` and defaults; expansion is bounded to 100,000 references and 8 MiB. Arrays are replaced by merge operations. |
 | Inputs | A separated `spec:inputs` header supports `string`, `number`, `boolean`, and `array` types, required/default values, options, regex, and descriptions (up to 20 inputs per file). `include:inputs` is scoped to that include occurrence. `$[[ inputs.name ]]` preserves a whole value's type and splices array inputs in lists; embedded interpolation produces strings. The supported functions are `expand_vars` and `truncate(offset, length)`. Input rules and component contexts remain unsupported. Job-level `inputs` is rejected: although the pinned editor schema has a job-keyword shape for it, the supported runtime input scopes here are only `spec:inputs` and `include:inputs`. This does not imply support for `trigger:inputs` or `run`-step inputs. |
-| Defaults and variables | `default` keys `image`, `before_script`, `after_script`, `retry`, `timeout`, and `interruptible`; `inherit:default` and `inherit:variables`; top-level, job, workflow-rule, and job-rule variables. Root variables support `value`, `description`, `options`, and `expand`; job variables support `value` and `expand`. Scalar YAML values are converted to strings. `--env NAME=VALUE` supplies higher-precedence pipeline variables. `default:variables` and rule variable `{value: ...}` mappings are Nodra extensions. |
+| Defaults and variables | `default` keys `image`, `before_script`, `after_script`, `retry`, `timeout`, and `interruptible`; `inherit:default` and `inherit:variables` independently accept booleans or lists to select inherited defaults and top-level variables. Explicit job keywords and supplied pipeline variables are preserved. Root variables support `value`, `description`, `options`, and `expand`; job variables support `value` and `expand`. Scalar YAML values are converted to strings. `--env NAME=VALUE` supplies higher-precedence pipeline variables. `default:variables`, scalar `inherit` selectors, and rule variable `{value: ...}` mappings are Nodra extensions. |
 | Pipeline and jobs | `stages`, `workflow:name`, `workflow:rules`, `workflow:auto_cancel`, job `description`, `stage`, `script`, `before_script`, `after_script`, `image`/`image:name`, `extends`, `variables`, `parallel`/`parallel:matrix`, `resource_group`, and `interruptible`. Script and stage arrays can be nested up to 10 levels (including the outer array), with at most 100,000 values. The default stages are `.pre`, `build`, `test`, `deploy`, `.post`. Matrix expansion produces deterministic job IDs with `[axis-value_...]` suffixes and generates `CI_NODE_INDEX`, `CI_NODE_TOTAL`, `CI_MATRIX_*`, and `matrix.*` environment variables. Up to 128 matrix entries per job. `needs` can select specific matrix combinations using selector syntax (e.g., `job[ruby-2.7]`), while plain `needs: job` matches all expanded instances. Matrix expressions (e.g., `$[[ matrix.ruby ]]`) in `needs` are not implemented; GitLab evaluates them at compile time, and Nodra currently supports its documented selector syntax and plain job-name fanout instead. |
 | Eligibility and graph | Ordered first-match job `rules` with `if`, `exists`, `changes`, `needs`, `when`, boolean `allow_failure`, `variables`, `start_in`, and `interruptible`; `rules:needs` replaces job-level needs (including with `[]`). Workflow rules also support targeted `auto_cancel` overrides. `needs` lists, `optional`, `needs: []`, and `needs:artifacts: false` remain supported, along with implicit prior-stage barriers. `rules:if` supports variables, parentheses, `!`, `&&`, `||`, `==`, `!=`, `=~`, and `!~`. |
 | Runtime policies | `when: on_success`, `on_failure`, `always`, `manual`, and paired `delayed`/`start_in`; boolean or `allow_failure:exit_codes`; retries from 0 to 2 with `script_failure`, `job_execution_timeout`, `always`, and/or `exit_codes`; positive Go-duration or GitLab-style human-readable `timeout` values. `manual_confirmation` text is retained and displayed beside manual jobs; approval remains explicit through `--approve`. |
@@ -500,18 +500,28 @@ immutable content from retaining records:
   blobs/<sha256>             immutable content, deduplicated across records
   records/logs/<id>.json     versioned attempt metadata, digest, and expiry
   records/runs/<id>.json     resolved display plan and execution result reference
+  records/artifactfiles/     artifact file records (library API)
+  records/artifacts/         immutable attempt manifests (library API)
+  records/cache/             scoped byte-stream caches (library API)
   tmp/<random>              leased streaming writes, never exposed as finished logs
 ```
 
-SHA-256 identifies the **content**, not the attempt. Two attempts may share a blob
-while retaining distinct IDs and metadata. Writes stream to disk, sync, and publish
+SHA-256 identifies the **content**, not the attempt. Equal logs, artifact files, or
+cache payloads share the same blob while retaining distinct records and expiry.
+Artifact collection and manifests belong to `pkg/artifact`, not a second store;
+dotenv parsing does not persist data by itself. These library APIs do not yet enable
+GitLab artifact/report transfer, dotenv propagation, or job cache execution.
+Writes stream to disk, sync, and publish
 atomically under a cross-process lock. Reads verify the digest before replay;
-pruning uses the same lock. Abandoned temporary files are reclaimed after 30 days;
+pruning uses the same lock. New records include an opaque revision token independent of
+the blob digest, so stale updates cannot replace a recreated record with equal contents.
+Older records without a revision remain readable. Expired publications are rejected.
+Abandoned temporary files are reclaimed after 30 days;
 active leases protect long-running attempts. Owner-only permissions are enforced
 on Unix, and owner-restricted ACLs on Windows. Unsafe storage paths are rejected.
 No automatic size quota is imposed within the retention window; ensure sufficient
-disk space. Artifact/cache transfer and their retention policies remain future work,
-but can reuse the same blob/record store without depending on the terminal renderer.
+disk space. Library artifact records have a 24-hour retention; byte-stream cache
+callers must supply an expiry. Neither adds a background cleanup service.
 
 Exit codes:
 

@@ -91,7 +91,7 @@ func (snapshotSecrets) Resolve(context.Context, secret.Ref) (secret.Value, error
 	return secret.NewValue([]byte("sensitive-secret-value"))
 }
 
-func readSnapshot(t *testing.T, store storage.Store, id string) (storage.Record, storage.RunSnapshot, string) {
+func readSnapshot(t *testing.T, store storage.Store, id string) (storage.Record, engine.RunSnapshot, string) {
 	t.Helper()
 	record, err := store.Lookup("runs", id, time.Now())
 	if err != nil {
@@ -101,7 +101,7 @@ func readSnapshot(t *testing.T, store storage.Store, id string) (storage.Record,
 	if err := store.Read(record, &data); err != nil {
 		t.Fatal(err)
 	}
-	var snapshot storage.RunSnapshot
+	var snapshot engine.RunSnapshot
 	if err := json.Unmarshal(data.Bytes(), &snapshot); err != nil {
 		t.Fatal(err)
 	}

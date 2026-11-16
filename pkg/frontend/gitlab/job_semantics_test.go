@@ -72,7 +72,6 @@ func TestLowerCommandFlattensAllScriptSections(t *testing.T) {
 			"before_script": []any{"before one", []any{"before two"}},
 			"after_script":  []any{"after one", []any{"after two"}},
 		},
-		map[string]any{},
 		nil,
 		".",
 		"sh",
@@ -89,20 +88,6 @@ func TestLowerCommandFlattensAllScriptSections(t *testing.T) {
 		if !strings.Contains(args, sequence) {
 			t.Errorf("shell arguments do not contain %q: %#v", sequence, command.Args)
 		}
-	}
-}
-
-func TestScriptLinesFlattensNestedDefaults(t *testing.T) {
-	got, err := scriptLines(
-		map[string]any{},
-		map[string]any{"before_script": []any{"prepare", []any{"configure"}}},
-		"before_script",
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if want := []string{"prepare", "configure"}; !reflect.DeepEqual(got, want) {
-		t.Fatalf("default before_script = %#v, want %#v", got, want)
 	}
 }
 

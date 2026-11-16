@@ -56,7 +56,7 @@ func (app *application) runsCommand() *cobra.Command {
 						err = readErr
 						break
 					}
-					var snapshot storage.RunSnapshot
+					var snapshot engine.RunSnapshot
 					if readErr = json.Unmarshal(content.Bytes(), &snapshot); readErr != nil {
 						err = fmt.Errorf("decode stored run %s: %w", record.ID, readErr)
 						break

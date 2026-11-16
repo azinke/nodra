@@ -35,8 +35,8 @@ type Recorder struct {
 	mu     sync.Mutex
 	jobs   map[string]*attempt
 	ready  func(engine.JobIdentity)
-	plan   *storage.PlanSnapshot
-	run    *storage.RunSnapshot
+	plan   *engine.PlanSnapshot
+	run    *engine.RunSnapshot
 	record storage.Record
 }
 
@@ -73,12 +73,12 @@ func (recorder *Recorder) SetPlan(plan *engine.Plan) {
 	if policies != (workflow.Policies{}) {
 		policySnapshot = &policies
 	}
-	snapshot := storage.PlanSnapshot{
-		Name: plan.Name(), Variables: plan.Variables(), Policies: policySnapshot, Jobs: make([]storage.JobSnapshot, 0, len(jobs)),
+	snapshot := engine.PlanSnapshot{
+		Name: plan.Name(), Variables: plan.Variables(), Policies: policySnapshot, Jobs: make([]engine.JobSnapshot, 0, len(jobs)),
 	}
 	for _, planned := range jobs {
 		job := planned.Job()
-		snapshot.Jobs = append(snapshot.Jobs, storage.JobSnapshot{
+		snapshot.Jobs = append(snapshot.Jobs, engine.JobSnapshot{
 			ID: job.ID, Description: job.Description, Group: job.Group, Dependencies: job.Dependencies,
 			AllowFailure: job.AllowFailure, AllowFailureExitCodes: job.AllowFailureExitCodes,
 			Manual: job.Manual, ManualConfirmation: job.ManualConfirmation, Retries: job.Retries,
@@ -96,7 +96,7 @@ func (recorder *Recorder) startRun(id string) error {
 	if recorder.run != nil {
 		return fmt.Errorf("recorder already started run %s", recorder.run.ID)
 	}
-	snapshot := storage.RunSnapshot{Version: 1, ID: id, Plan: *recorder.plan}
+	snapshot := engine.RunSnapshot{Version: 1, ID: id, Plan: *recorder.plan}
 	data, err := json.Marshal(snapshot)
 	if err != nil {
 		return err

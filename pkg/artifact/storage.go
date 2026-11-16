@@ -1,0 +1,324 @@
+package artifact
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/azinke/nodra/pkg/storage"
+)
+
+const (
+	fileKind     = "artifactfiles"
+	manifestKind = "artifacts"
+	maxManifest  = 2 << 20
+	retention    = 24 * time.Hour
+)
+
+// Snapshot supplies immutable, bounded files for publication through storage.Store.
+// Implementations must not change their identity, paths, or contents during Publish.
+type Snapshot interface {
+	Identity() Identity
+	Paths() []string
+	Size(string) (int64, bool)
+	Digest(string) ([32]byte, bool)
+	Copy(context.Context, string, io.Writer) error
+}
+
+type entry struct {
+	Path   string         `json:"path"`
+	Size   int64          `json:"size"`
+	Record storage.Record `json:"record"`
+}
+
+type manifest struct {
+	Version        int     `json:"version"`
+	IdentityDigest string  `json:"identity_digest"`
+	Files          []entry `json:"files"`
+}
+
+// Stored is an immutable indexed manifest backed exclusively by storage.Store.
+// It owns no files or handles; the caller owns the store and its lifetime.
+type Stored struct {
+	store    storage.Store
+	manifest manifest
+	identity Identity
+	byPath   map[string]int
+}
+
+func manifestID(scope string, id Identity) string {
+	data, _ := json.Marshal(struct {
+		Scope    string
+		Identity Identity
+	}{scope, id})
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func validScope(scope string) bool {
+	return strings.TrimSpace(scope) != "" && len(scope) <= 4096 &&
+		utf8.ValidString(scope) && !strings.ContainsRune(scope, 0)
+}
+
+func randomID() (string, error) {
+	var data [32]byte
+	if _, err := rand.Read(data[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(data[:]), nil
+}
+
+// Publish commits each bounded file and then the attempt manifest. Scope is
+// an explicit project namespace, not an authorization boundary. Failed
+// publications may leave records that expire after 24 hours and are reclaimed
+// by normal store pruning. An attempt can be published only once per scope.
+func Publish(ctx context.Context, store storage.Store, scope string, snapshot Snapshot) (Stored, error) {
+	if ctx == nil || store == nil || snapshot == nil {
+		return Stored{}, errors.New("artifact publication requires context, store and snapshot")
+	}
+	return publish(ctx, store, scope, snapshot.Identity(), snapshot.Paths(), func(path string, destination io.Writer, limit int64) (int64, [32]byte, error) {
+		size, ok := snapshot.Size(path)
+		digest, hasDigest := snapshot.Digest(path)
+		if !ok || !hasDigest || size < 0 || size > limit {
+			return 0, [32]byte{}, errors.New("invalid artifact size or digest")
+		}
+		return size, digest, snapshot.Copy(ctx, path, destination)
+	})
+}
+
+// PublishWorkspace captures exact files from one pinned workspace directory
+// directly into the shared blob store. The producer must have stopped writing
+// before capture. It does not evaluate the output condition or materialize
+// files for a consumer. A close error may accompany a committed result.
+func PublishWorkspace(ctx context.Context, store storage.Store, scope, workspace string, id Identity, output Output) (result Stored, resultErr error) {
+	if workspace == "" {
+		return Stored{}, errors.New("artifact workspace must not be empty")
+	}
+	paths := output.Paths()
+	if _, err := NewOutput(paths, output.When()); err != nil {
+		return Stored{}, err
+	}
+	if ctx == nil || store == nil || !validScope(scope) || id.validate() != nil {
+		return Stored{}, errors.New("artifact publication requires a valid scope, identity, context and store")
+	}
+	root, err := OpenWorkspace(ctx, workspace)
+	if err != nil {
+		return Stored{}, err
+	}
+	defer func() {
+		if err := root.Close(); err != nil {
+			resultErr = errors.Join(resultErr, err)
+		}
+	}()
+	return publish(ctx, store, scope, id, paths, func(path string, destination io.Writer, limit int64) (int64, [32]byte, error) {
+		return root.CopyFile(ctx, path, destination, limit)
+	})
+}
+
+func publish(ctx context.Context, store storage.Store, scope string, id Identity, paths []string, copyFile func(string, io.Writer, int64) (int64, [32]byte, error)) (Stored, error) {
+	if ctx == nil || store == nil || !validScope(scope) || id.validate() != nil {
+		return Stored{}, errors.New("artifact publication requires a valid scope, identity, context and store")
+	}
+	if _, err := NewOutput(paths, OnSuccess); err != nil {
+		return Stored{}, err
+	}
+	now := time.Now().UTC()
+	expires := now.Add(retention)
+	m := manifest{Version: 1, IdentityDigest: manifestID(scope, id), Files: make([]entry, 0, len(paths))}
+	var total int64
+	for _, path := range paths {
+		if err := ctx.Err(); err != nil {
+			return Stored{}, err
+		}
+		fileID, err := randomID()
+		if err != nil {
+			return Stored{}, err
+		}
+		writer, err := store.NewWriter()
+		if err != nil {
+			return Stored{}, err
+		}
+		hash := sha256.New()
+		limit := min(int64(MaxFileBytes), int64(MaxTotalBytes)-total)
+		limited := &boundedWriter{ctx: ctx, dst: io.MultiWriter(writer, hash), remaining: limit}
+		size, digest, copyErr := copyFile(path, limited, limit)
+		if copyErr == nil && (size < 0 || size != limit-limited.remaining || !bytes.Equal(hash.Sum(nil), digest[:])) {
+			copyErr = errors.New("artifact content does not match snapshot")
+		}
+		if copyErr == nil {
+			copyErr = ctx.Err()
+		}
+		var record storage.Record
+		if copyErr == nil {
+			record, copyErr = writer.Commit(storage.Record{Version: 1, Kind: fileKind, ID: fileID, Created: now, Expires: expires})
+			if copyErr == nil && record.Blob != hex.EncodeToString(digest[:]) {
+				copyErr = errors.New("storage returned an incorrect artifact digest")
+			}
+		}
+		if err := errors.Join(copyErr, writer.Close()); err != nil {
+			return Stored{}, err
+		}
+		total += size
+		m.Files = append(m.Files, entry{Path: path, Size: size, Record: record})
+	}
+	data, err := json.Marshal(m)
+	if err != nil || len(data) > maxManifest {
+		return Stored{}, errors.New("artifact manifest exceeds the size limit")
+	}
+	if err := ctx.Err(); err != nil {
+		return Stored{}, err
+	}
+	_, err = storage.Publish(store, storage.Record{Version: 1, Kind: manifestKind, ID: m.IdentityDigest, Created: now, Expires: expires}, bytes.NewReader(data))
+	if err != nil {
+		return Stored{}, err
+	}
+	return newStored(store, id, m), nil
+}
+
+// Load obtains an attempt manifest by its exact scope and identity. It never
+// falls back to another scope or an earlier attempt.
+func Load(ctx context.Context, store storage.Store, scope string, id Identity) (Stored, error) {
+	if ctx == nil || store == nil || !validScope(scope) || id.validate() != nil {
+		return Stored{}, errors.New("invalid artifact lookup")
+	}
+	if err := ctx.Err(); err != nil {
+		return Stored{}, err
+	}
+	digest := manifestID(scope, id)
+	record, err := store.Lookup(manifestKind, digest, time.Now())
+	if err != nil {
+		return Stored{}, err
+	}
+	var data bytes.Buffer
+	if err := store.Read(record, &boundedWriter{ctx: ctx, dst: &data, remaining: maxManifest}); err != nil {
+		return Stored{}, err
+	}
+	decoder := json.NewDecoder(&data)
+	decoder.DisallowUnknownFields()
+	var m manifest
+	if err := decoder.Decode(&m); err != nil {
+		return Stored{}, fmt.Errorf("invalid artifact manifest: %w", err)
+	}
+	var extra any
+	if decoder.Decode(&extra) != io.EOF || m.Version != 1 || m.IdentityDigest != digest {
+		return Stored{}, errors.New("invalid artifact manifest identity or encoding")
+	}
+	paths := make([]string, 0, len(m.Files))
+	ids := make(map[string]bool, len(m.Files))
+	var total int64
+	for _, file := range m.Files {
+		paths = append(paths, file.Path)
+		r := file.Record
+		if file.Size < 0 || file.Size > MaxFileBytes || file.Size > MaxTotalBytes-total ||
+			r.Version != 1 || r.Kind != fileKind || !validDigest(r.ID) || !validDigest(r.Blob) ||
+			ids[r.ID] || !r.Created.Equal(record.Created) || !r.Expires.Equal(record.Expires) {
+			return Stored{}, errors.New("invalid artifact manifest entry")
+		}
+		ids[r.ID] = true
+		total += file.Size
+	}
+	if _, err := NewOutput(paths, OnSuccess); err != nil {
+		return Stored{}, err
+	}
+	return newStored(store, id, m), nil
+}
+
+func newStored(store storage.Store, id Identity, m manifest) Stored {
+	index := make(map[string]int, len(m.Files))
+	for i, file := range m.Files {
+		index[file.Path] = i
+	}
+	return Stored{store: store, identity: id, manifest: m, byPath: index}
+}
+
+func validDigest(value string) bool {
+	if len(value) != 64 {
+		return false
+	}
+	for _, c := range value {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func (s Stored) Identity() Identity { return s.identity }
+
+func (s Stored) Size(name string) (int64, bool) {
+	index, ok := s.byPath[name]
+	if !ok {
+		return 0, false
+	}
+	return s.manifest.Files[index].Size, true
+}
+
+func (s Stored) Digest(name string) ([32]byte, bool) {
+	var digest [32]byte
+	index, ok := s.byPath[name]
+	if !ok {
+		return digest, false
+	}
+	// Manifests are validated before constructing Stored.
+	_, err := hex.Decode(digest[:], []byte(s.manifest.Files[index].Record.Blob))
+	return digest, err == nil
+}
+
+func (s Stored) Paths() []string {
+	paths := make([]string, 0, len(s.manifest.Files))
+	for _, file := range s.manifest.Files {
+		paths = append(paths, file.Path)
+	}
+	return paths
+}
+
+// Copy verifies size and digest; callers must discard partial destination data
+// on any error. It does not create or replace workspace paths.
+func (s Stored) Copy(ctx context.Context, name string, destination io.Writer) error {
+	if ctx == nil || destination == nil || s.store == nil {
+		return errors.New("artifact copy requires context, destination and store")
+	}
+	if index, ok := s.byPath[name]; ok {
+		file := s.manifest.Files[index]
+		hash := sha256.New()
+		writer := &boundedWriter{ctx: ctx, dst: io.MultiWriter(destination, hash), remaining: file.Size}
+		if err := s.store.Read(file.Record, writer); err != nil {
+			return err
+		}
+		if writer.remaining != 0 || hex.EncodeToString(hash.Sum(nil)) != file.Record.Blob {
+			return errors.New("artifact content does not match manifest")
+		}
+		return ctx.Err()
+	}
+	return errors.New("artifact path not found")
+}
+
+type boundedWriter struct {
+	ctx       context.Context
+	dst       io.Writer
+	remaining int64
+}
+
+func (w *boundedWriter) Write(p []byte) (int, error) {
+	if err := w.ctx.Err(); err != nil {
+		return 0, err
+	}
+	if int64(len(p)) > w.remaining {
+		return 0, errors.New("artifact exceeds declared size")
+	}
+	n, err := w.dst.Write(p)
+	w.remaining -= int64(n)
+	if n != len(p) && err == nil {
+		err = io.ErrShortWrite
+	}
+	return n, err
+}

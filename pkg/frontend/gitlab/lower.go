@@ -315,7 +315,7 @@ func lower(
 			jobDefinitions := cloneVariables(workflowVariables)
 			if !inheritsVariables(resolvedJob["inherit"]) {
 				jobDefinitions = make(map[string]variable)
-			} else if inherited, ok := inheritedVariableNames(resolvedJob["inherit"]); ok {
+			} else if inherited, ok := inheritedNames(resolvedJob["inherit"], "variables"); ok {
 				filtered := make(map[string]variable, len(inherited))
 				for key := range inherited {
 					if value, exists := jobDefinitions[key]; exists {
@@ -408,7 +408,7 @@ func lower(
 					return nil, []workflow.Diagnostic{diagnostic("gitlab.resource_group.invalid", err.Error(), jobID)}
 				}
 			}
-			command, err := lowerCommand(resolvedJob, defaults, env, workspace, shell)
+			command, err := lowerCommand(resolvedJob, env, workspace, shell)
 			if err != nil {
 				return nil, []workflow.Diagnostic{diagnostic("gitlab.job.invalid", err.Error(), jobID)}
 			}

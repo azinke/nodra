@@ -99,6 +99,7 @@ pkg/secret/keyring/            OS-keyring adapter; CLI wires it explicitly
 pkg/secret/env/                explicitly mapped environment secret adapter
 pkg/storage/                   blob and record contracts
 pkg/storage/local/             private local content-addressed storage adapter
+pkg/artifact/                  artifact contracts, collection, manifests over pkg/storage
 ```
 
 Add a sibling CI frontend or execution backend only when implementing it. Keep planner,
@@ -144,6 +145,57 @@ Treat workflows and plans as immutable snapshots: constructors validate and defe
 caller-owned slices/maps. Concurrent runs must not mutate shared graphs. Retain source
 provenance and transformation origin so diagnostics can identify definitions and uses.
 The initial engine is in-memory and single-process; durable resume is not implied.
+
+### Artifact transfer foundation
+
+`pkg/artifact` owns provider-neutral output/input contracts, secure workspace collection,
+dotenv parsing, and immutable scoped run/job/attempt manifests. It does not own a storage
+directory, temporary-file store, or blob implementation. `PublishWorkspace` streams files
+directly through the injected `storage.Store`, then publishes the manifest through the same
+store; `Publish` accepts an immutable snapshot source. `Load` returns an indexed manifest
+whose concurrent `Copy` operations use the store's verified replay and leases. Manifest
+handles need no close; the caller owns the injected store's lifetime.
+
+Linux workspace collection pins one directory and uses `openat2` with
+`RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS|RESOLVE_NO_XDEV`, rejecting symlinks, mounts,
+multiply-linked files, and non-regular files. Collection supports Linux and fixed local
+Windows NTFS volumes; macOS fails closed. The Windows
+path is covered by platform tests but has not been validated natively in this environment.
+Capture rejects symlinked workspace ancestors; on Windows, writers must also close their
+file handles before capture. Producers must stop writing before collection: observed changes
+are rejected, but this is not a filesystem point-in-time snapshot against malicious same-UID
+writers. Only file bytes are retained, not executable modes. Collection checks cancellation
+between bounded copy operations; a blocked OS filesystem call cannot be interrupted.
+Limits are 256 files, 16 MiB per file, and 64 MiB total, not a store-wide disk quota.
+Failed publications may leave records that expire after 24 hours and are reclaimed by storage
+pruning. The storage root must be trusted and private; scopes partition records but are not
+authorization boundaries. Identical artifacts share blobs across scopes, so anyone with direct
+blob-store access can test for known contents. A close error after publication may accompany
+a committed result. Callers must discard partial output on read errors. The neutral
+workflow artifact selection contract requires a mandatory ordering dependency for each selected
+producer; the planner rejects its execution until safe transfer is available. The bounded
+`artifact.ParseDotenv` parser rejects duplicate names and control characters rather than using
+GitLab's last duplicate value.
+
+This is a storage/contract building block, not yet engine-integrated transfer. Snapshot
+readers can stream bytes to an explicitly chosen destination, but no safe workspace
+materialization API is provided. The local backend executes jobs against a shared workspace
+and the backend interface exposes no isolated job filesystem. Overlaying inputs there would
+risk clobbering workspace files, so the GitLab loader
+rejects producer `artifacts:` and `dependencies:`. `needs` downloads default to enabled;
+legacy plain `needs` remains accepted with Phase 1-5 scheduling-only behavior; that does not
+implement or guarantee GitLab artifact downloads. Explicit `needs:artifacts: true` remains
+rejected, while `artifacts: false` retains scheduling-only behavior. GitLab dotenv propagation,
+job cache execution, services, archives, configured artifact expiry/deletion,
+upload-on-timeout/failure policy integration, and actual producer/consumer execution remain
+unsupported. A future backend capability must provide isolated workspace context before these
+YAML forms can be accepted. In particular, producer upload selection must use the producer's
+actual success/failure/timeout outcome (not downstream `allow_failure` classification):
+GitLab `artifacts:when: always` still does not upload after a job timeout. A completed
+producer that is skipped, manual, or has no artifacts must not fail an eligible consumer,
+whereas a required artifact that expired or disappeared must fail it. Same-stage artifact
+downloads require `needs`; combining `needs` and `dependencies` needs a separately validated
+policy. None of those transfer/runtime rules are claimed by this slice.
 
 ## GitLab frontend and source resolution
 
@@ -502,6 +554,15 @@ from normal run output. Artifact/cache transfer is not enabled by this slice.
 See [CLI storage contracts](cli.md#persisted-logs-and-content-storage) for the
 implemented layout, permissions, replay, and expiration behavior.
 
+There is one persistence mechanism: logs, run snapshots, artifact files/manifests, and
+byte-stream caches all use `storage.Store`. The generic package owns blob and record
+operations; `storage/local` is its filesystem implementation. Artifact-specific identities,
+path selection, and manifests stay in `artifact`; display-only run snapshot types stay in
+`engine`. Neither the storage contract nor its local implementation imports workflow, engine,
+or artifact types. Dotenv is an artifact report parser, not a separate persistence mechanism.
+Configuration, keyring inventory, and transient terminal-viewer files have separate purposes
+and are not content-store records.
+
 Use an injected storage port for source caches, persisted redacted logs, and artifacts.
 The CLI wires a local adapter rooted at `storage.root`; embedding applications inject their
 own store and the library never discovers a root or environment variable. The local adapter
@@ -519,6 +580,30 @@ interrupted writes leave only reclaimable temporary files, never published parti
 Read failures, corruption, permission errors, and full disks surface explicitly. Cached
 source identity includes all relevant inputs and immutable revisions or content digests;
 the content digest alone is not a cache key for context-dependent source resolution.
+An error syncing a directory after atomic publication may be returned after the record
+is already visible; callers must inspect that record before retrying. Verified replay
+hashes the complete retained blob before emitting bytes. Consumer copy limits and context
+checks do not bound or interrupt that initial verification pass; the private store remains
+a trusted boundary, not a defense against arbitrary same-user modifications.
+
+`pkg/storage.Cache` provides bounded byte-stream cache records in a separate namespace.
+Callers supply a nonempty stable project/tenant scope, key, and expiry; only a
+length-encoded hash of scope and key is stored as the record ID. The hash is not an
+authorization mechanism or a way to conceal guessable secrets. Publication and replay
+are limited to 64 MiB per payload. Cache blobs contain exactly the source bytes and
+deduplicate with logs and artifacts. A generic per-publication record revision, separate
+from the content digest, prevents stale updates/replays after same-content replacement.
+Existing records without revisions remain readable; their next update assigns a revision.
+Updates retain the original expiry and reject changes to it; an expired key can be
+conditionally replaced without pruning other records. Concurrent writers can conflict
+and need a fresh source to retry. Cache requires the generic `storage.ExpiringStore`
+capability for conditional expired-record replacement and a consistent clock. The local
+store provides it without cache-specific methods or policies, and checks expiry for every
+record kind immediately before publication.
+Replay returns a miss separately from storage and corruption errors;
+callers must discard partial output on error. Failed publications may leave unreferenced
+blobs until storage pruning. This API does not restore workspace files or enable GitLab
+cache execution.
 
 Create a dedicated managed subdirectory under the configured root with owner-only directory
 and file permissions where supported; validate ownership and reject unsafe existing
@@ -545,8 +630,8 @@ persistence. Garbage collection removes only unreferenced blobs and expired mana
 under the same lock, and never deletes the configured root or user workspaces. Runs using
 ephemeral CI roots can remove those roots through the CI platform after `nod` exits. Until
 the transfer and retention contracts are implemented, reject artifact/cache requirements
-and do not claim artifact/cache transfer is available. The implemented log-only
-storage slice above does provide persisted logs.
+and do not claim artifact/cache transfer is available. The CLI currently wires persisted
+logs and run snapshots; artifact and byte-stream cache persistence are library APIs.
 
 ## Validation and acceptance criteria
 

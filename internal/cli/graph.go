@@ -20,12 +20,12 @@ func (app *application) currentGraph(plan *engine.Plan) error {
 	if policies != (workflow.Policies{}) {
 		policySnapshot = &policies
 	}
-	snapshot := storage.RunSnapshot{Version: 1, Plan: storage.PlanSnapshot{
-		Name: plan.Name(), Variables: plan.Variables(), Policies: policySnapshot, Jobs: make([]storage.JobSnapshot, 0, len(plan.Jobs())),
+	snapshot := engine.RunSnapshot{Version: 1, Plan: engine.PlanSnapshot{
+		Name: plan.Name(), Variables: plan.Variables(), Policies: policySnapshot, Jobs: make([]engine.JobSnapshot, 0, len(plan.Jobs())),
 	}}
 	for _, planned := range plan.Jobs() {
 		job := planned.Job()
-		snapshot.Plan.Jobs = append(snapshot.Plan.Jobs, storage.JobSnapshot{
+		snapshot.Plan.Jobs = append(snapshot.Plan.Jobs, engine.JobSnapshot{
 			ID: job.ID, Description: job.Description, Group: job.Group, Dependencies: job.Dependencies,
 			AllowFailure: job.AllowFailure, AllowFailureExitCodes: job.AllowFailureExitCodes,
 			Manual: job.Manual, ManualConfirmation: job.ManualConfirmation, Retries: job.Retries,
@@ -55,7 +55,7 @@ func (app *application) storedGraph(cmd *cobra.Command, id string) error {
 	if err := errors.Join(store.Read(record, &content), store.Close()); err != nil {
 		return app.failure(err, false)
 	}
-	var snapshot storage.RunSnapshot
+	var snapshot engine.RunSnapshot
 	if err := json.Unmarshal(content.Bytes(), &snapshot); err != nil {
 		return app.failure(fmt.Errorf("decode stored graph: %w", err), false)
 	}
