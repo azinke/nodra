@@ -260,6 +260,9 @@ func (graph *runGraph) groupedLines(reporter *Reporter, final, output bool) []st
 		}
 		line := prefix + reporter.jobIcon(job.status, job.allowFailure) + " " +
 			fmt.Sprintf("%-*s  %s", width, safeInline(job.id), graph.jobState(job))
+		if job.description != "" {
+			line += " · " + safeInline(job.description)
+		}
 		if len(job.dependencies) > 0 {
 			var needs []string
 			for _, dependency := range job.dependencies {

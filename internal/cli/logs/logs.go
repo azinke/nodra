@@ -66,11 +66,13 @@ func (recorder *Recorder) SetPlan(plan *engine.Plan) {
 		return
 	}
 	jobs := plan.Jobs()
-	snapshot := storage.PlanSnapshot{Jobs: make([]storage.JobSnapshot, 0, len(jobs))}
+	snapshot := storage.PlanSnapshot{
+		Name: plan.Name(), Variables: plan.Variables(), Jobs: make([]storage.JobSnapshot, 0, len(jobs)),
+	}
 	for _, planned := range jobs {
 		job := planned.Job()
 		snapshot.Jobs = append(snapshot.Jobs, storage.JobSnapshot{
-			ID: job.ID, Group: job.Group, Dependencies: job.Dependencies, AllowFailure: job.AllowFailure,
+			ID: job.ID, Description: job.Description, Group: job.Group, Dependencies: job.Dependencies, AllowFailure: job.AllowFailure,
 			Manual: job.Manual, Backend: planned.Backend(),
 		})
 	}

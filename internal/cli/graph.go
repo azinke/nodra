@@ -15,12 +15,12 @@ import (
 
 func (app *application) currentGraph(plan *engine.Plan) error {
 	snapshot := storage.RunSnapshot{Version: 1, Plan: storage.PlanSnapshot{
-		Jobs: make([]storage.JobSnapshot, 0, len(plan.Jobs())),
+		Name: plan.Name(), Variables: plan.Variables(), Jobs: make([]storage.JobSnapshot, 0, len(plan.Jobs())),
 	}}
 	for _, planned := range plan.Jobs() {
 		job := planned.Job()
 		snapshot.Plan.Jobs = append(snapshot.Plan.Jobs, storage.JobSnapshot{
-			ID: job.ID, Group: job.Group, Dependencies: job.Dependencies, AllowFailure: job.AllowFailure,
+			ID: job.ID, Description: job.Description, Group: job.Group, Dependencies: job.Dependencies, AllowFailure: job.AllowFailure,
 			Manual: job.Manual, Backend: planned.Backend(),
 		})
 	}

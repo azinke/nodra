@@ -4,39 +4,144 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 )
 
-func variables(value any) (map[string]string, error) {
+type variable struct {
+	value       string
+	expand      bool
+	expandSet   bool
+	description string
+	options     []string
+}
+
+type variableScope int
+
+const (
+	globalScope variableScope = iota
+	jobScope
+	ruleScope
+)
+
+func variables(value any, scope variableScope) (map[string]variable, error) {
 	if value == nil {
-		return map[string]string{}, nil
+		return map[string]variable{}, nil
 	}
 	mapping := configMap(value)
 	if mapping == nil {
 		return nil, errors.New("variables must be a mapping")
 	}
-	result := make(map[string]string, len(mapping))
+	result := make(map[string]variable, len(mapping))
 	for name, raw := range mapping {
 		if !variableNamePattern.MatchString(name) {
 			return nil, fmt.Errorf("invalid variable name %q", name)
 		}
-		switch variable := raw.(type) {
-		case string:
-			result[name] = variable
+		switch data := raw.(type) {
 		case map[string]any:
-			if len(variable) != 1 {
-				return nil, fmt.Errorf("variable %q supports only a value field", name)
+			if scope == ruleScope {
+				text, ok := data["value"].(string)
+				if len(data) != 1 || !ok {
+					return nil, fmt.Errorf("rule variable %q must be a scalar or {value: STRING}", name)
+				}
+				result[name] = variable{value: text, expand: true}
+				continue
 			}
-			text, ok := variable["value"].(string)
-			if !ok {
-				return nil, fmt.Errorf("variable %q requires a string value", name)
+			entry := variable{expand: true}
+			for key, item := range data {
+				switch key {
+				case "value":
+					text, ok := variableScalar(item)
+					if !ok {
+						return nil, fmt.Errorf("variable %q value must be a scalar", name)
+					}
+					entry.value = text
+				case "expand":
+					if scope == ruleScope {
+						return nil, fmt.Errorf("variable %q expand is not supported in rules", name)
+					}
+					enabled, ok := item.(bool)
+					if !ok {
+						return nil, fmt.Errorf("variable %q expand must be a boolean", name)
+					}
+					entry.expand = enabled
+					entry.expandSet = true
+				case "description":
+					if scope != globalScope {
+						return nil, fmt.Errorf("variable %q description is only supported globally", name)
+					}
+					text, ok := variableDescription(item)
+					if !ok {
+						return nil, fmt.Errorf("variable %q description must be a string", name)
+					}
+					entry.description = text
+				case "options":
+					if scope != globalScope {
+						return nil, fmt.Errorf("variable %q options are only supported globally", name)
+					}
+					items, ok := item.([]any)
+					if !ok {
+						return nil, fmt.Errorf("variable %q options must be a list of strings", name)
+					}
+					for _, option := range items {
+						text, ok := option.(string)
+						if !ok {
+							return nil, fmt.Errorf("variable %q options must be a list of strings", name)
+						}
+						entry.options = append(entry.options, text)
+					}
+				default:
+					return nil, fmt.Errorf("variable %q keyword %q is not supported", name, key)
+				}
 			}
-			result[name] = text
+			if len(entry.options) != 0 {
+				optionValue, isString := data["value"].(string)
+				found := false
+				for _, option := range entry.options {
+					found = found || isString && option == optionValue
+				}
+				if !found {
+					return nil, fmt.Errorf("variable %q value must be present in options", name)
+				}
+			}
+			result[name] = entry
 		default:
-			return nil, fmt.Errorf("variable %q must be a string or {value: STRING}", name)
+			text, ok := variableScalar(raw)
+			if !ok {
+				return nil, fmt.Errorf("variable %q must be a scalar or mapping", name)
+			}
+			result[name] = variable{value: text, expand: true}
 		}
 	}
 	return result, nil
+}
+
+func variableScalar(value any) (string, bool) {
+	switch value := value.(type) {
+	case string:
+		return value, true
+	case int:
+		return strconv.Itoa(value), true
+	case int64:
+		return strconv.FormatInt(value, 10), true
+	case uint64:
+		return strconv.FormatUint(value, 10), true
+	case float64:
+		return strconv.FormatFloat(value, 'f', -1, 64), true
+	case bool:
+		return strconv.FormatBool(value), true
+	default:
+		return "", false
+	}
+}
+
+func variableDescription(value any) (string, bool) {
+	switch value.(type) {
+	case string, int, int64, uint64:
+		return variableScalar(value)
+	default:
+		return "", false
+	}
 }
 
 func stringList(value any, field string) ([]string, error) {
@@ -80,44 +185,168 @@ func cloneMap(value map[string]any) map[string]any {
 	return result
 }
 
-func cloneStrings(values map[string]string) map[string]string {
-	copy := make(map[string]string, len(values))
+func cloneVariables(values map[string]variable) map[string]variable {
+	copy := make(map[string]variable, len(values))
 	for key, value := range values {
 		copy[key] = value
 	}
 	return copy
 }
 
-func expandVariables(environment map[string]string) map[string]string {
-	expanded := cloneStrings(environment)
-	names := make([]string, 0, len(expanded))
-	for name := range expanded {
+func expandVariables(environment map[string]variable) (map[string]string, error) {
+	return resolveVariables(environment, true)
+}
+
+func resolveVariables(environment map[string]variable, keepUnknown bool) (map[string]string, error) {
+	expanded := make(map[string]string, len(environment))
+	state := make(map[string]uint8, len(environment))
+	names := make([]string, 0, len(environment))
+	for name := range environment {
 		names = append(names, name)
 	}
 	sort.Strings(names)
-	for range 10 {
-		changed := false
-		for _, name := range names {
-			value := expandString(expanded[name], expanded)
-			if value != expanded[name] {
-				expanded[name] = value
-				changed = true
+	total := 0
+	var resolve func(string, int) (string, error)
+	resolve = func(name string, depth int) (string, error) {
+		if state[name] == 2 {
+			return expanded[name], nil
+		}
+		if state[name] == 1 {
+			return "", fmt.Errorf("circular variable reference involving %q", name)
+		}
+		if depth > 128 {
+			return "", errors.New("variable expansion exceeds maximum depth")
+		}
+		state[name] = 1
+		entry := environment[name]
+		value := entry.value
+		if entry.expand {
+			var err error
+			value, err = substituteVariables(value, func(ref string) (string, bool, error) {
+				if _, exists := environment[ref]; !exists {
+					return "", !keepUnknown, nil
+				}
+				replacement, err := resolve(ref, depth+1)
+				return replacement, true, err
+			}, true, true)
+			if err != nil {
+				return "", err
 			}
 		}
-		if !changed {
-			break
+		total += len(value)
+		if total > MaxSourceBytes {
+			return "", errors.New("expanded variables exceed size limit")
+		}
+		state[name] = 2
+		expanded[name] = value
+		return value, nil
+	}
+	for _, name := range names {
+		if _, err := resolve(name, 0); err != nil {
+			return nil, err
 		}
 	}
-	return expanded
+	return expanded, nil
 }
 
-func expandString(value string, environment map[string]string) string {
-	return variableExpansion.ReplaceAllStringFunc(value, func(reference string) string {
-		name := strings.TrimPrefix(reference, "$")
-		name = strings.Trim(name, "{}")
-		if replacement, exists := environment[name]; exists {
-			return replacement
+func expandStringBounded(value string, environment map[string]string) (string, error) {
+	return substituteVariables(value, func(name string) (string, bool, error) {
+		return environment[name], true, nil
+	}, false, true)
+}
+
+func expandWorkflowName(value string, environment map[string]string) (string, error) {
+	return substituteVariables(value, func(name string) (string, bool, error) {
+		return environment[name], true, nil
+	}, true, false)
+}
+
+func rawVariables(values map[string]variable) map[string]string {
+	raw := make(map[string]string, len(values))
+	for name, value := range values {
+		raw[name] = value.value
+	}
+	return raw
+}
+
+func substituteVariables(value string, lookup func(string) (string, bool, error), percent, escapes bool) (string, error) {
+	if len(value) > MaxSourceBytes {
+		return "", errors.New("expanded variables exceed size limit")
+	}
+	var b strings.Builder
+	last, search := 0, 0
+	for search < len(value) {
+		index := strings.IndexByte(value[search:], '$')
+		if percent {
+			percentIndex := strings.IndexByte(value[search:], '%')
+			if percentIndex >= 0 && (index < 0 || percentIndex < index) {
+				index = percentIndex
+			}
 		}
-		return reference
-	})
+		if index < 0 {
+			break
+		}
+		start := search + index
+		search = start + 1
+		if search >= len(value) {
+			break
+		}
+		marker := value[start]
+		if value[search] == marker && escapes {
+			search++
+			continue
+		}
+		braced := marker == '$' && value[search] == '{'
+		if braced {
+			search++
+		}
+		nameStart := search
+		if search >= len(value) || !variableInitial(value[search]) {
+			continue
+		}
+		search++
+		for search < len(value) && (variableInitial(value[search]) || value[search] >= '0' && value[search] <= '9') {
+			search++
+		}
+		name := value[nameStart:search]
+		if braced || marker == '%' {
+			endMarker := byte('}')
+			if marker == '%' {
+				endMarker = '%'
+			}
+			if search >= len(value) || value[search] != endMarker {
+				continue
+			}
+			search++
+		}
+		end := search
+		replacement, exists, err := lookup(name)
+		if err != nil {
+			return "", err
+		}
+		if !exists {
+			continue
+		}
+		if b.Len()+start-last+len(replacement) > MaxSourceBytes {
+			return "", errors.New("expanded variables exceed size limit")
+		}
+		if last == 0 {
+			b.Grow(len(value))
+		}
+		b.WriteString(value[last:start])
+		b.WriteString(replacement)
+		last = end
+	}
+	if b.Len()+len(value)-last > MaxSourceBytes {
+		return "", errors.New("expanded variables exceed size limit")
+	}
+	if last == 0 {
+		return value, nil
+	}
+	b.WriteString(value[last:])
+	return b.String(), nil
+}
+
+func variableInitial(c byte) bool {
+	return c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
 }

@@ -41,6 +41,7 @@ type Group struct {
 
 type Job struct {
 	ID           string       `json:"id"`
+	Description  string       `json:"description,omitempty"`
 	Action       Command      `json:"command"`
 	Group        *Group       `json:"group,omitempty"`
 	Dependencies []Dependency `json:"dependencies,omitempty"`
@@ -51,13 +52,33 @@ type Job struct {
 	Secrets map[string]string `json:"secrets,omitempty"`
 }
 
+// VariableDefinition contains public workflow metadata, never a variable value.
+type VariableDefinition struct {
+	Name        string   `json:"name"`
+	Description string   `json:"description,omitempty"`
+	Options     []string `json:"options,omitempty"`
+	Expand      *bool    `json:"expand,omitempty"`
+}
+
 type Workflow struct {
-	jobs []Job
-	byID map[string]int
+	name      string
+	jobs      []Job
+	byID      map[string]int
+	variables []VariableDefinition
 }
 
 // New validates jobs and returns an immutable workflow snapshot.
 func New(jobs []Job) (Workflow, error) {
+	return NewWithMetadata(jobs, "", nil)
+}
+
+// NewWithName validates jobs and associates a provider-neutral workflow name.
+func NewWithName(jobs []Job, name string) (Workflow, error) {
+	return NewWithMetadata(jobs, name, nil)
+}
+
+// NewWithMetadata validates and snapshots jobs and public variable definitions.
+func NewWithMetadata(jobs []Job, name string, variables []VariableDefinition) (Workflow, error) {
 	copyOfJobs := cloneJobs(jobs)
 	diagnostics := validateJobs(copyOfJobs)
 	if len(diagnostics) > 0 {
@@ -68,7 +89,15 @@ func New(jobs []Job) (Workflow, error) {
 	for i, job := range copyOfJobs {
 		byID[job.ID] = i
 	}
-	return Workflow{jobs: copyOfJobs, byID: byID}, nil
+	return Workflow{name: name, jobs: copyOfJobs, byID: byID, variables: cloneVariableDefinitions(variables)}, nil
+}
+
+func (w Workflow) Name() string {
+	return w.name
+}
+
+func (w Workflow) Variables() []VariableDefinition {
+	return cloneVariableDefinitions(w.variables)
 }
 
 func (w Workflow) Jobs() []Job {
@@ -246,4 +275,17 @@ func cloneJob(job Job) Job {
 	}
 	job.Dependencies = append([]Dependency(nil), job.Dependencies...)
 	return job
+}
+
+func cloneVariableDefinitions(variables []VariableDefinition) []VariableDefinition {
+	cloned := make([]VariableDefinition, len(variables))
+	for i, variable := range variables {
+		cloned[i] = variable
+		cloned[i].Options = append([]string(nil), variable.Options...)
+		if variable.Expand != nil {
+			expand := *variable.Expand
+			cloned[i].Expand = &expand
+		}
+	}
+	return cloned
 }

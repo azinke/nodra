@@ -373,7 +373,14 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 		return nil
 	}
 	if operation == "validate" {
-		app.outcome.Data = map[string]any{"valid": true, "jobs": loaded.Workflow.Len(), "sources": loaded.Sources}
+		data := map[string]any{"valid": true, "jobs": loaded.Workflow.Len(), "sources": loaded.Sources}
+		if loaded.Workflow.Name() != "" {
+			data["name"] = loaded.Workflow.Name()
+		}
+		if variables := loaded.Workflow.Variables(); len(variables) > 0 {
+			data["variables"] = variables
+		}
+		app.outcome.Data = data
 		return nil
 	}
 	if operation == "plan" {
@@ -381,7 +388,14 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 		for _, job := range planned.Plan.Jobs() {
 			jobs = append(jobs, plannedJob{Job: job.Job(), Backend: job.Backend()})
 		}
-		app.outcome.Data = map[string]any{"jobs": jobs, "sources": loaded.Sources}
+		data := map[string]any{"jobs": jobs, "sources": loaded.Sources}
+		if planned.Plan.Name() != "" {
+			data["name"] = planned.Plan.Name()
+		}
+		if variables := planned.Plan.Variables(); len(variables) > 0 {
+			data["variables"] = variables
+		}
+		app.outcome.Data = data
 		return nil
 	}
 	if operation == "graph" {

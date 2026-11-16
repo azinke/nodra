@@ -120,7 +120,7 @@ func (e *engine) Plan(ctx context.Context, request PlanRequest) (PlanResult, err
 		return PlanResult{Diagnostics: diagnostics}, nil
 	}
 	return PlanResult{
-		Plan:        &Plan{jobs: planned},
+		Plan:        &Plan{name: request.Workflow.Name(), variables: request.Workflow.Variables(), jobs: planned},
 		Diagnostics: append([]workflow.Diagnostic(nil), diagnostics...),
 	}, nil
 }

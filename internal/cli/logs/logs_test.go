@@ -118,7 +118,10 @@ func TestRunSnapshotPersistsInitialGraphAndTerminalResultsWithoutSecrets(t *test
 				if event.Type == engine.EventRunStarted {
 					record, snapshot, _ := readSnapshot(t, store, event.RunID)
 					initialRecord = record
-					if snapshot.ID != event.RunID || snapshot.Result != nil || len(snapshot.Plan.Jobs) != 2 {
+					if snapshot.ID != event.RunID || snapshot.Result != nil || len(snapshot.Plan.Jobs) != 2 ||
+						snapshot.Plan.Name != "Release" || len(snapshot.Plan.Variables) != 1 ||
+						snapshot.Plan.Variables[0].Name != "TARGET" || snapshot.Plan.Variables[0].Expand == nil ||
+						*snapshot.Plan.Variables[0].Expand {
 						t.Fatalf("initial plan missing before run: %+v", snapshot)
 					}
 					if group := snapshot.Plan.Jobs[1].Group; group == nil || *group != (workflow.Group{Name: "Deploy:Blue", Order: 3}) {
@@ -148,9 +151,9 @@ func TestRunSnapshotPersistsInitialGraphAndTerminalResultsWithoutSecrets(t *test
 			if err != nil {
 				t.Fatal(err)
 			}
-			graph, err := workflow.New([]workflow.Job{
+			graph, err := workflow.NewWithMetadata([]workflow.Job{
 				{
-					ID: "build", Action: workflow.Command{
+					ID: "build", Description: "Compile the application", Action: workflow.Command{
 						Path: "sensitive-command", Args: []string{"sensitive-argument"},
 						Dir: "sensitive-directory", Env: map[string]string{"SENSITIVE_ENV": "sensitive-env-value"},
 					},
@@ -162,7 +165,9 @@ func TestRunSnapshotPersistsInitialGraphAndTerminalResultsWithoutSecrets(t *test
 					Group:        &workflow.Group{Name: "Deploy:Blue", Order: 3},
 					Manual:       true, AllowFailure: true,
 				},
-			})
+			}, "Release", []workflow.VariableDefinition{{
+				Name: "TARGET", Description: "Deployment destination", Options: []string{"staging"}, Expand: boolPointer(false),
+			}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -193,6 +198,10 @@ func TestRunSnapshotPersistsInitialGraphAndTerminalResultsWithoutSecrets(t *test
 			if snapshot.Result == nil {
 				t.Fatal("terminal result missing")
 			}
+			if snapshot.Result.WorkflowName != "Release" || len(snapshot.Result.Variables) != 1 ||
+				snapshot.Result.Variables[0].Name != "TARGET" || snapshot.Result.Jobs[0].Description != "Compile the application" {
+				t.Fatalf("terminal result metadata missing: %+v", snapshot.Result)
+			}
 			want := result
 			want.Diagnostics = nil
 			if !reflect.DeepEqual(*snapshot.Result, want) {
@@ -221,6 +230,9 @@ func TestRunSnapshotPersistsInitialGraphAndTerminalResultsWithoutSecrets(t *test
 		})
 	}
 }
+
+func boolPointer(value bool) *bool { return &value }
+
 func TestFailedPublicationNeverAdvertisesLog(t *testing.T) {
 	store, err := storelocal.Open(t.TempDir())
 	if err != nil {

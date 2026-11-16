@@ -38,6 +38,10 @@ fields (including incorrect case), null values, duplicate object members,
 multiple documents, invalid versions, invalid graphs, and unsupported execution
 fields are rejected. `validate` and `plan` check local executables/directories
 without executing commands or resolving secrets.
+Neutral JSON workflows may also specify a top-level `name`, per-job
+`description`, and a `variables` map containing display metadata
+(`description`, `options`, and `expand`); this map does not set environment
+values.
 
 Select `--frontend gitlab --file .gitlab-ci.yml` (or set `frontend: gitlab` in
 settings) to load GitLab CI YAML. Keyword scope is compared with GitLab's editor
@@ -49,10 +53,10 @@ runtime specification. Only the forms below are implemented:
 | Area | Supported behavior |
 | --- | --- |
 | Loading and merge | Local `include` paths/globs under the workspace; include files merge in order and the root file wins. YAML anchors/aliases, map merge keys, hidden job templates, and `extends` deep merges are supported. Arrays are replaced. |
-| Defaults and variables | `default` keys `image`, `before_script`, `after_script`, `retry`, and `timeout`; `inherit:default` and `inherit:variables`; top-level, job, workflow-rule, and job-rule variables. `--env NAME=VALUE` values are available as pipeline variables. `default:variables` is a Nodra extension. |
-| Pipeline and jobs | `stages`, `workflow:rules`, `stage`, `script`, `before_script`, `after_script`, `image`/`image:name`, `extends`, and `variables`. The default stages are `.pre`, `build`, `test`, `deploy`, `.post`. |
+| Defaults and variables | `default` keys `image`, `before_script`, `after_script`, `retry`, and `timeout`; `inherit:default` and `inherit:variables`; top-level, job, workflow-rule, and job-rule variables. Root variables support `value`, `description`, `options`, and `expand`; job variables support `value` and `expand`. Scalar YAML values are converted to strings. `--env NAME=VALUE` supplies higher-precedence pipeline variables. `default:variables` and rule variable `{value: ...}` mappings are Nodra extensions. |
+| Pipeline and jobs | `stages`, `workflow:name`, `workflow:rules`, job `description`, `stage`, `script`, `before_script`, `after_script`, `image`/`image:name`, `extends`, and `variables`. Script and stage arrays can be nested up to 10 levels (including the outer array), with at most 100,000 values. The default stages are `.pre`, `build`, `test`, `deploy`, `.post`. |
 | Eligibility and graph | Ordered first-match `rules` with `if`, `exists`, `when`, `allow_failure`, and `variables`; `needs` job lists, `optional`, `needs: []`, and `needs:artifacts: false`; implicit prior-stage barriers. `rules:if` supports variables, parentheses, `!`, `&&`, `||`, `==`, `!=`, `=~`, and `!~`. |
-| Policies | `when: on_success`, `on_failure`, `always`, or `manual`; boolean `allow_failure`; retry is limited to zero retries (positive retry counts are not available); positive Go-duration `timeout` values. Top-level `retry` and `timeout` are Nodra extensions. |
+| Policies | `when: on_success`, `on_failure`, `always`, or `manual`; boolean `allow_failure`; retry is limited to zero retries (positive retry counts are not available); positive Go-duration or GitLab-style human-readable `timeout` values. Top-level `retry` and `timeout` are Nodra extensions. |
 | Image execution | `image` names run as OCI containers using the first available `podman` or `docker` on the explicitly configured `PATH`. The workspace is mounted read-write at `/workspace`; `--offline` disables image pulls. |
 
 GitLab scripts default to `sh`. Use `--shell bash` (or an executable path) with
@@ -74,13 +78,35 @@ tag semantics, not an accepted keyword.
 | --- | --- |
 | Supported | `$schema` string metadata (ignored during execution). |
 | Partial | The forms in the feature table above; the frontend deliberately supports only a strict subset of each schema keyword's GitLab behavior. |
-| Unsupported | Root `cache`, `services`, and `spec`; the special `pages` job; job keywords `artifacts`, `cache`, `coverage`, `dast_configuration`, `dependencies`, `description`, `environment`, `except`, `hooks`, `id_tokens`, `identity`, `inputs`, `interruptible`, `manual_confirmation`, `only`, `pages`, `parallel`, `publish`, `release`, `resource_group`, `run`, `secrets`, `services`, `start_in`, `tags`, and `trigger`; and YAML `!reference` tags. Unsupported behavior is rejected, not ignored. |
+| Unsupported | Root `cache`, `services`, and `spec`; the special `pages` job; job keywords `artifacts`, `cache`, `coverage`, `dast_configuration`, `dependencies`, `environment`, `except`, `hooks`, `id_tokens`, `identity`, `inputs`, `interruptible`, `manual_confirmation`, `only`, `pages`, `parallel`, `publish`, `release`, `resource_group`, `run`, `secrets`, `services`, `start_in`, `tags`, and `trigger`; and YAML `!reference` tags. Unsupported behavior is rejected, not ignored. |
 
-The root `retry` and `timeout` keywords and `default:variables` are existing
-Nodra extensions outside this pinned schema baseline; their supported forms
-remain restricted as described above. A mapping-valued `timeout`, or a
+The root `retry` and `timeout` keywords, `default:variables`, and rule
+variable `{value: ...}` mappings are existing Nodra extensions outside this
+pinned schema baseline; their supported forms remain restricted as described
+above. A mapping-valued `timeout`, or a
 `retry` mapping containing job fields, is classified as a job with that name;
 the root extension forms remain available.
+
+Workflow names are expanded using pipeline and matched workflow-rule variables,
+trimmed, and truncated to 255 characters after expansion. Job descriptions are
+literal strings of at most 128 characters. Global variable descriptions,
+options, and explicit expansion flags are retained as workflow metadata; supplied
+variable values are not copied into that metadata. `expand: false` preserves a
+variable's literal value, including when referenced by another variable.
+Rules compare unexpanded variable values. Unknown references in job variables
+remain literal; in workflow names they expand to empty. Cycles, excessive
+expansion depth, and expanded values exceeding the frontend's size bound are
+errors.
+Direct undefined references in image names expand to empty; an image name that
+then becomes empty is rejected. Unlike GitLab Runner, Nodra preserves unknown
+references embedded in job-variable values, including values used in images;
+supply all variables needed for image selection explicitly.
+
+GitLab-style timeouts include forms such as `1 hour 30 minutes`, `2h20min`,
+`one hour`, and `1:20`; they must be shorter than 30 days. Existing positive Go
+durations remain accepted, including those of 30 days or longer. Human-readable
+parsing is bounded to 256 bytes and 32 components. Some ChronicDuration fraction and
+ordinal expressions are not supported and are rejected rather than guessed.
 
 ```yaml
 stages: [build, test]

@@ -17,19 +17,25 @@ func (reporter *Reporter) writeGraph(content GraphContent) error {
 	jobs := make([]workflow.Job, 0, len(content.Plan.Jobs))
 	for _, job := range content.Plan.Jobs {
 		jobs = append(jobs, workflow.Job{
-			ID: job.ID, Dependencies: job.Dependencies,
+			ID: job.ID, Description: job.Description, Dependencies: job.Dependencies,
 			AllowFailure: job.AllowFailure, Manual: job.Manual, Group: job.Group,
 		})
 	}
 	graph := graphForJobs(jobs)
+	graph.name = content.Plan.Name
 	if content.Result != nil {
 		graph.finish(*content.Result)
 	}
-	return writeFull(reporter.options.Stdout, []byte(strings.Join(graph.lines(reporter, true), "\n")+"\n"))
+	lines := graph.lines(reporter, true)
+	if graph.name != "" {
+		lines = append([]string{"Workflow: " + safeInline(graph.name)}, lines...)
+	}
+	return writeFull(reporter.options.Stdout, []byte(strings.Join(lines, "\n")+"\n"))
 }
 
 type graphJob struct {
 	id           string
+	description  string
 	attemptID    string
 	dependencies []workflow.Dependency
 	allowFailure bool
@@ -47,6 +53,7 @@ type graphRow struct {
 }
 
 type runGraph struct {
+	name     string
 	jobs     map[string]*graphJob
 	rows     []graphRow
 	compact  bool
@@ -84,7 +91,9 @@ func newRunGraph(plan *engine.Plan) *runGraph {
 	for _, planned := range plan.Jobs() {
 		jobs = append(jobs, planned.Job())
 	}
-	return graphForJobs(jobs)
+	graph := graphForJobs(jobs)
+	graph.name = plan.Name()
+	return graph
 }
 
 func graphForJobs(jobs []workflow.Job) *runGraph {
@@ -93,7 +102,7 @@ func graphForJobs(jobs []workflow.Job) *runGraph {
 	remaining := make(map[string]int)
 	for _, job := range jobs {
 		view := &graphJob{
-			id: job.ID, dependencies: job.Dependencies,
+			id: job.ID, description: job.Description, dependencies: job.Dependencies,
 			allowFailure: job.AllowFailure, status: string(engine.StatusPending),
 		}
 		graph.jobs[job.ID] = view
@@ -337,6 +346,9 @@ func (graph *runGraph) lines(reporter *Reporter, final bool) []string {
 			job := row.job
 			line = reporter.graphPrefix(row.prefix, job)
 			line += fmt.Sprintf("%-*s  %s", width, safeInline(job.id), graph.jobState(job))
+			if job.description != "" {
+				line += " · " + safeInline(job.description)
+			}
 			var policies []string
 			for _, dependency := range job.dependencies {
 				if graph.compact || dependency.Condition != "" && dependency.Condition != workflow.OnSuccess {
@@ -461,8 +473,12 @@ func (graph *runGraph) runLines(reporter *Reporter, final bool) []string {
 		if !final && active < 0 && job.status == string(engine.StatusRunning) {
 			active = len(lines)
 		}
-		lines = append(lines, reporter.jobIcon(job.status, job.allowFailure)+"  "+
-			fmt.Sprintf("%-*s  %s", width, safeInline(job.id), graph.jobState(job)))
+		line := reporter.jobIcon(job.status, job.allowFailure) + "  " +
+			fmt.Sprintf("%-*s  %s", width, safeInline(job.id), graph.jobState(job))
+		if job.description != "" {
+			line += " · " + safeInline(job.description)
+		}
+		lines = append(lines, line)
 		lines = append(lines, graph.jobOutput(reporter, job, final)...)
 	}
 	if !final {

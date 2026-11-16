@@ -6,28 +6,30 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/azinke/nodra/pkg/workflow"
 )
 
 var (
 	variableNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
-	variableExpansion   = regexp.MustCompile(`\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?`)
 	topLevelKeywords    = set(
 		"$schema", "stages", "variables", "default", "include", "workflow",
 		"image", "before_script", "after_script",
 	)
 	topLevelExtensions               = set("retry", "timeout")
+	defaultKeywords                  = set("image", "before_script", "after_script", "retry", "timeout", "variables")
+	needKeywords                     = set("job", "optional", "artifacts")
 	knownUnsupportedTopLevelKeywords = set("cache", "services", "spec")
 	topLevelSpecialJobs              = set("pages")
 	jobKeywords                      = set(
 		"script", "stage", "extends", "variables", "before_script", "after_script",
-		"image", "needs", "when", "allow_failure", "retry", "timeout", "rules", "inherit",
+		"image", "needs", "when", "allow_failure", "retry", "timeout", "rules", "inherit", "description",
 	)
 	knownUnsupportedJobKeywords = set(
 		"only", "except", "dependencies", "parallel", "environment", "tags", "services",
 		"cache", "artifacts", "resource_group", "interruptible", "trigger", "release",
-		"coverage", "dast_configuration", "description", "secrets", "id_tokens", "identity",
+		"coverage", "dast_configuration", "secrets", "id_tokens", "identity",
 		"hooks", "start_in", "pages", "manual_confirmation", "run", "inputs", "publish",
 	)
 )
@@ -66,7 +68,12 @@ func isTopLevelKeyword(config map[string]any, key string) bool {
 	}
 }
 
-func lower(config map[string]any, workspace string, suppliedVariables map[string]string, shell string) ([]workflow.Job, []workflow.Diagnostic) {
+type lowerMetadata struct {
+	name      string
+	variables []workflow.VariableDefinition
+}
+
+func lower(config map[string]any, workspace string, suppliedVariables map[string]string, shell string, metadata *lowerMetadata) ([]workflow.Job, []workflow.Diagnostic) {
 	for key := range config {
 		if isTopLevelKeyword(config, key) {
 			if key == "$schema" {
@@ -103,18 +110,33 @@ func lower(config map[string]any, workspace string, suppliedVariables map[string
 		}
 	}
 	for key := range defaults {
-		if !hasKey(set("image", "before_script", "after_script", "retry", "timeout", "variables"), key) {
+		if !hasKey(defaultKeywords, key) {
 			return nil, []workflow.Diagnostic{diagnostic("gitlab.keyword.default", fmt.Sprintf("default keyword %q is not supported", key), "")}
 		}
 	}
-	globalVariables, err := variables(config["variables"])
+	if _, err := variables(defaults["variables"], jobScope); err != nil {
+		return nil, []workflow.Diagnostic{diagnostic("gitlab.variables.invalid", err.Error(), "")}
+	}
+	globalVariables, err := variables(config["variables"], globalScope)
 	if err != nil {
 		return nil, []workflow.Diagnostic{diagnostic("gitlab.variables.invalid", err.Error(), "")}
 	}
-	for key, value := range suppliedVariables {
-		globalVariables[key] = value
+	for name, entry := range globalVariables {
+		if entry.description == "" && len(entry.options) == 0 && !entry.expandSet {
+			continue
+		}
+		definition := workflow.VariableDefinition{Name: name, Description: entry.description, Options: entry.options}
+		if entry.expandSet {
+			enabled := entry.expand
+			definition.Expand = &enabled
+		}
+		metadata.variables = append(metadata.variables, definition)
 	}
-	globalVariables = expandVariables(globalVariables)
+	sort.Slice(metadata.variables, func(i, j int) bool { return metadata.variables[i].Name < metadata.variables[j].Name })
+	supplied := make(map[string]variable, len(suppliedVariables))
+	for key, value := range suppliedVariables {
+		supplied[key] = variable{value: value, expand: true}
+	}
 	stages, err := stages(config["stages"])
 	if err != nil {
 		return nil, []workflow.Diagnostic{diagnostic("gitlab.stages.invalid", err.Error(), "")}
@@ -160,20 +182,47 @@ func lower(config map[string]any, workspace string, suppliedVariables map[string
 	}
 	sort.Strings(names)
 
-	workflowVariables := cloneStrings(globalVariables)
+	workflowVariables := cloneVariables(globalVariables)
+	for key, value := range supplied {
+		workflowVariables[key] = value
+	}
+	workflowEnv := rawVariables(workflowVariables)
 	if value := configMap(config["workflow"]); value != nil {
-		rules, _ := value["rules"].([]any)
-		matched, ruleVariables, err := evaluateRules(rules, workflowVariables, workspace)
-		if err != nil {
-			return nil, []workflow.Diagnostic{diagnostic("gitlab.workflow.rules", err.Error(), "")}
+		if rules, exists := value["rules"]; exists {
+			matched, ruleVariables, err := evaluateRules(rules.([]any), workflowEnv, workspace)
+			if err != nil {
+				return nil, []workflow.Diagnostic{diagnostic("gitlab.workflow.rules", err.Error(), "")}
+			}
+			if !matched {
+				return nil, []workflow.Diagnostic{diagnostic("gitlab.workflow.excluded", "workflow rules exclude this pipeline", "")}
+			}
+			for key, variable := range ruleVariables {
+				workflowVariables[key] = variable
+			}
+			for key, variable := range supplied {
+				workflowVariables[key] = variable
+			}
 		}
-		if !matched {
-			return nil, []workflow.Diagnostic{diagnostic("gitlab.workflow.excluded", "workflow rules exclude this pipeline", "")}
+		if name, ok := value["name"].(string); ok {
+			workflowEnv, err = resolveVariables(workflowVariables, false)
+			if err != nil {
+				return nil, []workflow.Diagnostic{diagnostic("gitlab.variables.invalid", err.Error(), "")}
+			}
+			expanded, err := expandWorkflowName(name, workflowEnv)
+			if err != nil {
+				return nil, []workflow.Diagnostic{diagnostic("gitlab.workflow.invalid", err.Error(), "")}
+			}
+			name = strings.TrimSpace(expanded)
+			for index, offset := 0, 0; offset < len(name); index++ {
+				if index == 255 {
+					name = name[:offset]
+					break
+				}
+				_, width := utf8.DecodeRuneInString(name[offset:])
+				offset += width
+			}
+			metadata.name = name
 		}
-		for key, value := range ruleVariables {
-			workflowVariables[key] = value
-		}
-		workflowVariables = expandVariables(workflowVariables)
 	}
 
 	stageIndex := make(map[string]int, len(stages))
@@ -192,27 +241,38 @@ func lower(config map[string]any, workspace string, suppliedVariables map[string
 			return nil, []workflow.Diagnostic{diagnostic("gitlab.inherit.invalid", err.Error(), name)}
 		}
 		applyDefaults(resolvedJob, defaults, resolvedJob["inherit"])
-		jobVariables, err := variables(resolvedJob["variables"])
+		jobVariables, err := variables(resolvedJob["variables"], jobScope)
 		if err != nil {
 			return nil, []workflow.Diagnostic{diagnostic("gitlab.variables.invalid", err.Error(), name)}
 		}
-		env := cloneStrings(workflowVariables)
-		if !inheritsVariables(resolvedJob["inherit"]) {
-			env = cloneStrings(workflowVariables)
-			for key := range env {
-				delete(env, key)
+		description := ""
+		if raw, exists := resolvedJob["description"]; exists {
+			var ok bool
+			description, ok = raw.(string)
+			if !ok || utf8.RuneCountInString(description) > 128 {
+				return nil, []workflow.Diagnostic{diagnostic("gitlab.job.invalid", "description must be a string of at most 128 characters", name)}
 			}
+			if strings.TrimSpace(description) == "" {
+				description = ""
+			}
+		}
+		jobDefinitions := cloneVariables(workflowVariables)
+		if !inheritsVariables(resolvedJob["inherit"]) {
+			jobDefinitions = make(map[string]variable)
 		} else if inherited, ok := inheritedVariableNames(resolvedJob["inherit"]); ok {
-			filtered := make(map[string]string, len(inherited))
+			filtered := make(map[string]variable, len(inherited))
 			for key := range inherited {
-				if value, exists := env[key]; exists {
+				if value, exists := jobDefinitions[key]; exists {
 					filtered[key] = value
 				}
 			}
-			env = filtered
+			jobDefinitions = filtered
 		}
 		for key, value := range jobVariables {
-			env[key] = value
+			jobDefinitions[key] = value
+		}
+		for key, value := range supplied {
+			jobDefinitions[key] = value
 		}
 		stage := "test"
 		if value, ok := resolvedJob["stage"].(string); ok {
@@ -221,6 +281,13 @@ func lower(config map[string]any, workspace string, suppliedVariables map[string
 		if _, ok := stageIndex[stage]; !ok {
 			return nil, []workflow.Diagnostic{diagnostic("gitlab.stage.unknown", fmt.Sprintf("job uses undefined stage %q", stage), name)}
 		}
+		if _, exists := jobDefinitions["CI_JOB_NAME"]; !exists {
+			jobDefinitions["CI_JOB_NAME"] = variable{value: name, expand: false}
+		}
+		if _, exists := jobDefinitions["CI_JOB_STAGE"]; !exists {
+			jobDefinitions["CI_JOB_STAGE"] = variable{value: stage, expand: false}
+		}
+		env := rawVariables(jobDefinitions)
 		when, allowFailure, includedByRules, ruleVars, err := jobPolicy(resolvedJob, env, workspace)
 		if err != nil {
 			return nil, []workflow.Diagnostic{diagnostic("gitlab.rules.invalid", err.Error(), name)}
@@ -228,10 +295,23 @@ func lower(config map[string]any, workspace string, suppliedVariables map[string
 		if !includedByRules || when == "never" {
 			continue
 		}
-		for key, value := range ruleVars {
-			env[key] = value
+		if len(ruleVars) > 0 {
+			for key, value := range ruleVars {
+				jobDefinitions[key] = value
+			}
+			for key, value := range supplied {
+				jobDefinitions[key] = value
+			}
 		}
-		env = expandVariables(env)
+		if resolvedJob["image"] != nil {
+			jobDefinitions["CI_PROJECT_DIR"] = variable{value: "/workspace", expand: false}
+		} else if _, exists := jobDefinitions["CI_PROJECT_DIR"]; !exists {
+			jobDefinitions["CI_PROJECT_DIR"] = variable{value: workspace, expand: false}
+		}
+		env, err = expandVariables(jobDefinitions)
+		if err != nil {
+			return nil, []workflow.Diagnostic{diagnostic("gitlab.variables.invalid", err.Error(), name)}
+		}
 		if when != "on_success" && when != "on_failure" && when != "always" && when != "manual" {
 			return nil, []workflow.Diagnostic{diagnostic("gitlab.when.unsupported", fmt.Sprintf("when: %q is not supported", when), name)}
 		}
@@ -263,6 +343,7 @@ func lower(config map[string]any, workspace string, suppliedVariables map[string
 		command.Timeout = timeout
 		included = append(included, workflow.Job{
 			ID: name, Action: command, Group: &workflow.Group{Name: stage, Order: stageIndex[stage]},
+			Description:  description,
 			AllowFailure: allowFailure, Manual: when == "manual",
 			Retries: retries,
 		})
@@ -360,7 +441,7 @@ func stages(value any) ([]string, error) {
 	if value == nil {
 		return []string{".pre", "build", "test", "deploy", ".post"}, nil
 	}
-	names, err := stringList(value, "stages")
+	names, err := flattenNestedStringList(value, "stages", maxNestedScriptDepth)
 	if err != nil {
 		return nil, err
 	}
@@ -402,7 +483,7 @@ func needs(value any) ([]need, bool, error) {
 			result = append(result, need{job: value})
 		case map[string]any:
 			for key := range value {
-				if !hasKey(set("job", "optional", "artifacts"), key) {
+				if !hasKey(needKeywords, key) {
 					return nil, false, fmt.Errorf("needs keyword %q is not supported", key)
 				}
 			}

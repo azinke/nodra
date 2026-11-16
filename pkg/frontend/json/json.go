@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"time"
 
 	"github.com/azinke/nodra/pkg/engine"
@@ -22,18 +23,27 @@ const MaxSourceBytes = 8 << 20
 type Frontend struct{}
 
 type document struct {
-	Version int   `json:"version"`
-	Jobs    []job `json:"jobs"`
+	Version   int                           `json:"version"`
+	Name      string                        `json:"name"`
+	Variables map[string]variableDefinition `json:"variables"`
+	Jobs      []job                         `json:"jobs"`
 }
 
 type job struct {
 	ID           string            `json:"id"`
+	Description  string            `json:"description"`
 	Command      command           `json:"command"`
 	Dependencies []dependency      `json:"dependencies"`
 	AllowFailure bool              `json:"allow_failure"`
 	Manual       bool              `json:"manual"`
 	Retries      int               `json:"retries"`
 	Secrets      map[string]string `json:"secrets"`
+}
+
+type variableDefinition struct {
+	Description string   `json:"description"`
+	Options     []string `json:"options"`
+	Expand      *bool    `json:"expand"`
 }
 
 type command struct {
@@ -123,13 +133,25 @@ func (Frontend) Load(ctx context.Context, request engine.LoadRequest) (engine.Lo
 			deps[i] = workflow.Dependency{JobID: dep.JobID, Condition: condition, Optional: dep.Optional}
 		}
 		jobs = append(jobs, workflow.Job{
-			ID: item.ID, Action: workflow.Command{Path: item.Command.Path, Args: item.Command.Args,
+			ID: item.ID, Description: item.Description, Action: workflow.Command{Path: item.Command.Path, Args: item.Command.Args,
 				Dir: item.Command.Dir, Env: item.Command.Env, Timeout: timeout},
 			Dependencies: deps, AllowFailure: item.AllowFailure, Manual: item.Manual, Retries: item.Retries,
 			Secrets: item.Secrets,
 		})
 	}
-	wf, err := workflow.New(jobs)
+	variableNames := make([]string, 0, len(doc.Variables))
+	for name := range doc.Variables {
+		variableNames = append(variableNames, name)
+	}
+	sort.Strings(variableNames)
+	variables := make([]workflow.VariableDefinition, 0, len(doc.Variables))
+	for _, name := range variableNames {
+		definition := doc.Variables[name]
+		variables = append(variables, workflow.VariableDefinition{
+			Name: name, Description: definition.Description, Options: definition.Options, Expand: definition.Expand,
+		})
+	}
+	wf, err := workflow.NewWithMetadata(jobs, doc.Name, variables)
 	if err != nil {
 		var validation *workflow.ValidationError
 		if errors.As(err, &validation) {
@@ -189,9 +211,14 @@ func validateMembers(data []byte) error {
 				}
 				seen[name] = true
 				child := "scalar"
+				if kind == "variable_map" {
+					child = "variable"
+				}
 				switch name {
 				case "jobs":
 					child = "job"
+				case "variables":
+					child = "variable_map"
 				case "command":
 					child = "command"
 				case "dependencies":
@@ -232,12 +259,19 @@ func validateMembers(data []byte) error {
 func knownMember(kind, key string) bool {
 	switch kind {
 	case "document":
-		return key == "version" || key == "jobs"
+		return key == "version" || key == "name" || key == "variables" || key == "jobs"
 	case "job":
 		switch key {
-		case "id", "command", "dependencies", "allow_failure", "manual", "retries", "secrets":
+		case "id", "description", "command", "dependencies", "allow_failure", "manual", "retries", "secrets":
 			return true
 		}
+	case "variable":
+		switch key {
+		case "description", "options", "expand":
+			return true
+		}
+	case "variable_map":
+		return true
 	case "command":
 		switch key {
 		case "path", "args", "dir", "env", "timeout":

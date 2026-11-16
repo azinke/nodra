@@ -17,12 +17,15 @@ type RunSnapshot struct {
 
 // PlanSnapshot is the display-only portion of a resolved engine plan.
 type PlanSnapshot struct {
-	Jobs []JobSnapshot `json:"jobs"`
+	Name      string                        `json:"name,omitempty"`
+	Variables []workflow.VariableDefinition `json:"variables,omitempty"`
+	Jobs      []JobSnapshot                 `json:"jobs"`
 }
 
 // JobSnapshot deliberately has no commands, environment, or secret bindings.
 type JobSnapshot struct {
 	ID           string                `json:"id"`
+	Description  string                `json:"description,omitempty"`
 	Group        *workflow.Group       `json:"group,omitempty"`
 	Dependencies []workflow.Dependency `json:"dependencies,omitempty"`
 	AllowFailure bool                  `json:"allow_failure,omitempty"`

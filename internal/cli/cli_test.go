@@ -212,6 +212,50 @@ func TestJSONCommandsAndFailures(t *testing.T) {
 	}
 }
 
+func TestCLIPropagatesWorkflowMetadataWithoutRuntimeValues(t *testing.T) {
+	source := fmt.Sprintf(`{"version":1,"name":"Release","variables":{
+		"TARGET":{"description":"Deployment destination","options":["staging","production"],"expand":false}
+	},"jobs":[{"id":"build","description":"Compile the application","command":%s}]}`, testCommand(t, "success"))
+	for _, operation := range []string{"validate", "plan", "run"} {
+		t.Run(operation, func(t *testing.T) {
+			code, output, stderr := invocation(t, source, operation, "--env", "PRIVATE=runtime-value", "--format", "json")
+			if code != 0 {
+				t.Fatalf("code=%d output=%s stderr=%s", code, output, stderr)
+			}
+			doc := document(t, output, code)
+			data := doc["data"].(map[string]any)
+			workflowName := data["name"]
+			if operation == "run" {
+				workflowName = data["workflow_name"]
+			}
+			if workflowName != "Release" {
+				t.Fatalf("workflow name missing: %#v", data)
+			}
+			variables := data["variables"].([]any)
+			variable := variables[0].(map[string]any)
+			if variable["name"] != "TARGET" || variable["description"] != "Deployment destination" ||
+				variable["expand"] != false {
+				t.Fatalf("variable metadata missing: %#v", variable)
+			}
+			switch operation {
+			case "plan":
+				job := data["jobs"].([]any)[0].(map[string]any)["job"].(map[string]any)
+				if job["description"] != "Compile the application" {
+					t.Fatalf("planned job description missing: %#v", job)
+				}
+			case "run":
+				if data["workflow_name"] != "Release" ||
+					data["jobs"].([]any)[0].(map[string]any)["description"] != "Compile the application" {
+					t.Fatalf("run metadata missing: %#v", data)
+				}
+			}
+			if strings.Contains(output, "runtime-value") {
+				t.Fatalf("runtime variable copied into output metadata: %s", output)
+			}
+		})
+	}
+}
+
 func TestSelectionClosureAndManualApproval(t *testing.T) {
 	source := fmt.Sprintf(`{"version":1,"jobs":[
 		{"id":"build","command":%s},

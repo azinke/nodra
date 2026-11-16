@@ -73,14 +73,15 @@ func (frontend Frontend) Load(ctx context.Context, request engine.LoadRequest) (
 	if strings.TrimSpace(shell) == "" || strings.IndexByte(shell, 0) >= 0 {
 		return invalid("gitlab.shell.invalid", "shell executable must be non-empty and contain no NUL bytes", ""), nil
 	}
-	jobs, diagnostics := lower(config, root, request.Variables, shell)
+	var metadata lowerMetadata
+	jobs, diagnostics := lower(config, root, request.Variables, shell, &metadata)
 	if len(diagnostics) > 0 {
 		return engine.LoadResult{Diagnostics: diagnostics}, nil
 	}
 	if len(jobs) == 0 {
 		return invalid("gitlab.jobs.empty", "configuration does not define any runnable jobs", ""), nil
 	}
-	graph, err := workflow.New(jobs)
+	graph, err := workflow.NewWithMetadata(jobs, metadata.name, metadata.variables)
 	if err != nil {
 		var validation *workflow.ValidationError
 		if errors.As(err, &validation) {

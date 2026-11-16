@@ -49,6 +49,43 @@ func TestNewDefensivelyCopiesJobs(t *testing.T) {
 	}
 }
 
+func TestNewWithMetadataReturnsImmutableWorkflowMetadata(t *testing.T) {
+	expand := false
+	variables := []VariableDefinition{{
+		Name: "DEPLOY_TARGET", Description: "Deployment destination",
+		Options: []string{"staging", "production"}, Expand: &expand,
+	}}
+	jobs := []Job{{ID: "deploy", Description: "Deploy the application", Action: Command{Path: "deploy"}}}
+	model, err := NewWithMetadata(jobs, "Release", variables)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if model.Name() != "Release" {
+		t.Fatalf("Name() = %q", model.Name())
+	}
+	jobs[0].Description = "changed"
+	variables[0].Options[0] = "changed"
+	expand = true
+	gotVariables := model.Variables()
+	if got, _ := model.Job("deploy"); got.Description != "Deploy the application" {
+		t.Fatalf("job description changed after construction: %q", got.Description)
+	}
+	if len(gotVariables) != 1 || gotVariables[0].Name != "DEPLOY_TARGET" ||
+		gotVariables[0].Options[0] != "staging" || gotVariables[0].Expand == nil || *gotVariables[0].Expand {
+		t.Fatalf("metadata changed after construction: %#v", gotVariables)
+	}
+	gotVariables[0].Options[0] = "returned"
+	*gotVariables[0].Expand = true
+	if got := model.Variables()[0]; got.Options[0] != "staging" || *got.Expand {
+		t.Fatalf("Variables() exposed mutable metadata: %#v", got)
+	}
+
+	legacy, err := New([]Job{{ID: "legacy", Action: Command{Path: "true"}}})
+	if err != nil || legacy.Name() != "" || len(legacy.Variables()) != 0 {
+		t.Fatalf("New compatibility changed: workflow=%#v err=%v", legacy, err)
+	}
+}
+
 func TestNewRejectsInvalidGraph(t *testing.T) {
 	tests := []struct {
 		name string

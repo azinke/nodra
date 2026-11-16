@@ -39,7 +39,23 @@ type PlanResult struct {
 }
 
 type Plan struct {
-	jobs []PlannedJob
+	name      string
+	variables []workflow.VariableDefinition
+	jobs      []PlannedJob
+}
+
+func (plan *Plan) Name() string {
+	if plan == nil {
+		return ""
+	}
+	return plan.name
+}
+
+func (plan *Plan) Variables() []workflow.VariableDefinition {
+	if plan == nil {
+		return nil
+	}
+	return cloneWorkflowVariableDefinitions(plan.variables)
 }
 
 func (plan *Plan) Jobs() []PlannedJob {
@@ -51,4 +67,17 @@ func (plan *Plan) Jobs() []PlannedJob {
 		jobs[i] = PlannedJob{job: cloneWorkflowJob(job.job), backend: job.backend, grants: cloneGrants(job.grants)}
 	}
 	return jobs
+}
+
+func cloneWorkflowVariableDefinitions(variables []workflow.VariableDefinition) []workflow.VariableDefinition {
+	cloned := make([]workflow.VariableDefinition, len(variables))
+	for i, variable := range variables {
+		cloned[i] = variable
+		cloned[i].Options = append([]string(nil), variable.Options...)
+		if variable.Expand != nil {
+			expand := *variable.Expand
+			cloned[i].Expand = &expand
+		}
+	}
+	return cloned
 }

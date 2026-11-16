@@ -46,6 +46,23 @@ func TestLoadPoliciesAndSourceManifest(t *testing.T) {
 	}
 }
 
+func TestLoadProviderNeutralMetadataWithoutVariableValues(t *testing.T) {
+	result := load(t, `{"version":1,"name":"Release","variables":{
+		"TARGET":{"description":"Deployment destination","options":["staging","production"],"expand":false}
+	},"jobs":[{"id":"deploy","description":"Deploy the application","command":{"path":"deploy"}}]}`)
+	if len(result.Diagnostics) != 0 || result.Workflow.Name() != "Release" {
+		t.Fatalf("workflow metadata: %#v", result)
+	}
+	job, ok := result.Workflow.Job("deploy")
+	variables := result.Workflow.Variables()
+	if !ok || job.Description != "Deploy the application" || len(variables) != 1 ||
+		variables[0].Name != "TARGET" || variables[0].Description != "Deployment destination" ||
+		len(variables[0].Options) != 2 || variables[0].Options[1] != "production" ||
+		variables[0].Expand == nil || *variables[0].Expand {
+		t.Fatalf("metadata was not preserved: job=%#v variables=%#v", job, variables)
+	}
+}
+
 func TestRejectAmbiguousAndUnsupportedInput(t *testing.T) {
 	for _, input := range []string{
 		`{"version":2,"jobs":[]}`,
@@ -56,6 +73,7 @@ func TestRejectAmbiguousAndUnsupportedInput(t *testing.T) {
 		`{"version":1,"jobs":[{"ID":"x","command":{"path":"true"}}]}`,
 		`{"version":1,"jobs":[{"id":"x","command":{"path":"true","PATH":"false"}}]}`,
 		`{"version":1,"jobs":[{"id":"x","command":{"path":"true"},"manual":null}]}`,
+		`{"version":1,"variables":{"TARGET":{"value":"runtime-secret"}},"jobs":[{"id":"x","command":{"path":"true"}}]}`,
 		`{"version":1,"jobs":[{"id":"x","command":{"path":"true","env":{"MODE":null}}}]}`,
 		`{"version":1,"jobs":[{"id":"x","command":{"path":"true"},"secrets":{"token":null}}]}`,
 		`{"version":1,"jobs":[{"id":"x","command":{"path":"true"},"secrets":{"token":"TOKEN","token":"OTHER"}}]}`,

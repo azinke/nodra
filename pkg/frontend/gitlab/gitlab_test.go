@@ -414,11 +414,6 @@ func TestClassifiesGitLabKeywordsByConfigLevel(t *testing.T) {
 			code: "gitlab.config.invalid",
 		},
 		{
-			name: "description job keyword",
-			yaml: "job:\n  description: build job\n  script: echo x\n",
-			code: "gitlab.keyword.unsupported",
-		},
-		{
 			name: "dast configuration job keyword",
 			yaml: "job:\n  dast_configuration: {}\n  script: echo x\n",
 			code: "gitlab.keyword.unsupported",

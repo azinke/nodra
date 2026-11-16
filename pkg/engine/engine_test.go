@@ -177,6 +177,44 @@ func TestPlanIncludesDependencyClosureInTopologicalOrder(t *testing.T) {
 	}
 }
 
+func TestPlanAndRunPreserveWorkflowMetadata(t *testing.T) {
+	expand := false
+	graph, err := workflow.NewWithMetadata([]workflow.Job{{
+		ID: "build", Description: "Compile the application", Action: workflow.Command{Path: "build"},
+	}}, "Release", []workflow.VariableDefinition{{
+		Name: "TARGET", Description: "Deployment destination", Options: []string{"staging"}, Expand: &expand,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner := newTestEngine(t, &fakeBackend{})
+	executionPlan := plan(t, runner, graph)
+	if executionPlan.Name() != "Release" {
+		t.Fatalf("plan name = %q", executionPlan.Name())
+	}
+	variables := executionPlan.Variables()
+	if len(variables) != 1 || variables[0].Name != "TARGET" || variables[0].Expand == nil || *variables[0].Expand {
+		t.Fatalf("plan variable metadata = %#v", variables)
+	}
+	job := executionPlan.Jobs()[0].Job()
+	if job.Description != "Compile the application" {
+		t.Fatalf("planned job description = %q", job.Description)
+	}
+	variables[0].Options[0] = "mutated"
+	if got := executionPlan.Variables()[0].Options[0]; got != "staging" {
+		t.Fatalf("Plan.Variables() exposed metadata: %q", got)
+	}
+
+	result, err := runner.Run(context.Background(), executionPlan, RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.WorkflowName != "Release" || len(result.Variables) != 1 ||
+		result.Variables[0].Name != "TARGET" || result.Jobs[0].Description != "Compile the application" {
+		t.Fatalf("run result metadata = %#v", result)
+	}
+}
+
 func TestPlanRequiresBackendCheckAndReturnsDiagnostics(t *testing.T) {
 	backend := &fakeBackend{checkResult: []workflow.Diagnostic{{
 		Severity: workflow.SeverityError,

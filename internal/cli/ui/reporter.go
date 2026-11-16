@@ -470,6 +470,9 @@ func (reporter *Reporter) writeTextData(data any) error {
 	}
 	if run, ok := runResult(data); ok {
 		var output strings.Builder
+		if run.WorkflowName != "" {
+			fmt.Fprintf(&output, "Workflow: %s\n", safeInline(run.WorkflowName))
+		}
 		fmt.Fprintf(&output, "Run %s: %s\n", run.ID, strings.ToLower(string(run.Outcome)))
 		if reporter.graph != nil {
 			reporter.graph.finish(run)

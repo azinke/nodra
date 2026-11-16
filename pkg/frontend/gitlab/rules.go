@@ -4,9 +4,40 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"unicode/utf8"
 )
 
-func jobPolicy(job map[string]any, env map[string]string, workspace string) (string, bool, bool, map[string]string, error) {
+var (
+	jobRuleKeys      = set("if", "exists", "changes", "when", "allow_failure", "variables")
+	workflowRuleKeys = set("if", "exists", "changes", "when", "variables")
+)
+
+func validateRuleDefinitions(rules []any, workflowRule bool) error {
+	allowed := jobRuleKeys
+	if workflowRule {
+		allowed = workflowRuleKeys
+	}
+	for _, raw := range rules {
+		rule := configMap(raw)
+		if rule == nil {
+			return errors.New("each rule must be a mapping")
+		}
+		for key := range rule {
+			if !allowed[key] {
+				return fmt.Errorf("rule keyword %q is not supported", key)
+			}
+		}
+		if _, exists := rule["changes"]; exists {
+			return errors.New("rules:changes requires Git diff context, which is not yet available")
+		}
+		if _, err := variables(rule["variables"], ruleScope); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func jobPolicy(job map[string]any, env map[string]string, workspace string) (string, bool, bool, map[string]variable, error) {
 	when := "on_success"
 	jobWhen := when
 	allowFailure := false
@@ -38,16 +69,11 @@ func jobPolicy(job map[string]any, env map[string]string, workspace string) (str
 	if !ok {
 		return "", false, false, nil, errors.New("rules must be a list")
 	}
+	if err := validateRuleDefinitions(rules, false); err != nil {
+		return "", false, false, nil, err
+	}
 	for _, rawRule := range rules {
 		rule := configMap(rawRule)
-		if rule == nil {
-			return "", false, false, nil, errors.New("each rule must be a mapping")
-		}
-		for key := range rule {
-			if !hasKey(set("if", "exists", "changes", "when", "allow_failure", "variables"), key) {
-				return "", false, false, nil, fmt.Errorf("rule keyword %q is not supported", key)
-			}
-		}
 		matched := true
 		if condition, exists := rule["if"]; exists {
 			expression, ok := condition.(string)
@@ -66,9 +92,6 @@ func jobPolicy(job map[string]any, env map[string]string, workspace string) (str
 				return "", false, false, nil, err
 			}
 			matched = matched && existsMatch
-		}
-		if _, exists := rule["changes"]; exists {
-			return "", false, false, nil, errors.New("rules:changes requires Git diff context, which is not yet available")
 		}
 		if !matched {
 			continue
@@ -91,7 +114,7 @@ func jobPolicy(job map[string]any, env map[string]string, workspace string) (str
 		} else if !jobAllowFailureSet {
 			allowFailure = !ruleWhenSet && jobWhen == "manual"
 		}
-		ruleVariables, err := variables(rule["variables"])
+		ruleVariables, err := variables(rule["variables"], ruleScope)
 		if err != nil {
 			return "", false, false, nil, err
 		}
@@ -100,17 +123,12 @@ func jobPolicy(job map[string]any, env map[string]string, workspace string) (str
 	return when, allowFailure, false, nil, nil
 }
 
-func evaluateRules(rules []any, env map[string]string, workspace string) (bool, map[string]string, error) {
+func evaluateRules(rules []any, env map[string]string, workspace string) (bool, map[string]variable, error) {
+	if err := validateRuleDefinitions(rules, true); err != nil {
+		return false, nil, err
+	}
 	for _, raw := range rules {
 		rule := configMap(raw)
-		if rule == nil {
-			return false, nil, errors.New("each workflow rule must be a mapping")
-		}
-		for key := range rule {
-			if !hasKey(set("if", "exists", "changes", "when", "variables"), key) {
-				return false, nil, fmt.Errorf("workflow rule keyword %q is not supported", key)
-			}
-		}
 		matched := true
 		if raw, exists := rule["if"]; exists {
 			expression, ok := raw.(string)
@@ -130,9 +148,6 @@ func evaluateRules(rules []any, env map[string]string, workspace string) (bool, 
 			}
 			matched = matched && existsMatch
 		}
-		if _, exists := rule["changes"]; exists {
-			return false, nil, errors.New("workflow:rules:changes requires Git diff context, which is not yet available")
-		}
 		if !matched {
 			continue
 		}
@@ -147,7 +162,7 @@ func evaluateRules(rules []any, env map[string]string, workspace string) (bool, 
 		if when == "never" {
 			return false, nil, nil
 		}
-		values, err := variables(rule["variables"])
+		values, err := variables(rule["variables"], ruleScope)
 		return true, values, err
 	}
 	return false, nil, nil
@@ -161,11 +176,20 @@ func validateWorkflow(value any) error {
 	if mapping == nil {
 		return errors.New("workflow must be a mapping")
 	}
-	if len(mapping) != 1 {
-		return errors.New("workflow supports only rules")
-	}
-	if _, ok := mapping["rules"]; !ok {
-		return errors.New("workflow supports only rules")
+	for key, raw := range mapping {
+		switch key {
+		case "name":
+			name, ok := raw.(string)
+			if !ok || utf8.RuneCountInString(name) > 255 {
+				return errors.New("workflow:name must be a string of at most 255 characters")
+			}
+		case "rules":
+			if _, ok := raw.([]any); !ok {
+				return errors.New("workflow:rules must be a list")
+			}
+		default:
+			return fmt.Errorf("workflow keyword %q is not supported", key)
+		}
 	}
 	return nil
 }

@@ -76,16 +76,19 @@ type AttemptResult struct {
 
 type JobRunResult struct {
 	JobID          string          `json:"job_id"`
+	Description    string          `json:"description,omitempty"`
 	Status         JobStatus       `json:"status"`
 	AllowedFailure bool            `json:"allowed_failure"`
 	Attempts       []AttemptResult `json:"attempts"`
 }
 
 type RunResult struct {
-	ID          string                `json:"id"`
-	Outcome     RunOutcome            `json:"outcome"`
-	Jobs        []JobRunResult        `json:"jobs"`
-	Diagnostics []workflow.Diagnostic `json:"diagnostics,omitempty"`
+	ID           string                        `json:"id"`
+	WorkflowName string                        `json:"workflow_name,omitempty"`
+	Variables    []workflow.VariableDefinition `json:"variables,omitempty"`
+	Outcome      RunOutcome                    `json:"outcome"`
+	Jobs         []JobRunResult                `json:"jobs"`
+	Diagnostics  []workflow.Diagnostic         `json:"diagnostics,omitempty"`
 }
 
 type executionResult struct {

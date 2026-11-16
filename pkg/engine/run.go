@@ -115,10 +115,12 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 	plannedByID := setup.plannedByID
 	approved := setup.approved
 	result := RunResult{
-		ID:          runID,
-		Outcome:     OutcomeSuccess,
-		Diagnostics: append([]workflow.Diagnostic(nil), setup.diagnostics...),
-		Jobs:        make([]JobRunResult, len(plan.jobs)),
+		ID:           runID,
+		WorkflowName: plan.Name(),
+		Variables:    plan.Variables(),
+		Outcome:      OutcomeSuccess,
+		Diagnostics:  append([]workflow.Diagnostic(nil), setup.diagnostics...),
+		Jobs:         make([]JobRunResult, len(plan.jobs)),
 	}
 	statuses := make(map[string]JobStatus, len(plan.jobs))
 	resultIndex := make(map[string]int, len(plan.jobs))
@@ -130,6 +132,7 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 		resultIndex[planned.job.ID] = i
 		result.Jobs[i] = JobRunResult{
 			JobID:          planned.job.ID,
+			Description:    planned.job.Description,
 			Status:         StatusPending,
 			AllowedFailure: planned.job.AllowFailure,
 		}
