@@ -1,0 +1,21 @@
+stages:
+  - build
+  - test
+
+build:
+  stage: build
+  script:
+    - echo "Building"
+  parallel:
+    matrix:
+      - ruby: ["2.7", "3.0"]
+
+test-matrix:
+  stage: test
+  script:
+    - echo "Testing with build"
+  needs:
+    - build
+  parallel:
+    matrix:
+      - os: ["linux", "macos"]

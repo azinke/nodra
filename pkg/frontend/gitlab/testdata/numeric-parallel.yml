@@ -1,0 +1,17 @@
+stages:
+  - test
+
+test-job:
+  stage: test
+  script:
+    - echo "Running job $CI_NODE_INDEX of $CI_NODE_TOTAL"
+  parallel: 3
+
+aggregate:
+  stage: test
+  script:
+    - echo "All done"
+  needs:
+    - test-job[00]
+    - test-job[01]
+    - test-job[02]

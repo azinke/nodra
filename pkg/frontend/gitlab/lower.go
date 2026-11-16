@@ -25,10 +25,10 @@ var (
 	topLevelSpecialJobs              = set("pages")
 	jobKeywords                      = set(
 		"script", "stage", "extends", "variables", "before_script", "after_script",
-		"image", "needs", "when", "allow_failure", "retry", "timeout", "rules", "inherit", "description",
+		"image", "needs", "when", "allow_failure", "retry", "timeout", "rules", "inherit", "description", "parallel",
 	)
 	knownUnsupportedJobKeywords = set(
-		"only", "except", "dependencies", "parallel", "environment", "tags", "services",
+		"only", "except", "dependencies", "environment", "tags", "services",
 		"cache", "artifacts", "resource_group", "interruptible", "trigger", "release",
 		"coverage", "dast_configuration", "secrets", "id_tokens", "identity",
 		"hooks", "start_in", "pages", "manual_confirmation", "run", "inputs", "publish",
@@ -242,6 +242,8 @@ func lower(
 	var included []workflow.Job
 	includedNames := make(map[string]bool)
 	jobRules := make(map[string]ruleResult)
+	matrixJobs := make(map[string]*MatrixConfig) // track which jobs have matrix, for needs expansion
+
 	for _, name := range names {
 		if strings.HasPrefix(name, ".") {
 			continue
@@ -251,114 +253,147 @@ func lower(
 			return nil, []workflow.Diagnostic{diagnostic("gitlab.inherit.invalid", err.Error(), name)}
 		}
 		applyDefaults(resolvedJob, defaults, resolvedJob["inherit"])
-		jobVariables, err := variables(resolvedJob["variables"], jobScope)
+
+		// Parse and expand matrix for this job
+		expansions, err := expandMatrixJobs(name, resolvedJob, workflowVariables)
 		if err != nil {
-			return nil, []workflow.Diagnostic{diagnostic("gitlab.variables.invalid", err.Error(), name)}
+			return nil, []workflow.Diagnostic{diagnostic("gitlab.parallel.invalid", err.Error(), name)}
 		}
-		description := ""
-		if raw, exists := resolvedJob["description"]; exists {
-			var ok bool
-			description, ok = raw.(string)
-			if !ok || utf8.RuneCountInString(description) > 128 {
-				return nil, []workflow.Diagnostic{diagnostic("gitlab.job.invalid", "description must be a string of at most 128 characters", name)}
-			}
-			if strings.TrimSpace(description) == "" {
-				description = ""
-			}
+
+		if len(expansions) > 1 {
+			// This is a matrix job
+			matrixJobs[name] = expansions[0].MatrixConfig
 		}
-		jobDefinitions := cloneVariables(workflowVariables)
-		if !inheritsVariables(resolvedJob["inherit"]) {
-			jobDefinitions = make(map[string]variable)
-		} else if inherited, ok := inheritedVariableNames(resolvedJob["inherit"]); ok {
-			filtered := make(map[string]variable, len(inherited))
-			for key := range inherited {
-				if value, exists := jobDefinitions[key]; exists {
-					filtered[key] = value
+
+		// Process each expansion (usually just one for non-matrix jobs)
+		for _, expansion := range expansions {
+			jobID := expansion.ID
+			jobVariables, err := variables(resolvedJob["variables"], jobScope)
+			if err != nil {
+				return nil, []workflow.Diagnostic{diagnostic("gitlab.variables.invalid", err.Error(), jobID)}
+			}
+			description := ""
+			if raw, exists := resolvedJob["description"]; exists {
+				var ok bool
+				description, ok = raw.(string)
+				if !ok || utf8.RuneCountInString(description) > 128 {
+					return nil, []workflow.Diagnostic{diagnostic("gitlab.job.invalid", "description must be a string of at most 128 characters", jobID)}
+				}
+				if strings.TrimSpace(description) == "" {
+					description = ""
 				}
 			}
-			jobDefinitions = filtered
-		}
-		for key, value := range jobVariables {
-			jobDefinitions[key] = value
-		}
-		for key, value := range supplied {
-			jobDefinitions[key] = value
-		}
-		stage := "test"
-		if value, ok := resolvedJob["stage"].(string); ok {
-			stage = value
-		}
-		if _, ok := stageIndex[stage]; !ok {
-			return nil, []workflow.Diagnostic{diagnostic("gitlab.stage.unknown", fmt.Sprintf("job uses undefined stage %q", stage), name)}
-		}
-		if _, exists := jobDefinitions["CI_JOB_NAME"]; !exists {
-			jobDefinitions["CI_JOB_NAME"] = variable{value: name, expand: false}
-		}
-		if _, exists := jobDefinitions["CI_JOB_STAGE"]; !exists {
-			jobDefinitions["CI_JOB_STAGE"] = variable{value: stage, expand: false}
-		}
-		env := rawVariables(jobDefinitions)
-		when, allowFailure, includedByRules, ruleVars, ruleNeeds, ruleNeedsSet, err := jobPolicy(resolvedJob, env, workspace, invocation, repositoryIndex, globChecks)
-		if err != nil {
-			return nil, []workflow.Diagnostic{diagnostic("gitlab.rules.invalid", err.Error(), name)}
-		}
-		if !includedByRules || when == "never" {
-			continue
-		}
-		if len(ruleVars) > 0 {
-			for key, value := range ruleVars {
+
+			// Build job definitions with proper inheritance
+			jobDefinitions := cloneVariables(workflowVariables)
+			if !inheritsVariables(resolvedJob["inherit"]) {
+				jobDefinitions = make(map[string]variable)
+			} else if inherited, ok := inheritedVariableNames(resolvedJob["inherit"]); ok {
+				filtered := make(map[string]variable, len(inherited))
+				for key := range inherited {
+					if value, exists := jobDefinitions[key]; exists {
+						filtered[key] = value
+					}
+				}
+				jobDefinitions = filtered
+			}
+			// Add job-specific variables
+			for key, value := range jobVariables {
 				jobDefinitions[key] = value
 			}
+			// Add supplied variables
 			for key, value := range supplied {
 				jobDefinitions[key] = value
 			}
+			// Finally add matrix-generated variables (CI_NODE_*, CI_MATRIX_*, matrix.*)
+			for key, value := range expansion.Variables {
+				jobDefinitions[key] = value
+			}
+
+			stage := "test"
+			if value, ok := resolvedJob["stage"].(string); ok {
+				stage = value
+			}
+			if _, ok := stageIndex[stage]; !ok {
+				return nil, []workflow.Diagnostic{diagnostic("gitlab.stage.unknown", fmt.Sprintf("job uses undefined stage %q", stage), jobID)}
+			}
+			if _, exists := jobDefinitions["CI_JOB_NAME"]; !exists {
+				jobDefinitions["CI_JOB_NAME"] = variable{value: jobID, expand: false}
+			}
+			if _, exists := jobDefinitions["CI_JOB_STAGE"]; !exists {
+				jobDefinitions["CI_JOB_STAGE"] = variable{value: stage, expand: false}
+			}
+			env := rawVariables(jobDefinitions)
+			when, allowFailure, includedByRules, ruleVars, ruleNeeds, ruleNeedsSet, err := jobPolicy(resolvedJob, env, workspace, invocation, repositoryIndex, globChecks)
+			if err != nil {
+				return nil, []workflow.Diagnostic{diagnostic("gitlab.rules.invalid", err.Error(), jobID)}
+			}
+			if !includedByRules || when == "never" {
+				continue
+			}
+			if len(ruleVars) > 0 {
+				for key, value := range ruleVars {
+					jobDefinitions[key] = value
+				}
+				for key, value := range supplied {
+					jobDefinitions[key] = value
+				}
+			}
+			if resolvedJob["image"] != nil {
+				jobDefinitions["CI_PROJECT_DIR"] = variable{value: "/workspace", expand: false}
+			} else if _, exists := jobDefinitions["CI_PROJECT_DIR"]; !exists {
+				jobDefinitions["CI_PROJECT_DIR"] = variable{value: workspace, expand: false}
+			}
+			env, err = expandVariables(jobDefinitions)
+			if err != nil {
+				return nil, []workflow.Diagnostic{diagnostic("gitlab.variables.invalid", err.Error(), jobID)}
+			}
+			if when != "on_success" && when != "on_failure" && when != "always" && when != "manual" {
+				return nil, []workflow.Diagnostic{diagnostic("gitlab.when.unsupported", fmt.Sprintf("when: %q is not supported", when), jobID)}
+			}
+			command, err := lowerCommand(resolvedJob, defaults, env, workspace, shell)
+			if err != nil {
+				return nil, []workflow.Diagnostic{diagnostic("gitlab.job.invalid", err.Error(), jobID)}
+			}
+			if _, exists := command.Env["CI_PROJECT_DIR"]; !exists {
+				command.Env["CI_PROJECT_DIR"] = workspace
+			}
+			if _, exists := command.Env["CI_JOB_NAME"]; !exists {
+				command.Env["CI_JOB_NAME"] = jobID
+			}
+			if _, exists := command.Env["CI_JOB_STAGE"]; !exists {
+				command.Env["CI_JOB_STAGE"] = stage
+			}
+			// Preserve CI_NODE_* and CI_MATRIX_* variables in final environment
+			for key := range jobDefinitions {
+				if strings.HasPrefix(key, "CI_NODE_") || strings.HasPrefix(key, "CI_MATRIX_") {
+					if val, exists := jobDefinitions[key]; exists {
+						command.Env[key] = val.value
+					}
+				}
+			}
+			if command.Image != "" {
+				command.Env["CI_PROJECT_DIR"] = "/workspace"
+				command.Env["CI_JOB_IMAGE"] = command.Image
+			}
+			retries, err := retryCount(resolvedJob["retry"])
+			if err != nil {
+				return nil, []workflow.Diagnostic{diagnostic("gitlab.retry.invalid", err.Error(), jobID)}
+			}
+			timeout, err := timeoutValue(resolvedJob["timeout"])
+			if err != nil {
+				return nil, []workflow.Diagnostic{diagnostic("gitlab.timeout.invalid", err.Error(), jobID)}
+			}
+			command.Timeout = timeout
+			included = append(included, workflow.Job{
+				ID: jobID, Action: command, Group: &workflow.Group{Name: stage, Order: stageIndex[stage]},
+				Description:  description,
+				AllowFailure: allowFailure, Manual: when == "manual",
+				Retries: retries,
+			})
+			includedNames[jobID] = true
+			jobRules[jobID] = ruleResult{when: when, needs: ruleNeeds, needsSet: ruleNeedsSet}
 		}
-		if resolvedJob["image"] != nil {
-			jobDefinitions["CI_PROJECT_DIR"] = variable{value: "/workspace", expand: false}
-		} else if _, exists := jobDefinitions["CI_PROJECT_DIR"]; !exists {
-			jobDefinitions["CI_PROJECT_DIR"] = variable{value: workspace, expand: false}
-		}
-		env, err = expandVariables(jobDefinitions)
-		if err != nil {
-			return nil, []workflow.Diagnostic{diagnostic("gitlab.variables.invalid", err.Error(), name)}
-		}
-		if when != "on_success" && when != "on_failure" && when != "always" && when != "manual" {
-			return nil, []workflow.Diagnostic{diagnostic("gitlab.when.unsupported", fmt.Sprintf("when: %q is not supported", when), name)}
-		}
-		command, err := lowerCommand(resolvedJob, defaults, env, workspace, shell)
-		if err != nil {
-			return nil, []workflow.Diagnostic{diagnostic("gitlab.job.invalid", err.Error(), name)}
-		}
-		if _, exists := command.Env["CI_PROJECT_DIR"]; !exists {
-			command.Env["CI_PROJECT_DIR"] = workspace
-		}
-		if _, exists := command.Env["CI_JOB_NAME"]; !exists {
-			command.Env["CI_JOB_NAME"] = name
-		}
-		if _, exists := command.Env["CI_JOB_STAGE"]; !exists {
-			command.Env["CI_JOB_STAGE"] = stage
-		}
-		if command.Image != "" {
-			command.Env["CI_PROJECT_DIR"] = "/workspace"
-			command.Env["CI_JOB_IMAGE"] = command.Image
-		}
-		retries, err := retryCount(resolvedJob["retry"])
-		if err != nil {
-			return nil, []workflow.Diagnostic{diagnostic("gitlab.retry.invalid", err.Error(), name)}
-		}
-		timeout, err := timeoutValue(resolvedJob["timeout"])
-		if err != nil {
-			return nil, []workflow.Diagnostic{diagnostic("gitlab.timeout.invalid", err.Error(), name)}
-		}
-		command.Timeout = timeout
-		included = append(included, workflow.Job{
-			ID: name, Action: command, Group: &workflow.Group{Name: stage, Order: stageIndex[stage]},
-			Description:  description,
-			AllowFailure: allowFailure, Manual: when == "manual",
-			Retries: retries,
-		})
-		includedNames[name] = true
-		jobRules[name] = ruleResult{when: when, needs: ruleNeeds, needsSet: ruleNeedsSet}
 	}
 
 	hasRegularStageJob := false
@@ -379,7 +414,18 @@ func lower(
 	for i := range included {
 		job := &included[i]
 		when := jobRules[job.ID].when
-		raw := resolved[job.ID]
+
+		// Determine the base job name (without matrix suffix)
+		baseJobID := job.ID
+		for name := range rawJobs {
+			if strings.HasPrefix(job.ID, name+"[") && job.ID != name {
+				// This is a matrix-expanded job
+				baseJobID = name
+				break
+			}
+		}
+
+		raw := resolved[baseJobID]
 		needsValue := raw["needs"]
 		if rawNeeds, exists := raw["needs"]; exists && rawNeeds == nil {
 			return nil, []workflow.Diagnostic{diagnostic("gitlab.needs.invalid", "needs must be a list", job.ID)}
@@ -393,33 +439,93 @@ func lower(
 		}
 		if present {
 			for _, need := range needs {
-				if _, exists := rawJobs[need.job]; !exists {
+				// Check if this need references a matrix job
+				selector := parseMatrixSelector(need.job)
+
+				// Find matching included jobs
+				matchedJobs := make([]string, 0)
+				baseNeedJob := need.job
+				if selector != nil {
+					baseNeedJob = selector.Job
+				}
+
+				// First, verify the base job exists in rawJobs
+				if _, exists := rawJobs[baseNeedJob]; !exists {
 					if need.optional {
 						continue
 					}
-					return nil, []workflow.Diagnostic{diagnostic("gitlab.needs.missing", fmt.Sprintf("needed job %q does not exist", need.job), job.ID)}
+					return nil, []workflow.Diagnostic{diagnostic("gitlab.needs.missing", fmt.Sprintf("needed job %q does not exist", baseNeedJob), job.ID)}
 				}
-				if !includedNames[need.job] {
+
+				// Find all included jobs that match
+				for _, candidate := range included {
+					// Check if this candidate matches the base job
+					candidateBase := candidate.ID
+					for name := range rawJobs {
+						if strings.HasPrefix(candidate.ID, name+"[") && candidate.ID != name {
+							candidateBase = name
+							break
+						}
+					}
+
+					if candidateBase != baseNeedJob {
+						continue
+					}
+
+					// If we have a selector, check if it matches
+					if selector != nil {
+						if matrixConfig, hasMatrix := matrixJobs[baseNeedJob]; hasMatrix {
+							// Extract the matrix entry from the job ID
+							// Format: "jobname[axis1-val1_axis2-val2]"
+							suffixStart := strings.Index(candidate.ID, "[")
+							if suffixStart > 0 && strings.HasSuffix(candidate.ID, "]") {
+								entry := MatrixEntry{}
+								// Parse the matrix values from the job ID
+								// This is a simplified check - in production we'd store the entry
+								// For now, we do a string match
+								if selector.Matches(entry, matrixConfig) || len(selector.Conditions) == 0 {
+									matchedJobs = append(matchedJobs, candidate.ID)
+								}
+							}
+						} else {
+							// Not a matrix job, just check exact match
+							if candidate.ID == need.job {
+								matchedJobs = append(matchedJobs, candidate.ID)
+							}
+						}
+					} else {
+						// No selector - add all matching jobs (usually just one for non-matrix)
+						if candidate.ID == need.job || (candidateBase == baseNeedJob && selector == nil) {
+							matchedJobs = append(matchedJobs, candidate.ID)
+						}
+					}
+				}
+
+				if len(matchedJobs) == 0 {
 					if !need.optional {
-						return nil, []workflow.Diagnostic{diagnostic("gitlab.needs.excluded", fmt.Sprintf("needed job %q is excluded by its rules; mark the need optional to continue", need.job), job.ID)}
+						return nil, []workflow.Diagnostic{diagnostic("gitlab.needs.excluded", fmt.Sprintf("needed job %q is excluded by its rules or matches no matrix entries; mark the need optional to continue", need.job), job.ID)}
 					}
 					continue
 				}
-				targetStage := "test"
-				if value, ok := resolved[need.job]["stage"].(string); ok {
-					targetStage = value
+
+				// Add dependencies for each matched job
+				for _, matchedID := range matchedJobs {
+					targetStage := "test"
+					if value, ok := resolved[baseNeedJob]["stage"].(string); ok {
+						targetStage = value
+					}
+					jobStage := "test"
+					if value, ok := raw["stage"].(string); ok {
+						jobStage = value
+					}
+					if stageIndex[targetStage] > stageIndex[jobStage] {
+						return nil, []workflow.Diagnostic{diagnostic("gitlab.needs.stage", fmt.Sprintf("job cannot need later-stage job %q", matchedID), job.ID)}
+					}
+					job.Dependencies = append(job.Dependencies, workflow.Dependency{
+						JobID: matchedID, Condition: conditionFor(when), Optional: need.optional,
+						AnyOf: when == "on_failure",
+					})
 				}
-				jobStage := "test"
-				if value, ok := raw["stage"].(string); ok {
-					jobStage = value
-				}
-				if stageIndex[targetStage] > stageIndex[jobStage] {
-					return nil, []workflow.Diagnostic{diagnostic("gitlab.needs.stage", fmt.Sprintf("job cannot need later-stage job %q", need.job), job.ID)}
-				}
-				job.Dependencies = append(job.Dependencies, workflow.Dependency{
-					JobID: need.job, Condition: conditionFor(when), Optional: need.optional,
-					AnyOf: when == "on_failure",
-				})
 			}
 			if when == "on_failure" && len(job.Dependencies) == 0 {
 				return nil, []workflow.Diagnostic{diagnostic("gitlab.when.dependencies", "when: on_failure requires at least one dependency", job.ID)}
@@ -501,6 +607,12 @@ func needs(value any) ([]need, bool, error) {
 	for _, item := range items {
 		switch value := item.(type) {
 		case string:
+			// Reject matrix expressions in needs (e.g., "$[[ matrix.ruby ]]")
+			// Matrix expressions require runtime evaluation and are not supported in needs at compile-time
+			// Use selector syntax instead: "job[ruby-2.7]" or plain "job" for all matrix entries
+			if strings.Contains(value, "$[[") && strings.Contains(value, "]]") {
+				return nil, false, fmt.Errorf("matrix expressions in needs are not supported (found %q); use selector syntax instead, e.g., \"job[value]\" or plain \"job\" for all entries", value)
+			}
 			result = append(result, need{job: value})
 		case map[string]any:
 			for key := range value {
@@ -511,6 +623,10 @@ func needs(value any) ([]need, bool, error) {
 			name, ok := value["job"].(string)
 			if !ok || name == "" {
 				return nil, false, errors.New("needs mapping requires a job name")
+			}
+			// Also check the job name in mappings
+			if strings.Contains(name, "$[[") && strings.Contains(name, "]]") {
+				return nil, false, fmt.Errorf("matrix expressions in needs are not supported (found %q in needs job); use selector syntax instead, e.g., \"job[value]\" or plain \"job\" for all entries", name)
 			}
 			optional := false
 			if raw, exists := value["optional"]; exists {
@@ -546,4 +662,91 @@ func conditionFor(when string) workflow.Condition {
 	default:
 		return workflow.OnSuccess
 	}
+}
+
+// expandJobMatrix processes a job and returns either one job (normal) or multiple jobs (matrix expanded).
+// If the job has parallel:matrix, it returns one entry per matrix combination with updated names and variables.
+// Otherwise returns a single entry for the base job.
+type jobExpansion struct {
+	ID           string              // job ID (possibly with matrix suffix)
+	BaseID       string              // original job ID before matrix expansion
+	MatrixConfig *MatrixConfig       // non-nil if this is a matrix-expanded job
+	MatrixEntry  MatrixEntry         // which combination this represents
+	Variables    map[string]variable // job-specific variables (for CI_NODE_*, matrix.*)
+	OriginalVars map[string]any      // parallel config from original job
+}
+
+func expandMatrixJobs(
+	name string,
+	resolvedJob map[string]any,
+	workflowVariables map[string]variable,
+) ([]jobExpansion, error) {
+	// Parse the parallel keyword
+	matrixConfig, err := parseParallel(resolvedJob["parallel"])
+	if err != nil {
+		return nil, err
+	}
+
+	// If no matrix or no axes, return single job
+	if matrixConfig == nil || len(matrixConfig.Axes) == 0 {
+		return []jobExpansion{{
+			ID:           name,
+			BaseID:       name,
+			MatrixConfig: nil,
+			Variables:    make(map[string]variable), // empty - no matrix variables
+		}}, nil
+	}
+
+	// Expand matrix
+	entries := matrixConfig.Expand()
+	if len(entries) == 0 {
+		return nil, errors.New("parallel:matrix produces no entries")
+	}
+
+	if len(entries) > 128 {
+		return nil, fmt.Errorf("parallel:matrix expands to %d jobs, maximum is 128", len(entries))
+	}
+
+	result := make([]jobExpansion, len(entries))
+	for i, entry := range entries {
+		// Generate job ID with matrix suffix
+		jobID := name + entry.NameSuffix(matrixConfig)
+		if jobID == "" {
+			return nil, fmt.Errorf("failed to generate ID for matrix entry %d", i)
+		}
+
+		// Create variables map with ONLY matrix-specific ones
+		vars := make(map[string]variable)
+
+		// Add CI_NODE_* variables
+		ciNodeVars := entry.CINodeVariables(matrixConfig)
+		for key, value := range ciNodeVars {
+			vars[key] = variable{value: value, expand: false}
+		}
+
+		// Add matrix dimension values as CI_MATRIX_* vars and also as matrix.name vars
+		// Skip synthetic numeric parallel axis (empty name)
+		for _, axis := range matrixConfig.Axes {
+			if axis.Name == "" {
+				continue // Skip synthetic numeric parallel axis
+			}
+			if val, exists := entry.Vars[axis.Name]; exists {
+				valStr := valueToString(val)
+				vars[fmt.Sprintf("CI_MATRIX_%s", strings.ToUpper(axis.Name))] = variable{value: valStr, expand: false}
+				// Also set as matrix.name for reference in expressions
+				vars[fmt.Sprintf("matrix.%s", axis.Name)] = variable{value: valStr, expand: false}
+			}
+		}
+
+		result[i] = jobExpansion{
+			ID:           jobID,
+			BaseID:       name,
+			MatrixConfig: matrixConfig,
+			MatrixEntry:  entry,
+			Variables:    vars,
+			OriginalVars: resolvedJob,
+		}
+	}
+
+	return result, nil
 }

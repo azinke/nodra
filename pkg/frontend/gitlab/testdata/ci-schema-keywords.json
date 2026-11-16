@@ -12,7 +12,7 @@
     "yaml_tags": ["!reference"]
   },
   "job": {
-    "partial": ["after_script", "allow_failure", "before_script", "description", "extends", "image", "inherit", "needs", "retry", "rules", "script", "stage", "timeout", "variables", "when"],
-    "unsupported": ["artifacts", "cache", "coverage", "dast_configuration", "dependencies", "environment", "except", "hooks", "id_tokens", "identity", "inputs", "interruptible", "manual_confirmation", "only", "pages", "parallel", "publish", "release", "resource_group", "run", "secrets", "services", "start_in", "tags", "trigger"]
+    "partial": ["after_script", "allow_failure", "before_script", "description", "extends", "image", "inherit", "needs", "parallel", "retry", "rules", "script", "stage", "timeout", "variables", "when"],
+    "unsupported": ["artifacts", "cache", "coverage", "dast_configuration", "dependencies", "environment", "except", "hooks", "id_tokens", "identity", "inputs", "interruptible", "manual_confirmation", "only", "pages", "publish", "release", "resource_group", "run", "secrets", "services", "start_in", "tags", "trigger"]
   }
 }

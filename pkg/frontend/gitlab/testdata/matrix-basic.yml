@@ -1,0 +1,12 @@
+stages:
+  - test
+
+matrix-job:
+  stage: test
+  script:
+    - echo "Running on $CI_MATRIX_RUBY $CI_MATRIX_OS"
+    - echo "Job $CI_NODE_INDEX of $CI_NODE_TOTAL"
+  parallel:
+    matrix:
+      - ruby: ["2.7", "3.0"]
+        os: ["linux", "macos"]

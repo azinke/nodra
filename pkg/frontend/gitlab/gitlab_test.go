@@ -3,6 +3,7 @@ package gitlab_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -607,3 +608,308 @@ func TestLoadBoundsTotalSourceSize(t *testing.T) {
 		t.Fatalf("size limit diagnostic = %#v", result.Diagnostics)
 	}
 }
+
+func TestMatrixJobExpansion(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, ".gitlab-ci.yml", `stages:
+  - test
+
+matrix-job:
+  stage: test
+  script:
+    - echo "Running on $CI_MATRIX_RUBY $CI_MATRIX_OS"
+  parallel:
+    matrix:
+      - ruby: ["2.7", "3.0"]
+        os: ["linux", "macos"]
+`)
+	result := load(t, root, ".gitlab-ci.yml")
+	if len(result.Diagnostics) != 0 {
+		t.Fatalf("load diagnostics: %#v", result.Diagnostics)
+	}
+
+	// Should have 4 jobs: 2 ruby versions * 2 os values
+	jobs := result.Workflow.Jobs()
+	if len(jobs) != 4 {
+		t.Fatalf("expected 4 expanded jobs, got %d", len(jobs))
+	}
+
+	// Check each job has the right CI_NODE_* and CI_MATRIX_* variables
+	seenCombinations := make(map[string]bool)
+	for i, job := range jobs {
+		// Job ID should contain matrix suffix
+		if !strings.Contains(job.ID, "[") {
+			t.Fatalf("job %d has ID %q without matrix suffix", i, job.ID)
+		}
+
+		// Check CI_NODE_* variables
+		ciNodeIndex := job.Action.Env["CI_NODE_INDEX"]
+		ciNodeTotal := job.Action.Env["CI_NODE_TOTAL"]
+		if ciNodeTotal != "4" {
+			t.Fatalf("job %q: CI_NODE_TOTAL = %q, want 4", job.ID, ciNodeTotal)
+		}
+		if ciNodeIndex == "" {
+			t.Fatalf("job %q: CI_NODE_INDEX missing", job.ID)
+		}
+
+		// Check CI_MATRIX_* variables
+		rubyVal := job.Action.Env["CI_MATRIX_RUBY"]
+		osVal := job.Action.Env["CI_MATRIX_OS"]
+		if rubyVal == "" || osVal == "" {
+			t.Fatalf("job %q: missing matrix variables (ruby=%q os=%q)", job.ID, rubyVal, osVal)
+		}
+
+		combination := rubyVal + "_" + osVal
+		seenCombinations[combination] = true
+	}
+
+	// Verify all combinations are present
+	expectedCombinations := []string{"2.7_linux", "2.7_macos", "3.0_linux", "3.0_macos"}
+	for _, combo := range expectedCombinations {
+		if !seenCombinations[combo] {
+			t.Errorf("missing combination: %s", combo)
+		}
+	}
+}
+
+func TestMatrixJobWithNeeds(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, ".gitlab-ci.yml", `stages:
+  - build
+  - test
+
+build:
+  stage: build
+  script: echo "Building"
+  parallel:
+    matrix:
+      - ruby: ["2.7", "3.0"]
+
+test-matrix:
+  stage: test
+  script: echo "Testing"
+  needs:
+    - build
+  parallel:
+    matrix:
+      - os: ["linux", "macos"]
+`)
+	result := load(t, root, ".gitlab-ci.yml")
+	if len(result.Diagnostics) != 0 {
+		t.Fatalf("load diagnostics: %#v", result.Diagnostics)
+	}
+
+	jobs := result.Workflow.Jobs()
+	// Should have 2 build jobs (2 rubies) + 2 test jobs (2 os)
+	// test-matrix needs build, so each test-matrix job needs all build jobs
+	if len(jobs) != 4 {
+		t.Fatalf("expected 4 total jobs (2 build + 2 test), got %d", len(jobs))
+	}
+
+	// Find test-matrix jobs and check their dependencies
+	for _, job := range jobs {
+		if strings.HasPrefix(job.ID, "test-matrix") {
+			// Should depend on build jobs
+			if len(job.Dependencies) == 0 {
+				t.Errorf("test-matrix job %q has no dependencies", job.ID)
+			}
+			// Should depend on all build jobs (non-matrix needs include all expanded jobs)
+			for _, dep := range job.Dependencies {
+				if !strings.HasPrefix(dep.JobID, "build") {
+					t.Errorf("test-matrix job %q has unexpected dependency %q", job.ID, dep.JobID)
+				}
+			}
+		}
+	}
+}
+
+func TestMatrixJobVariableExpansion(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, ".gitlab-ci.yml", `stages:
+  - test
+
+matrix-job:
+  stage: test
+  script: echo $COMBINED
+  variables:
+    COMBINED: "ruby=$CI_MATRIX_RUBY os=$CI_MATRIX_OS"
+  parallel:
+    matrix:
+      - ruby: ["2.7"]
+        os: ["linux"]
+`)
+	result := load(t, root, ".gitlab-ci.yml")
+	if len(result.Diagnostics) != 0 {
+		t.Fatalf("load diagnostics: %#v", result.Diagnostics)
+	}
+
+	jobs := result.Workflow.Jobs()
+	if len(jobs) != 1 {
+		t.Fatalf("expected 1 job, got %d", len(jobs))
+	}
+
+	job := jobs[0]
+	// The COMBINED variable should have expanded CI_MATRIX_* values
+	combined := job.Action.Env["COMBINED"]
+	if !strings.Contains(combined, "ruby=") || !strings.Contains(combined, "os=") {
+		t.Fatalf("COMBINED variable not properly expanded: %q", combined)
+	}
+}
+
+func TestMatrixVariablePrecedence(t *testing.T) {
+	// Matrix variables should not be overridable by job variables
+	root := t.TempDir()
+	write(t, root, ".gitlab-ci.yml", `stages:
+  - test
+
+matrix-job:
+  stage: test
+  script: echo $CI_NODE_INDEX
+  variables:
+    CI_NODE_INDEX: "job-override"
+  parallel:
+    matrix:
+      - ruby: ["2.7"]
+`)
+	result := load(t, root, ".gitlab-ci.yml")
+	if len(result.Diagnostics) != 0 {
+		t.Fatalf("load diagnostics: %#v", result.Diagnostics)
+	}
+
+	jobs := result.Workflow.Jobs()
+	if len(jobs) != 1 {
+		t.Fatalf("expected 1 job, got %d", len(jobs))
+	}
+
+	job := jobs[0]
+	// CI_NODE_INDEX should be "1" (matrix value), not "job-override" (job value)
+	nodeIndex := job.Action.Env["CI_NODE_INDEX"]
+	if nodeIndex != "1" {
+		t.Fatalf("CI_NODE_INDEX should be matrix value '1', got %q", nodeIndex)
+	}
+}
+
+func TestNumericParallelExpansion(t *testing.T) {
+	// Numeric parallel should expand to N identical jobs with CI_NODE_* variables
+	root := t.TempDir()
+	write(t, root, ".gitlab-ci.yml", `stages:
+  - test
+
+test-job:
+  stage: test
+  script: echo "Job $CI_NODE_INDEX of $CI_NODE_TOTAL"
+  parallel: 3
+`)
+	result := load(t, root, ".gitlab-ci.yml")
+	if len(result.Diagnostics) != 0 {
+		t.Fatalf("load diagnostics: %#v", result.Diagnostics)
+	}
+
+	jobs := result.Workflow.Jobs()
+	if len(jobs) != 3 {
+		t.Fatalf("expected 3 jobs, got %d", len(jobs))
+	}
+
+	// Check job IDs and CI_NODE_* variables
+	expectedSuffixes := []string{"[00]", "[01]", "[02]"}
+	for i, job := range jobs {
+		expectedID := "test-job" + expectedSuffixes[i]
+		if job.ID != expectedID {
+			t.Errorf("job %d ID = %q, want %q", i, job.ID, expectedID)
+		}
+
+		// Check CI_NODE_INDEX and CI_NODE_TOTAL
+		nodeIndex := job.Action.Env["CI_NODE_INDEX"]
+		if nodeIndex != fmt.Sprintf("%d", i+1) {
+			t.Errorf("job %d CI_NODE_INDEX = %q, want %q", i, nodeIndex, fmt.Sprintf("%d", i+1))
+		}
+
+		nodeTotal := job.Action.Env["CI_NODE_TOTAL"]
+		if nodeTotal != "3" {
+			t.Errorf("job %d CI_NODE_TOTAL = %q, want %q", i, nodeTotal, "3")
+		}
+
+		// Numeric parallel should NOT set CI_MATRIX_* variables
+		for key := range job.Action.Env {
+			if strings.HasPrefix(key, "CI_MATRIX_") {
+				t.Errorf("job %d has unexpected %s", i, key)
+			}
+		}
+	}
+}
+
+func TestNumericParallelWithNeeds(t *testing.T) {
+	// Numeric parallel jobs can be used as normal jobs in the DAG
+	root := t.TempDir()
+	write(t, root, ".gitlab-ci.yml", `stages:
+  - test
+
+test-job:
+  stage: test
+  script: echo "Running"
+  parallel: 2
+`)
+	result := load(t, root, ".gitlab-ci.yml")
+	if len(result.Diagnostics) != 0 {
+		t.Fatalf("load diagnostics: %#v", result.Diagnostics)
+	}
+
+	jobs := result.Workflow.Jobs()
+	if len(jobs) != 2 {
+		t.Fatalf("expected 2 jobs, got %d", len(jobs))
+	}
+
+	// Both expanded jobs should be in the workflow
+	ids := make(map[string]bool)
+	for _, job := range jobs {
+		ids[job.ID] = true
+	}
+	
+	if !ids["test-job[00]"] {
+		t.Errorf("missing test-job[00]")
+	}
+	if !ids["test-job[01]"] {
+		t.Errorf("missing test-job[01]")
+	}
+}
+
+func TestMatrixExpressionInNeedsIsRejected(t *testing.T) {
+	// Matrix expressions in needs (e.g., "$[[ matrix.ruby ]]") are not supported at compile-time
+	// They should be explicitly rejected with a helpful error message
+	root := t.TempDir()
+	write(t, root, ".gitlab-ci.yml", `stages:
+  - test
+
+build:
+  stage: test
+  script: echo "Building"
+  parallel:
+    matrix:
+      - ruby: ["2.7", "3.0"]
+
+test:
+  stage: test
+  script: echo "Testing"
+  needs:
+    - $[[ matrix.ruby ]]
+`)
+	result := load(t, root, ".gitlab-ci.yml")
+	
+	// Should have a diagnostic error about matrix expressions
+	if len(result.Diagnostics) == 0 {
+		t.Fatal("expected diagnostic for matrix expression in needs, got none")
+	}
+	
+	// Check that the error message mentions matrix expressions
+	found := false
+	for _, diag := range result.Diagnostics {
+		if strings.Contains(diag.Message, "matrix expressions") || strings.Contains(diag.Message, "not supported") {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected diagnostic about matrix expressions, got: %v", result.Diagnostics)
+	}
+}
+

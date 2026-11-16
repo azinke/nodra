@@ -55,7 +55,7 @@ runtime specification. Only the forms below are implemented:
 | Loading and merge | Local `include` paths/globs under the workspace, conditional `include:rules`, and per-occurrence `include:inputs`; include files merge in order and the root file wins. YAML anchors/aliases, map merge keys, hidden job templates, and `extends` deep merges are supported. Alias expansion is bounded to 100,000 decoded nodes and 8 MiB of repeated scalar/key data. `!reference` resolves paths across the merged local source graph, including nested references and array splicing, before `extends` and defaults; expansion is bounded to 100,000 references and 8 MiB. Arrays are replaced by merge operations. |
 | Inputs | A separated `spec:inputs` header supports `string`, `number`, `boolean`, and `array` types, required/default values, options, regex, and descriptions (up to 20 inputs per file). `include:inputs` is scoped to that include occurrence. `$[[ inputs.name ]]` preserves a whole value's type and splices array inputs in lists; embedded interpolation produces strings. The supported functions are `expand_vars` and `truncate(offset, length)`. Input rules and component contexts remain unsupported. Job-level `inputs` is rejected: although the pinned editor schema has a job-keyword shape for it, the supported runtime input scopes here are only `spec:inputs` and `include:inputs`. This does not imply support for `trigger:inputs` or `run`-step inputs. |
 | Defaults and variables | `default` keys `image`, `before_script`, `after_script`, `retry`, and `timeout`; `inherit:default` and `inherit:variables`; top-level, job, workflow-rule, and job-rule variables. Root variables support `value`, `description`, `options`, and `expand`; job variables support `value` and `expand`. Scalar YAML values are converted to strings. `--env NAME=VALUE` supplies higher-precedence pipeline variables. `default:variables` and rule variable `{value: ...}` mappings are Nodra extensions. |
-| Pipeline and jobs | `stages`, `workflow:name`, `workflow:rules`, job `description`, `stage`, `script`, `before_script`, `after_script`, `image`/`image:name`, `extends`, and `variables`. Script and stage arrays can be nested up to 10 levels (including the outer array), with at most 100,000 values. The default stages are `.pre`, `build`, `test`, `deploy`, `.post`. |
+| Pipeline and jobs | `stages`, `workflow:name`, `workflow:rules`, job `description`, `stage`, `script`, `before_script`, `after_script`, `image`/`image:name`, `extends`, `variables`, and `parallel`/`parallel:matrix`. Script and stage arrays can be nested up to 10 levels (including the outer array), with at most 100,000 values. The default stages are `.pre`, `build`, `test`, `deploy`, `.post`. Matrix expansion produces deterministic job IDs with `[axis-value_...]` suffixes and generates `CI_NODE_INDEX`, `CI_NODE_TOTAL`, `CI_MATRIX_*`, and `matrix.*` environment variables. Up to 128 matrix entries per job. `needs` can select specific matrix combinations using selector syntax (e.g., `job[ruby-2.7]`), while plain `needs: job` matches all expanded instances. Matrix expressions (e.g., `$[[ matrix.ruby ]]`) in needs are not supported: matrix values are runtime-evaluated in GitLab, but job expansion is deterministic compile-time; use selector syntax or plain job names instead. |
 | Eligibility and graph | Ordered first-match `rules` with `if`, `exists`, `changes`, `needs`, `when`, `allow_failure`, and `variables`; `rules:needs` replaces job-level needs (including with `[]`). `needs` lists, `optional`, `needs: []`, and `needs:artifacts: false` remain supported, along with implicit prior-stage barriers. `rules:if` supports variables, parentheses, `!`, `&&`, `||`, `==`, `!=`, `=~`, and `!~`. |
 | Policies | `when: on_success`, `on_failure`, `always`, or `manual`; boolean `allow_failure`; retry is limited to zero retries (positive retry counts are not available); positive Go-duration or GitLab-style human-readable `timeout` values. Top-level `retry` and `timeout` are Nodra extensions. |
 | Image execution | `image` names run as OCI containers using the first available `podman` or `docker` on the explicitly configured `PATH`. The workspace is mounted read-write at `/workspace`; `--offline` disables image pulls. |
@@ -68,18 +68,18 @@ must be available locally or in the job image. The Go frontend API also accepts
 The pinned keyword manifest is
 [`ci-schema-keywords.json`](../pkg/frontend/gitlab/testdata/ci-schema-keywords.json).
 It distinguishes root keywords from job keywords: `cache` and `services` are
-reserved global keywords and unsupported, while names such as `environment`,
-`parallel`, and `description` remain available for ordinary jobs. `$schema` is
-accepted as a string metadata field and has no execution effect. `pages` is a
-reserved top-level special job and is rejected because GitLab Pages semantics
-are not implemented. YAML `!reference` is supported as a source-composition
-tag, not as a general YAML custom-tag mechanism.
+reserved global keywords and unsupported, while `environment` and `description`
+remain available for ordinary jobs. `$schema` is accepted as a string metadata
+field and has no execution effect. `pages` is a reserved top-level special job
+and is rejected because GitLab Pages semantics are not implemented. YAML
+`!reference` is supported as a source-composition tag, not as a general YAML
+custom-tag mechanism.
 
 | Compatibility status | Forms |
 | --- | --- |
 | Supported | `$schema` string metadata (ignored during execution). |
 | Partial | The forms in the feature table above; the frontend deliberately supports only a strict subset of each schema keyword's GitLab behavior. |
-| Unsupported | Root `cache` and `services`; `spec` except the separated `spec:inputs` header described above; the special `pages` job; job keywords `artifacts`, `cache`, `coverage`, `dast_configuration`, `dependencies`, `environment`, `except`, `hooks`, `id_tokens`, `identity`, `inputs`, `interruptible`, `manual_confirmation`, `only`, `pages`, `parallel`, `publish`, `release`, `resource_group`, `run`, `secrets`, `services`, `start_in`, `tags`, and `trigger`; and other YAML custom tags. Unsupported behavior is rejected, not ignored. |
+| Unsupported | Root `cache` and `services`; `spec` except the separated `spec:inputs` header described above; the special `pages` job; job keywords `artifacts`, `cache`, `coverage`, `dast_configuration`, `dependencies`, `environment`, `except`, `hooks`, `id_tokens`, `identity`, `inputs`, `interruptible`, `manual_confirmation`, `only`, `pages`, `publish`, `release`, `resource_group`, `run`, `secrets`, `services`, `start_in`, `tags`, and `trigger`; and other YAML custom tags. Unsupported behavior is rejected, not ignored. |
 
 The root `retry` and `timeout` keywords, `default:variables`, and rule
 variable `{value: ...}` mappings are existing Nodra extensions outside this
