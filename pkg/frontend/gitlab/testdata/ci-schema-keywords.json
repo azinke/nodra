@@ -1,0 +1,18 @@
+{
+  "schema_revision": "a737ed955802829ec0b6717dc528e928a627f46a",
+  "schema_path": "app/assets/javascripts/editor/schema/ci.json",
+  "extensions": {
+    "root": ["retry", "timeout"],
+    "nested": ["default:variables"]
+  },
+  "root": {
+    "supported": ["$schema"],
+    "partial": ["after_script", "before_script", "default", "image", "include", "stages", "variables", "workflow"],
+    "unsupported": ["cache", "pages", "services", "spec"],
+    "yaml_tags": ["!reference"]
+  },
+  "job": {
+    "partial": ["after_script", "allow_failure", "before_script", "extends", "image", "inherit", "needs", "retry", "rules", "script", "stage", "timeout", "variables", "when"],
+    "unsupported": ["artifacts", "cache", "coverage", "dast_configuration", "dependencies", "description", "environment", "except", "hooks", "id_tokens", "identity", "inputs", "interruptible", "manual_confirmation", "only", "pages", "parallel", "publish", "release", "resource_group", "run", "secrets", "services", "start_in", "tags", "trigger"]
+  }
+}

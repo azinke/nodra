@@ -14,18 +14,21 @@ var (
 	variableNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 	variableExpansion   = regexp.MustCompile(`\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?`)
 	topLevelKeywords    = set(
-		"stages", "variables", "default", "include", "workflow",
-		"image", "before_script", "after_script", "retry", "timeout",
+		"$schema", "stages", "variables", "default", "include", "workflow",
+		"image", "before_script", "after_script",
 	)
-	jobKeywords = set(
+	topLevelExtensions               = set("retry", "timeout")
+	knownUnsupportedTopLevelKeywords = set("cache", "services", "spec")
+	topLevelSpecialJobs              = set("pages")
+	jobKeywords                      = set(
 		"script", "stage", "extends", "variables", "before_script", "after_script",
 		"image", "needs", "when", "allow_failure", "retry", "timeout", "rules", "inherit",
 	)
 	knownUnsupportedJobKeywords = set(
 		"only", "except", "dependencies", "parallel", "environment", "tags", "services",
 		"cache", "artifacts", "resource_group", "interruptible", "trigger", "release",
-		"coverage", "secrets", "id_tokens", "identity", "hooks", "start_in", "pages",
-		"manual_confirmation", "scheduling_type", "run", "inputs",
+		"coverage", "dast_configuration", "description", "secrets", "id_tokens", "identity",
+		"hooks", "start_in", "pages", "manual_confirmation", "run", "inputs", "publish",
 	)
 )
 
@@ -39,20 +42,50 @@ func set(names ...string) map[string]bool {
 
 func hasKey(values map[string]bool, key string) bool { return values[key] }
 
+func isTopLevelKeyword(config map[string]any, key string) bool {
+	if topLevelKeywords[key] {
+		return true
+	}
+	if !topLevelExtensions[key] {
+		return false
+	}
+	switch key {
+	case "retry":
+		if mapping := configMap(config[key]); mapping != nil {
+			for name := range mapping {
+				if name != "max" && name != "when" {
+					return false
+				}
+			}
+		}
+		return true
+	case "timeout":
+		return config[key] == nil || configMap(config[key]) == nil
+	default:
+		return false
+	}
+}
+
 func lower(config map[string]any, workspace string, suppliedVariables map[string]string, shell string) ([]workflow.Job, []workflow.Diagnostic) {
 	for key := range config {
-		if topLevelKeywords[key] {
+		if isTopLevelKeyword(config, key) {
+			if key == "$schema" {
+				if _, ok := config[key].(string); !ok {
+					return nil, []workflow.Diagnostic{diagnostic("gitlab.schema.invalid", "$schema must be a string", "")}
+				}
+			}
 			continue
+		}
+		if knownUnsupportedTopLevelKeywords[key] {
+			return nil, []workflow.Diagnostic{diagnostic("gitlab.keyword.unsupported", fmt.Sprintf("top-level GitLab keyword %q is not supported", key), "")}
+		}
+		if topLevelSpecialJobs[key] {
+			return nil, []workflow.Diagnostic{diagnostic("gitlab.keyword.unsupported", "top-level pages is a GitLab Pages job whose semantics are not supported", key)}
 		}
 		if strings.HasPrefix(key, ".") || configMap(config[key]) != nil {
 			continue
 		}
 		return nil, []workflow.Diagnostic{diagnostic("gitlab.keyword.unknown", fmt.Sprintf("unknown top-level GitLab keyword %q", key), "")}
-	}
-	for key := range config {
-		if knownUnsupportedJobKeywords[key] {
-			return nil, []workflow.Diagnostic{diagnostic("gitlab.keyword.unsupported", fmt.Sprintf("top-level GitLab keyword %q is not supported", key), "")}
-		}
 	}
 
 	defaults := configMap(config["default"])
@@ -63,7 +96,7 @@ func lower(config map[string]any, workspace string, suppliedVariables map[string
 		defaults = make(map[string]any)
 	}
 	for _, key := range []string{"image", "before_script", "after_script", "retry", "timeout"} {
-		if value, ok := config[key]; ok {
+		if value, ok := config[key]; ok && isTopLevelKeyword(config, key) {
 			if _, exists := defaults[key]; !exists {
 				defaults[key] = value
 			}
@@ -92,7 +125,7 @@ func lower(config map[string]any, workspace string, suppliedVariables map[string
 
 	rawJobs := make(map[string]map[string]any)
 	for name, value := range config {
-		if topLevelKeywords[name] {
+		if isTopLevelKeyword(config, name) {
 			continue
 		}
 		job := configMap(value)

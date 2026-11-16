@@ -40,23 +40,47 @@ fields are rejected. `validate` and `plan` check local executables/directories
 without executing commands or resolving secrets.
 
 Select `--frontend gitlab --file .gitlab-ci.yml` (or set `frontend: gitlab` in
-settings) to load GitLab CI YAML. The frontend targets the current stable
-GitLab CI syntax documented as of November 2026, but only the features below
-are implemented:
+settings) to load GitLab CI YAML. Keyword scope is compared with GitLab's editor
+schema pinned at revision
+[`a737ed955802829ec0b6717dc528e928a627f46a`](https://gitlab.com/gitlab-org/gitlab/-/blob/a737ed955802829ec0b6717dc528e928a627f46a/app/assets/javascripts/editor/schema/ci.json).
+That moving editor schema is a compatibility baseline, not a complete normative
+runtime specification. Only the forms below are implemented:
 
 | Area | Supported behavior |
 | --- | --- |
 | Loading and merge | Local `include` paths/globs under the workspace; include files merge in order and the root file wins. YAML anchors/aliases, map merge keys, hidden job templates, and `extends` deep merges are supported. Arrays are replaced. |
-| Defaults and variables | `default` keys `image`, `before_script`, `after_script`, `retry`, `timeout`, and `variables`; `inherit:default` and `inherit:variables`; top-level, job, workflow-rule, and job-rule variables. `--env NAME=VALUE` values are available as pipeline variables. |
+| Defaults and variables | `default` keys `image`, `before_script`, `after_script`, `retry`, and `timeout`; `inherit:default` and `inherit:variables`; top-level, job, workflow-rule, and job-rule variables. `--env NAME=VALUE` values are available as pipeline variables. `default:variables` is a Nodra extension. |
 | Pipeline and jobs | `stages`, `workflow:rules`, `stage`, `script`, `before_script`, `after_script`, `image`/`image:name`, `extends`, and `variables`. The default stages are `.pre`, `build`, `test`, `deploy`, `.post`. |
 | Eligibility and graph | Ordered first-match `rules` with `if`, `exists`, `when`, `allow_failure`, and `variables`; `needs` job lists, `optional`, `needs: []`, and `needs:artifacts: false`; implicit prior-stage barriers. `rules:if` supports variables, parentheses, `!`, `&&`, `||`, `==`, `!=`, `=~`, and `!~`. |
+| Policies | `when: on_success`, `on_failure`, `always`, or `manual`; boolean `allow_failure`; retry is limited to zero retries (positive retry counts are not available); positive Go-duration `timeout` values. Top-level `retry` and `timeout` are Nodra extensions. |
+| Image execution | `image` names run as OCI containers using the first available `podman` or `docker` on the explicitly configured `PATH`. The workspace is mounted read-write at `/workspace`; `--offline` disables image pulls. |
 
 GitLab scripts default to `sh`. Use `--shell bash` (or an executable path) with
 `validate`, `plan`, or `run` to select another POSIX-style shell; the executable
 must be available locally or in the job image. The Go frontend API also accepts
 `gitlab.Frontend{Shell: "bash"}`.
-| Policies | `when: on_success`, `on_failure`, `always`, or `manual`; boolean `allow_failure`; retries only as `{max: N, when: script_failure}`; positive Go-duration `timeout` values. |
-| Image execution | `image` names run as OCI containers using the first available `podman` or `docker` on the explicitly configured `PATH`. The workspace is mounted read-write at `/workspace`; `--offline` disables image pulls. |
+
+The pinned keyword manifest is
+[`ci-schema-keywords.json`](../pkg/frontend/gitlab/testdata/ci-schema-keywords.json).
+It distinguishes root keywords from job keywords: `cache` and `services` are
+reserved global keywords and unsupported, while names such as `environment`,
+`parallel`, and `description` remain available for ordinary jobs. `$schema` is
+accepted as a string metadata field and has no execution effect. `pages` is a
+reserved top-level special job and is rejected because GitLab Pages semantics
+are not implemented. YAML `!reference` tags are also rejected; they are YAML
+tag semantics, not an accepted keyword.
+
+| Compatibility status | Forms |
+| --- | --- |
+| Supported | `$schema` string metadata (ignored during execution). |
+| Partial | The forms in the feature table above; the frontend deliberately supports only a strict subset of each schema keyword's GitLab behavior. |
+| Unsupported | Root `cache`, `services`, and `spec`; the special `pages` job; job keywords `artifacts`, `cache`, `coverage`, `dast_configuration`, `dependencies`, `description`, `environment`, `except`, `hooks`, `id_tokens`, `identity`, `inputs`, `interruptible`, `manual_confirmation`, `only`, `pages`, `parallel`, `publish`, `release`, `resource_group`, `run`, `secrets`, `services`, `start_in`, `tags`, and `trigger`; and YAML `!reference` tags. Unsupported behavior is rejected, not ignored. |
+
+The root `retry` and `timeout` keywords and `default:variables` are existing
+Nodra extensions outside this pinned schema baseline; their supported forms
+remain restricted as described above. A mapping-valued `timeout`, or a
+`retry` mapping containing job fields, is classified as a job with that name;
+the root extension forms remain available.
 
 ```yaml
 stages: [build, test]
@@ -82,12 +106,11 @@ provided for lowered jobs. `before_script` and `script` share a shell;
 `after_script` runs in a fresh shell and does not change the job exit status.
 
 The frontend rejects remote/project/template/component includes, include
-conditions, `spec:inputs`, `!reference`, `rules:changes`, and unsupported
-keywords such as `services`, `artifacts`, `cache`, `parallel`, `environment`,
-`trigger`, and `release`. Artifact/cache transfer, service containers, runner
-tags, delayed/manual interaction parity, and external GitLab integrations are
-not implemented in this milestone. `needs:artifacts: true`, retry policies
-other than script failures, and unsupported `image` options are errors.
+conditions, `rules:changes`, and the unsupported keywords listed above.
+Artifact/cache transfer, service containers, runner tags, delayed/manual
+interaction parity, and external GitLab integrations are not implemented in
+this milestone. `needs:artifacts: true`, retry policies other than script
+failures, and unsupported `image` options are errors.
 
 OCI containers are **not a security sandbox**. They receive the caller's
 workspace read-write and run with the container runtime's configured privileges

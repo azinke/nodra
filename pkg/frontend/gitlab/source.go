@@ -22,6 +22,12 @@ func (err configError) Error() string { return err.err.Error() }
 
 func (err configError) Unwrap() error { return err.err }
 
+type unsupportedTopLevelKeywordError struct{ keyword string }
+
+func (err *unsupportedTopLevelKeywordError) Error() string {
+	return fmt.Sprintf("top-level GitLab keyword %q is not supported", err.keyword)
+}
+
 func invalidConfig(err error) error {
 	return configError{err: err}
 }
@@ -185,6 +191,9 @@ func parseDocument(data []byte) (*yaml.Node, error) {
 	var extra yaml.Node
 	if err := decoder.Decode(&extra); err != io.EOF {
 		if err == nil {
+			if hasRootKey(document.Content[0], "spec") {
+				return nil, &unsupportedTopLevelKeywordError{keyword: "spec"}
+			}
 			return nil, errors.New("file must contain exactly one YAML document")
 		}
 		return nil, err
@@ -195,11 +204,30 @@ func parseDocument(data []byte) (*yaml.Node, error) {
 	return &document, nil
 }
 
+func hasRootKey(node *yaml.Node, name string) bool {
+	if node == nil || node.Kind != yaml.MappingNode {
+		return false
+	}
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		key := node.Content[i]
+		if key.Kind == yaml.ScalarNode && key.Tag == "!!str" && key.Value == name {
+			return true
+		}
+	}
+	return false
+}
+
 func validateYAMLNode(node *yaml.Node, visited map[*yaml.Node]bool) error {
 	if node == nil || visited[node] {
 		return nil
 	}
 	visited[node] = true
+	if node.Tag == "!reference" {
+		return errors.New("YAML !reference tags are not supported in this milestone")
+	}
+	if !supportedYAMLTag(node.Tag) {
+		return fmt.Errorf("YAML tag %q is not supported in this milestone", node.Tag)
+	}
 	if node.Kind == yaml.AliasNode {
 		return validateYAMLNode(node.Alias, visited)
 	}
@@ -232,6 +260,19 @@ func validateYAMLNode(node *yaml.Node, visited map[*yaml.Node]bool) error {
 		}
 	}
 	return nil
+}
+
+func supportedYAMLTag(tag string) bool {
+	if strings.HasPrefix(tag, "tag:yaml.org,2002:") {
+		tag = "!!" + strings.TrimPrefix(tag, "tag:yaml.org,2002:")
+	}
+	switch tag {
+	case "", "!!null", "!!bool", "!!str", "!!int", "!!float", "!!timestamp",
+		"!!binary", "!!seq", "!!map", "!!merge":
+		return true
+	default:
+		return false
+	}
 }
 
 func nodeMapping(node *yaml.Node) (map[string]any, error) {

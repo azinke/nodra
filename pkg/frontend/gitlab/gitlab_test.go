@@ -397,6 +397,163 @@ job:
 	}
 }
 
+func TestClassifiesGitLabKeywordsByConfigLevel(t *testing.T) {
+	tests := []struct {
+		name string
+		yaml string
+		code string
+	}{
+		{
+			name: "spec header",
+			yaml: "spec:\n  inputs: {}\n---\njob:\n  script: echo x\n",
+			code: "gitlab.keyword.unsupported",
+		},
+		{
+			name: "other multiple documents remain invalid",
+			yaml: "first:\n  script: echo x\n---\nsecond:\n  script: echo y\n",
+			code: "gitlab.config.invalid",
+		},
+		{
+			name: "description job keyword",
+			yaml: "job:\n  description: build job\n  script: echo x\n",
+			code: "gitlab.keyword.unsupported",
+		},
+		{
+			name: "dast configuration job keyword",
+			yaml: "job:\n  dast_configuration: {}\n  script: echo x\n",
+			code: "gitlab.keyword.unsupported",
+		},
+		{
+			name: "inputs job keyword",
+			yaml: "job:\n  inputs: {}\n  script: echo x\n",
+			code: "gitlab.keyword.unsupported",
+		},
+		{
+			name: "publish job keyword",
+			yaml: "job:\n  publish: {}\n  script: echo x\n",
+			code: "gitlab.keyword.unsupported",
+		},
+		{
+			name: "scheduling type is not a job keyword",
+			yaml: "job:\n  scheduling_type: queued\n  script: echo x\n",
+			code: "gitlab.keyword.unknown",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			root := t.TempDir()
+			write(t, root, ".gitlab-ci.yml", test.yaml)
+			result := load(t, root, ".gitlab-ci.yml")
+			if len(result.Diagnostics) != 1 || result.Diagnostics[0].Code != test.code {
+				t.Fatalf("diagnostics = %#v, want one %s diagnostic", result.Diagnostics, test.code)
+			}
+		})
+	}
+}
+
+func TestTopLevelReservedKeywordsAndSpecialPagesJob(t *testing.T) {
+	for name, content := range map[string]string{
+		"cache global":      "cache: {}\njob:\n  script: echo x\n",
+		"services global":   "services: []\njob:\n  script: echo x\n",
+		"pages special job": "pages:\n  script: echo x\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			write(t, root, ".gitlab-ci.yml", content)
+			result := load(t, root, ".gitlab-ci.yml")
+			if len(result.Diagnostics) != 1 || result.Diagnostics[0].Code != "gitlab.keyword.unsupported" {
+				t.Fatalf("diagnostics = %#v, want one unsupported-keyword diagnostic", result.Diagnostics)
+			}
+			if name == "pages special job" && result.Diagnostics[0].JobID != "pages" {
+				t.Fatalf("pages diagnostic job ID = %q, want pages", result.Diagnostics[0].JobID)
+			}
+		})
+	}
+}
+
+func TestAllowsJobsNamedNonReservedJobKeywords(t *testing.T) {
+	for _, name := range []string{"environment", "parallel", "description", "dast_configuration", "inputs", "publish", "retry", "timeout"} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			write(t, root, ".gitlab-ci.yml", name+":\n  script: echo ok\n")
+			result := load(t, root, ".gitlab-ci.yml")
+			if len(result.Diagnostics) != 0 {
+				t.Fatalf("load diagnostics: %#v", result.Diagnostics)
+			}
+			if _, ok := result.Workflow.Job(name); !ok {
+				t.Fatalf("job named %q was not retained", name)
+			}
+		})
+	}
+}
+
+func TestSchemaAnnotationAndReferenceTagHandling(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, ".gitlab-ci.yml", "$schema: https://example.test/ci.json\njob:\n  script: echo ok\n")
+	result := load(t, root, ".gitlab-ci.yml")
+	if len(result.Diagnostics) != 0 {
+		t.Fatalf("valid $schema annotation diagnostics: %#v", result.Diagnostics)
+	}
+
+	write(t, root, ".gitlab-ci.yml", "$schema: {}\njob:\n  script: echo ok\n")
+	result = load(t, root, ".gitlab-ci.yml")
+	if len(result.Diagnostics) != 1 || result.Diagnostics[0].Code != "gitlab.schema.invalid" {
+		t.Fatalf("invalid $schema diagnostics: %#v", result.Diagnostics)
+	}
+
+	write(t, root, ".gitlab-ci.yml", "job:\n  script: !reference [.base, script]\n")
+	result = load(t, root, ".gitlab-ci.yml")
+	if len(result.Diagnostics) != 1 || result.Diagnostics[0].Code != "gitlab.config.invalid" ||
+		!strings.Contains(result.Diagnostics[0].Message, "!reference") {
+		t.Fatalf("!reference tag diagnostics: %#v", result.Diagnostics)
+	}
+
+	for _, test := range []struct {
+		tag     string
+		message string
+	}{
+		{tag: "!unsupported-tag", message: "!unsupported-tag"},
+		{tag: "!<tag:example.org,2026:custom>", message: "tag:example.org,2026:custom"},
+		{tag: "!!value", message: "!!value"},
+		{tag: "!!yaml", message: "!!yaml"},
+	} {
+		t.Run(test.tag, func(t *testing.T) {
+			write(t, root, ".gitlab-ci.yml", "job:\n  script: "+test.tag+" [echo, ok]\n")
+			result := load(t, root, ".gitlab-ci.yml")
+			if len(result.Diagnostics) != 1 || result.Diagnostics[0].Code != "gitlab.config.invalid" ||
+				!strings.Contains(result.Diagnostics[0].Message, test.message) {
+				t.Fatalf("unknown YAML tag diagnostics: %#v", result.Diagnostics)
+			}
+		})
+	}
+
+	write(t, root, ".gitlab-ci.yml", "job:\n  script: !!str echo ok\n")
+	result = load(t, root, ".gitlab-ci.yml")
+	if len(result.Diagnostics) != 0 {
+		t.Fatalf("standard YAML tag diagnostics: %#v", result.Diagnostics)
+	}
+}
+
+func TestDefaultVariablesAndTopLevelRetryTimeoutExtensions(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, ".gitlab-ci.yml", `default:
+  variables:
+    FROM_DEFAULT: "yes"
+retry: 0
+timeout: 30s
+job:
+  script: echo "$FROM_DEFAULT"
+`)
+	result := load(t, root, ".gitlab-ci.yml")
+	if len(result.Diagnostics) != 0 {
+		t.Fatalf("load diagnostics: %#v", result.Diagnostics)
+	}
+	job, ok := result.Workflow.Job("job")
+	if !ok || job.Retries != 0 || job.Action.Timeout.String() != "30s" || job.Action.Env["FROM_DEFAULT"] != "yes" {
+		t.Fatalf("default/extension result = %#v, want retry 0, timeout 30s, and default variable", job)
+	}
+}
+
 func TestIncludeMergeOrderAndWorkspaceBoundary(t *testing.T) {
 	root := t.TempDir()
 	write(t, root, ".ci/base.yml", `job:

@@ -53,6 +53,10 @@ func (frontend Frontend) Load(ctx context.Context, request engine.LoadRequest) (
 	}
 	config, err := loader.load(path)
 	if err != nil {
+		var unsupported *unsupportedTopLevelKeywordError
+		if errors.As(err, &unsupported) {
+			return invalid("gitlab.keyword.unsupported", unsupported.Error(), ""), nil
+		}
 		var sourceErr configError
 		if errors.As(err, &sourceErr) {
 			return invalid("gitlab.config.invalid", err.Error(), ""), nil
