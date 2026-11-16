@@ -248,20 +248,20 @@ func TestConfigurationMetadataValidation(t *testing.T) {
 		content string
 		code    string
 	}{
-		"invalid options":          {"variables:\n  X: {value: one, options: [two]}\njob:\n  script: echo x\n", "gitlab.variables.invalid"},
-		"numeric options value":    {"variables:\n  X: {value: 1, options: ['1']}\njob:\n  script: echo x\n", "gitlab.variables.invalid"},
-		"options without value":    {"variables:\n  X: {options: ['']}\njob:\n  script: echo x\n", "gitlab.variables.invalid"},
-		"invalid expand":           {"variables:\n  X: {value: one, expand: perhaps}\njob:\n  script: echo x\n", "gitlab.variables.invalid"},
-		"job variable description": {"job:\n  variables:\n    X: {value: one, description: no}\n  script: echo x\n", "gitlab.variables.invalid"},
-		"rule expand":              {"job:\n  script: echo x\n  rules:\n    - variables:\n        X: {value: one, expand: false}\n", "gitlab.rules.invalid"},
-		"unmatched rule expand":    {"job:\n  script: echo x\n  rules:\n    - when: always\n    - variables:\n        X: {value: one, expand: false}\n", "gitlab.rules.invalid"},
-		"unmatched rule changes":   {"job:\n  script: echo x\n  rules:\n    - when: always\n    - changes: [[x]]\n", "gitlab.rules.invalid"},
-		"cycle":                    {"variables:\n  X: '$Y'\n  Y: '$X'\njob:\n  script: echo x\n", "gitlab.variables.invalid"},
-		"unsupported workflow":     {"workflow: {auto_cancel: {on_new_commit: none}}\njob:\n  script: echo x\n", "gitlab.workflow.invalid"},
-		"bad workflow name":        {"workflow: {name: 42}\njob:\n  script: echo x\n", "gitlab.workflow.invalid"},
-		"workflow name too long":   {"workflow:\n  name: '" + strings.Repeat("x", 256) + "'\njob:\n  script: echo x\n", "gitlab.workflow.invalid"},
-		"bad description":          {"job:\n  description: [bad]\n  script: echo x\n", "gitlab.job.invalid"},
-		"description too long":     {"job:\n  description: '" + strings.Repeat("é", 129) + "'\n  script: echo x\n", "gitlab.job.invalid"},
+		"invalid options":              {"variables:\n  X: {value: one, options: [two]}\njob:\n  script: echo x\n", "gitlab.variables.invalid"},
+		"numeric options value":        {"variables:\n  X: {value: 1, options: ['1']}\njob:\n  script: echo x\n", "gitlab.variables.invalid"},
+		"options without value":        {"variables:\n  X: {options: ['']}\njob:\n  script: echo x\n", "gitlab.variables.invalid"},
+		"invalid expand":               {"variables:\n  X: {value: one, expand: perhaps}\njob:\n  script: echo x\n", "gitlab.variables.invalid"},
+		"job variable description":     {"job:\n  variables:\n    X: {value: one, description: no}\n  script: echo x\n", "gitlab.variables.invalid"},
+		"rule expand":                  {"job:\n  script: echo x\n  rules:\n    - variables:\n        X: {value: one, expand: false}\n", "gitlab.rules.invalid"},
+		"unmatched rule expand":        {"job:\n  script: echo x\n  rules:\n    - when: always\n    - variables:\n        X: {value: one, expand: false}\n", "gitlab.rules.invalid"},
+		"unmatched rule changes":       {"job:\n  script: echo x\n  rules:\n    - when: always\n    - changes: [[x]]\n", "gitlab.rules.invalid"},
+		"cycle":                        {"variables:\n  X: '$Y'\n  Y: '$X'\njob:\n  script: echo x\n", "gitlab.variables.invalid"},
+		"invalid workflow auto-cancel": {"workflow: {auto_cancel: {on_new_commit: unknown}}\njob:\n  script: echo x\n", "gitlab.workflow.invalid"},
+		"bad workflow name":            {"workflow: {name: 42}\njob:\n  script: echo x\n", "gitlab.workflow.invalid"},
+		"workflow name too long":       {"workflow:\n  name: '" + strings.Repeat("x", 256) + "'\njob:\n  script: echo x\n", "gitlab.workflow.invalid"},
+		"bad description":              {"job:\n  description: [bad]\n  script: echo x\n", "gitlab.job.invalid"},
+		"description too long":         {"job:\n  description: '" + strings.Repeat("é", 129) + "'\n  script: echo x\n", "gitlab.job.invalid"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			root := t.TempDir()

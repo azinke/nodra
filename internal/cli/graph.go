@@ -10,18 +10,27 @@ import (
 	"github.com/azinke/nodra/internal/cli/ui"
 	"github.com/azinke/nodra/pkg/engine"
 	"github.com/azinke/nodra/pkg/storage"
+	"github.com/azinke/nodra/pkg/workflow"
 	"github.com/spf13/cobra"
 )
 
 func (app *application) currentGraph(plan *engine.Plan) error {
+	policies := plan.Policies()
+	var policySnapshot *workflow.Policies
+	if policies != (workflow.Policies{}) {
+		policySnapshot = &policies
+	}
 	snapshot := storage.RunSnapshot{Version: 1, Plan: storage.PlanSnapshot{
-		Name: plan.Name(), Variables: plan.Variables(), Jobs: make([]storage.JobSnapshot, 0, len(plan.Jobs())),
+		Name: plan.Name(), Variables: plan.Variables(), Policies: policySnapshot, Jobs: make([]storage.JobSnapshot, 0, len(plan.Jobs())),
 	}}
 	for _, planned := range plan.Jobs() {
 		job := planned.Job()
 		snapshot.Plan.Jobs = append(snapshot.Plan.Jobs, storage.JobSnapshot{
-			ID: job.ID, Description: job.Description, Group: job.Group, Dependencies: job.Dependencies, AllowFailure: job.AllowFailure,
-			Manual: job.Manual, Backend: planned.Backend(),
+			ID: job.ID, Description: job.Description, Group: job.Group, Dependencies: job.Dependencies,
+			AllowFailure: job.AllowFailure, AllowFailureExitCodes: job.AllowFailureExitCodes,
+			Manual: job.Manual, ManualConfirmation: job.ManualConfirmation, Retries: job.Retries,
+			RetryPolicy: job.RetryPolicy, Delay: job.Delay, Interruptible: job.Interruptible,
+			Backend: planned.Backend(),
 		})
 	}
 	app.outcome.Data = ui.GraphContent(snapshot)

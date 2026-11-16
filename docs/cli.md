@@ -54,10 +54,11 @@ runtime specification. Only the forms below are implemented:
 | --- | --- |
 | Loading and merge | Local `include` paths/globs under the workspace, conditional `include:rules`, and per-occurrence `include:inputs`; include files merge in order and the root file wins. YAML anchors/aliases, map merge keys, hidden job templates, and `extends` deep merges are supported. Alias expansion is bounded to 100,000 decoded nodes and 8 MiB of repeated scalar/key data. `!reference` resolves paths across the merged local source graph, including nested references and array splicing, before `extends` and defaults; expansion is bounded to 100,000 references and 8 MiB. Arrays are replaced by merge operations. |
 | Inputs | A separated `spec:inputs` header supports `string`, `number`, `boolean`, and `array` types, required/default values, options, regex, and descriptions (up to 20 inputs per file). `include:inputs` is scoped to that include occurrence. `$[[ inputs.name ]]` preserves a whole value's type and splices array inputs in lists; embedded interpolation produces strings. The supported functions are `expand_vars` and `truncate(offset, length)`. Input rules and component contexts remain unsupported. Job-level `inputs` is rejected: although the pinned editor schema has a job-keyword shape for it, the supported runtime input scopes here are only `spec:inputs` and `include:inputs`. This does not imply support for `trigger:inputs` or `run`-step inputs. |
-| Defaults and variables | `default` keys `image`, `before_script`, `after_script`, `retry`, and `timeout`; `inherit:default` and `inherit:variables`; top-level, job, workflow-rule, and job-rule variables. Root variables support `value`, `description`, `options`, and `expand`; job variables support `value` and `expand`. Scalar YAML values are converted to strings. `--env NAME=VALUE` supplies higher-precedence pipeline variables. `default:variables` and rule variable `{value: ...}` mappings are Nodra extensions. |
-| Pipeline and jobs | `stages`, `workflow:name`, `workflow:rules`, job `description`, `stage`, `script`, `before_script`, `after_script`, `image`/`image:name`, `extends`, `variables`, and `parallel`/`parallel:matrix`. Script and stage arrays can be nested up to 10 levels (including the outer array), with at most 100,000 values. The default stages are `.pre`, `build`, `test`, `deploy`, `.post`. Matrix expansion produces deterministic job IDs with `[axis-value_...]` suffixes and generates `CI_NODE_INDEX`, `CI_NODE_TOTAL`, `CI_MATRIX_*`, and `matrix.*` environment variables. Up to 128 matrix entries per job. `needs` can select specific matrix combinations using selector syntax (e.g., `job[ruby-2.7]`), while plain `needs: job` matches all expanded instances. Matrix expressions (e.g., `$[[ matrix.ruby ]]`) in needs are not supported: matrix values are runtime-evaluated in GitLab, but job expansion is deterministic compile-time; use selector syntax or plain job names instead. |
-| Eligibility and graph | Ordered first-match `rules` with `if`, `exists`, `changes`, `needs`, `when`, `allow_failure`, and `variables`; `rules:needs` replaces job-level needs (including with `[]`). `needs` lists, `optional`, `needs: []`, and `needs:artifacts: false` remain supported, along with implicit prior-stage barriers. `rules:if` supports variables, parentheses, `!`, `&&`, `||`, `==`, `!=`, `=~`, and `!~`. |
-| Policies | `when: on_success`, `on_failure`, `always`, or `manual`; boolean `allow_failure`; retry is limited to zero retries (positive retry counts are not available); positive Go-duration or GitLab-style human-readable `timeout` values. Top-level `retry` and `timeout` are Nodra extensions. |
+| Defaults and variables | `default` keys `image`, `before_script`, `after_script`, `retry`, `timeout`, and `interruptible`; `inherit:default` and `inherit:variables`; top-level, job, workflow-rule, and job-rule variables. Root variables support `value`, `description`, `options`, and `expand`; job variables support `value` and `expand`. Scalar YAML values are converted to strings. `--env NAME=VALUE` supplies higher-precedence pipeline variables. `default:variables` and rule variable `{value: ...}` mappings are Nodra extensions. |
+| Pipeline and jobs | `stages`, `workflow:name`, `workflow:rules`, `workflow:auto_cancel`, job `description`, `stage`, `script`, `before_script`, `after_script`, `image`/`image:name`, `extends`, `variables`, `parallel`/`parallel:matrix`, `resource_group`, and `interruptible`. Script and stage arrays can be nested up to 10 levels (including the outer array), with at most 100,000 values. The default stages are `.pre`, `build`, `test`, `deploy`, `.post`. Matrix expansion produces deterministic job IDs with `[axis-value_...]` suffixes and generates `CI_NODE_INDEX`, `CI_NODE_TOTAL`, `CI_MATRIX_*`, and `matrix.*` environment variables. Up to 128 matrix entries per job. `needs` can select specific matrix combinations using selector syntax (e.g., `job[ruby-2.7]`), while plain `needs: job` matches all expanded instances. Matrix expressions (e.g., `$[[ matrix.ruby ]]`) in `needs` are not implemented; GitLab evaluates them at compile time, and Nodra currently supports its documented selector syntax and plain job-name fanout instead. |
+| Eligibility and graph | Ordered first-match job `rules` with `if`, `exists`, `changes`, `needs`, `when`, boolean `allow_failure`, `variables`, `start_in`, and `interruptible`; `rules:needs` replaces job-level needs (including with `[]`). Workflow rules also support targeted `auto_cancel` overrides. `needs` lists, `optional`, `needs: []`, and `needs:artifacts: false` remain supported, along with implicit prior-stage barriers. `rules:if` supports variables, parentheses, `!`, `&&`, `||`, `==`, `!=`, `=~`, and `!~`. |
+| Runtime policies | `when: on_success`, `on_failure`, `always`, `manual`, and paired `delayed`/`start_in`; boolean or `allow_failure:exit_codes`; retries from 0 to 2 with `script_failure`, `job_execution_timeout`, `always`, and/or `exit_codes`; positive Go-duration or GitLab-style human-readable `timeout` values. `manual_confirmation` text is retained and displayed beside manual jobs; approval remains explicit through `--approve`. |
+| Local coordination | `resource_group` uses FIFO keyed locks within a caller-owned engine `Coordinator` and `CoordinationScope`. One CLI run has its own coordinator and cannot exclude jobs in another CLI process. Newer-run cancellation requires an embedder to reuse a coordinator/scope and explicitly supply ref/commit supersession context. No Git polling, daemon, hosted pipeline coordinator, or cross-process lock is provided. |
 | Image execution | `image` names run as OCI containers using the first available `podman` or `docker` on the explicitly configured `PATH`. The workspace is mounted read-write at `/workspace`; `--offline` disables image pulls. |
 
 GitLab scripts default to `sh`. Use `--shell bash` (or an executable path) with
@@ -79,7 +80,7 @@ custom-tag mechanism.
 | --- | --- |
 | Supported | `$schema` string metadata (ignored during execution). |
 | Partial | The forms in the feature table above; the frontend deliberately supports only a strict subset of each schema keyword's GitLab behavior. |
-| Unsupported | Root `cache` and `services`; `spec` except the separated `spec:inputs` header described above; the special `pages` job; job keywords `artifacts`, `cache`, `coverage`, `dast_configuration`, `dependencies`, `environment`, `except`, `hooks`, `id_tokens`, `identity`, `inputs`, `interruptible`, `manual_confirmation`, `only`, `pages`, `publish`, `release`, `resource_group`, `run`, `secrets`, `services`, `start_in`, `tags`, and `trigger`; and other YAML custom tags. Unsupported behavior is rejected, not ignored. |
+| Unsupported | Root `cache` and `services`; `spec` except the separated `spec:inputs` header described above; the special `pages` job; job keywords `artifacts`, `cache`, `coverage`, `dast_configuration`, `dependencies`, `environment`, `except`, `hooks`, `id_tokens`, `identity`, `inputs`, `only`, `pages`, `publish`, `release`, `run`, `secrets`, `services`, `tags`, and `trigger`; hosted runner retry categories such as `api_failure`, `stuck_or_timeout_failure`, and `runner_system_failure`; and other YAML custom tags. Unsupported behavior is rejected, not ignored. |
 
 The root `retry` and `timeout` keywords, `default:variables`, and rule
 variable `{value: ...}` mappings are existing Nodra extensions outside this
@@ -164,10 +165,42 @@ jobs. `before_script` and `script` share a shell;
 
 The frontend rejects remote/project/template/component includes, unsupported
 include rule keys and input forms, and the unsupported keywords listed above.
-Artifact/cache transfer, service containers, runner tags, delayed/manual
-interaction parity, and external GitLab integrations are not implemented in
-this milestone. `needs:artifacts: true`, retry policies other than script
-failures, and unsupported `image` options are errors.
+Artifact/cache transfer, service containers, runner tags, hosted interactive
+manual gates, and external GitLab integrations are not implemented. Local
+delayed jobs wait without holding an execution slot and become eligible after
+their dependencies/stage are ready; their `start_in` timer is cancellable with
+the run. Delays must be from 1 second to 1 week and must be paired with
+`when: delayed` in the same job or matching rule.
+
+`allow_failure:exit_codes` classifies only a completed script failure whose
+actual exit code matches; timeouts, cancellations, backend/infrastructure
+errors, and output errors cannot be made successful by a synthetic exit code.
+The final attempt determines job and dependency outcomes. Retry selectors are
+ORed: `exit_codes` can be combined with `when`; local `always` covers script
+failures and action timeouts. Retries are additional attempts, stop at the
+configured maximum, and do not retry output/preflight failures or cancellation.
+GitLab failure reasons requiring hosted runner state are diagnosed as
+unsupported.
+
+Manual jobs are not auto-approved and commands do not prompt. The
+`manual_confirmation` message is display metadata shown in text plan/status
+output and JSON results; `nod run JOB --approve JOB` remains the explicit
+approval mechanism. `resource_group` keys are expanded for scheduling but are
+omitted from stored plan snapshots because they can contain supplied variable
+values. Resource locks are fair for queued jobs in the same coordinator scope,
+but do not coordinate across processes.
+
+`workflow:auto_cancel` is opt-in; when present, omitted `on_new_commit` and
+`on_job_failure` values default to `conservative` and `none`, respectively.
+The engine does not infer a newer commit from parallel invocations. An embedder
+must pass `RunOptions.Coordinator`,
+`CoordinationScope`, and explicit `SupersessionContext{Ref, Commit, NewCommit}`
+to activate new-commit behavior. `conservative` protects a run after any
+non-interruptible job starts; `interruptible` cancels interruptible running and
+pending jobs only. `on_job_failure: all` cancels remaining work after a final,
+non-allowed failure, not after a retryable or allowed failure. CLI invocations
+remain isolated, and there is no hosted pipeline coordinator or network
+service.
 
 OCI containers are **not a security sandbox**. They receive the caller's
 workspace read-write and run with the container runtime's configured privileges
@@ -178,6 +211,12 @@ depends on the installed OCI runtime.
 ```json
 {
   "version": 1,
+  "policies": {
+    "auto_cancel": {
+      "on_new_commit": "interruptible",
+      "on_job_failure": "all"
+    }
+  },
   "jobs": [
     {
       "id": "build",
@@ -188,14 +227,28 @@ depends on the installed OCI runtime.
         "env": {"MODE": "test"},
         "timeout": "30s"
       },
-      "retries": 1
+      "retries": 1,
+      "retry_policy": {
+        "when": ["script_failure"],
+        "exit_codes": [17]
+      },
+      "allow_failure_exit_codes": [17]
     },
     {
       "id": "review",
       "command": {"path": "/bin/true"},
       "dependencies": [{"job": "build", "condition": "success"}],
       "manual": true,
+      "manual_confirmation": "Confirm the deployment",
       "allow_failure": false
+    },
+    {
+      "id": "deploy",
+      "command": {"path": "/bin/true"},
+      "dependencies": [{"job": "review", "condition": "success"}],
+      "delay": "5s",
+      "resource_group": "production",
+      "interruptible": true
     }
   ]
 }
@@ -203,12 +256,22 @@ depends on the installed OCI runtime.
 
 Dependencies use `job`, `condition` (`success`, `failure`, or `always`; default
 `success`), and `optional`. Jobs default to automatic, no retries, and disallowed
-failure. Retries count **additional** attempts, only on nonzero process exits.
+failure. `allow_failure_exit_codes`, `retry_policy`, `delay`,
+`manual_confirmation`, `resource_group`, and `interruptible` are provider-neutral
+job fields; workflow policies use `policies.auto_cancel`. `retry_policy` selects
+failure kinds and/or exit codes. Retries count **additional** attempts.
 Selecting jobs includes their dependencies, not unrelated jobs.
 `nod run review --approve review` explicitly authorizes a manual job; there are
-no implicit approvals or ordinary-command prompts. Unapproved gates make the
-run incomplete. Concurrency zero uses `GOMAXPROCS`; negative values are invalid.
+no implicit approvals or ordinary-command prompts. Unapproved blocking manual
+jobs make the result incomplete; optional manual jobs remain allowed failures.
+Concurrency zero uses `GOMAXPROCS`; negative values are invalid.
 Timeouts use Go duration syntax; zero disables the timeout.
+
+In the engine API, pass a shared `Coordinator` and stable
+`CoordinationScope` to coordinate resource groups across overlapping runs.
+Without them, resource locks are run-local. New-commit cancellation additionally
+requires explicit `SupersessionContext`; it is not enabled by merely running
+two workflows with the same ref.
 
 ## Execution and cancellation
 
@@ -384,8 +447,8 @@ ASCII or terminal graphics.
 ## Persisted logs and content storage
 
 `nod runs` lists retained run IDs, start times and outcomes, newest first.
-An `incomplete` outcome means no final result was recorded; the run may still be
-active or may have stopped before its result was saved. Use an ID with
+An `incomplete` outcome means the run completed with a blocking manual job
+unapproved. It is a final result, not an active run. Use an ID with
 `nod graph RUN-ID` to inspect its stored graph. JSON output contains an array of
 objects with `id`, `created`, and `status` fields.
 

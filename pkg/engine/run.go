@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"container/heap"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -8,6 +9,7 @@ import (
 	"fmt"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/azinke/nodra/pkg/workflow"
@@ -35,7 +37,7 @@ func (e *engine) Run(ctx context.Context, plan *Plan, options RunOptions) (RunRe
 	if err != nil {
 		return RunResult{}, fmt.Errorf("create run ID: %w", err)
 	}
-	return e.executePlan(ctx, plan, setup, runID)
+	return e.executePlan(ctx, plan, setup, runID, options)
 }
 
 type runSetup struct {
@@ -48,6 +50,9 @@ type runSetup struct {
 func prepareRun(plan *Plan, options RunOptions) (runSetup, error) {
 	if plan == nil || len(plan.jobs) == 0 {
 		return runSetup{}, errors.New("a non-empty execution plan is required")
+	}
+	if err := validateCoordinationOptions(options); err != nil {
+		return runSetup{}, err
 	}
 	limit := options.Concurrency
 	if limit == 0 {
@@ -109,11 +114,24 @@ func (e *engine) recheckBackends(ctx context.Context, plan *Plan) ([]workflow.Di
 	return diagnostics, nil
 }
 
-func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, runID string) (RunResult, error) {
+func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, runID string, options RunOptions) (RunResult, error) {
 	registry := &redactions{}
 	limit := setup.limit
 	plannedByID := setup.plannedByID
 	approved := setup.approved
+	coordinator := options.Coordinator
+	if coordinator == nil {
+		coordinator = NewCoordinator()
+	}
+	scope := options.CoordinationScope
+	if scope == "" {
+		scope = "run:" + runID
+	}
+	clock := options.Clock
+	if clock == nil {
+		clock = systemClock{}
+	}
+	policies := plan.Policies()
 	result := RunResult{
 		ID:           runID,
 		WorkflowName: plan.Name(),
@@ -122,19 +140,26 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 		Diagnostics:  append([]workflow.Diagnostic(nil), setup.diagnostics...),
 		Jobs:         make([]JobRunResult, len(plan.jobs)),
 	}
+	if policies != (workflow.Policies{}) {
+		result.Policies = &policies
+	}
+
 	statuses := make(map[string]JobStatus, len(plan.jobs))
 	resultIndex := make(map[string]int, len(plan.jobs))
 	indegree := make(map[string]int, len(plan.jobs))
 	dependents := make(map[string][]string, len(plan.jobs))
 	ready := make([]string, 0, len(plan.jobs))
+	readyHead := 0
+	delayElapsed := make(map[string]bool)
 	for i, planned := range plan.jobs {
 		statuses[planned.job.ID] = StatusPending
 		resultIndex[planned.job.ID] = i
 		result.Jobs[i] = JobRunResult{
-			JobID:          planned.job.ID,
-			Description:    planned.job.Description,
-			Status:         StatusPending,
-			AllowedFailure: planned.job.AllowFailure,
+			JobID:              planned.job.ID,
+			Description:        planned.job.Description,
+			ManualConfirmation: planned.job.ManualConfirmation,
+			Status:             StatusPending,
+			AllowedFailure:     planned.job.AllowFailure,
 		}
 	}
 	for _, planned := range plan.jobs {
@@ -152,6 +177,19 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	superseded := make(chan struct{}, 1)
+	unregister := coordinator.registerRun(
+		options.CoordinationScope, options.Supersession.Ref, options.Supersession.Commit,
+		options.Supersession.NewCommit, policies.AutoCancel,
+		func() {
+			select {
+			case superseded <- struct{}{}:
+			default:
+			}
+		},
+	)
+	defer unregister()
+
 	var sequence uint64
 	emit := func(event Event) error {
 		if e.events == nil {
@@ -174,8 +212,51 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 	}
 
 	executions := make(chan executionResult, limit)
+	grants := make(chan resourceGrant, len(plan.jobs))
+	slots := &slotCounter{limit: limit, coordinator: coordinator}
+	var pendingGrants atomic.Int64
+	delays := make(delayQueue, 0)
+	heap.Init(&delays)
+	var delayTimer Timer
+	var delayTimerDue time.Time
+	defer func() {
+		if delayTimer != nil {
+			delayTimer.Stop()
+		}
+	}()
+	resetDelayTimer := func() <-chan time.Time {
+		if len(delays) == 0 {
+			if delayTimer != nil {
+				delayTimer.Stop()
+			}
+			delayTimerDue = time.Time{}
+			return nil
+		}
+		due := delays[0].startAt
+		if delayTimer == nil {
+			delayTimer = clock.NewTimer(max(time.Duration(0), due.Sub(clock.Now())))
+			delayTimerDue = due
+		} else if !due.Equal(delayTimerDue) {
+			if !delayTimer.Stop() {
+				select {
+				case <-delayTimer.C():
+				default:
+				}
+			}
+			delayTimer.Reset(max(time.Duration(0), due.Sub(clock.Now())))
+			delayTimerDue = due
+		}
+		return delayTimer.C()
+	}
+
 	running := 0
 	terminalCount := 0
+	jobCancels := make(map[string]context.CancelFunc, limit)
+	waitingResources := make(map[string]uint64)
+	waitingCancels := make(map[string]context.CancelFunc)
+	pendingCanceled := false
+	startedNonInterruptible := false
+	interruptibleSuperseded := false
 	var firstErrMu sync.Mutex
 	var firstErr error
 	recordError := func(err error) {
@@ -199,17 +280,25 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 		defer firstErrMu.Unlock()
 		return firstErr
 	}
-	finish := func(jobID string, status JobStatus, attempt, exitCode int) {
+	finish := func(jobID string, status JobStatus, attempt, exitCode int, failure workflow.FailureKind, allowed bool) {
 		statuses[jobID] = status
-		result.Jobs[resultIndex[jobID]].Status = status
+		jobResult := &result.Jobs[resultIndex[jobID]]
+		jobResult.Status = status
+		jobResult.AllowedFailure = allowed
 		terminalCount++
 		recordError(emit(Event{
-			Type:     EventJobFinished,
-			JobID:    jobID,
-			Attempt:  attempt,
-			Status:   status,
-			ExitCode: exitCode,
+			Type:               EventJobFinished,
+			JobID:              jobID,
+			Attempt:            attempt,
+			Status:             status,
+			ExitCode:           exitCode,
+			FailureKind:        failure,
+			AllowedFailure:     allowed,
+			ManualConfirmation: jobResult.ManualConfirmation,
 		}))
+		if status == StatusFailed && !allowed && policies.AutoCancel.OnJobFailure == workflow.AutoCancelOnJobFailureAll {
+			cancel()
+		}
 		for _, dependent := range dependents[jobID] {
 			indegree[dependent]--
 			if indegree[dependent] == 0 {
@@ -218,25 +307,114 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 		}
 	}
 	finishWithoutAttempt := func(jobID string, status JobStatus) {
-		finish(jobID, status, 0, 0)
+		allowed := result.Jobs[resultIndex[jobID]].AllowedFailure
+		if status == StatusCanceled {
+			allowed = false
+		}
+		finish(jobID, status, 0, 0, "", allowed)
+	}
+	cancelPendingJob := func(jobID string) {
+		if waiterID := waitingResources[jobID]; waiterID != 0 {
+			coordinator.cancelResourceWaiter(waiterID)
+			delete(waitingResources, jobID)
+		}
+		if cancelWait := waitingCancels[jobID]; cancelWait != nil {
+			cancelWait()
+			delete(waitingCancels, jobID)
+		}
+	}
+	cancelPending := func(status JobStatus) {
+		if pendingCanceled {
+			return
+		}
+		pendingCanceled = true
+		for _, planned := range plan.jobs {
+			id := planned.job.ID
+			if statuses[id] == StatusPending {
+				cancelPendingJob(id)
+				finishWithoutAttempt(id, status)
+			}
+		}
+	}
+	startExecution := func(jobID string, slot *slotReservation, lease *ResourceLease) {
+		planned := plannedByID[jobID]
+		attempt := len(result.Jobs[resultIndex[jobID]].Attempts) + 1
+		secrets, err := e.resolveSecrets(runCtx, planned, registry)
+		if err != nil {
+			slot.release()
+			lease.Release()
+			recordError(err)
+			finish(jobID, StatusFailed, 0, 0, workflow.FailureInfrastructure, false)
+			return
+		}
+		output := JobOutput{}
+		if e.output != nil {
+			preparedOutput, err := e.output(runCtx, JobIdentity{RunID: runID, JobID: jobID, Attempt: attempt})
+			if err != nil {
+				slot.release()
+				lease.Release()
+				recordError(fmt.Errorf("prepare output for job %q: %w", jobID, err))
+				finish(jobID, StatusFailed, 0, 0, workflow.FailureOutput, false)
+				return
+			}
+			output = preparedOutput
+		}
+		wrappedOutput, tracked := outputWriters(output, func(err error) {
+			recordError(fmt.Errorf("write output for job %q: %w", jobID, err))
+		})
+		wrappedOutput, finalizeOutput := registry.wrap(wrappedOutput)
+		if err := emit(Event{
+			Type: EventJobStarted, JobID: jobID, Attempt: attempt, Status: StatusRunning,
+			ManualConfirmation: planned.job.ManualConfirmation,
+		}); err != nil {
+			slot.release()
+			lease.Release()
+			recordError(err)
+			finish(jobID, StatusFailed, 0, 0, workflow.FailureInfrastructure, false)
+			return
+		}
+		statuses[jobID] = StatusRunning
+		result.Jobs[resultIndex[jobID]].Status = StatusRunning
+		running++
+		if !planned.job.Interruptible {
+			startedNonInterruptible = true
+		}
+		jobCtx, jobCancel := context.WithCancel(runCtx)
+		jobCancels[jobID] = jobCancel
+		backend := e.backends[planned.backend]
+		invocation := JobInvocation{Job: cloneWorkflowJob(planned.job), Attempt: attempt, Secrets: secrets}
+		go func(jobID string, number int, backend Backend, invocation JobInvocation, output JobOutput, tracked runOutput, finalize func() error, jobCtx context.Context) {
+			started := time.Now()
+			jobResult, executeErr := backend.Execute(jobCtx, invocation, output)
+			executionCanceled := jobCtx.Err() != nil
+			outputErr := errors.Join(finalize(), tracked.stdout.Error(), tracked.stderr.Error())
+			executions <- executionResult{
+				jobID: jobID, attempt: number, result: jobResult, err: executeErr, outputErr: outputErr,
+				duration: time.Since(started), slot: slot, lease: lease, canceled: executionCanceled,
+			}
+		}(jobID, attempt, backend, invocation, wrappedOutput, tracked, finalizeOutput, jobCtx)
 	}
 
-	for {
+	runDone := runCtx.Done()
+	for terminalCount < len(plan.jobs) || slots.count() > 0 || pendingGrants.Load() > 0 {
 		if runCtx.Err() != nil {
-			for _, planned := range plan.jobs {
-				if statuses[planned.job.ID] == StatusPending {
-					finishWithoutAttempt(planned.job.ID, StatusCanceled)
-				}
-			}
-		} else if !hasError() {
-			for running < limit && len(ready) > 0 && runCtx.Err() == nil && !hasError() {
-				id := ready[0]
-				ready = ready[1:]
+			cancelPending(StatusCanceled)
+			runDone = nil
+		}
+		if !hasError() && runCtx.Err() == nil {
+			for readyHead < len(ready) && slots.count() < limit && runCtx.Err() == nil && !hasError() {
+				id := ready[readyHead]
+				readyHead++
 				if statuses[id] != StatusPending {
 					continue
 				}
 				planned := plannedByID[id]
-				if !dependenciesMatch(planned.job, statuses, plannedByID) {
+				if interruptibleSuperseded && planned.job.Interruptible {
+					cancelPendingJob(id)
+					finishWithoutAttempt(id, StatusCanceled)
+					continue
+				}
+				if !dependenciesMatch(planned.job, statuses, result.Jobs, resultIndex, plannedByID) {
 					finishWithoutAttempt(id, StatusSkipped)
 					continue
 				}
@@ -246,87 +424,111 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 						continue
 					}
 				}
-
-				attempt := len(result.Jobs[resultIndex[id]].Attempts) + 1
-				secrets, err := e.resolveSecrets(runCtx, planned, registry)
-				if err != nil {
-					recordError(err)
-					finishWithoutAttempt(id, StatusFailed)
+				if planned.job.Delay > 0 && !delayElapsed[id] {
+					heap.Push(&delays, delayedJob{id: id, startAt: clock.Now().Add(planned.job.Delay)})
+					delayElapsed[id] = true
 					continue
 				}
-				output := JobOutput{}
-				if e.output != nil {
-					preparedOutput, err := e.output(runCtx, JobIdentity{RunID: runID, JobID: id, Attempt: attempt})
-					if err != nil {
-						recordError(fmt.Errorf("prepare output for job %q: %w", id, err))
-						finishWithoutAttempt(id, StatusFailed)
-						continue
-					}
-					output = preparedOutput
+				if planned.job.ResourceGroup != "" {
+					waitCtx, cancelWait := context.WithCancel(runCtx)
+					waitingCancels[id] = cancelWait
+					var reserved *slotReservation
+					waiterID := coordinator.enqueueResource(scope, planned.job.ResourceGroup, func() bool {
+						reserved = slots.reserve()
+						if reserved == nil {
+							return false
+						}
+						pendingGrants.Add(1)
+						return true
+					}, func(lease *ResourceLease) {
+						grant := resourceGrant{jobID: id, slot: reserved, lease: lease, waitCanceled: cancelWait}
+						select {
+						case grants <- grant:
+						case <-waitCtx.Done():
+							grant.slot.release()
+							grant.lease.Release()
+							pendingGrants.Add(-1)
+						}
+					})
+					waitingResources[id] = waiterID
+					continue
 				}
-				wrappedOutput, tracked := outputWriters(output, func(err error) {
-					recordError(fmt.Errorf("write output for job %q: %w", id, err))
-				})
-				wrappedOutput, finalizeOutput := registry.wrap(wrappedOutput)
-				if err := emit(Event{Type: EventJobStarted, JobID: id, Attempt: attempt, Status: StatusRunning}); err != nil {
-					recordError(err)
+				slot := slots.reserve()
+				if slot == nil {
+					readyHead--
 					break
 				}
-				statuses[id] = StatusRunning
-				result.Jobs[resultIndex[id]].Status = StatusRunning
-				running++
-				backend := e.backends[planned.backend]
-				invocation := JobInvocation{Job: cloneWorkflowJob(planned.job), Attempt: attempt, Secrets: secrets}
-				go func(jobID string, number int, backend Backend, invocation JobInvocation, output JobOutput, tracked runOutput, finalize func() error) {
-					started := time.Now()
-					jobResult, executeErr := backend.Execute(runCtx, invocation, output)
-					outputErr := errors.Join(finalize(), tracked.stdout.Error(), tracked.stderr.Error())
-					executions <- executionResult{
-						jobID:     jobID,
-						attempt:   number,
-						result:    jobResult,
-						err:       executeErr,
-						outputErr: outputErr,
-						duration:  time.Since(started),
-					}
-				}(id, attempt, backend, invocation, wrappedOutput, tracked, finalizeOutput)
+				startExecution(id, slot, nil)
+			}
+			if readyHead == len(ready) {
+				ready = ready[:0]
+				readyHead = 0
 			}
 		}
 
-		if running == 0 && terminalCount == len(plan.jobs) {
+		if terminalCount == len(plan.jobs) && slots.count() == 0 && pendingGrants.Load() == 0 {
 			break
 		}
-		if running == 0 && terminalCount < len(plan.jobs) && len(ready) == 0 {
-			recordError(errors.New("execution plan cannot make progress"))
-			for _, planned := range plan.jobs {
-				if statuses[planned.job.ID] == StatusPending {
-					finishWithoutAttempt(planned.job.ID, StatusCanceled)
-				}
+		timerC := resetDelayTimer()
+		select {
+		case execution := <-executions:
+			running--
+			if cancelJob := jobCancels[execution.jobID]; cancelJob != nil {
+				cancelJob()
+				delete(jobCancels, execution.jobID)
 			}
-			continue
-		}
-
-		if running > 0 {
-			if runCtx.Err() != nil {
-				execution := <-executions
-				running--
-				if !processExecution(execution, plannedByID, resultIndex, statuses, &result, emit, recordError, runCtx.Err() != nil, func() bool {
-					return runCtx.Err() == nil && !hasError()
-				}, finish) {
-					ready = append(ready, execution.jobID)
-				}
+			delete(waitingResources, execution.jobID)
+			execution.lease.Release()
+			execution.slot.release()
+			if !processExecution(execution, plannedByID, resultIndex, statuses, &result, emit, recordError,
+				func() bool { return runCtx.Err() == nil && !hasError() }, finish) {
+				ready = append(ready, execution.jobID)
+			}
+		case grant := <-grants:
+			pendingGrants.Add(-1)
+			delete(waitingResources, grant.jobID)
+			delete(waitingCancels, grant.jobID)
+			grant.waitCanceled()
+			if statuses[grant.jobID] != StatusPending || runCtx.Err() != nil || hasError() {
+				grant.lease.Release()
+				grant.slot.release()
 				continue
 			}
-			select {
-			case execution := <-executions:
-				running--
-				if !processExecution(execution, plannedByID, resultIndex, statuses, &result, emit, recordError, false, func() bool {
-					return runCtx.Err() == nil && !hasError()
-				}, finish) {
-					ready = append(ready, execution.jobID)
+			startExecution(grant.jobID, grant.slot, grant.lease)
+		case <-timerC:
+			delayTimerDue = time.Time{}
+			promoteDue(&delays, clock.Now(), func(id string) {
+				if statuses[id] == StatusPending {
+					ready = append(ready, id)
 				}
-			case <-runCtx.Done():
+			})
+		case <-superseded:
+			switch policies.AutoCancel.OnNewCommit {
+			case workflow.AutoCancelConservative:
+				if !startedNonInterruptible {
+					cancel()
+				}
+			case workflow.AutoCancelInterruptible:
+				interruptibleSuperseded = true
+				for _, planned := range plan.jobs {
+					id := planned.job.ID
+					if !planned.job.Interruptible {
+						continue
+					}
+					switch statuses[id] {
+					case StatusRunning:
+						if cancelJob := jobCancels[id]; cancelJob != nil {
+							cancelJob()
+						}
+					case StatusPending:
+						cancelPendingJob(id)
+						finishWithoutAttempt(id, StatusCanceled)
+					}
+				}
 			}
+		case <-runDone:
+			cancelPending(StatusCanceled)
+			runDone = nil
 		}
 	}
 
@@ -346,60 +548,117 @@ func processExecution(
 	result *RunResult,
 	emit func(Event) error,
 	recordError func(error),
-	canceled bool,
 	canRetry func() bool,
-	finish func(string, JobStatus, int, int),
+	finish func(string, JobStatus, int, int, workflow.FailureKind, bool),
 ) bool {
 	index := resultIndex[execution.jobID]
 	planned := plannedByID[execution.jobID]
 	jobResult := &result.Jobs[index]
 	identity := JobIdentity{RunID: result.ID, JobID: execution.jobID, Attempt: execution.attempt}
-	jobResult.Attempts = append(jobResult.Attempts, AttemptResult{ID: identity.AttemptID(), Number: execution.attempt, ExitCode: execution.result.ExitCode, Duration: execution.duration})
-
+	failure := execution.result.FailureKind
+	if failure == "" && execution.result.ExitCode != 0 {
+		failure = workflow.FailureScript
+	}
 	status := StatusSuccess
 	switch {
 	case execution.err != nil && !errors.Is(execution.err, context.Canceled) && !errors.Is(execution.err, context.DeadlineExceeded):
 		status = StatusFailed
+		failure = workflow.FailureInfrastructure
 		recordError(fmt.Errorf("execute job %q: %w", execution.jobID, execution.err))
 	case execution.outputErr != nil:
 		status = StatusFailed
+		failure = workflow.FailureOutput
 		recordError(fmt.Errorf("write output for job %q: %w", execution.jobID, execution.outputErr))
 	case execution.err != nil && (errors.Is(execution.err, context.Canceled) || errors.Is(execution.err, context.DeadlineExceeded)):
 		status = StatusCanceled
-	case canceled:
+		failure = workflow.FailureCanceled
+	case execution.canceled:
 		status = StatusCanceled
-	case execution.result.ExitCode != 0:
+		failure = workflow.FailureCanceled
+	case failure != "" || execution.result.ExitCode != 0:
 		status = StatusFailed
+		if failure != workflow.FailureScript && failure != workflow.FailureJobTimeout &&
+			failure != workflow.FailureUnknown && failure != workflow.FailureRunnerSystem {
+			recordError(fmt.Errorf("backend returned unsupported failure kind %q for job %q", failure, execution.jobID))
+			failure = workflow.FailureInfrastructure
+		}
 	}
-
+	allowed := planned.job.AllowFailure
+	if status == StatusCanceled || failure == workflow.FailureInfrastructure || failure == workflow.FailureOutput {
+		allowed = false
+	}
+	if !planned.job.AllowFailure && status == StatusFailed && execution.err == nil && execution.outputErr == nil &&
+		!execution.canceled && failure == workflow.FailureScript &&
+		containsExitCode(planned.job.AllowFailureExitCodes, execution.result.ExitCode) {
+		allowed = true
+	}
+	jobResult.Attempts = append(jobResult.Attempts, AttemptResult{
+		ID: identity.AttemptID(), Number: execution.attempt, ExitCode: execution.result.ExitCode,
+		Duration: execution.duration, FailureKind: failure,
+	})
 	if err := emit(Event{
-		Type:     EventJobAttemptFinished,
-		JobID:    execution.jobID,
-		Attempt:  execution.attempt,
-		Status:   status,
-		ExitCode: execution.result.ExitCode,
-		Duration: execution.duration,
+		Type: EventJobAttemptFinished, JobID: execution.jobID, Attempt: execution.attempt,
+		Status: status, ExitCode: execution.result.ExitCode, Duration: execution.duration, FailureKind: failure,
 	}); err != nil {
 		recordError(err)
 		status = StatusFailed
+		allowed = false
 	}
 
 	if status == StatusFailed && execution.err == nil && execution.outputErr == nil &&
-		execution.result.ExitCode != 0 && execution.attempt <= planned.job.Retries && !canceled && canRetry() {
+		!execution.canceled && execution.attempt <= planned.job.Retries && canRetry() &&
+		retryMatches(planned.job, failure, execution.result.ExitCode) {
 		statuses[execution.jobID] = StatusPending
 		jobResult.Status = StatusPending
 		return false
 	}
-
-	finish(execution.jobID, status, execution.attempt, execution.result.ExitCode)
+	finish(execution.jobID, status, execution.attempt, execution.result.ExitCode, failure, allowed)
 	return true
 }
 
-func dependenciesMatch(job workflow.Job, statuses map[string]JobStatus, planned map[string]PlannedJob) bool {
+func retryMatches(job workflow.Job, kind workflow.FailureKind, exitCode int) bool {
+	if job.RetryPolicy == nil {
+		return kind == workflow.FailureScript
+	}
+	policy := job.RetryPolicy
+	if kind == workflow.FailureScript && containsExitCode(policy.ExitCodes, exitCode) {
+		return true
+	}
+	for _, retryKind := range policy.When {
+		if retryKind == kind {
+			return true
+		}
+	}
+	return false
+}
+
+func containsExitCode(codes []int, code int) bool {
+	for _, candidate := range codes {
+		if candidate == code {
+			return true
+		}
+	}
+	return false
+}
+
+func finalFailureKind(job *JobRunResult) workflow.FailureKind {
+	if len(job.Attempts) == 0 {
+		return ""
+	}
+	return job.Attempts[len(job.Attempts)-1].FailureKind
+}
+
+func dependenciesMatch(
+	job workflow.Job,
+	statuses map[string]JobStatus,
+	results []JobRunResult,
+	resultIndex map[string]int,
+	planned map[string]PlannedJob,
+) bool {
 	hasAnyOf := false
 	anySatisfied := false
 	for _, dependency := range job.Dependencies {
-		upstream, exists := planned[dependency.JobID]
+		_, exists := planned[dependency.JobID]
 		if !exists {
 			if dependency.Optional {
 				continue
@@ -411,7 +670,8 @@ func dependenciesMatch(job workflow.Job, statuses map[string]JobStatus, planned 
 			return false
 		}
 		status := statuses[dependency.JobID]
-		satisfied := DependencySatisfied(dependency.Condition, status, upstream.job.AllowFailure)
+		allowedFailure := results[resultIndex[dependency.JobID]].AllowedFailure
+		satisfied := DependencySatisfied(dependency.Condition, status, allowedFailure)
 		if dependency.AnyOf {
 			hasAnyOf = true
 			anySatisfied = anySatisfied || satisfied
@@ -440,7 +700,13 @@ func outcomeFor(jobs []JobRunResult, canceled, infrastructureFailure bool) RunOu
 			if !job.AllowedFailure {
 				incomplete = true
 			}
-		case StatusCanceled:
+		}
+	}
+	if canceled {
+		return OutcomeCanceled
+	}
+	for _, job := range jobs {
+		if job.Status == StatusCanceled {
 			return OutcomeCanceled
 		}
 	}

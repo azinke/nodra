@@ -102,7 +102,7 @@ func (frontend Frontend) Load(ctx context.Context, request engine.LoadRequest) (
 	if len(jobs) == 0 {
 		return invalid("gitlab.jobs.empty", "configuration does not define any runnable jobs", ""), nil
 	}
-	graph, err := workflow.NewWithMetadata(jobs, metadata.name, metadata.variables)
+	graph, err := workflow.NewWithPolicies(jobs, metadata.name, metadata.variables, metadata.policies)
 	if err != nil {
 		var validation *workflow.ValidationError
 		if errors.As(err, &validation) {

@@ -86,6 +86,42 @@ func TestNewWithMetadataReturnsImmutableWorkflowMetadata(t *testing.T) {
 	}
 }
 
+func TestNewWithPoliciesDefensivelyCopiesRuntimePolicies(t *testing.T) {
+	allowedCodes := []int{17, 18}
+	retryKinds := []FailureKind{FailureScript}
+	retryCodes := []int{23}
+	retry := &RetryPolicy{When: retryKinds, ExitCodes: retryCodes}
+	model, err := NewWithPolicies([]Job{{
+		ID: "deploy", Action: Command{Path: "deploy"}, Manual: true,
+		ManualConfirmation: "Confirm deployment", AllowFailureExitCodes: allowedCodes,
+		Retries: 2, RetryPolicy: retry, ResourceGroup: "deploy",
+	}}, "release", nil, Policies{AutoCancel: AutoCancelPolicy{
+		OnNewCommit: AutoCancelInterruptible, OnJobFailure: AutoCancelOnJobFailureAll,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	allowedCodes[0] = 0
+	retryKinds[0] = FailureCanceled
+	retryCodes[0] = 0
+	retry.When[0] = FailureCanceled
+	retry.ExitCodes[0] = 0
+	job, ok := model.Job("deploy")
+	if !ok || job.AllowFailureExitCodes[0] != 17 || job.RetryPolicy.When[0] != FailureScript ||
+		job.RetryPolicy.ExitCodes[0] != 23 {
+		t.Fatalf("constructor retained mutable policy data: %#v", job)
+	}
+	job.AllowFailureExitCodes[1] = 0
+	job.RetryPolicy.When[0] = FailureCanceled
+	job.RetryPolicy.ExitCodes[0] = 0
+	job, _ = model.Job("deploy")
+	if job.AllowFailureExitCodes[1] != 18 || job.RetryPolicy.When[0] != FailureScript ||
+		job.RetryPolicy.ExitCodes[0] != 23 {
+		t.Fatalf("Job() exposed mutable policy data: %#v", job)
+	}
+}
+
 func TestNewRejectsInvalidGraph(t *testing.T) {
 	tests := []struct {
 		name string

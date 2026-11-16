@@ -18,7 +18,7 @@ func (reporter *Reporter) writeGraph(content GraphContent) error {
 	for _, job := range content.Plan.Jobs {
 		jobs = append(jobs, workflow.Job{
 			ID: job.ID, Description: job.Description, Dependencies: job.Dependencies,
-			AllowFailure: job.AllowFailure, Manual: job.Manual, Group: job.Group,
+			AllowFailure: job.AllowFailure, Manual: job.Manual, ManualConfirmation: job.ManualConfirmation, Group: job.Group,
 		})
 	}
 	graph := graphForJobs(jobs)
@@ -34,17 +34,18 @@ func (reporter *Reporter) writeGraph(content GraphContent) error {
 }
 
 type graphJob struct {
-	id           string
-	description  string
-	attemptID    string
-	dependencies []workflow.Dependency
-	allowFailure bool
-	status       string
-	attempt      int
-	exitCode     int
-	duration     time.Duration
-	started      time.Time
-	timedAttempt int
+	id                 string
+	description        string
+	manualConfirmation string
+	attemptID          string
+	dependencies       []workflow.Dependency
+	allowFailure       bool
+	status             string
+	attempt            int
+	exitCode           int
+	duration           time.Duration
+	started            time.Time
+	timedAttempt       int
 }
 
 type graphRow struct {
@@ -103,7 +104,8 @@ func graphForJobs(jobs []workflow.Job) *runGraph {
 	for _, job := range jobs {
 		view := &graphJob{
 			id: job.ID, description: job.Description, dependencies: job.Dependencies,
-			allowFailure: job.AllowFailure, status: string(engine.StatusPending),
+			manualConfirmation: job.ManualConfirmation,
+			allowFailure:       job.AllowFailure, status: string(engine.StatusPending),
 		}
 		graph.jobs[job.ID] = view
 		pending = append(pending, view)
@@ -272,6 +274,9 @@ func (graph *runGraph) update(event engine.Event) {
 		job.status = strings.ToLower(string(event.Status))
 		job.attempt = event.Attempt
 		job.exitCode = event.ExitCode
+		if event.Type == engine.EventJobFinished {
+			job.allowFailure = event.AllowedFailure
+		}
 		if event.Type == engine.EventJobAttemptFinished && event.Attempt > job.timedAttempt {
 			job.duration += event.Duration
 			job.timedAttempt = event.Attempt
@@ -287,6 +292,7 @@ func (graph *runGraph) finish(run engine.RunResult) {
 			continue
 		}
 		job.status = string(result.Status)
+		job.allowFailure = result.AllowedFailure
 		job.duration = 0
 		job.started = time.Time{}
 		for _, attempt := range result.Attempts {
@@ -451,6 +457,9 @@ func (graph *runGraph) jobState(job *graphJob) string {
 	}
 	if job.allowFailure {
 		label += " · allow failure"
+	}
+	if job.manualConfirmation != "" {
+		label += " · confirmation: " + safeInline(job.manualConfirmation)
 	}
 	if job.attemptID != "" {
 		label += " · id " + safeInline(shortID(job.attemptID))

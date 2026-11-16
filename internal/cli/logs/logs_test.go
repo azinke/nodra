@@ -49,7 +49,8 @@ func TestInterleavedStreamsHaveIndependentTerminalSanitizers(t *testing.T) {
 		}
 	}
 	if err := recorder.Emit(context.Background(), engine.Event{
-		Type: engine.EventJobAttemptFinished, RunID: "r", JobID: "build", Attempt: 1, Status: engine.StatusFailed, ExitCode: 1,
+		Type: engine.EventJobAttemptFinished, RunID: "r", JobID: "build", Attempt: 1, Status: engine.StatusFailed,
+		ExitCode: 1, FailureKind: workflow.FailureScript,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -63,6 +64,10 @@ func TestInterleavedStreamsHaveIndependentTerminalSanitizers(t *testing.T) {
 	}
 	if !ready || persisted.String() != "fatal error\n" {
 		t.Fatalf("stderr swallowed by stdout control sequence: ready=%v content=%q", ready, persisted.String())
+	}
+	var metadata Metadata
+	if err := json.Unmarshal(record.Metadata, &metadata); err != nil || metadata.FailureKind != workflow.FailureScript {
+		t.Fatalf("persisted failure metadata = %#v, %v", metadata, err)
 	}
 }
 
@@ -151,7 +156,7 @@ func TestRunSnapshotPersistsInitialGraphAndTerminalResultsWithoutSecrets(t *test
 			if err != nil {
 				t.Fatal(err)
 			}
-			graph, err := workflow.NewWithMetadata([]workflow.Job{
+			graph, err := workflow.NewWithPolicies([]workflow.Job{
 				{
 					ID: "build", Description: "Compile the application", Action: workflow.Command{
 						Path: "sensitive-command", Args: []string{"sensitive-argument"},
@@ -163,11 +168,13 @@ func TestRunSnapshotPersistsInitialGraphAndTerminalResultsWithoutSecrets(t *test
 					ID: "deploy", Action: workflow.Command{Path: "sensitive-deploy"},
 					Dependencies: []workflow.Dependency{{JobID: "build", Condition: workflow.OnSuccess}},
 					Group:        &workflow.Group{Name: "Deploy:Blue", Order: 3},
-					Manual:       true, AllowFailure: true,
+					Manual:       true, AllowFailure: true, ManualConfirmation: "Confirm deployment",
+					Retries: 1, RetryPolicy: &workflow.RetryPolicy{ExitCodes: []int{17}},
+					Interruptible: true, ResourceGroup: "sensitive-resource-key",
 				},
 			}, "Release", []workflow.VariableDefinition{{
 				Name: "TARGET", Description: "Deployment destination", Options: []string{"staging"}, Expand: boolPointer(false),
-			}})
+			}}, workflow.Policies{AutoCancel: workflow.AutoCancelPolicy{OnNewCommit: workflow.AutoCancelNone}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -199,7 +206,8 @@ func TestRunSnapshotPersistsInitialGraphAndTerminalResultsWithoutSecrets(t *test
 				t.Fatal("terminal result missing")
 			}
 			if snapshot.Result.WorkflowName != "Release" || len(snapshot.Result.Variables) != 1 ||
-				snapshot.Result.Variables[0].Name != "TARGET" || snapshot.Result.Jobs[0].Description != "Compile the application" {
+				snapshot.Result.Variables[0].Name != "TARGET" || snapshot.Result.Jobs[0].Description != "Compile the application" ||
+				snapshot.Result.Jobs[1].ManualConfirmation != "Confirm deployment" {
 				t.Fatalf("terminal result metadata missing: %+v", snapshot.Result)
 			}
 			want := result
@@ -213,7 +221,10 @@ func TestRunSnapshotPersistsInitialGraphAndTerminalResultsWithoutSecrets(t *test
 			deploy := snapshot.Plan.Jobs[1]
 			if deploy.ID != "deploy" || !deploy.AllowFailure || !deploy.Manual || deploy.Backend != "secondary" ||
 				len(deploy.Dependencies) != 1 || deploy.Dependencies[0].JobID != "build" ||
-				deploy.Group == nil || *deploy.Group != (workflow.Group{Name: "Deploy:Blue", Order: 3}) {
+				deploy.Group == nil || *deploy.Group != (workflow.Group{Name: "Deploy:Blue", Order: 3}) ||
+				deploy.ManualConfirmation != "Confirm deployment" || deploy.Retries != 1 ||
+				deploy.RetryPolicy == nil || deploy.RetryPolicy.ExitCodes[0] != 17 || !deploy.Interruptible ||
+				snapshot.Plan.Policies == nil || snapshot.Plan.Policies.AutoCancel.OnNewCommit != workflow.AutoCancelNone {
 				t.Fatalf("resolved display fields missing: %+v", deploy)
 			}
 			if snapshot.Plan.Jobs[0].Group != nil {

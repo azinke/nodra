@@ -3,9 +3,12 @@ package oci
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"testing"
+	"time"
 
 	"github.com/azinke/nodra/pkg/engine"
 	"github.com/azinke/nodra/pkg/workflow"
@@ -89,7 +92,33 @@ func TestContainerArgumentsPreserveOfflineAndSecretRedactionBoundary(t *testing.
 		"--entrypoint", "sh", "alpine:latest",
 		"-e", "-c", "echo \"$TOKEN\"",
 	}
+
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("container arguments = %#v, want %#v", got, want)
+	}
+}
+
+func TestImageExecutionClassifiesActionTimeoutWithoutContainerRuntime(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake OCI runtime uses a POSIX executable")
+	}
+	workspace := t.TempDir()
+	fakeRuntime := filepath.Join(workspace, "fake-runtime")
+	if err := os.WriteFile(fakeRuntime, []byte("#!/bin/sh\nexec /bin/sleep 10\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	local := &localBackend{}
+	backend, err := New(local, Options{
+		Workspace: workspace, Runtime: fakeRuntime, Environment: map[string]string{"PATH": ""},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	job := workflow.Job{ID: "image", Action: workflow.Command{
+		Path: "sh", Image: "alpine:latest", Timeout: 100 * time.Millisecond,
+	}}
+	result, err := backend.Execute(context.Background(), engine.JobInvocation{Job: job}, engine.JobOutput{})
+	if err != nil || result.ExitCode != timeoutExitCode || result.FailureKind != workflow.FailureJobTimeout {
+		t.Fatalf("OCI timeout = %+v, %v", result, err)
 	}
 }

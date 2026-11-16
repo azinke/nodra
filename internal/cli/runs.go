@@ -72,7 +72,6 @@ func (app *application) runsCommand() *cobra.Command {
 						case engine.OutcomeSuccess, engine.OutcomeFailed, engine.OutcomeCanceled, engine.OutcomeIncomplete:
 						default:
 							err = fmt.Errorf("invalid stored run outcome: %s", record.ID)
-							break
 						}
 						if err != nil {
 							break

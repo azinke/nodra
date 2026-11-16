@@ -562,11 +562,15 @@ func BenchmarkLoadLargeIncludeGraphRulesAndReferences(b *testing.B) {
 	var config strings.Builder
 	config.WriteString("include:\n")
 	for i := 0; i < 16; i++ {
-		config.WriteString("  - local: .ci/include-" + strconv.Itoa(i) + ".yml\n")
+		config.WriteString("  - local: .ci/include-")
+		config.WriteString(strconv.Itoa(i))
+		config.WriteString(".yml\n")
 	}
 	config.WriteString("selected:\n  rules:\n")
 	for i := 0; i < 40; i++ {
-		config.WriteString("    - exists: [.missing-" + strconv.Itoa(i) + "]\n")
+		config.WriteString("    - exists: [.missing-")
+		config.WriteString(strconv.Itoa(i))
+		config.WriteString("]\n")
 	}
 	config.WriteString("    - when: always\n  script: echo selected\n")
 	writeBenchmarkFile(b, root, ".gitlab-ci.yml", config.String())
@@ -575,8 +579,8 @@ func BenchmarkLoadLargeIncludeGraphRulesAndReferences(b *testing.B) {
 		File: ".gitlab-ci.yml", Workspace: root, Variables: map[string]string{"SELECT": "no"},
 	}
 	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+
+	for b.Loop() {
 		result, err := frontend.Load(context.Background(), request)
 		if err != nil || len(result.Diagnostics) != 0 {
 			b.Fatalf("load failed: err=%v diagnostics=%#v", err, result.Diagnostics)

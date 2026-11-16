@@ -151,8 +151,9 @@ func TestTextRunResultUsesTypedDomainFields(t *testing.T) {
 				ID: "1234567890abcdef", Number: 1,
 			}},
 		}, {
-			JobID:  "build",
-			Status: engine.StatusFailed,
+			JobID:              "build",
+			Status:             engine.StatusFailed,
+			ManualConfirmation: "Confirm the deployment",
 			Attempts: []engine.AttemptResult{{
 				Number: 2, ExitCode: 7,
 			}},
@@ -164,7 +165,10 @@ func TestTextRunResultUsesTypedDomainFields(t *testing.T) {
 	if err := reporter.Close(); err != nil {
 		t.Fatal(err)
 	}
-	for _, expected := range []string{"Run run-123: failed", "lint: success (attempt 1, exit 0) · id 12345678", "build: failed (attempt 2, exit 7)"} {
+	for _, expected := range []string{
+		"Run run-123: failed", "lint: success (attempt 1, exit 0) · id 12345678",
+		"build: failed · confirmation: Confirm the deployment (attempt 2, exit 7)",
+	} {
 		if !strings.Contains(stdout.String(), expected) {
 			t.Errorf("text result %q does not include %q", stdout.String(), expected)
 		}

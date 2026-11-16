@@ -83,6 +83,7 @@ earlier:
 	if err := os.WriteFile(filepath.Join(dir, ".gitlab-ci.yml"), []byte(config), 0600); err != nil {
 		t.Fatal(err)
 	}
+
 	code, stdout, stderr := logInvocation(t, dir, "graph", "--frontend", "gitlab", "--file", ".gitlab-ci.yml", "--format", "json")
 	if code != 0 || stderr != "" {
 		t.Fatalf("current graph: code=%d stdout=%q stderr=%q", code, stdout, stderr)
@@ -136,6 +137,54 @@ earlier:
 		strings.Index(stdout, "● Finish+Now") > strings.Index(stdout, "● build-First") ||
 		strings.Count(stdout, "Done") != 2 || !strings.Contains(stdout, "· needs earlier") {
 		t.Fatalf("stored grouped graph: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+}
+
+func TestGitLabPlanSnapshotPreservesSafePoliciesWithoutResourceValues(t *testing.T) {
+	dir := t.TempDir()
+	config := `workflow:
+  auto_cancel:
+    on_new_commit: none
+job:
+  script: echo deploy
+  when: manual
+  manual_confirmation: Confirm the deployment
+  retry: {max: 1, exit_codes: [17]}
+  allow_failure: {exit_codes: [17]}
+  resource_group: $RESOURCE
+  interruptible: true
+`
+	if err := os.WriteFile(filepath.Join(dir, ".gitlab-ci.yml"), []byte(config), 0600); err != nil {
+		t.Fatal(err)
+	}
+	code, stdout, stderr := logInvocation(t, dir, "graph", "--frontend", "gitlab", "--file", ".gitlab-ci.yml",
+		"--env", "RESOURCE=sensitive-resource-key", "--format", "json")
+	if code != 0 || stderr != "" {
+		t.Fatalf("plan graph: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	var snapshot struct {
+		Data storage.RunSnapshot `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &snapshot); err != nil {
+		t.Fatal(err)
+	}
+	if snapshot.Data.Plan.Policies == nil || snapshot.Data.Plan.Policies.AutoCancel.OnNewCommit != workflow.AutoCancelNone ||
+		len(snapshot.Data.Plan.Jobs) != 1 {
+		t.Fatalf("snapshot policies = %#v", snapshot.Data.Plan)
+	}
+	job := snapshot.Data.Plan.Jobs[0]
+	if job.ManualConfirmation != "Confirm the deployment" || job.Retries != 1 ||
+		job.RetryPolicy == nil || job.RetryPolicy.ExitCodes[0] != 17 ||
+		len(job.AllowFailureExitCodes) != 1 || job.AllowFailureExitCodes[0] != 17 || !job.Interruptible {
+		t.Fatalf("snapshot job policy = %#v", job)
+	}
+	if strings.Contains(stdout, "sensitive-resource-key") || strings.Contains(stdout, `"resource_group"`) {
+		t.Fatalf("snapshot persisted expanded resource key: %s", stdout)
+	}
+	code, stdout, stderr = logInvocation(t, dir, "graph", "--frontend", "gitlab", "--file", ".gitlab-ci.yml",
+		"--env", "RESOURCE=sensitive-resource-key")
+	if code != 0 || stderr != "" || !strings.Contains(stdout, "confirmation: Confirm the deployment") {
+		t.Fatalf("text graph omitted confirmation: code=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}
 }
 

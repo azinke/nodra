@@ -197,7 +197,11 @@ func (reporter *Reporter) Emit(_ context.Context, event engine.Event) error {
 		case engine.EventJobAttemptFinished:
 			return reporter.writeProgress(fmt.Sprintf("%s %s (exit %d)", safeInline(event.JobID), strings.ToLower(string(event.Status)), event.ExitCode))
 		case engine.EventJobFinished:
-			return reporter.writeProgress(fmt.Sprintf("finished %s: %s", safeInline(event.JobID), strings.ToLower(string(event.Status))))
+			status := strings.ToLower(string(event.Status))
+			if event.AllowedFailure {
+				status += " (allowed failure)"
+			}
+			return reporter.writeProgress(fmt.Sprintf("finished %s: %s", safeInline(event.JobID), status))
 		case engine.EventRunFinished:
 			return reporter.writeProgress(fmt.Sprintf("run %s", strings.ToLower(string(event.Outcome))))
 		default:
@@ -477,12 +481,20 @@ func (reporter *Reporter) writeTextData(data any) error {
 		if reporter.graph != nil {
 			reporter.graph.finish(run)
 			for _, line := range reporter.graph.runLines(reporter, true) {
-				output.WriteString("  " + line + "\n")
+				output.WriteString("  ")
+				output.WriteString(line)
+				output.WriteString("\n")
 			}
 			return writeFull(reporter.options.Stdout, []byte(output.String()))
 		}
 		for _, job := range run.Jobs {
 			fmt.Fprintf(&output, "  %s: %s", job.JobID, strings.ToLower(string(job.Status)))
+			if job.AllowedFailure {
+				output.WriteString(" · allow failure")
+			}
+			if job.ManualConfirmation != "" {
+				fmt.Fprintf(&output, " · confirmation: %s", safeInline(job.ManualConfirmation))
+			}
 			if len(job.Attempts) > 0 {
 				last := job.Attempts[len(job.Attempts)-1]
 				fmt.Fprintf(&output, " (attempt %d, exit %d)", last.Number, last.ExitCode)

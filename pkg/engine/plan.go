@@ -41,6 +41,7 @@ type PlanResult struct {
 type Plan struct {
 	name      string
 	variables []workflow.VariableDefinition
+	policies  workflow.Policies
 	jobs      []PlannedJob
 }
 
@@ -56,6 +57,13 @@ func (plan *Plan) Variables() []workflow.VariableDefinition {
 		return nil
 	}
 	return cloneWorkflowVariableDefinitions(plan.variables)
+}
+
+func (plan *Plan) Policies() workflow.Policies {
+	if plan == nil {
+		return workflow.Policies{}
+	}
+	return plan.policies
 }
 
 func (plan *Plan) Jobs() []PlannedJob {

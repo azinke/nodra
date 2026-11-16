@@ -17,6 +17,47 @@ const (
 	Always    Condition = "always"
 )
 
+type FailureKind string
+
+const (
+	FailureScript         FailureKind = "script_failure"
+	FailureJobTimeout     FailureKind = "job_execution_timeout"
+	FailureUnknown        FailureKind = "unknown_failure"
+	FailureRunnerSystem   FailureKind = "runner_system_failure"
+	FailureInfrastructure FailureKind = "infrastructure_failure"
+	FailureOutput         FailureKind = "output_failure"
+	FailureCanceled       FailureKind = "canceled"
+)
+
+type RetryPolicy struct {
+	When      []FailureKind `json:"when,omitempty"`
+	ExitCodes []int         `json:"exit_codes,omitempty"`
+}
+
+type NewCommitPolicy string
+
+const (
+	AutoCancelConservative  NewCommitPolicy = "conservative"
+	AutoCancelInterruptible NewCommitPolicy = "interruptible"
+	AutoCancelNone          NewCommitPolicy = "none"
+)
+
+type JobFailurePolicy string
+
+const (
+	AutoCancelOnJobFailureAll  JobFailurePolicy = "all"
+	AutoCancelOnJobFailureNone JobFailurePolicy = "none"
+)
+
+type AutoCancelPolicy struct {
+	OnNewCommit  NewCommitPolicy  `json:"on_new_commit,omitempty"`
+	OnJobFailure JobFailurePolicy `json:"on_job_failure,omitempty"`
+}
+
+type Policies struct {
+	AutoCancel AutoCancelPolicy `json:"auto_cancel,omitempty"`
+}
+
 type Dependency struct {
 	JobID     string    `json:"job"`
 	Condition Condition `json:"condition"`
@@ -40,14 +81,20 @@ type Group struct {
 }
 
 type Job struct {
-	ID           string       `json:"id"`
-	Description  string       `json:"description,omitempty"`
-	Action       Command      `json:"command"`
-	Group        *Group       `json:"group,omitempty"`
-	Dependencies []Dependency `json:"dependencies,omitempty"`
-	AllowFailure bool         `json:"allow_failure,omitempty"`
-	Manual       bool         `json:"manual,omitempty"`
-	Retries      int          `json:"retries,omitempty"`
+	ID                    string        `json:"id"`
+	Description           string        `json:"description,omitempty"`
+	Action                Command       `json:"command"`
+	Group                 *Group        `json:"group,omitempty"`
+	Dependencies          []Dependency  `json:"dependencies,omitempty"`
+	AllowFailure          bool          `json:"allow_failure,omitempty"`
+	AllowFailureExitCodes []int         `json:"allow_failure_exit_codes,omitempty"`
+	Manual                bool          `json:"manual,omitempty"`
+	Retries               int           `json:"retries,omitempty"`
+	RetryPolicy           *RetryPolicy  `json:"retry_policy,omitempty"`
+	Delay                 time.Duration `json:"delay_ns,omitempty"`
+	ManualConfirmation    string        `json:"manual_confirmation,omitempty"`
+	ResourceGroup         string        `json:"resource_group,omitempty"`
+	Interruptible         bool          `json:"interruptible,omitempty"`
 	// Secrets maps logical binding names to destination environment variable names.
 	Secrets map[string]string `json:"secrets,omitempty"`
 }
@@ -65,6 +112,7 @@ type Workflow struct {
 	jobs      []Job
 	byID      map[string]int
 	variables []VariableDefinition
+	policies  Policies
 }
 
 // New validates jobs and returns an immutable workflow snapshot.
@@ -79,8 +127,14 @@ func NewWithName(jobs []Job, name string) (Workflow, error) {
 
 // NewWithMetadata validates and snapshots jobs and public variable definitions.
 func NewWithMetadata(jobs []Job, name string, variables []VariableDefinition) (Workflow, error) {
+	return NewWithPolicies(jobs, name, variables, Policies{})
+}
+
+// NewWithPolicies validates and snapshots a workflow and its provider-neutral policies.
+func NewWithPolicies(jobs []Job, name string, variables []VariableDefinition, policies Policies) (Workflow, error) {
 	copyOfJobs := cloneJobs(jobs)
 	diagnostics := validateJobs(copyOfJobs)
+	diagnostics = append(diagnostics, validatePolicies(policies)...)
 	if len(diagnostics) > 0 {
 		return Workflow{}, newValidationError(diagnostics)
 	}
@@ -89,7 +143,7 @@ func NewWithMetadata(jobs []Job, name string, variables []VariableDefinition) (W
 	for i, job := range copyOfJobs {
 		byID[job.ID] = i
 	}
-	return Workflow{name: name, jobs: copyOfJobs, byID: byID, variables: cloneVariableDefinitions(variables)}, nil
+	return Workflow{name: name, jobs: copyOfJobs, byID: byID, variables: cloneVariableDefinitions(variables), policies: policies}, nil
 }
 
 func (w Workflow) Name() string {
@@ -98,6 +152,10 @@ func (w Workflow) Name() string {
 
 func (w Workflow) Variables() []VariableDefinition {
 	return cloneVariableDefinitions(w.variables)
+}
+
+func (w Workflow) Policies() Policies {
+	return w.policies
 }
 
 func (w Workflow) Jobs() []Job {
@@ -117,7 +175,8 @@ func (w Workflow) Len() int {
 }
 
 func (w Workflow) Validate() []Diagnostic {
-	return validateJobs(cloneJobs(w.jobs))
+	diagnostics := validateJobs(cloneJobs(w.jobs))
+	return append(diagnostics, validatePolicies(w.policies)...)
 }
 
 func validateJobs(jobs []Job) []Diagnostic {
@@ -138,6 +197,36 @@ func validateJobs(jobs []Job) []Diagnostic {
 		}
 		if job.Retries < 0 {
 			diagnostics = append(diagnostics, diagnostic("workflow.retries.negative", "retry count must not be negative", job.ID))
+		}
+		if job.Delay < 0 {
+			diagnostics = append(diagnostics, diagnostic("workflow.delay.negative", "job delay must not be negative", job.ID))
+		}
+		if job.Delay > 0 && job.Manual {
+			diagnostics = append(diagnostics, diagnostic("workflow.delay.manual", "a job cannot be both delayed and manual", job.ID))
+		}
+		if job.ManualConfirmation != "" {
+			if !job.Manual {
+				diagnostics = append(diagnostics, diagnostic("workflow.manual_confirmation.job", "manual confirmation requires a manual job", job.ID))
+			}
+			if strings.TrimSpace(job.ManualConfirmation) == "" {
+				diagnostics = append(diagnostics, diagnostic("workflow.manual_confirmation.invalid", "manual confirmation must not be empty", job.ID))
+			}
+		}
+		if job.ResourceGroup != "" && (strings.TrimSpace(job.ResourceGroup) == "" || len(job.ResourceGroup) > 255 || strings.IndexByte(job.ResourceGroup, 0) >= 0) {
+			diagnostics = append(diagnostics, diagnostic("workflow.resource_group.invalid", "resource group must be NUL-free and at most 255 bytes", job.ID))
+		}
+		seenAllowedCodes := make(map[int]struct{}, len(job.AllowFailureExitCodes))
+		if job.AllowFailure && len(job.AllowFailureExitCodes) > 0 {
+			diagnostics = append(diagnostics, diagnostic("workflow.allow_failure.conflict", "boolean allow_failure cannot be combined with exit-code allow_failure", job.ID))
+		}
+		for _, code := range job.AllowFailureExitCodes {
+			if _, duplicate := seenAllowedCodes[code]; duplicate {
+				diagnostics = append(diagnostics, diagnostic("workflow.allow_failure.exit_codes.duplicate", "allowed failure exit codes must be unique", job.ID))
+			}
+			seenAllowedCodes[code] = struct{}{}
+		}
+		if job.RetryPolicy != nil {
+			diagnostics = append(diagnostics, validateRetryPolicy(job.ID, *job.RetryPolicy)...)
 		}
 		if job.Action.Timeout < 0 {
 			diagnostics = append(diagnostics, diagnostic("workflow.timeout.negative", "command timeout must not be negative", job.ID))
@@ -185,6 +274,44 @@ func validateJobs(jobs []Job) []Diagnostic {
 		return diagnostics
 	}
 	diagnostics = append(diagnostics, cycleDiagnostics(jobs, byID)...)
+	return diagnostics
+}
+
+func validatePolicies(policies Policies) []Diagnostic {
+	var diagnostics []Diagnostic
+	if policies.AutoCancel.OnNewCommit != "" && policies.AutoCancel.OnNewCommit != AutoCancelConservative &&
+		policies.AutoCancel.OnNewCommit != AutoCancelInterruptible && policies.AutoCancel.OnNewCommit != AutoCancelNone {
+		diagnostics = append(diagnostics, diagnostic("workflow.auto_cancel.on_new_commit", "unknown newer-run cancellation policy", ""))
+	}
+	if policies.AutoCancel.OnJobFailure != "" && policies.AutoCancel.OnJobFailure != AutoCancelOnJobFailureAll &&
+		policies.AutoCancel.OnJobFailure != AutoCancelOnJobFailureNone {
+		diagnostics = append(diagnostics, diagnostic("workflow.auto_cancel.on_job_failure", "unknown job-failure cancellation policy", ""))
+	}
+	return diagnostics
+}
+
+func validateRetryPolicy(jobID string, policy RetryPolicy) []Diagnostic {
+	var diagnostics []Diagnostic
+	seenKinds := make(map[FailureKind]struct{}, len(policy.When))
+	for _, kind := range policy.When {
+		if kind != FailureScript && kind != FailureJobTimeout && kind != FailureUnknown && kind != FailureRunnerSystem {
+			diagnostics = append(diagnostics, diagnostic("workflow.retry.when", fmt.Sprintf("unknown retry failure kind %q", kind), jobID))
+		}
+		if _, duplicate := seenKinds[kind]; duplicate {
+			diagnostics = append(diagnostics, diagnostic("workflow.retry.when.duplicate", "retry failure kinds must be unique", jobID))
+		}
+		seenKinds[kind] = struct{}{}
+	}
+	seenCodes := make(map[int]struct{}, len(policy.ExitCodes))
+	for _, code := range policy.ExitCodes {
+		if _, duplicate := seenCodes[code]; duplicate {
+			diagnostics = append(diagnostics, diagnostic("workflow.retry.exit_codes.duplicate", "retry exit codes must be unique", jobID))
+		}
+		seenCodes[code] = struct{}{}
+	}
+	if len(policy.When) == 0 && len(policy.ExitCodes) == 0 {
+		diagnostics = append(diagnostics, diagnostic("workflow.retry.selector.empty", "retry policy requires a failure kind or exit code", jobID))
+	}
 	return diagnostics
 }
 
@@ -274,6 +401,13 @@ func cloneJob(job Job) Job {
 		job.Action.Env = env
 	}
 	job.Dependencies = append([]Dependency(nil), job.Dependencies...)
+	job.AllowFailureExitCodes = append([]int(nil), job.AllowFailureExitCodes...)
+	if job.RetryPolicy != nil {
+		policy := *job.RetryPolicy
+		policy.When = append([]FailureKind(nil), policy.When...)
+		policy.ExitCodes = append([]int(nil), policy.ExitCodes...)
+		job.RetryPolicy = &policy
+	}
 	return job
 }
 

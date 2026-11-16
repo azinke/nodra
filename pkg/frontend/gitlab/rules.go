@@ -8,12 +8,26 @@ import (
 	"unicode/utf8"
 
 	"github.com/azinke/nodra/pkg/engine"
+	"github.com/azinke/nodra/pkg/workflow"
 )
 
 var (
-	jobRuleKeys      = set("if", "exists", "changes", "needs", "when", "allow_failure", "variables")
-	workflowRuleKeys = set("if", "exists", "changes", "when", "variables")
+	jobRuleKeys      = set("if", "exists", "changes", "needs", "when", "allow_failure", "variables", "start_in", "interruptible")
+	workflowRuleKeys = set("if", "exists", "changes", "when", "variables", "auto_cancel")
 )
+
+type jobPolicyResult struct {
+	when                  string
+	allowFailure          bool
+	allowFailureExitCodes []int
+	included              bool
+	variables             map[string]variable
+	needs                 any
+	needsSet              bool
+	startIn               any
+	startInSet            bool
+	interruptible         bool
+}
 
 func validateRuleDefinitions(rules []any, workflowRule bool) error {
 	allowed := jobRuleKeys
@@ -62,7 +76,7 @@ func validateRuleDefinitions(rules []any, workflowRule bool) error {
 			if !ok {
 				return errors.New("rules:when must be a string")
 			}
-			valid := set("on_success", "on_failure", "always", "never", "manual")
+			valid := set("on_success", "on_failure", "always", "never", "manual", "delayed")
 			if workflowRule {
 				valid = set("always", "never")
 			}
@@ -73,6 +87,30 @@ func validateRuleDefinitions(rules []any, workflowRule bool) error {
 		if allowFailure, exists := rule["allow_failure"]; exists {
 			if _, ok := allowFailure.(bool); !ok {
 				return errors.New("rules:allow_failure must be a boolean")
+			}
+		}
+		if startIn, exists := rule["start_in"]; exists {
+			value, ok := startIn.(string)
+			if !ok || value == "" {
+				return errors.New("rules:start_in must be a non-empty duration string")
+			}
+			when, ok := rule["when"].(string)
+			if !ok || when != "delayed" {
+				return errors.New("rules:start_in requires rules:when: delayed in the same rule")
+			}
+		} else if when, ok := rule["when"].(string); ok && when == "delayed" {
+			return errors.New("rules:when: delayed requires rules:start_in in the same rule")
+		}
+		if rawInterruptible, exists := rule["interruptible"]; exists {
+			if _, ok := rawInterruptible.(bool); !ok {
+				return errors.New("rules:interruptible must be a boolean")
+			}
+		}
+		if workflowRule {
+			if rawAutoCancel, exists := rule["auto_cancel"]; exists {
+				if _, err := autoCancelPolicy(rawAutoCancel, false); err != nil {
+					return err
+				}
 			}
 		}
 		if _, err := variables(rule["variables"], ruleScope); err != nil {
@@ -89,44 +127,66 @@ func jobPolicy(
 	invocation engine.InvocationContext,
 	index func() (*repositoryIndex, error),
 	globChecks *globCheckBudget,
-) (string, bool, bool, map[string]variable, any, bool, error) {
+) (jobPolicyResult, error) {
+	result := jobPolicyResult{when: "on_success"}
 	when := "on_success"
 	jobWhen := when
 	allowFailure := false
+	var allowFailureExitCodes []int
 	jobAllowFailureSet := false
 	if raw, exists := job["when"]; exists {
 		text, ok := raw.(string)
 		if !ok {
-			return "", false, false, nil, nil, false, errors.New("when must be a string")
+			return result, errors.New("when must be a string")
 		}
 		when, jobWhen = text, text
 	}
 	if raw, exists := job["allow_failure"]; exists {
-		value, ok := raw.(bool)
-		if !ok {
-			return "", false, false, nil, nil, false, errors.New("allow_failure must be a boolean")
+		var err error
+		allowFailure, allowFailureExitCodes, err = allowFailurePolicy(raw)
+		if err != nil {
+			return result, err
 		}
-		allowFailure, jobAllowFailureSet = value, true
+		jobAllowFailureSet = true
 	}
 	if !jobAllowFailureSet {
 		allowFailure = jobWhen == "manual"
 	}
+	startIn, startInSet := job["start_in"]
+	interruptible := false
+	if raw, exists := job["interruptible"]; exists {
+		value, ok := raw.(bool)
+		if !ok {
+			return result, errors.New("interruptible must be a boolean")
+		}
+		interruptible = value
+	}
 	rulesValue, hasRules := job["rules"]
 	if !hasRules {
-		return when, allowFailure, true, nil, nil, false, nil
+		result.when = when
+		result.allowFailure = allowFailure
+		result.allowFailureExitCodes = allowFailureExitCodes
+		result.included = true
+		result.startIn = startIn
+		result.startInSet = startInSet
+		result.interruptible = interruptible
+		return result, nil
+	}
+	if startInSet {
+		return result, errors.New("start_in must be defined in a matching rule when a job uses rules")
 	}
 	rules, ok := rulesValue.([]any)
 	if !ok {
-		return "", false, false, nil, nil, false, errors.New("rules must be a list")
+		return result, errors.New("rules must be a list")
 	}
 	if err := validateRuleDefinitions(rules, false); err != nil {
-		return "", false, false, nil, nil, false, err
+		return result, err
 	}
 	for _, rawRule := range rules {
 		rule := configMap(rawRule)
 		matched, err := evaluateRuleConditions(rule, env, workspace, invocation, index, globChecks)
 		if err != nil {
-			return "", false, false, nil, nil, false, err
+			return result, err
 		}
 		if !matched {
 			continue
@@ -135,27 +195,37 @@ func jobPolicy(
 		if raw, exists := rule["when"]; exists {
 			value, ok := raw.(string)
 			if !ok {
-				return "", false, false, nil, nil, false, errors.New("rules:when must be a string")
+				return result, errors.New("rules:when must be a string")
 			}
 			when, ruleWhenSet = value, true
 		}
 		if raw, exists := rule["allow_failure"]; exists {
-			value, ok := raw.(bool)
-			if !ok {
-				return "", false, false, nil, nil, false, errors.New("rules:allow_failure must be a boolean")
-			}
-			allowFailure = value
+			allowFailure = raw.(bool)
+			allowFailureExitCodes = nil
 		} else if !jobAllowFailureSet {
 			allowFailure = !ruleWhenSet && jobWhen == "manual"
 		}
 		ruleVariables, err := variables(rule["variables"], ruleScope)
 		if err != nil {
-			return "", false, false, nil, nil, false, err
+			return result, err
 		}
 		ruleNeeds, needsSet := rule["needs"]
-		return when, allowFailure, true, ruleVariables, ruleNeeds, needsSet, nil
+		startIn, startInSet := rule["start_in"]
+		if raw, exists := rule["interruptible"]; exists {
+			interruptible = raw.(bool)
+		}
+		return jobPolicyResult{
+			when: when, allowFailure: allowFailure, allowFailureExitCodes: allowFailureExitCodes,
+			included: true, variables: ruleVariables, needs: ruleNeeds, needsSet: needsSet,
+			startIn: startIn, startInSet: startInSet, interruptible: interruptible,
+		}, nil
 	}
-	return when, allowFailure, false, nil, nil, false, nil
+	result.when = when
+	result.allowFailure = allowFailure
+	result.allowFailureExitCodes = allowFailureExitCodes
+	result.included = false
+	result.interruptible = interruptible
+	return result, nil
 }
 
 func evaluateRules(
@@ -165,15 +235,15 @@ func evaluateRules(
 	invocation engine.InvocationContext,
 	index func() (*repositoryIndex, error),
 	globChecks *globCheckBudget,
-) (bool, map[string]variable, error) {
+) (bool, map[string]variable, *workflow.AutoCancelPolicy, error) {
 	if err := validateRuleDefinitions(rules, true); err != nil {
-		return false, nil, err
+		return false, nil, nil, err
 	}
 	for _, raw := range rules {
 		rule := configMap(raw)
 		matched, err := evaluateRuleConditions(rule, env, workspace, invocation, index, globChecks)
 		if err != nil {
-			return false, nil, err
+			return false, nil, nil, err
 		}
 		if !matched {
 			continue
@@ -182,17 +252,25 @@ func evaluateRules(
 		if raw, exists := rule["when"]; exists {
 			value, ok := raw.(string)
 			if !ok || (value != "always" && value != "never") {
-				return false, nil, errors.New("workflow:rules:when must be always or never")
+				return false, nil, nil, errors.New("workflow:rules:when must be always or never")
 			}
 			when = value
 		}
 		if when == "never" {
-			return false, nil, nil
+			return false, nil, nil, nil
 		}
 		values, err := variables(rule["variables"], ruleScope)
-		return true, values, err
+		var autoCancel *workflow.AutoCancelPolicy
+		if rawPolicy, exists := rule["auto_cancel"]; exists {
+			policy, err := autoCancelPolicy(rawPolicy, false)
+			if err != nil {
+				return false, nil, nil, err
+			}
+			autoCancel = &policy
+		}
+		return true, values, autoCancel, err
 	}
-	return false, nil, nil
+	return false, nil, nil, nil
 }
 
 func evaluateRuleConditions(
@@ -394,6 +472,12 @@ func validateWorkflow(value any) error {
 				return errors.New("workflow:rules must be a list")
 			}
 		default:
+			if key == "auto_cancel" {
+				if _, err := autoCancelPolicy(raw, true); err != nil {
+					return err
+				}
+				continue
+			}
 			return fmt.Errorf("workflow keyword %q is not supported", key)
 		}
 	}

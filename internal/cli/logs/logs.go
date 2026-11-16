@@ -14,16 +14,18 @@ import (
 	"github.com/azinke/nodra/internal/termsafe"
 	"github.com/azinke/nodra/pkg/engine"
 	"github.com/azinke/nodra/pkg/storage"
+	"github.com/azinke/nodra/pkg/workflow"
 )
 
 const Retention = 30 * 24 * time.Hour
 
 type Metadata struct {
-	RunID    string           `json:"run_id"`
-	Job      string           `json:"job"`
-	Attempt  int              `json:"attempt"`
-	Status   engine.JobStatus `json:"status"`
-	ExitCode int              `json:"exit_code"`
+	RunID       string               `json:"run_id"`
+	Job         string               `json:"job"`
+	Attempt     int                  `json:"attempt"`
+	Status      engine.JobStatus     `json:"status"`
+	ExitCode    int                  `json:"exit_code"`
+	FailureKind workflow.FailureKind `json:"failure_kind,omitempty"`
 }
 
 type Recorder struct {
@@ -66,14 +68,22 @@ func (recorder *Recorder) SetPlan(plan *engine.Plan) {
 		return
 	}
 	jobs := plan.Jobs()
+	policies := plan.Policies()
+	var policySnapshot *workflow.Policies
+	if policies != (workflow.Policies{}) {
+		policySnapshot = &policies
+	}
 	snapshot := storage.PlanSnapshot{
-		Name: plan.Name(), Variables: plan.Variables(), Jobs: make([]storage.JobSnapshot, 0, len(jobs)),
+		Name: plan.Name(), Variables: plan.Variables(), Policies: policySnapshot, Jobs: make([]storage.JobSnapshot, 0, len(jobs)),
 	}
 	for _, planned := range jobs {
 		job := planned.Job()
 		snapshot.Jobs = append(snapshot.Jobs, storage.JobSnapshot{
-			ID: job.ID, Description: job.Description, Group: job.Group, Dependencies: job.Dependencies, AllowFailure: job.AllowFailure,
-			Manual: job.Manual, Backend: planned.Backend(),
+			ID: job.ID, Description: job.Description, Group: job.Group, Dependencies: job.Dependencies,
+			AllowFailure: job.AllowFailure, AllowFailureExitCodes: job.AllowFailureExitCodes,
+			Manual: job.Manual, ManualConfirmation: job.ManualConfirmation, Retries: job.Retries,
+			RetryPolicy: job.RetryPolicy, Delay: job.Delay, Interruptible: job.Interruptible,
+			Backend: planned.Backend(),
 		})
 	}
 	recorder.plan = &snapshot
@@ -188,7 +198,7 @@ func (recorder *Recorder) Emit(ctx context.Context, event engine.Event) error {
 		case engine.EventJobStarted:
 			job.started = true
 		case engine.EventJobAttemptFinished:
-			if err := job.commit(event.Status, event.ExitCode); err != nil {
+			if err := job.commit(event.Status, event.ExitCode, event.FailureKind); err != nil {
 				job.mu.Unlock()
 				return err
 			}
@@ -199,13 +209,13 @@ func (recorder *Recorder) Emit(ctx context.Context, event engine.Event) error {
 	return recorder.events.Emit(ctx, event)
 }
 
-func (job *attempt) commit(status engine.JobStatus, exitCode int) error {
+func (job *attempt) commit(status engine.JobStatus, exitCode int, failure workflow.FailureKind) error {
 	if job.done {
 		return nil
 	}
 	metadata, err := json.Marshal(Metadata{
 		RunID: job.identity.RunID, Job: job.identity.JobID,
-		Attempt: job.identity.Attempt, Status: status, ExitCode: exitCode,
+		Attempt: job.identity.Attempt, Status: status, ExitCode: exitCode, FailureKind: failure,
 	})
 	if err != nil {
 		return err
@@ -226,7 +236,7 @@ func (recorder *Recorder) Close() error {
 		job.mu.Lock()
 		if !job.done {
 			if job.started {
-				err := job.commit(engine.StatusCanceled, 0)
+				err := job.commit(engine.StatusCanceled, 0, workflow.FailureCanceled)
 				result = errors.Join(result, err)
 				if err == nil {
 					recorder.ready(job.identity)

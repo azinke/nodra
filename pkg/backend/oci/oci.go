@@ -188,7 +188,7 @@ func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvoca
 				return engine.JobResult{}, fmt.Errorf("run OCI job: %w", ctx.Err())
 			}
 			if errors.Is(runContext.Err(), context.DeadlineExceeded) {
-				return engine.JobResult{ExitCode: timeoutExitCode}, nil
+				return engine.JobResult{ExitCode: timeoutExitCode, FailureKind: workflow.FailureJobTimeout}, nil
 			}
 			return engine.JobResult{}, fmt.Errorf("run OCI job: %w", runContext.Err())
 		}

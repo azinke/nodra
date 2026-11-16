@@ -120,7 +120,7 @@ func (e *engine) Plan(ctx context.Context, request PlanRequest) (PlanResult, err
 		return PlanResult{Diagnostics: diagnostics}, nil
 	}
 	return PlanResult{
-		Plan:        &Plan{name: request.Workflow.Name(), variables: request.Workflow.Variables(), jobs: planned},
+		Plan:        &Plan{name: request.Workflow.Name(), variables: request.Workflow.Variables(), policies: request.Workflow.Policies(), jobs: planned},
 		Diagnostics: append([]workflow.Diagnostic(nil), diagnostics...),
 	}, nil
 }
@@ -251,5 +251,12 @@ func cloneWorkflowJob(job workflow.Job) workflow.Job {
 		job.Action.Env = env
 	}
 	job.Dependencies = append([]workflow.Dependency(nil), job.Dependencies...)
+	job.AllowFailureExitCodes = append([]int(nil), job.AllowFailureExitCodes...)
+	if job.RetryPolicy != nil {
+		policy := *job.RetryPolicy
+		policy.When = append([]workflow.FailureKind(nil), policy.When...)
+		policy.ExitCodes = append([]int(nil), policy.ExitCodes...)
+		job.RetryPolicy = &policy
+	}
 	return job
 }

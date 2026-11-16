@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/azinke/nodra/pkg/engine"
@@ -19,19 +20,20 @@ var (
 		"image", "before_script", "after_script",
 	)
 	topLevelExtensions               = set("retry", "timeout")
-	defaultKeywords                  = set("image", "before_script", "after_script", "retry", "timeout", "variables")
+	defaultKeywords                  = set("image", "before_script", "after_script", "retry", "timeout", "variables", "interruptible")
 	needKeywords                     = set("job", "optional", "artifacts")
 	knownUnsupportedTopLevelKeywords = set("cache", "services", "spec")
 	topLevelSpecialJobs              = set("pages")
 	jobKeywords                      = set(
 		"script", "stage", "extends", "variables", "before_script", "after_script",
 		"image", "needs", "when", "allow_failure", "retry", "timeout", "rules", "inherit", "description", "parallel",
+		"resource_group", "interruptible", "start_in", "manual_confirmation",
 	)
 	knownUnsupportedJobKeywords = set(
 		"only", "except", "dependencies", "environment", "tags", "services",
-		"cache", "artifacts", "resource_group", "interruptible", "trigger", "release",
+		"cache", "artifacts", "trigger", "release",
 		"coverage", "dast_configuration", "secrets", "id_tokens", "identity",
-		"hooks", "start_in", "pages", "manual_confirmation", "run", "inputs", "publish",
+		"hooks", "pages", "run", "inputs", "publish",
 	)
 )
 
@@ -56,7 +58,7 @@ func isTopLevelKeyword(config map[string]any, key string) bool {
 	case "retry":
 		if mapping := configMap(config[key]); mapping != nil {
 			for name := range mapping {
-				if name != "max" && name != "when" {
+				if name != "max" && name != "when" && name != "exit_codes" {
 					return false
 				}
 			}
@@ -72,6 +74,7 @@ func isTopLevelKeyword(config map[string]any, key string) bool {
 type lowerMetadata struct {
 	name      string
 	variables []workflow.VariableDefinition
+	policies  workflow.Policies
 }
 
 func lower(
@@ -112,7 +115,7 @@ func lower(
 	if defaults == nil {
 		defaults = make(map[string]any)
 	}
-	for _, key := range []string{"image", "before_script", "after_script", "retry", "timeout"} {
+	for _, key := range []string{"image", "before_script", "after_script", "retry", "timeout", "interruptible"} {
 		if value, ok := config[key]; ok && isTopLevelKeyword(config, key) {
 			if _, exists := defaults[key]; !exists {
 				defaults[key] = value
@@ -193,13 +196,23 @@ func lower(
 	sort.Strings(names)
 
 	workflowVariables := cloneVariables(globalVariables)
+	workflowPolicies := workflow.Policies{}
+	if workflowConfig := configMap(config["workflow"]); workflowConfig != nil {
+		if rawAutoCancel, exists := workflowConfig["auto_cancel"]; exists {
+			policy, err := autoCancelPolicy(rawAutoCancel, true)
+			if err != nil {
+				return nil, []workflow.Diagnostic{diagnostic("gitlab.workflow.invalid", err.Error(), "")}
+			}
+			workflowPolicies.AutoCancel = policy
+		}
+	}
 	for key, value := range supplied {
 		workflowVariables[key] = value
 	}
 	workflowEnv := rawVariables(workflowVariables)
 	if value := configMap(config["workflow"]); value != nil {
 		if rules, exists := value["rules"]; exists {
-			matched, ruleVariables, err := evaluateRules(rules.([]any), workflowEnv, workspace, invocation, repositoryIndex, globChecks)
+			matched, ruleVariables, ruleAutoCancel, err := evaluateRules(rules.([]any), workflowEnv, workspace, invocation, repositoryIndex, globChecks)
 			if err != nil {
 				return nil, []workflow.Diagnostic{diagnostic("gitlab.workflow.rules", err.Error(), "")}
 			}
@@ -211,6 +224,20 @@ func lower(
 			}
 			for key, variable := range supplied {
 				workflowVariables[key] = variable
+			}
+			if ruleAutoCancel != nil {
+				if workflowPolicies.AutoCancel == (workflow.AutoCancelPolicy{}) {
+					workflowPolicies.AutoCancel = workflow.AutoCancelPolicy{
+						OnNewCommit:  workflow.AutoCancelConservative,
+						OnJobFailure: workflow.AutoCancelOnJobFailureNone,
+					}
+				}
+				if ruleAutoCancel.OnNewCommit != "" {
+					workflowPolicies.AutoCancel.OnNewCommit = ruleAutoCancel.OnNewCommit
+				}
+				if ruleAutoCancel.OnJobFailure != "" {
+					workflowPolicies.AutoCancel.OnJobFailure = ruleAutoCancel.OnJobFailure
+				}
 			}
 		}
 		if name, ok := value["name"].(string); ok {
@@ -324,15 +351,15 @@ func lower(
 				jobDefinitions["CI_JOB_STAGE"] = variable{value: stage, expand: false}
 			}
 			env := rawVariables(jobDefinitions)
-			when, allowFailure, includedByRules, ruleVars, ruleNeeds, ruleNeedsSet, err := jobPolicy(resolvedJob, env, workspace, invocation, repositoryIndex, globChecks)
+			policy, err := jobPolicy(resolvedJob, env, workspace, invocation, repositoryIndex, globChecks)
 			if err != nil {
 				return nil, []workflow.Diagnostic{diagnostic("gitlab.rules.invalid", err.Error(), jobID)}
 			}
-			if !includedByRules || when == "never" {
+			if !policy.included || policy.when == "never" {
 				continue
 			}
-			if len(ruleVars) > 0 {
-				for key, value := range ruleVars {
+			if len(policy.variables) > 0 {
+				for key, value := range policy.variables {
 					jobDefinitions[key] = value
 				}
 				for key, value := range supplied {
@@ -348,8 +375,38 @@ func lower(
 			if err != nil {
 				return nil, []workflow.Diagnostic{diagnostic("gitlab.variables.invalid", err.Error(), jobID)}
 			}
-			if when != "on_success" && when != "on_failure" && when != "always" && when != "manual" {
-				return nil, []workflow.Diagnostic{diagnostic("gitlab.when.unsupported", fmt.Sprintf("when: %q is not supported", when), jobID)}
+			if policy.when != "on_success" && policy.when != "on_failure" && policy.when != "always" && policy.when != "manual" && policy.when != "delayed" {
+				return nil, []workflow.Diagnostic{diagnostic("gitlab.when.unsupported", fmt.Sprintf("when: %q is not supported", policy.when), jobID)}
+			}
+			delay := time.Duration(0)
+			if policy.when == "delayed" {
+				if !policy.startInSet {
+					return nil, []workflow.Diagnostic{diagnostic("gitlab.start_in.invalid", "when: delayed requires start_in", jobID)}
+				}
+				delay, err = startInValue(policy.startIn, env)
+				if err != nil {
+					return nil, []workflow.Diagnostic{diagnostic("gitlab.start_in.invalid", err.Error(), jobID)}
+				}
+			} else if policy.startInSet {
+				return nil, []workflow.Diagnostic{diagnostic("gitlab.start_in.invalid", "start_in requires when: delayed", jobID)}
+			}
+			manualConfirmation := ""
+			if raw, exists := resolvedJob["manual_confirmation"]; exists {
+				value, ok := raw.(string)
+				if !ok || strings.TrimSpace(value) == "" {
+					return nil, []workflow.Diagnostic{diagnostic("gitlab.manual_confirmation.invalid", "manual_confirmation must be a non-empty string", jobID)}
+				}
+				if policy.when != "manual" {
+					return nil, []workflow.Diagnostic{diagnostic("gitlab.manual_confirmation.invalid", "manual_confirmation requires when: manual", jobID)}
+				}
+				manualConfirmation = value
+			}
+			resourceGroup := ""
+			if raw, exists := resolvedJob["resource_group"]; exists {
+				resourceGroup, err = resourceGroupValue(raw, env)
+				if err != nil {
+					return nil, []workflow.Diagnostic{diagnostic("gitlab.resource_group.invalid", err.Error(), jobID)}
+				}
 			}
 			command, err := lowerCommand(resolvedJob, defaults, env, workspace, shell)
 			if err != nil {
@@ -376,9 +433,13 @@ func lower(
 				command.Env["CI_PROJECT_DIR"] = "/workspace"
 				command.Env["CI_JOB_IMAGE"] = command.Image
 			}
-			retries, err := retryCount(resolvedJob["retry"])
-			if err != nil {
-				return nil, []workflow.Diagnostic{diagnostic("gitlab.retry.invalid", err.Error(), jobID)}
+			retries := 0
+			var retry *workflow.RetryPolicy
+			if rawRetry, exists := resolvedJob["retry"]; exists {
+				retries, retry, err = retryPolicy(rawRetry)
+				if err != nil {
+					return nil, []workflow.Diagnostic{diagnostic("gitlab.retry.invalid", err.Error(), jobID)}
+				}
 			}
 			timeout, err := timeoutValue(resolvedJob["timeout"])
 			if err != nil {
@@ -388,11 +449,13 @@ func lower(
 			included = append(included, workflow.Job{
 				ID: jobID, Action: command, Group: &workflow.Group{Name: stage, Order: stageIndex[stage]},
 				Description:  description,
-				AllowFailure: allowFailure, Manual: when == "manual",
-				Retries: retries,
+				AllowFailure: policy.allowFailure, AllowFailureExitCodes: policy.allowFailureExitCodes,
+				Manual: policy.when == "manual", ManualConfirmation: manualConfirmation,
+				Retries: retries, RetryPolicy: retry, Delay: delay, ResourceGroup: resourceGroup,
+				Interruptible: policy.interruptible,
 			})
 			includedNames[jobID] = true
-			jobRules[jobID] = ruleResult{when: when, needs: ruleNeeds, needsSet: ruleNeedsSet}
+			jobRules[jobID] = ruleResult{when: policy.when, needs: policy.needs, needsSet: policy.needsSet}
 		}
 	}
 
@@ -542,8 +605,8 @@ func lower(
 				continue
 			}
 			earlierStage := "test"
-			if value, ok := resolved[earlier.ID]["stage"].(string); ok {
-				earlierStage = value
+			if earlier.Group != nil {
+				earlierStage = earlier.Group.Name
 			}
 			if stageIndex[earlierStage] < jobStageIndex {
 				job.Dependencies = append(job.Dependencies, workflow.Dependency{
@@ -555,6 +618,7 @@ func lower(
 			return nil, []workflow.Diagnostic{diagnostic("gitlab.when.dependencies", "when: on_failure requires an earlier-stage job", job.ID)}
 		}
 	}
+	metadata.policies = workflowPolicies
 	return included, nil
 }
 

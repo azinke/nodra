@@ -3,6 +3,7 @@ package gitlab
 import (
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 	"strings"
 	"time"
@@ -156,46 +157,161 @@ func imageName(value any, environment map[string]string) (string, error) {
 	return name, nil
 }
 
-func retryCount(value any) (int, error) {
+func retryPolicy(value any) (int, *workflow.RetryPolicy, error) {
 	if value == nil {
-		return 0, nil
+		return 0, nil, errors.New("retry must not be null")
 	}
+	maximum := value
+	var reasons []string
+	var codes []int
+	hasWhen, hasExitCodes := false, false
 	if mapping := configMap(value); mapping != nil {
 		for key := range mapping {
-			if !hasKey(set("max", "when"), key) {
-				return 0, fmt.Errorf("retry keyword %q is not supported", key)
+			if !hasKey(set("max", "when", "exit_codes"), key) {
+				return 0, nil, fmt.Errorf("retry keyword %q is not supported", key)
 			}
 		}
-		if reasons, exists := mapping["when"]; exists {
-			list, err := stringList(reasons, "retry:when")
+		if rawReasons, exists := mapping["when"]; exists {
+			hasWhen = true
+			list, err := stringList(rawReasons, "retry:when")
 			if err != nil {
-				return 0, err
+				return 0, nil, err
 			}
-			for _, reason := range list {
-				if reason != "script_failure" {
-					return 0, fmt.Errorf("retry:when %q is not supported", reason)
+			if len(list) == 0 {
+				return 0, nil, errors.New("retry:when must contain at least one failure type")
+			}
+			reasons = list
+		}
+		if rawCodes, exists := mapping["exit_codes"]; exists {
+			hasExitCodes = true
+			var err error
+			codes, err = integerCodes(rawCodes, "retry:exit_codes")
+			if err != nil {
+				return 0, nil, err
+			}
+		}
+		rawMaximum, exists := mapping["max"]
+		if !exists {
+			rawMaximum = 0
+		}
+		maximum = rawMaximum
+	}
+	count, ok := integerValue(maximum)
+	if !ok || count < 0 || count > 2 {
+		return 0, nil, errors.New("retry must be an integer or mapping with max from 0 to 2")
+	}
+	if count == 0 && !hasWhen && !hasExitCodes {
+		return 0, nil, nil
+	}
+
+	if !hasWhen && !hasExitCodes {
+		reasons = []string{"always"}
+	}
+	policy := &workflow.RetryPolicy{ExitCodes: codes}
+	seen := make(map[workflow.FailureKind]bool, len(reasons)+2)
+	for _, reason := range reasons {
+		switch reason {
+		case "always":
+			for _, kind := range []workflow.FailureKind{workflow.FailureScript, workflow.FailureJobTimeout} {
+				if !seen[kind] {
+					policy.When = append(policy.When, kind)
+					seen[kind] = true
 				}
 			}
-			if len(list) != 1 {
-				return 0, errors.New("retry:when must contain only script_failure")
+		case "script_failure":
+			if !seen[workflow.FailureScript] {
+				policy.When = append(policy.When, workflow.FailureScript)
+				seen[workflow.FailureScript] = true
 			}
-		} else if maximum, _ := mapping["max"].(int); maximum > 0 {
-			return 0, errors.New("retry mappings with max > 0 must specify when: script_failure")
+		case "job_execution_timeout":
+			if !seen[workflow.FailureJobTimeout] {
+				policy.When = append(policy.When, workflow.FailureJobTimeout)
+				seen[workflow.FailureJobTimeout] = true
+			}
+		default:
+			return 0, nil, fmt.Errorf("retry:when %q requires hosted runner failure information not available to local backends", reason)
 		}
-		maximum, exists := mapping["max"]
-		if !exists {
-			maximum = 0
+	}
+	if count == 0 {
+		return 0, nil, nil
+	}
+	if len(policy.When) == 0 && len(policy.ExitCodes) == 0 {
+		return 0, nil, errors.New("retry requires at least one retry selector")
+	}
+	return count, policy, nil
+}
+
+func integerCodes(value any, field string) ([]int, error) {
+	if code, ok := integerValue(value); ok {
+		return []int{code}, nil
+	}
+	var values []any
+	switch list := value.(type) {
+	case []any:
+		values = list
+	case []int:
+		values = make([]any, len(list))
+		for i, code := range list {
+			values[i] = code
 		}
-		value = maximum
+	default:
+		return nil, fmt.Errorf("%s must be an integer or non-empty array of integers", field)
 	}
-	count, ok := value.(int)
-	if !ok || count < 0 || count > 2 {
-		return 0, errors.New("retry must be 0 or a mapping with max from 0 to 2 and when: script_failure")
+	if len(values) == 0 {
+		return nil, fmt.Errorf("%s must contain at least one exit code", field)
 	}
-	if count > 0 {
-		return 0, errors.New("retry integer values include runner failures; use {max: N, when: script_failure} for supported retries")
+	codes := make([]int, 0, len(values))
+	seen := make(map[int]bool, len(values))
+	for _, value := range values {
+		code, ok := integerValue(value)
+		if !ok {
+			return nil, fmt.Errorf("%s entries must be integers", field)
+		}
+		if seen[code] {
+			return nil, fmt.Errorf("%s entries must be unique", field)
+		}
+		seen[code] = true
+		codes = append(codes, code)
 	}
-	return count, nil
+	return codes, nil
+}
+
+func integerValue(value any) (int, bool) {
+	switch number := value.(type) {
+	case int:
+		return number, true
+	case int8:
+		return int(number), true
+	case int16:
+		return int(number), true
+	case int32:
+		return int(number), true
+	case int64:
+		if int64(int(number)) == number {
+			return int(number), true
+		}
+	case uint:
+		if uint(int(number)) == number {
+			return int(number), true
+		}
+	case uint8:
+		return int(number), true
+	case uint16:
+		return int(number), true
+	case uint32:
+		if uint32(int(number)) == number {
+			return int(number), true
+		}
+	case uint64:
+		if uint64(int(number)) == number {
+			return int(number), true
+		}
+	case float64:
+		if number >= float64(math.MinInt) && number < float64(math.MaxInt) && math.Trunc(number) == number {
+			return int(number), true
+		}
+	}
+	return 0, false
 }
 
 func timeoutValue(value any) (time.Duration, error) {

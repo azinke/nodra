@@ -177,7 +177,7 @@ func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvoca
 			// Cleanup failures are infrastructure errors. The context error is
 			// mentioned but not wrapped, so callers cannot mistake them for a
 			// plain cancellation and drop them.
-			cause, result := "timeout", engine.JobResult{ExitCode: timeoutExitCode}
+			cause, result := "timeout", engine.JobResult{ExitCode: timeoutExitCode, FailureKind: workflow.FailureJobTimeout}
 			if !timedOut {
 				cause, result = ctx.Err().Error(), engine.JobResult{}
 			}
@@ -186,7 +186,7 @@ func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvoca
 		if !timedOut {
 			return engine.JobResult{}, fmt.Errorf("run local command: %w", ctx.Err())
 		}
-		return engine.JobResult{ExitCode: timeoutExitCode}, nil
+		return engine.JobResult{ExitCode: timeoutExitCode, FailureKind: workflow.FailureJobTimeout}, nil
 	}
 	if runErr != nil {
 		// The foreground exit code is kept, but cleanup and output failures

@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"io"
@@ -37,12 +38,36 @@ type JobInvocation struct {
 }
 
 type JobResult struct {
-	ExitCode int
+	ExitCode    int
+	FailureKind workflow.FailureKind
 }
 
 type RunOptions struct {
 	ApprovedManualJobs []string
 	Concurrency        int
+	Coordinator        *Coordinator
+	// CoordinationScope separates resource and supersession namespaces.
+	// Reusing a coordinator and scope is required for cross-run coordination.
+	CoordinationScope string
+	Supersession      SupersessionContext
+	Clock             Clock
+}
+
+type SupersessionContext struct {
+	Ref       string
+	Commit    string
+	NewCommit bool
+}
+
+type Clock interface {
+	Now() time.Time
+	NewTimer(time.Duration) Timer
+}
+
+type Timer interface {
+	C() <-chan time.Time
+	Stop() bool
+	Reset(time.Duration) bool
 }
 
 type EventType string
@@ -56,36 +81,42 @@ const (
 )
 
 type Event struct {
-	Sequence uint64
-	RunID    string
-	Type     EventType
-	JobID    string
-	Attempt  int
-	Status   JobStatus
-	ExitCode int
-	Outcome  RunOutcome
-	Duration time.Duration
+	Sequence           uint64
+	RunID              string
+	Type               EventType
+	JobID              string
+	Attempt            int
+	Status             JobStatus
+	ExitCode           int
+	Outcome            RunOutcome
+	Duration           time.Duration
+	FailureKind        workflow.FailureKind
+	AllowedFailure     bool
+	ManualConfirmation string
 }
 
 type AttemptResult struct {
-	ID       string        `json:"id,omitempty"`
-	Number   int           `json:"number"`
-	ExitCode int           `json:"exit_code"`
-	Duration time.Duration `json:"duration_ns,omitempty"`
+	ID          string               `json:"id,omitempty"`
+	Number      int                  `json:"number"`
+	ExitCode    int                  `json:"exit_code"`
+	Duration    time.Duration        `json:"duration_ns,omitempty"`
+	FailureKind workflow.FailureKind `json:"failure_kind,omitempty"`
 }
 
 type JobRunResult struct {
-	JobID          string          `json:"job_id"`
-	Description    string          `json:"description,omitempty"`
-	Status         JobStatus       `json:"status"`
-	AllowedFailure bool            `json:"allowed_failure"`
-	Attempts       []AttemptResult `json:"attempts"`
+	JobID              string          `json:"job_id"`
+	Description        string          `json:"description,omitempty"`
+	ManualConfirmation string          `json:"manual_confirmation,omitempty"`
+	Status             JobStatus       `json:"status"`
+	AllowedFailure     bool            `json:"allowed_failure"`
+	Attempts           []AttemptResult `json:"attempts"`
 }
 
 type RunResult struct {
 	ID           string                        `json:"id"`
 	WorkflowName string                        `json:"workflow_name,omitempty"`
 	Variables    []workflow.VariableDefinition `json:"variables,omitempty"`
+	Policies     *workflow.Policies            `json:"policies,omitempty"`
 	Outcome      RunOutcome                    `json:"outcome"`
 	Jobs         []JobRunResult                `json:"jobs"`
 	Diagnostics  []workflow.Diagnostic         `json:"diagnostics,omitempty"`
@@ -98,6 +129,16 @@ type executionResult struct {
 	err       error
 	outputErr error
 	duration  time.Duration
+	slot      *slotReservation
+	lease     *ResourceLease
+	canceled  bool
+}
+
+type resourceGrant struct {
+	jobID        string
+	slot         *slotReservation
+	lease        *ResourceLease
+	waitCanceled context.CancelFunc
 }
 
 type runOutput struct {

@@ -182,8 +182,8 @@ func TestExecuteTimeoutReturns124(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.ExitCode != timeoutExitCode {
-		t.Fatalf("exit code = %d, want %d", result.ExitCode, timeoutExitCode)
+	if result.ExitCode != timeoutExitCode || result.FailureKind != workflow.FailureJobTimeout {
+		t.Fatalf("timeout result = %+v, want exit %d and job_execution_timeout", result, timeoutExitCode)
 	}
 	// sleep honours SIGTERM, so cleanup must not wait for the grace period.
 	if limit := job.Action.Timeout + grace/2; elapsed < job.Action.Timeout || elapsed > limit {
@@ -208,8 +208,8 @@ func TestCallerCancellationDuringTimeoutCleanupKeepsTimeoutResult(t *testing.T) 
 	timer := time.AfterFunc(400*time.Millisecond, cancel)
 	defer timer.Stop()
 	result, err := backend.Execute(ctx, engine.JobInvocation{Job: job}, engine.JobOutput{})
-	if err != nil || result.ExitCode != timeoutExitCode {
-		t.Fatalf("Execute = %+v, %v; want exit %d and no error", result, err, timeoutExitCode)
+	if err != nil || result.ExitCode != timeoutExitCode || result.FailureKind != workflow.FailureJobTimeout {
+		t.Fatalf("Execute = %+v, %v; want timeout exit %d and classification", result, err, timeoutExitCode)
 	}
 	if ctx.Err() == nil {
 		t.Fatal("caller context was not cancelled during cleanup")

@@ -26,6 +26,7 @@ type document struct {
 	Version   int                           `json:"version"`
 	Name      string                        `json:"name"`
 	Variables map[string]variableDefinition `json:"variables"`
+	Policies  workflow.Policies             `json:"policies"`
 	Jobs      []job                         `json:"jobs"`
 }
 
@@ -35,8 +36,14 @@ type job struct {
 	Command      command           `json:"command"`
 	Dependencies []dependency      `json:"dependencies"`
 	AllowFailure bool              `json:"allow_failure"`
+	AllowFailureExitCodes []int    `json:"allow_failure_exit_codes"`
 	Manual       bool              `json:"manual"`
 	Retries      int               `json:"retries"`
+	RetryPolicy  *workflow.RetryPolicy `json:"retry_policy"`
+	Delay        string            `json:"delay"`
+	ManualConfirmation string      `json:"manual_confirmation"`
+	ResourceGroup string           `json:"resource_group"`
+	Interruptible bool             `json:"interruptible"`
 	Secrets      map[string]string `json:"secrets"`
 }
 
@@ -124,6 +131,13 @@ func (Frontend) Load(ctx context.Context, request engine.LoadRequest) (engine.Lo
 				return invalid("frontend.timeout", "timeout must be a non-negative Go duration", item.ID), nil
 			}
 		}
+		var delay time.Duration
+		if item.Delay != "" {
+			delay, err = time.ParseDuration(item.Delay)
+			if err != nil || delay < 0 {
+				return invalid("frontend.delay", "delay must be a non-negative Go duration", item.ID), nil
+			}
+		}
 		deps := make([]workflow.Dependency, len(item.Dependencies))
 		for i, dep := range item.Dependencies {
 			condition := dep.Condition
@@ -135,7 +149,9 @@ func (Frontend) Load(ctx context.Context, request engine.LoadRequest) (engine.Lo
 		jobs = append(jobs, workflow.Job{
 			ID: item.ID, Description: item.Description, Action: workflow.Command{Path: item.Command.Path, Args: item.Command.Args,
 				Dir: item.Command.Dir, Env: item.Command.Env, Timeout: timeout},
-			Dependencies: deps, AllowFailure: item.AllowFailure, Manual: item.Manual, Retries: item.Retries,
+			Dependencies: deps, AllowFailure: item.AllowFailure, AllowFailureExitCodes: item.AllowFailureExitCodes,
+			Manual: item.Manual, Retries: item.Retries, RetryPolicy: item.RetryPolicy, Delay: delay,
+			ManualConfirmation: item.ManualConfirmation, ResourceGroup: item.ResourceGroup, Interruptible: item.Interruptible,
 			Secrets: item.Secrets,
 		})
 	}
@@ -151,7 +167,7 @@ func (Frontend) Load(ctx context.Context, request engine.LoadRequest) (engine.Lo
 			Name: name, Description: definition.Description, Options: definition.Options, Expand: definition.Expand,
 		})
 	}
-	wf, err := workflow.NewWithMetadata(jobs, doc.Name, variables)
+	wf, err := workflow.NewWithPolicies(jobs, doc.Name, variables, doc.Policies)
 	if err != nil {
 		var validation *workflow.ValidationError
 		if errors.As(err, &validation) {
@@ -217,6 +233,8 @@ func validateMembers(data []byte) error {
 				switch name {
 				case "jobs":
 					child = "job"
+				case "policies":
+					child = "policies"
 				case "variables":
 					child = "variable_map"
 				case "command":
@@ -227,6 +245,14 @@ func validateMembers(data []byte) error {
 					child = "env"
 				case "secrets":
 					child = "env"
+				case "auto_cancel":
+					child = "auto_cancel"
+				case "retry_policy":
+					child = "retry_policy"
+				case "when":
+					if kind == "retry_policy" {
+						child = "failure_kinds"
+					}
 				}
 				if err := value(child, depth+1); err != nil {
 					return err
@@ -259,12 +285,22 @@ func validateMembers(data []byte) error {
 func knownMember(kind, key string) bool {
 	switch kind {
 	case "document":
-		return key == "version" || key == "name" || key == "variables" || key == "jobs"
+		return key == "version" || key == "name" || key == "variables" || key == "policies" || key == "jobs"
 	case "job":
 		switch key {
-		case "id", "description", "command", "dependencies", "allow_failure", "manual", "retries", "secrets":
+		case "id", "description", "command", "dependencies", "allow_failure", "allow_failure_exit_codes",
+			"manual", "manual_confirmation", "retries", "retry_policy", "delay", "resource_group",
+			"interruptible", "secrets":
 			return true
 		}
+	case "policies":
+		return key == "auto_cancel"
+	case "auto_cancel":
+		return key == "on_new_commit" || key == "on_job_failure"
+	case "retry_policy":
+		return key == "when" || key == "exit_codes"
+	case "failure_kinds":
+		return true
 	case "variable":
 		switch key {
 		case "description", "options", "expand":

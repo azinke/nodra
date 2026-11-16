@@ -43,6 +43,15 @@ func graphPlan(t *testing.T, jobs ...workflow.Job) *engine.Plan {
 	return result.Plan
 }
 
+func TestPlanGraphDisplaysManualConfirmation(t *testing.T) {
+	graph := newRunGraph(graphPlan(t, workflow.Job{
+		ID: "review", Manual: true, ManualConfirmation: "Confirm the production deployment",
+	}))
+	if got := graph.jobState(graph.jobs["review"]); !strings.Contains(got, "confirmation: Confirm the production deployment") {
+		t.Fatalf("manual job state = %q", got)
+	}
+}
+
 func TestDependencyGraphForkJoinAndDisconnectedJob(t *testing.T) {
 	plan := graphPlan(t,
 		workflow.Job{ID: "build"},

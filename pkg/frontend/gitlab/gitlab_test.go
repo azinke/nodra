@@ -382,10 +382,6 @@ job:
   rules:
     - changes: [src/**]
 `,
-		"implicit retry semantics": `job:
-  script: echo x
-  retry: 1
-`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			root := t.TempDir()
@@ -864,7 +860,7 @@ test-job:
 	for _, job := range jobs {
 		ids[job.ID] = true
 	}
-	
+
 	if !ids["test-job[00]"] {
 		t.Errorf("missing test-job[00]")
 	}
@@ -894,12 +890,12 @@ test:
     - $[[ matrix.ruby ]]
 `)
 	result := load(t, root, ".gitlab-ci.yml")
-	
+
 	// Should have a diagnostic error about matrix expressions
 	if len(result.Diagnostics) == 0 {
 		t.Fatal("expected diagnostic for matrix expression in needs, got none")
 	}
-	
+
 	// Check that the error message mentions matrix expressions
 	found := false
 	for _, diag := range result.Diagnostics {
@@ -912,4 +908,3 @@ test:
 		t.Fatalf("expected diagnostic about matrix expressions, got: %v", result.Diagnostics)
 	}
 }
-
