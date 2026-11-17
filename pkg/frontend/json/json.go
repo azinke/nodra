@@ -47,6 +47,35 @@ type job struct {
 	Secrets               map[string]string      `json:"secrets"`
 	Artifacts             *workflow.ArtifactSpec `json:"artifacts"`
 	Caches                []workflow.CacheSpec   `json:"caches"`
+	Tags                  []string               `json:"tags"`
+	Steps                 []step                 `json:"steps"`
+	Trigger               *trigger               `json:"trigger"`
+	Environment           *environment           `json:"environment"`
+	Coverage              string                 `json:"coverage"`
+	Hooks                 *hooks                 `json:"hooks"`
+	Requirements          []string               `json:"requirements"`
+}
+
+type step struct {
+	Name    string  `json:"name"`
+	Command command `json:"command"`
+}
+
+type trigger struct {
+	Workflow *document `json:"workflow"`
+	Strategy string    `json:"strategy"`
+}
+
+type environment struct {
+	Name       string `json:"name"`
+	URL        string `json:"url"`
+	Action     string `json:"action"`
+	OnStop     string `json:"on_stop"`
+	AutoStopIn string `json:"auto_stop_in"`
+}
+
+type hooks struct {
+	PreGetSources []command `json:"pre_get_sources"`
 }
 
 type variableDefinition struct {
@@ -115,29 +144,47 @@ func (Frontend) Load(ctx context.Context, request engine.LoadRequest) (engine.Lo
 	if err := decoder.Decode(&doc); err != nil {
 		return invalid("frontend.json.invalid", err.Error(), ""), nil
 	}
+	wf, diagnostics, err := compileDocument(ctx, doc, 0)
+	if err != nil {
+		return engine.LoadResult{}, err
+	}
+	if len(diagnostics) > 0 {
+		return engine.LoadResult{Diagnostics: diagnostics}, nil
+	}
+	digest := sha256.Sum256(data)
+	if err := ctx.Err(); err != nil {
+		return engine.LoadResult{}, err
+	}
+	return engine.LoadResult{Workflow: wf, Sources: []engine.Source{{Identity: path, Digest: hex.EncodeToString(digest[:])}}}, nil
+}
+
+func compileDocument(ctx context.Context, doc document, depth int) (workflow.Workflow, []workflow.Diagnostic, error) {
+	fail := func(code, message, jobID string) (workflow.Workflow, []workflow.Diagnostic, error) {
+		return workflow.Workflow{}, invalid(code, message, jobID).Diagnostics, nil
+	}
+	if depth > 8 {
+		return fail("frontend.trigger.depth", "child pipelines exceed 8 levels", "")
+	}
 	if doc.Version != 1 {
-		return invalid("frontend.version", "workflow version must be 1", ""), nil
+		return fail("frontend.version", "workflow version must be 1", "")
 	}
 	if len(doc.Jobs) == 0 {
-		return invalid("frontend.jobs.empty", "workflow must contain at least one job", ""), nil
+		return fail("frontend.jobs.empty", "workflow must contain at least one job", "")
 	}
 	jobs := make([]workflow.Job, 0, len(doc.Jobs))
 	for _, item := range doc.Jobs {
 		if err := ctx.Err(); err != nil {
-			return engine.LoadResult{}, err
+			return workflow.Workflow{}, nil, err
 		}
-		var timeout time.Duration
-		if item.Command.Timeout != "" {
-			timeout, err = time.ParseDuration(item.Command.Timeout)
-			if err != nil || timeout < 0 {
-				return invalid("frontend.timeout", "timeout must be a non-negative Go duration", item.ID), nil
-			}
+		action, err := compileCommand(item.Command)
+		if err != nil {
+			return fail("frontend.timeout", err.Error(), item.ID)
 		}
 		var delay time.Duration
 		if item.Delay != "" {
 			delay, err = time.ParseDuration(item.Delay)
 			if err != nil || delay < 0 {
-				return invalid("frontend.delay", "delay must be a non-negative Go duration", item.ID), nil
+				return fail("frontend.delay", "delay must be a non-negative Go duration", item.ID)
 			}
 		}
 		deps := make([]workflow.Dependency, len(item.Dependencies))
@@ -148,14 +195,55 @@ func (Frontend) Load(ctx context.Context, request engine.LoadRequest) (engine.Lo
 			}
 			deps[i] = workflow.Dependency{JobID: dep.JobID, Condition: condition, Optional: dep.Optional}
 		}
-		jobs = append(jobs, workflow.Job{
-			ID: item.ID, Description: item.Description, Action: workflow.Command{Path: item.Command.Path, Args: item.Command.Args,
-				Dir: item.Command.Dir, Env: item.Command.Env, Timeout: timeout},
+		lowered := workflow.Job{
+			ID: item.ID, Description: item.Description, Action: action,
 			Dependencies: deps, AllowFailure: item.AllowFailure, AllowFailureExitCodes: item.AllowFailureExitCodes,
 			Manual: item.Manual, Retries: item.Retries, RetryPolicy: item.RetryPolicy, Delay: delay,
 			ManualConfirmation: item.ManualConfirmation, ResourceGroup: item.ResourceGroup, Interruptible: item.Interruptible,
 			Secrets: item.Secrets, Artifacts: item.Artifacts, Caches: item.Caches,
-		})
+			Tags: item.Tags, Coverage: item.Coverage, Requirements: item.Requirements,
+		}
+		for _, rawStep := range item.Steps {
+			command, err := compileCommand(rawStep.Command)
+			if err != nil {
+				return fail("frontend.step.invalid", err.Error(), item.ID)
+			}
+			lowered.Steps = append(lowered.Steps, workflow.Step{Name: rawStep.Name, Command: command})
+		}
+		if item.Trigger != nil {
+			if item.Trigger.Workflow == nil {
+				return fail("frontend.trigger.invalid", "trigger requires an embedded workflow", item.ID)
+			}
+			child, diagnostics, err := compileDocument(ctx, *item.Trigger.Workflow, depth+1)
+			if err != nil || len(diagnostics) > 0 {
+				return workflow.Workflow{}, diagnostics, err
+			}
+			lowered.Trigger = &workflow.Trigger{Workflow: &child, Strategy: item.Trigger.Strategy}
+		}
+		if item.Environment != nil {
+			spec := item.Environment
+			autoStop := time.Duration(0)
+			if spec.AutoStopIn != "" {
+				autoStop, err = time.ParseDuration(spec.AutoStopIn)
+				if err != nil || autoStop <= 0 {
+					return fail("frontend.environment.invalid", "auto_stop_in must be a positive Go duration", item.ID)
+				}
+			}
+			lowered.Environment = &workflow.Environment{
+				Name: spec.Name, URL: spec.URL, Action: spec.Action, OnStop: spec.OnStop, AutoStopIn: autoStop,
+			}
+		}
+		if item.Hooks != nil {
+			lowered.Hooks = &workflow.Hooks{}
+			for _, rawHook := range item.Hooks.PreGetSources {
+				command, err := compileCommand(rawHook)
+				if err != nil {
+					return fail("frontend.hook.invalid", err.Error(), item.ID)
+				}
+				lowered.Hooks.PreGetSources = append(lowered.Hooks.PreGetSources, command)
+			}
+		}
+		jobs = append(jobs, lowered)
 	}
 	variableNames := make([]string, 0, len(doc.Variables))
 	for name := range doc.Variables {
@@ -173,15 +261,23 @@ func (Frontend) Load(ctx context.Context, request engine.LoadRequest) (engine.Lo
 	if err != nil {
 		var validation *workflow.ValidationError
 		if errors.As(err, &validation) {
-			return engine.LoadResult{Diagnostics: validation.Diagnostics()}, nil
+			return workflow.Workflow{}, validation.Diagnostics(), nil
 		}
-		return engine.LoadResult{}, err
+		return workflow.Workflow{}, nil, err
 	}
-	digest := sha256.Sum256(data)
-	if err := ctx.Err(); err != nil {
-		return engine.LoadResult{}, err
+	return wf, nil, nil
+}
+
+func compileCommand(raw command) (workflow.Command, error) {
+	var timeout time.Duration
+	if raw.Timeout != "" {
+		value, err := time.ParseDuration(raw.Timeout)
+		if err != nil || value < 0 {
+			return workflow.Command{}, errors.New("timeout must be a non-negative Go duration")
+		}
+		timeout = value
 	}
-	return engine.LoadResult{Workflow: wf, Sources: []engine.Source{{Identity: path, Digest: hex.EncodeToString(digest[:])}}}, nil
+	return workflow.Command{Path: raw.Path, Args: raw.Args, Dir: raw.Dir, Env: raw.Env, Timeout: timeout}, nil
 }
 
 func invalid(code, message, jobID string) engine.LoadResult {
@@ -241,6 +337,20 @@ func validateMembers(data []byte) error {
 					child = "variable_map"
 				case "command":
 					child = "command"
+				case "steps":
+					child = "step"
+				case "trigger":
+					child = "trigger"
+				case "workflow":
+					if kind == "trigger" {
+						child = "document"
+					}
+				case "environment":
+					child = "environment"
+				case "hooks":
+					child = "hooks"
+				case "pre_get_sources":
+					child = "command"
 				case "dependencies":
 					child = "dependency"
 				case "env":
@@ -296,9 +406,18 @@ func knownMember(kind, key string) bool {
 		switch key {
 		case "id", "description", "command", "dependencies", "allow_failure", "allow_failure_exit_codes",
 			"manual", "manual_confirmation", "retries", "retry_policy", "delay", "resource_group",
-			"interruptible", "secrets", "artifacts", "caches":
+			"interruptible", "secrets", "artifacts", "caches", "tags", "steps", "trigger",
+			"environment", "coverage", "hooks", "requirements":
 			return true
 		}
+	case "step":
+		return key == "name" || key == "command"
+	case "trigger":
+		return key == "workflow" || key == "strategy"
+	case "environment":
+		return key == "name" || key == "url" || key == "action" || key == "on_stop" || key == "auto_stop_in"
+	case "hooks":
+		return key == "pre_get_sources"
 	case "artifacts":
 		return key == "paths" || key == "exclude" || key == "when" || key == "producers"
 	case "cache":

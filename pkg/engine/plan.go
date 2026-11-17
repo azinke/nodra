@@ -12,18 +12,30 @@ type SecretGrant struct {
 }
 
 type PlanRequest struct {
+	// WorkflowIdentity is trusted controller-provided identity for the entire
+	// compiled workflow tree. It is never inferred from workflow-authored names.
+	WorkflowIdentity string
 	Workflow         workflow.Workflow
 	Jobs             []string
 	Backend          string
 	BackendOverrides map[string]string
 	SecretGrants     []SecretGrant
+	// ChildSecretGrants explicitly authorizes bindings in each direct child's
+	// workflow, keyed by trigger job ID. Grants never flow into grandchildren.
+	ChildSecretGrants map[string][]SecretGrant
 }
 
 type PlannedJob struct {
-	job     workflow.Job
-	backend string
-	grants  map[string]secret.Ref
+	runner     string
+	candidates []string
+	overridden bool
+	child      *Plan
+	job        workflow.Job
+	backend    string
+	grants     map[string]secret.Ref
 }
+
+func (job PlannedJob) Runner() string { return job.runner }
 
 func (job PlannedJob) Job() workflow.Job {
 	return cloneWorkflowJob(job.job)
@@ -39,6 +51,7 @@ type PlanResult struct {
 }
 
 type Plan struct {
+	identity  string
 	name      string
 	variables []workflow.VariableDefinition
 	policies  workflow.Policies
@@ -72,7 +85,7 @@ func (plan *Plan) Jobs() []PlannedJob {
 	}
 	jobs := make([]PlannedJob, len(plan.jobs))
 	for i, job := range plan.jobs {
-		jobs[i] = PlannedJob{job: cloneWorkflowJob(job.job), backend: job.backend, grants: cloneGrants(job.grants)}
+		jobs[i] = PlannedJob{job: cloneWorkflowJob(job.job), backend: job.backend, runner: job.runner, candidates: append([]string(nil), job.candidates...), overridden: job.overridden, child: job.child, grants: cloneGrants(job.grants)}
 	}
 	return jobs
 }

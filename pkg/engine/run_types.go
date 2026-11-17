@@ -44,11 +44,16 @@ type JobInvocation struct {
 }
 
 type JobResult struct {
-	ExitCode    int
-	FailureKind workflow.FailureKind
+	childOutcome RunOutcome
+	ExitCode     int
+	FailureKind  workflow.FailureKind
 }
 
 type RunOptions struct {
+	root               *rootExecution
+	parentRunID        string
+	parentJobID        string
+	depth              int
 	ApprovedManualJobs []string
 	Concurrency        int
 	Coordinator        *Coordinator
@@ -90,6 +95,8 @@ const (
 )
 
 type Event struct {
+	ParentRunID        string
+	ParentJobID        string
 	Sequence           uint64
 	RunID              string
 	Type               EventType
@@ -114,15 +121,21 @@ type AttemptResult struct {
 }
 
 type JobRunResult struct {
-	JobID              string          `json:"job_id"`
-	Description        string          `json:"description,omitempty"`
-	ManualConfirmation string          `json:"manual_confirmation,omitempty"`
-	Status             JobStatus       `json:"status"`
-	AllowedFailure     bool            `json:"allowed_failure"`
-	Attempts           []AttemptResult `json:"attempts"`
+	Runner             string                `json:"runner,omitempty"`
+	Coverage           *float64              `json:"coverage,omitempty"`
+	Environment        *workflow.Environment `json:"environment,omitempty"`
+	JobID              string                `json:"job_id"`
+	Description        string                `json:"description,omitempty"`
+	ManualConfirmation string                `json:"manual_confirmation,omitempty"`
+	Status             JobStatus             `json:"status"`
+	AllowedFailure     bool                  `json:"allowed_failure"`
+	Attempts           []AttemptResult       `json:"attempts"`
 }
 
 type RunResult struct {
+	ParentRunID  string                        `json:"parent_run_id,omitempty"`
+	ParentJobID  string                        `json:"parent_job_id,omitempty"`
+	Children     []RunResult                   `json:"children,omitempty"`
 	ID           string                        `json:"id"`
 	WorkflowName string                        `json:"workflow_name,omitempty"`
 	Variables    []workflow.VariableDefinition `json:"variables,omitempty"`
@@ -133,6 +146,9 @@ type RunResult struct {
 }
 
 type executionResult struct {
+	runner    string
+	coverage  *float64
+	children  []RunResult
 	jobID     string
 	attempt   int
 	result    JobResult

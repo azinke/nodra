@@ -1,0 +1,271 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+
+	"github.com/azinke/nodra/pkg/workflow"
+)
+
+// SourcePreparer materializes sources after the engine has run pre-source hooks
+// in an empty attempt workspace, before restoring caches and artifacts.
+type SourcePreparer interface {
+	PrepareSources(context.Context, JobInvocation, JobOutput) error
+}
+
+// DeploymentProvider owns environment operations, not just display metadata.
+// Implementations must be safe for concurrent calls and pair successful starts
+// with Finish, including when execution is canceled.
+type DeploymentProvider interface {
+	Start(context.Context, Deployment) (string, error)
+	Finish(context.Context, string, JobResult) error
+}
+
+type Deployment struct {
+	Identity         JobIdentity
+	WorkflowName     string
+	WorkflowIdentity string
+	Environment      workflow.Environment
+}
+
+type RunnerProfile struct {
+	Backend      string        `json:"backend" yaml:"backend"`
+	Tags         []string      `json:"tags,omitempty" yaml:"tags,omitempty"`
+	RunUntagged  bool          `json:"run_untagged" yaml:"run_untagged"`
+	Concurrency  int           `json:"concurrency" yaml:"concurrency"`
+	QueueLimit   int           `json:"queue_limit" yaml:"queue_limit"`
+	QueueTimeout time.Duration `json:"queue_timeout_ns" yaml:"queue_timeout"`
+	// Empty Workflows is unrestricted and is appropriate only for trusted local configuration.
+	Workflows []string `json:"workflows,omitempty" yaml:"workflows,omitempty"`
+}
+
+type runnerState struct {
+	profile RunnerProfile
+	slots   chan struct{}
+	tags    map[string]bool
+	waiting int
+}
+
+func (e *engine) acquireRunner(ctx context.Context, candidates []string) (string, func(), error) {
+	e.runnerMu.Lock()
+	try := func() string {
+		for _, name := range candidates {
+			select {
+			case e.runners[name].slots <- struct{}{}:
+				return name
+			default:
+			}
+		}
+		return ""
+	}
+	release := func(name string) func() {
+		return func() {
+			e.runnerMu.Lock()
+			<-e.runners[name].slots
+			close(e.runnerWake)
+			e.runnerWake = make(chan struct{})
+			e.runnerMu.Unlock()
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		e.runnerMu.Unlock()
+		return "", nil, err
+	}
+	if name := try(); name != "" {
+		e.runnerMu.Unlock()
+		return name, release(name), nil
+	}
+	var owner *runnerState
+	for _, name := range candidates {
+		runner := e.runners[name]
+		if runner.waiting < runner.profile.QueueLimit {
+			owner = runner
+			break
+		}
+	}
+	if owner == nil {
+		e.runnerMu.Unlock()
+		return "", nil, errors.New("matching runner queues are full")
+	}
+	owner.waiting++
+	wake := e.runnerWake
+	e.runnerMu.Unlock()
+	defer func() { e.runnerMu.Lock(); owner.waiting--; e.runnerMu.Unlock() }()
+	timer := time.NewTimer(owner.profile.QueueTimeout)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return "", nil, ctx.Err()
+		case <-timer.C:
+			return "", nil, errors.New("runner queue wait timed out")
+		case <-wake:
+			e.runnerMu.Lock()
+			if err := ctx.Err(); err != nil {
+				e.runnerMu.Unlock()
+				return "", nil, err
+			}
+			if name := try(); name != "" {
+				e.runnerMu.Unlock()
+				return name, release(name), nil
+			}
+			wake = e.runnerWake
+			e.runnerMu.Unlock()
+		}
+	}
+}
+
+func contains(values []string, value string) bool {
+	for _, item := range values {
+		if item == value {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *engine) placement(job workflow.Job, name, fallback string, override bool) (string, string, error) {
+	if len(e.runners) == 0 {
+		if len(job.Tags) > 0 {
+			return "", "", errors.New("tagged jobs require configured runner profiles")
+		}
+		return fallback, "", nil
+	}
+	candidates := e.matchingRunners(job, name, fallback, override)
+	if len(candidates) > 0 {
+		return e.runners[candidates[0]].profile.Backend, candidates[0], nil
+	}
+	return "", "", fmt.Errorf("no runner matches all job tags and workflow restrictions")
+}
+
+func (e *engine) matchingRunners(job workflow.Job, name, fallback string, override bool) []string {
+	var candidates []string
+	for _, runner := range e.runnerNames {
+		profile := e.runners[runner].profile
+		if override && profile.Backend != fallback {
+			continue
+		}
+		if len(profile.Workflows) > 0 && !contains(profile.Workflows, name) {
+			continue
+		}
+		if len(job.Tags) == 0 && !profile.RunUntagged {
+			continue
+		}
+		match := true
+		for _, tag := range job.Tags {
+			if !e.runners[runner].tags[tag] {
+				match = false
+				break
+			}
+		}
+		if match {
+			candidates = append(candidates, runner)
+		}
+	}
+	return candidates
+}
+
+func inheritedCommand(defaults, command workflow.Command) workflow.Command {
+	env := make(map[string]string, len(defaults.Env)+len(command.Env))
+	for k, v := range defaults.Env {
+		env[k] = v
+	}
+	for k, v := range command.Env {
+		env[k] = v
+	}
+	command.Env = env
+	if command.Image == "" {
+		command.Image = defaults.Image
+	}
+	if command.Dir == "" {
+		command.Dir = defaults.Dir
+	}
+	return command
+}
+
+func commands(job workflow.Job) []workflow.Command {
+	if len(job.Steps) == 0 {
+		return []workflow.Command{job.Action}
+	}
+	result := make([]workflow.Command, len(job.Steps))
+	for i, step := range job.Steps {
+		result[i] = inheritedCommand(job.Action, step.Command)
+	}
+	return result
+}
+
+func (e *engine) checkJob(ctx context.Context, backend Backend, job workflow.Job) ([]workflow.Diagnostic, error) {
+	var diagnostics []workflow.Diagnostic
+	for _, requirement := range job.Requirements {
+		diagnostics = append(diagnostics, errorDiagnostic("plan.capability.unavailable", "unavailable execution capability: "+requirement, job.ID))
+	}
+	if job.Hooks != nil && len(job.Hooks.PreGetSources) > 0 && (e.sources == nil || e.files.workspaces == nil) {
+		diagnostics = append(diagnostics, errorDiagnostic("plan.sources.required", "pre-source hooks require an isolated workspace and SourcePreparer", job.ID))
+	}
+	if env := job.Environment; env != nil {
+		if env.OnStop != "" || env.AutoStopIn != 0 {
+			diagnostics = append(diagnostics, errorDiagnostic("plan.environment.unsupported", "on-stop jobs and auto-stop timers are unavailable", job.ID))
+		}
+		if e.deployments == nil {
+			diagnostics = append(diagnostics, errorDiagnostic("plan.environment.provider", "environment operations require a DeploymentProvider", job.ID))
+		}
+	}
+	if job.Trigger != nil {
+		if job.ResourceGroup != "" || job.Environment != nil || (job.Hooks != nil && len(job.Hooks.PreGetSources) > 0) || transfersFiles(job) {
+			diagnostics = append(diagnostics, errorDiagnostic("plan.trigger.operation", "trigger jobs cannot own resource groups, environments, source hooks, caches or artifacts; declare these on child jobs", job.ID))
+		}
+		return diagnostics, nil
+	}
+	list := commands(job)
+	if job.Hooks != nil {
+		for _, hook := range job.Hooks.PreGetSources {
+			list = append(list, inheritedCommand(job.Action, hook))
+		}
+	}
+	for _, command := range list {
+		check := workflow.CloneJob(job)
+		check.Action, check.Steps, check.Hooks = command, nil, nil
+		items, err := backend.Check(ctx, check)
+		if err != nil {
+			return nil, err
+		}
+		diagnostics = append(diagnostics, items...)
+	}
+	return diagnostics, nil
+}
+
+type stepsBackend struct{ Backend }
+
+func (backend stepsBackend) Execute(ctx context.Context, invocation JobInvocation, output JobOutput) (JobResult, error) {
+	for _, command := range commands(invocation.Job) {
+		if err := ctx.Err(); err != nil {
+			return JobResult{}, err
+		}
+		step := invocation
+		step.Job = workflow.CloneJob(invocation.Job)
+		step.Job.Action, step.Job.Steps = command, nil
+		result, err := backend.Backend.Execute(ctx, step, output)
+		if err != nil || result.ExitCode != 0 || result.FailureKind != "" {
+			return result, err
+		}
+	}
+	return JobResult{}, nil
+}
+
+type rootExecution struct {
+	slots    chan struct{}
+	mu       sync.Mutex
+	children int
+}
+
+func (root *rootExecution) acquire(ctx context.Context) (func(), error) {
+	select {
+	case root.slots <- struct{}{}:
+		return func() { <-root.slots }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}

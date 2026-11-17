@@ -4,8 +4,9 @@ Build with `go build ./cmd/nod`, or use `go run ./cmd/nod`. Go 1.24 or later is
 required. The CLI supports provider-neutral JSON workflows and an intentionally
 bounded GitLab CI frontend. GitLab syntax is lowered to the shared workflow
 model; image jobs run through Podman or Docker, while jobs without an image use
-local processes. This is not GitLab Runner parity: unsupported semantics fail
-closed rather than being ignored or guessed.
+local processes. This is not GitLab Runner parity: unavailable execution
+capabilities fail closed. Harmless omissions are reported as warnings rather
+than being silently ignored.
 
 ```sh
 nod validate --file examples/workflow.json
@@ -53,7 +54,7 @@ runtime specification. Only the forms below are implemented:
 
 | Area | Supported behavior |
 | --- | --- |
-| Loading and merge | Local `include` paths/globs under the workspace, conditional `include:rules`, and per-occurrence `include:inputs`; include files merge in order and the root file wins. YAML anchors/aliases, map merge keys, hidden job templates, and `extends` deep merges are supported. Alias expansion is bounded to 100,000 decoded nodes and 8 MiB of repeated scalar/key data. `!reference` resolves paths across the merged local source graph, including nested references and array splicing, before `extends` and defaults; expansion is bounded to 100,000 references and 8 MiB. Arrays are replaced by merge operations. |
+| Loading and merge | Local includes and opt-in remote sources; see source resolution below. |
 | Inputs | A separated `spec:inputs` header supports `string`, `number`, `boolean`, and `array` types, required/default values, options, regex, and descriptions (up to 20 inputs per file). `include:inputs` is scoped to that include occurrence. `$[[ inputs.name ]]` preserves a whole value's type and splices array inputs in lists; embedded interpolation produces strings. The supported functions are `expand_vars` and `truncate(offset, length)`. Input rules and component contexts remain unsupported. Job-level `inputs` is rejected: although the pinned editor schema has a job-keyword shape for it, the supported runtime input scopes here are only `spec:inputs` and `include:inputs`. This does not imply support for `trigger:inputs` or `run`-step inputs. |
 | Defaults and variables | `default` keys `image`, `before_script`, `after_script`, `retry`, `timeout`, `interruptible`, `cache`, and `artifacts` (root `cache` is accepted as the legacy global default); `inherit:default` and `inherit:variables` independently accept booleans or lists to select inherited defaults and top-level variables. Explicit job keywords and supplied pipeline variables are preserved. Root variables support `value`, `description`, `options`, and `expand`; job variables support `value` and `expand`. Scalar YAML values are converted to strings. `--env NAME=VALUE` supplies higher-precedence pipeline variables. `default:variables`, scalar `inherit` selectors, and rule variable `{value: ...}` mappings are Nodra extensions. |
 | Pipeline and jobs | `stages`, `workflow:name`, `workflow:rules`, `workflow:auto_cancel`, job `description`, `stage`, `script`, `before_script`, `after_script`, `image`/`image:name`, `extends`, `variables`, `parallel`/`parallel:matrix`, `resource_group`, and `interruptible`. Script and stage arrays can be nested up to 10 levels (including the outer array), with at most 100,000 values. The default stages are `.pre`, `build`, `test`, `deploy`, `.post`. Matrix expansion produces deterministic job IDs with `[axis-value_...]` suffixes and generates `CI_NODE_INDEX`, `CI_NODE_TOTAL`, `CI_MATRIX_*`, and `matrix.*` environment variables. Up to 128 matrix entries per job. `needs` can select specific matrix combinations using selector syntax (e.g., `job[ruby-2.7]`), while plain `needs: job` matches all expanded instances. Matrix expressions (e.g., `$[[ matrix.ruby ]]`) in `needs` are not implemented; GitLab evaluates them at compile time, and Nodra currently supports its documented selector syntax and plain job-name fanout instead. |
@@ -73,8 +74,8 @@ The pinned keyword manifest is
 It distinguishes root keywords from job keywords: `services` is a
 reserved global keyword and unsupported, root `cache` is the legacy global cache default, while `environment` and `description`
 remain available for ordinary jobs. `$schema` is accepted as a string metadata
-field and has no execution effect. `pages` is a reserved top-level special job
-and is rejected because GitLab Pages semantics are not implemented. YAML
+field and has no execution effect. The legacy job named `pages` is recognized,
+but actual Pages publication remains capability-gated. YAML
 `!reference` is supported as a source-composition tag, not as a general YAML
 custom-tag mechanism.
 
@@ -82,7 +83,9 @@ custom-tag mechanism.
 | --- | --- |
 | Supported | `$schema` string metadata (ignored during execution). |
 | Partial | The forms in the feature table above; the frontend deliberately supports only a strict subset of each schema keyword's GitLab behavior. |
-| Unsupported | Root `services`; `spec` except the separated `spec:inputs` header described above; the special `pages` job; job keywords `coverage`, `dast_configuration`, `environment`, `except`, `hooks`, `id_tokens`, `identity`, `inputs`, `only`, `pages`, `publish`, `release`, `run`, `secrets`, `services`, `tags`, and `trigger`; hosted runner retry categories such as `api_failure`, `stuck_or_timeout_failure`, and `runner_system_failure`; and other YAML custom tags. Unsupported behavior is rejected, not ignored. |
+| Local capabilities | Routing, selection, inline steps, child runs, hooks, secrets and coverage below. |
+| Service-gated | Release/Pages publication, identity issuance/federation, DAST and external secrets. |
+| Unsupported | Service containers, job `inputs`, other custom YAML tags and hosted retry categories. |
 
 The root `retry` and `timeout` keywords, `default:variables`, and rule
 variable `{value: ...}` mappings are existing Nodra extensions outside this
@@ -166,10 +169,9 @@ as `rules:exists` and `include:local` read the real project directory. `CI_JOB_N
 jobs. `before_script` and `script` share a shell;
 `after_script` runs in a fresh shell and does not change the job exit status.
 
-The frontend rejects remote/project/template/component includes, unsupported
-include rule keys and input forms, and the unsupported keywords listed above.
-Service containers, runner tags, hosted interactive
-manual gates, and external GitLab integrations are not implemented. Local
+The frontend rejects unsupported include rule keys and input forms.
+Service containers, hosted interactive manual gates, and GitLab-hosted
+execution services are not implemented. Local
 delayed jobs wait without holding an execution slot and become eligible after
 their dependencies/stage are ready; their `start_in` timer is cancellable with
 the run. Delays must be from 1 second to 1 week and must be paired with
@@ -279,6 +281,195 @@ In the engine API, pass a shared `Coordinator` and stable
 Without them, resource locks are run-local. New-commit cancellation additionally
 requires explicit `SupersessionContext`; it is not enabled by merely running
 two workflows with the same ref.
+
+## Local capability slices
+
+These features use local execution, not GitLab's hosted runner service. Each
+slice is checked independently. Known service-only keywords produce warnings
+and retain execution requirements that prevent the affected job from running.
+Warnings do not turn an unperformed operation into a successful job.
+
+### Runner profiles and legacy selection
+
+Use `--runners FILE` to explicitly load trusted runner configuration:
+
+```yaml
+runners:
+  build:
+    backend: local
+    tags: [linux, build]
+    run_untagged: true
+    concurrency: 2
+    queue_limit: 16
+    queue_timeout: 30s
+```
+
+Every job tag must match. `tags: []` clears inherited tags; untagged jobs require
+`run_untagged` when profiles are configured. Profiles enforce bounded capacity
+and queue waits across runs on the same engine, not across CLI processes.
+An unmatched job fails planning. Busy runners wait only within configured limits.
+Runner profiles are controller-owned local slots, not worker daemons or security
+sandboxes. A workflow cannot authorize itself by choosing tags.
+The optional `workflows` allowlist uses the CLI-selected canonical workflow path,
+not the YAML display name. Embedders supply a trusted `PlanRequest.WorkflowIdentity`.
+An omitted allowlist is unrestricted and is suitable only for trusted local jobs.
+
+Legacy `only` and `except` support a bounded set of ref, event, variable and
+changed-path selectors. They cannot be combined with job `rules`. Supply the
+necessary context using `--ref`, `--event`, `--env` and `--changed-path`;
+missing context is an error, not an assumed match or non-match. Unsupported
+selectors remain explicit errors.
+
+### Steps, coverage, secrets and source hooks
+
+Inline `run` steps execute in order with separate shells and per-step `env`:
+
+```yaml
+test:
+  run:
+    - name: build
+      script: go build ./...
+    - name: test
+      script: go test ./...
+      env:
+        MODE: test
+  coverage: '/coverage: [0-9.]+%/'
+```
+
+Steps share the attempt workspace and job deadline. A failed step stops the
+attempt; retries restart the job, not just the failed step. Do not mix `run`
+with `script`, `before_script`, `after_script` or `trigger`. Referenced
+predefined/remote steps are capability-gated, not silently replaced by scripts.
+Shell exports do not automatically become later steps' environment variables.
+
+`coverage` accepts a slash-delimited RE2 expression, not arbitrary PCRE syntax.
+Extraction is streaming and bounded, operates on redacted output, and is
+reported in job results. It does not implement coverage-report artifacts.
+
+The local `secrets:nodra` extension binds a destination to an existing logical
+secret grant:
+
+```yaml
+test:
+  script: test -n "$API_TOKEN"
+  secrets:
+    API_TOKEN:
+      nodra: token
+      file: false
+```
+
+Authorize it with `--secret-grant test/token=SCOPE/NAME` and configure the
+existing environment or keyring provider. YAML never grants secret access.
+File-backed and external-provider secrets require additional capabilities.
+Logs are redacted; arbitrary artifacts and files are not automatically scrubbed.
+
+`hooks:pre_get_sources_script` runs in an empty isolated attempt before source
+materialization, then cache/artifact restoration and job execution. The local
+source is a per-run snapshot, not a remote checkout. Hook-created paths must not
+conflict with source paths. Shared or empty-seed workspaces cannot provide this
+source lifecycle. Embedders supply `engine.SourcePreparer` explicitly.
+
+### Local child pipelines
+
+```yaml
+child:
+  trigger:
+    include:
+      - local: child.yml
+        inputs:
+          target: test
+    strategy: mirror
+    forward:
+      yaml_variables: true
+      pipeline_variables: false
+```
+
+The frontend compiles the child configuration through the same bounded loader;
+the engine starts a typed child run, not another `nod` process. Children retain
+their own job identities and results, with shared root execution limits.
+Secret grants and manual approvals are not inherited. Forwarded variables do
+not automatically propagate through subsequent triggers.
+GitLab pipeline variables are bound per job, not installed as backend-wide
+defaults; disabling forwarding therefore also removes them from child processes.
+Consequently, `--env PATH=...` changes job paths, not host OCI runtime discovery.
+Set the CLI process's `PATH` to locate a non-default Podman or Docker executable.
+Authorize a direct child's binding explicitly with
+`--child-secret-grant TRIGGER/JOB/BINDING=SCOPE/NAME`. This authorizes only the
+named trigger's direct child; grandchildren do not inherit those grants.
+Nested grandchild secret authorization is not currently exposed.
+
+`mirror` and `depend` wait for the child's outcome. An omitted strategy also
+waits and propagates the child outcome locally, with an explicit compatibility
+warning: GitLab's asynchronous trigger-creation semantics are not emulated.
+The engine owns child runs, and cancellation cleans up descendants.
+Recursion is bounded to 8 levels and 128 compiled child pipelines, also subject
+to the shared source-file and byte budgets. Remote project pipeline execution
+and dynamic artifact-generated child configurations are not implemented.
+Parent/child artifact forwarding is not implemented; ordinary child-internal
+artifact and cache transfer continues to use the existing engine contracts.
+Trigger jobs retain dependency ordering but do not download implicit artifacts.
+Explicit artifact transfer or other unsupported execution fields on a trigger
+are rejected, rather than accepted and ignored.
+
+### Remote source resolution
+
+Local paths/globs, conditional `include:rules`, and per-occurrence
+`include:inputs` are supported. Includes merge in order and the root wins.
+Anchors, aliases, map merge keys, hidden templates and `extends` deep merges
+remain supported; arrays are replaced. Alias expansion is bounded to 100,000
+decoded nodes and 8 MiB of repeated scalar/key data. `!reference` runs before
+inheritance/defaults across the merged source graph, with limits of 100,000
+references and 8 MiB.
+
+Remote fetching is opt-in through explicit trusted hosts:
+
+```sh
+nod validate --frontend gitlab --file .gitlab-ci.yml \
+  --source-host gitlab.com --gitlab-url https://gitlab.com
+```
+
+Supported remote source kinds are `include:remote`, `project`, `template` and
+`component`. Components support `templates/NAME.yml` and
+`templates/NAME/template.yml`, with existing typed inputs. Project/component
+refs resolve to immutable commits; templates use a pinned GitLab revision.
+For templates, supply `--gitlab-template-ref` with a 40-character commit SHA.
+Each online load refreshes mutable refs; files and children within that load
+share the resolved revision, even when the frontend is reused.
+Nested local includes retain the remote repository/revision context. A generic
+remote URL has no repository context, so nested local includes are rejected.
+
+Use `--gitlab-token-env NAME` for credentials, never a token literal in YAML.
+Tokens are scoped to their exact trusted host, omitted from cache/diagnostics,
+and are not forwarded through redirects. Sources share the 32-file/8-MiB
+configuration budget and are recorded by canonical identity and SHA-256 digest.
+The private source cache lives beneath the storage root. `--offline` permits
+cache-only resolution and fails explicitly on a miss. Remote configuration is
+executable input: trust its content, not merely its host.
+Source-cache eviction is not automatic; account for it when sizing local storage.
+
+### Environments and unavailable services
+
+Local environment operations use `engine.DeploymentProvider`; they are not
+GitLab deployment records. Environment names, URLs and supported actions are
+retained in local run results. Automatic stop timers and `on_stop` job scheduling
+remain unavailable and prevent execution when requested.
+Scripts receive `CI_ENVIRONMENT_NAME`, `CI_ENVIRONMENT_URL`, and
+`CI_ENVIRONMENT_ACTION`. No GitLab slug is fabricated; metadata that references
+`CI_ENVIRONMENT_SLUG` requires an explicitly supplied value.
+
+`release`, `pages`/legacy `publish`, `id_tokens`, `identity`,
+`dast_configuration`, and external secret providers are recognized but require
+real service adapters. The special legacy `pages` job is treated as a publication
+request unless explicitly disabled with `pages: false`. Local artifact
+collection is not publication; locally generated tokens are not GitLab identity.
+Malformed syntax still fails validation. Unsupported operational keywords are
+never ignored to let an otherwise restricted job execute.
+
+Neutral JSON workflows expose corresponding `tags`, `steps`, `coverage`,
+`hooks`, `environment`, `requirements`, and embedded `trigger` fields.
+Each step has `name` and `command`; hooks use `pre_get_sources` commands.
+An embedded trigger has `strategy` and `workflow` containing a version-1 JSON
+workflow. JSON command timeouts and environment `auto_stop_in` use Go durations.
 
 ## Execution and cancellation
 
@@ -674,13 +865,21 @@ To replace a whole map, pass a JSON object, for example
 
 Global flags are settings/output selection (`--config`, `--workspace`,
 `--format`, `--quiet`, `--no-color`, `--non-interactive`, `--storage-root`).
-Workflow commands alone accept `--file`, `--frontend`, `--backend`, `--offline`.
-They also accept repeatable `--env`, `--secret-env`, `--secret-grant`, and
-`--secret-provider`. Binding flags override the corresponding user settings entries;
-duplicate flag entries are errors.
-`run` alone accepts `--concurrency`, `--approve`, and `--grace-period`. All
-settings are shown by `config show`; settings unrelated to a command's operation
-have no execution effect (for example, concurrency never makes `plan` execute).
+Workflow operations (`validate`, `plan`, `run`, and `graph` without a `RUN-ID`)
+also accept `--file`, `--frontend`, `--shell`, `--backend`, `--runners`,
+`--offline`, `--gitlab-url`, `--source-host`, `--gitlab-token-env`,
+`--gitlab-template-ref`, `--secret-provider`, `--ref`, and `--event`. These
+workflow flags are repeatable: `--source-host`, `--env`, `--secret-env`,
+`--secret-grant`, `--child-secret-grant`, `--input`, `--changed-path`, and
+`--compare-to-changes`. Flag overrides take precedence over matching user
+settings; duplicate binding entries are errors. `graph RUN-ID` reads a stored
+run and does not resolve a workflow.
+
+`run` alone accepts `--verbose` (`-v`), `--concurrency`, repeatable `--approve`,
+`--grace-period`, `--isolation`, `--workspace-seed`, and
+`--keep-failed-workspaces`. Settings (not every CLI-only flag) are shown by
+`config show`; settings unrelated to a command's operation have no execution
+effect (for example, concurrency never makes `plan` execute).
 
 ## Secrets
 

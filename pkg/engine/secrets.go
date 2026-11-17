@@ -57,6 +57,29 @@ func (e *engine) checkSecretGrants(request PlanRequest, jobs, selected []workflo
 	return grants, diagnostics
 }
 
+func (e *engine) checkChildGrants(request PlanRequest, jobs []workflow.Job) []workflow.Diagnostic {
+	byID := make(map[string]workflow.Job, len(jobs))
+	for _, job := range jobs {
+		byID[job.ID] = job
+	}
+	keys := make([]string, 0, len(request.ChildSecretGrants))
+	for id := range request.ChildSecretGrants {
+		keys = append(keys, id)
+	}
+	sort.Strings(keys)
+	var diagnostics []workflow.Diagnostic
+	for _, id := range keys {
+		job, ok := byID[id]
+		if !ok || job.Trigger == nil || job.Trigger.Workflow == nil {
+			diagnostics = append(diagnostics, errorDiagnostic("plan.secret.child_unknown", "child secret grants require a known trigger job", id))
+			continue
+		}
+		_, items := e.checkSecretGrants(PlanRequest{SecretGrants: request.ChildSecretGrants[id]}, job.Trigger.Workflow.Jobs(), nil)
+		diagnostics = append(diagnostics, items...)
+	}
+	return diagnostics
+}
+
 func sortedBindings(bindings map[string]string) []string {
 	names := make([]string, 0, len(bindings))
 	for name := range bindings {

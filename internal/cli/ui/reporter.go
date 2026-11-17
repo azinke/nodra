@@ -181,11 +181,11 @@ func (reporter *Reporter) Emit(_ context.Context, event engine.Event) error {
 	if reporter.format == "json" {
 		return nil
 	}
-	if reporter.graph != nil {
-		reporter.graph.update(event)
-	}
-	if event.RunID != "" {
+	if reporter.runID == "" && event.RunID != "" {
 		reporter.runID = event.RunID
+	}
+	if reporter.graph != nil && event.RunID == reporter.runID {
+		reporter.graph.update(event)
 	}
 	if event.Type == engine.EventWarning {
 		// Warnings are also run diagnostics, reported once when finishing.
@@ -726,7 +726,9 @@ func (reporter *Reporter) LogReady(identity engine.JobIdentity) {
 	id := identity.AttemptID()
 	if !reporter.savedLogs[id] {
 		reporter.savedLogs[id] = true
-		reporter.jobLogs[identity.JobID] = append(reporter.jobLogs[identity.JobID], id)
+		if reporter.runID == "" || identity.RunID == reporter.runID {
+			reporter.jobLogs[identity.JobID] = append(reporter.jobLogs[identity.JobID], id)
+		}
 	}
 }
 

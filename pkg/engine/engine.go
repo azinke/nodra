@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/azinke/nodra/pkg/secret"
 	"github.com/azinke/nodra/pkg/workflow"
@@ -23,8 +24,11 @@ type EventSink interface {
 }
 
 type Options struct {
-	Backends map[string]Backend
-	Events   EventSink
+	Runners     map[string]RunnerProfile
+	Sources     SourcePreparer
+	Deployments DeploymentProvider
+	Backends    map[string]Backend
+	Events      EventSink
 	// Output may be called concurrently across runs and jobs.
 	Output  func(context.Context, JobIdentity) (JobOutput, error)
 	Secrets secret.Provider
@@ -43,15 +47,24 @@ type Engine interface {
 }
 
 type engine struct {
-	backends map[string]Backend
-	events   EventSink
-	output   func(context.Context, JobIdentity) (JobOutput, error)
-	secrets  secret.Provider
-	files    *fileTransfer
+	runnerNames []string
+	runnerMu    sync.Mutex
+	runnerWake  chan struct{}
+	runners     map[string]*runnerState
+	sources     SourcePreparer
+	deployments DeploymentProvider
+	backends    map[string]Backend
+	events      EventSink
+	output      func(context.Context, JobIdentity) (JobOutput, error)
+	secrets     secret.Provider
+	files       *fileTransfer
 }
 
 // New validates and copies backend bindings for an engine instance.
 func New(options Options) (Engine, error) {
+	if options.Sources != nil && options.Workspaces == nil {
+		return nil, errors.New("source preparation requires an isolated workspace provider")
+	}
 	if len(options.Backends) == 0 {
 		return nil, errors.New("at least one execution backend is required")
 	}
@@ -65,12 +78,41 @@ func New(options Options) (Engine, error) {
 		}
 		backends[name] = backend
 	}
+	runners := make(map[string]*runnerState, len(options.Runners))
+	for name, profile := range options.Runners {
+		if strings.TrimSpace(name) == "" || backends[profile.Backend] == nil || profile.Concurrency < 1 ||
+			profile.QueueLimit < 0 || profile.QueueTimeout < 0 || (profile.QueueLimit > 0 && profile.QueueTimeout == 0) {
+			return nil, fmt.Errorf("runner %q requires a backend, positive concurrency, and bounded nonnegative queue settings", name)
+		}
+		for _, list := range [][]string{profile.Tags, profile.Workflows} {
+			for _, value := range list {
+				if strings.TrimSpace(value) == "" {
+					return nil, fmt.Errorf("runner %q contains an empty tag or workflow", name)
+				}
+			}
+		}
+		profile.Tags = append([]string(nil), profile.Tags...)
+		profile.Workflows = append([]string(nil), profile.Workflows...)
+		tags := make(map[string]bool, len(profile.Tags))
+		for _, tag := range profile.Tags {
+			tags[tag] = true
+		}
+		runners[name] = &runnerState{profile: profile, tags: tags, slots: make(chan struct{}, profile.Concurrency)}
+	}
+	runnerNames := make([]string, 0, len(runners))
+	for name := range runners {
+		runnerNames = append(runnerNames, name)
+	}
+	sort.Strings(runnerNames)
 	return &engine{
+		runnerNames: runnerNames,
+		runnerWake:  make(chan struct{}),
+		runners:     runners, sources: options.Sources, deployments: options.Deployments,
 		backends: backends,
 		events:   options.Events,
 		output:   options.Output,
 		secrets:  options.Secrets,
-		files:    &fileTransfer{workspaces: options.Workspaces, files: options.Files},
+		files:    &fileTransfer{workspaces: options.Workspaces, files: options.Files, sources: options.Sources},
 	}, nil
 }
 
@@ -80,7 +122,7 @@ func (e *engine) Plan(ctx context.Context, request PlanRequest) (PlanResult, err
 	if len(jobs) == 0 {
 		diagnostics = append(diagnostics, errorDiagnostic("plan.workflow.empty", "workflow must contain at least one job", ""))
 	}
-	if strings.TrimSpace(request.Backend) == "" {
+	if strings.TrimSpace(request.Backend) == "" && len(e.runners) == 0 {
 		diagnostics = append(diagnostics, errorDiagnostic("plan.backend.empty", "default backend must not be empty", ""))
 	}
 	if len(diagnostics) > 0 {
@@ -89,6 +131,7 @@ func (e *engine) Plan(ctx context.Context, request PlanRequest) (PlanResult, err
 
 	selected, selectionDiagnostics := selectJobs(request, jobs)
 	diagnostics = append(diagnostics, selectionDiagnostics...)
+	diagnostics = append(diagnostics, e.checkChildGrants(request, jobs)...)
 	if hasErrors(diagnostics) {
 		return PlanResult{Diagnostics: diagnostics}, nil
 	}
@@ -108,31 +151,94 @@ func (e *engine) Plan(ctx context.Context, request PlanRequest) (PlanResult, err
 			return PlanResult{}, err
 		}
 		backendName := request.Backend
-		if override, ok := request.BackendOverrides[job.ID]; ok {
+		override, overridden := request.BackendOverrides[job.ID]
+		if overridden {
 			backendName = override
 		}
+		runnerName := ""
+		var candidates []string
+		if job.Trigger == nil && len(e.runners) > 0 {
+			matches := e.matchingRunners(job, request.WorkflowIdentity, backendName, overridden)
+			checked := make(map[string]bool)
+			supported := make(map[string]bool)
+			var rejected []workflow.Diagnostic
+			for _, name := range matches {
+				candidateBackend := e.runners[name].profile.Backend
+				if !checked[candidateBackend] {
+					checked[candidateBackend] = true
+					items, err := e.checkJob(ctx, e.backends[candidateBackend], cloneWorkflowJob(job))
+					if err != nil {
+						return PlanResult{}, fmt.Errorf("check runner backend %q for job %q: %w", candidateBackend, job.ID, err)
+					}
+					for i := range items {
+						if items[i].JobID == "" {
+							items[i].JobID = job.ID
+						}
+					}
+					supported[candidateBackend] = !hasErrors(items)
+					if supported[candidateBackend] {
+						diagnostics = append(diagnostics, items...)
+					} else {
+						rejected = append(rejected, items...)
+					}
+				}
+				if supported[candidateBackend] {
+					candidates = append(candidates, name)
+				}
+			}
+			if len(candidates) == 0 {
+				diagnostics = append(diagnostics, rejected...)
+				diagnostics = append(diagnostics, errorDiagnostic("plan.runner.no_match", "no runner matches all tags, capabilities and workflow restrictions", job.ID))
+				continue
+			}
+			runnerName = candidates[0]
+			backendName = e.runners[runnerName].profile.Backend
+		} else if job.Trigger == nil {
+			var err error
+			backendName, runnerName, err = e.placement(job, request.WorkflowIdentity, backendName, overridden)
+			if err != nil {
+				diagnostics = append(diagnostics, errorDiagnostic("plan.runner.no_match", err.Error(), job.ID))
+				continue
+			}
+		}
 		backend, ok := e.backends[backendName]
-		if !ok {
+		if !ok && job.Trigger == nil {
 			diagnostics = append(diagnostics, errorDiagnostic("plan.backend.missing", fmt.Sprintf("backend %q is not configured", backendName), job.ID))
 			continue
 		}
-		checkDiagnostics, err := backend.Check(ctx, cloneWorkflowJob(job))
-		if err != nil {
-			return PlanResult{}, fmt.Errorf("check backend %q for job %q: %w", backendName, job.ID, err)
-		}
-		for _, item := range checkDiagnostics {
-			if item.JobID == "" {
-				item.JobID = job.ID
+		if len(candidates) == 0 {
+			checkDiagnostics, err := e.checkJob(ctx, backend, cloneWorkflowJob(job))
+			if err != nil {
+				return PlanResult{}, fmt.Errorf("check backend %q for job %q: %w", backendName, job.ID, err)
 			}
-			diagnostics = append(diagnostics, item)
+			for _, item := range checkDiagnostics {
+				if item.JobID == "" {
+					item.JobID = job.ID
+				}
+				diagnostics = append(diagnostics, item)
+			}
 		}
-		planned = append(planned, PlannedJob{job: cloneWorkflowJob(job), backend: backendName, grants: cloneGrants(grants[job.ID])})
+		var child *Plan
+		if job.Trigger != nil && job.Trigger.Workflow != nil {
+			childResult, err := e.Plan(ctx, PlanRequest{Workflow: *job.Trigger.Workflow, Backend: request.Backend, WorkflowIdentity: request.WorkflowIdentity,
+				SecretGrants: request.ChildSecretGrants[job.ID]})
+			if err != nil {
+				return PlanResult{}, err
+			}
+			diagnostics = append(diagnostics, childResult.Diagnostics...)
+			child = childResult.Plan
+			if job.Trigger.Strategy == "" {
+				diagnostics = append(diagnostics, workflow.Diagnostic{Severity: workflow.SeverityWarning, Code: "plan.trigger.local_sync",
+					Message: "local default triggers synchronously await and propagate the child outcome; hosted asynchronous creation semantics are not emulated", JobID: job.ID})
+			}
+		}
+		planned = append(planned, PlannedJob{job: cloneWorkflowJob(job), backend: backendName, runner: runnerName, candidates: candidates, overridden: overridden, child: child, grants: cloneGrants(grants[job.ID])})
 	}
 	if hasErrors(diagnostics) {
 		return PlanResult{Diagnostics: diagnostics}, nil
 	}
 	return PlanResult{
-		Plan:        &Plan{name: request.Workflow.Name(), variables: request.Workflow.Variables(), policies: request.Workflow.Policies(), jobs: planned},
+		Plan:        &Plan{identity: request.WorkflowIdentity, name: request.Workflow.Name(), variables: request.Workflow.Variables(), policies: request.Workflow.Policies(), jobs: planned},
 		Diagnostics: append([]workflow.Diagnostic(nil), diagnostics...),
 	}, nil
 }

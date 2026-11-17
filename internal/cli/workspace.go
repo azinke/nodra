@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
-	"slices"
 	"time"
 
 	"github.com/azinke/nodra/internal/cli/settings"
@@ -49,8 +48,41 @@ func workspaceProvider(s settings.Settings, loaded workflow.Workflow) (engine.Wo
 	root := scratchRoot(s)
 	return workspace.New(workspace.Options{
 		Root: root, Source: s.Workspace, Seed: seed, KeepOnFailure: s.KeepFailedWorkspaces,
-		Exclude: []string{root, s.StorageRoot}, Containers: s.Frontend == "gitlab" && slices.ContainsFunc(loaded.Jobs(), func(job workflow.Job) bool { return job.Action.Image != "" }),
+		DeferredSources: s.WorkspaceSeed != "empty",
+		Exclude:         []string{root, s.StorageRoot}, Containers: s.Frontend == "gitlab" && workflowUsesContainers(loaded),
 	})
+}
+
+func workflowUsesContainers(loaded workflow.Workflow) bool {
+	visited := make(map[*workflow.Workflow]bool)
+	var uses func(workflow.Workflow) bool
+	uses = func(model workflow.Workflow) bool {
+		for _, job := range model.Jobs() {
+			if job.Action.Image != "" {
+				return true
+			}
+			for _, step := range job.Steps {
+				if step.Command.Image != "" {
+					return true
+				}
+			}
+			if job.Hooks != nil {
+				for _, command := range job.Hooks.PreGetSources {
+					if command.Image != "" {
+						return true
+					}
+				}
+			}
+			if job.Trigger != nil && job.Trigger.Workflow != nil && !visited[job.Trigger.Workflow] {
+				visited[job.Trigger.Workflow] = true
+				if uses(*job.Trigger.Workflow) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return uses(loaded)
 }
 
 // sharedWorkspaceWarning flags concurrent jobs racing in one directory.

@@ -108,6 +108,61 @@ func readSnapshot(t *testing.T, store storage.Store, id string) (storage.Record,
 	return record, snapshot, data.String()
 }
 
+func TestChildEventsKeepRootSnapshotAndStripNestedDiagnostics(t *testing.T) {
+	const rootID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const childID = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	store, err := storelocal.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	recorder := New(store, events{}, func(context.Context, engine.JobIdentity) (engine.JobOutput, error) {
+		return engine.JobOutput{Stdout: io.Discard, Stderr: io.Discard}, nil
+	}, func(engine.JobIdentity) {})
+	defer recorder.Close()
+	recorder.plan = &engine.PlanSnapshot{}
+	for _, id := range []string{rootID, childID} {
+		if err := recorder.Emit(context.Background(), engine.Event{Type: engine.EventRunStarted, RunID: id}); err != nil {
+			t.Fatal(err)
+		}
+		identity := engine.JobIdentity{RunID: id, JobID: "same", Attempt: 1}
+		output, err := recorder.Output(context.Background(), identity)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(output.Stdout, id); err != nil {
+			t.Fatal(err)
+		}
+		if err := recorder.Emit(context.Background(), engine.Event{
+			Type: engine.EventJobAttemptFinished, RunID: id, JobID: "same", Attempt: 1, Status: engine.StatusSuccess,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		record, err := store.Lookup("logs", identity.AttemptID(), time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var data bytes.Buffer
+		if err := store.Read(record, &data); err != nil || data.String() != id {
+			t.Fatalf("log = %q, err=%v", data.String(), err)
+		}
+	}
+	diagnostics := []workflow.Diagnostic{{Message: "sensitive-diagnostic"}}
+	result := engine.RunResult{ID: rootID, Diagnostics: diagnostics, Children: []engine.RunResult{
+		{ID: childID, Diagnostics: diagnostics, Children: []engine.RunResult{{ID: "grandchild", Diagnostics: diagnostics}}},
+	}}
+	if err := recorder.SaveRun(result); err != nil {
+		t.Fatal(err)
+	}
+	_, snapshot, data := readSnapshot(t, store, rootID)
+	if strings.Contains(data, "sensitive-diagnostic") || snapshot.ID != rootID || snapshot.Result.Children[0].ID != childID {
+		t.Fatalf("snapshot = %s", data)
+	}
+	if len(result.Children[0].Diagnostics) != 1 {
+		t.Fatal("saving mutated the caller's child diagnostics")
+	}
+}
+
 func TestRunSnapshotPersistsInitialGraphAndTerminalResultsWithoutSecrets(t *testing.T) {
 	for _, mode := range []string{"success", "failure", "canceled", "event-error"} {
 		t.Run(mode, func(t *testing.T) {

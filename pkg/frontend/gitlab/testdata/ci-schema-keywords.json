@@ -3,16 +3,16 @@
   "schema_path": "app/assets/javascripts/editor/schema/ci.json",
   "extensions": {
     "root": ["retry", "timeout"],
-    "nested": ["default:variables", "rules:variables:value", "workflow:rules:variables:value"]
+    "nested": ["default:variables", "rules:variables:value", "workflow:rules:variables:value", "secrets:nodra"]
   },
   "root": {
     "supported": ["$schema"],
     "partial": ["after_script", "before_script", "cache", "default", "image", "include", "stages", "variables", "workflow"],
-    "unsupported": ["pages", "services", "spec"],
+    "unsupported": ["services", "spec"],
     "yaml_tags": ["!reference"]
   },
   "job": {
-    "partial": ["after_script", "allow_failure", "artifacts", "before_script", "cache", "dependencies", "description", "extends", "image", "inherit", "interruptible", "manual_confirmation", "needs", "parallel", "resource_group", "retry", "rules", "script", "stage", "start_in", "timeout", "variables", "when"],
-    "unsupported": ["coverage", "dast_configuration", "environment", "except", "hooks", "id_tokens", "identity", "inputs", "only", "pages", "publish", "release", "run", "secrets", "services", "tags", "trigger"]
+    "partial": ["after_script", "allow_failure", "artifacts", "before_script", "cache", "coverage", "dast_configuration", "dependencies", "description", "environment", "except", "extends", "hooks", "id_tokens", "identity", "image", "inherit", "interruptible", "manual_confirmation", "needs", "only", "pages", "parallel", "publish", "release", "resource_group", "retry", "rules", "run", "script", "secrets", "stage", "start_in", "tags", "timeout", "trigger", "variables", "when"],
+    "unsupported": ["inputs", "services"]
   }
 }

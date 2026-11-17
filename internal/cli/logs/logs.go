@@ -94,7 +94,8 @@ func (recorder *Recorder) startRun(id string) error {
 		return nil
 	}
 	if recorder.run != nil {
-		return fmt.Errorf("recorder already started run %s", recorder.run.ID)
+		// Nested runs have their own log identities but no independently supplied plan.
+		return nil
 	}
 	snapshot := engine.RunSnapshot{Version: 1, ID: id, Plan: *recorder.plan}
 	data, err := json.Marshal(snapshot)
@@ -131,7 +132,7 @@ func (recorder *Recorder) SaveRun(result engine.RunResult) error {
 	if result.ID != recorder.run.ID {
 		return fmt.Errorf("run result ID does not match persisted plan")
 	}
-	result.Diagnostics = nil
+	result = displayResult(result)
 	snapshot := *recorder.run
 	snapshot.Result = &result
 	data, err := json.Marshal(snapshot)
@@ -144,6 +145,17 @@ func (recorder *Recorder) SaveRun(result engine.RunResult) error {
 	}
 	recorder.run, recorder.record = &snapshot, record
 	return nil
+}
+
+func displayResult(result engine.RunResult) engine.RunResult {
+	result.Diagnostics = nil
+	if result.Children != nil {
+		result.Children = append([]engine.RunResult(nil), result.Children...)
+		for i := range result.Children {
+			result.Children[i] = displayResult(result.Children[i])
+		}
+	}
+	return result
 }
 
 func (recorder *Recorder) Output(ctx context.Context, identity engine.JobIdentity) (engine.JobOutput, error) {

@@ -22,20 +22,21 @@ var (
 		"image", "before_script", "after_script", "cache",
 	)
 	topLevelExtensions               = set("retry", "timeout")
-	defaultKeywords                  = set("image", "before_script", "after_script", "retry", "timeout", "variables", "interruptible", "cache", "artifacts")
+	defaultKeywords                  = set("image", "before_script", "after_script", "retry", "timeout", "variables", "interruptible", "cache", "artifacts", "tags", "hooks", "id_tokens")
 	needKeywords                     = set("job", "optional", "artifacts")
 	knownUnsupportedTopLevelKeywords = set("services", "spec")
-	topLevelSpecialJobs              = set("pages")
+	topLevelSpecialJobs              = set()
 	jobKeywords                      = set(
 		"script", "stage", "extends", "variables", "before_script", "after_script",
 		"image", "needs", "when", "allow_failure", "retry", "timeout", "rules", "inherit", "description", "parallel",
 		"resource_group", "interruptible", "start_in", "manual_confirmation",
 		"artifacts", "dependencies", "cache",
+		"only", "except", "environment", "tags", "trigger", "release",
+		"coverage", "dast_configuration", "secrets", "id_tokens", "identity",
+		"hooks", "pages", "run", "publish",
 	)
 	knownUnsupportedJobKeywords = set(
-		"only", "except", "environment", "tags", "services", "trigger", "release",
-		"coverage", "dast_configuration", "secrets", "id_tokens", "identity",
-		"hooks", "pages", "run", "inputs", "publish",
+		"services", "inputs",
 	)
 )
 
@@ -78,6 +79,7 @@ type lowerMetadata struct {
 	variables []workflow.VariableDefinition
 	policies  workflow.Policies
 	warnings  []workflow.Diagnostic
+	trigger   func(name string, value any, environment, yamlVariables, pipelineVariables map[string]string) (*workflow.Trigger, error)
 }
 
 func lower(
@@ -200,6 +202,7 @@ func lower(
 	sort.Strings(names)
 
 	workflowVariables := cloneVariables(globalVariables)
+	yamlWorkflowVariables := cloneVariables(globalVariables)
 	workflowPolicies := workflow.Policies{}
 	if workflowConfig := configMap(config["workflow"]); workflowConfig != nil {
 		if rawAutoCancel, exists := workflowConfig["auto_cancel"]; exists {
@@ -225,6 +228,7 @@ func lower(
 			}
 			for key, variable := range ruleVariables {
 				workflowVariables[key] = variable
+				yamlWorkflowVariables[key] = variable
 			}
 			for key, variable := range supplied {
 				workflowVariables[key] = variable
@@ -333,6 +337,19 @@ func lower(
 			for key, value := range jobVariables {
 				jobDefinitions[key] = value
 			}
+			yamlDefinitions := cloneVariables(yamlWorkflowVariables)
+			if !inheritsVariables(resolvedJob["inherit"]) {
+				yamlDefinitions = make(map[string]variable)
+			} else if inherited, restricted := inheritedNames(resolvedJob["inherit"], "variables"); restricted {
+				for key := range yamlDefinitions {
+					if !inherited[key] {
+						delete(yamlDefinitions, key)
+					}
+				}
+			}
+			for key, value := range jobVariables {
+				yamlDefinitions[key] = value
+			}
 			// Add supplied variables
 			for key, value := range supplied {
 				jobDefinitions[key] = value
@@ -340,6 +357,7 @@ func lower(
 			// Finally add matrix-generated variables (CI_NODE_*, CI_MATRIX_*, matrix.*)
 			for key, value := range expansion.Variables {
 				jobDefinitions[key] = value
+				yamlDefinitions[key] = value
 			}
 
 			stage := "test"
@@ -366,6 +384,7 @@ func lower(
 			if len(policy.variables) > 0 {
 				for key, value := range policy.variables {
 					jobDefinitions[key] = value
+					yamlDefinitions[key] = value
 				}
 				for key, value := range supplied {
 					jobDefinitions[key] = value
@@ -411,10 +430,23 @@ func lower(
 					return nil, []workflow.Diagnostic{diagnostic("gitlab.resource_group.invalid", err.Error(), jobID)}
 				}
 			}
-			command, err := lowerCommand(resolvedJob, env, shell)
+			forwarding := triggerVariables{}
+			if _, isTrigger := resolvedJob["trigger"]; isTrigger {
+				forwarding.YAML, err = expandForwardVariables(yamlDefinitions, env)
+				if err != nil {
+					return nil, []workflow.Diagnostic{diagnostic("gitlab.variables.invalid", err.Error(), jobID)}
+				}
+				forwarding.Pipeline, err = expandForwardVariables(supplied, env)
+				if err != nil {
+					return nil, []workflow.Diagnostic{diagnostic("gitlab.variables.invalid", err.Error(), jobID)}
+				}
+			}
+			extras, keywordWarnings, err := lowerKeywords(jobID, resolvedJob, env, shell, metadata, forwarding)
+			metadata.warnings = append(metadata.warnings, keywordWarnings...)
 			if err != nil {
 				return nil, []workflow.Diagnostic{diagnostic("gitlab.job.invalid", err.Error(), jobID)}
 			}
+			command := extras.Action
 			if _, exists := command.Env["CI_JOB_NAME"]; !exists {
 				command.Env["CI_JOB_NAME"] = jobID
 			}
@@ -456,14 +488,16 @@ func lower(
 				return nil, []workflow.Diagnostic{diagnostic("gitlab.timeout.invalid", err.Error(), jobID)}
 			}
 			command.Timeout = timeout
-			included = append(included, workflow.Job{
-				ID: jobID, Action: command, Group: &workflow.Group{Name: stage, Order: stageIndex[stage]},
-				Description:  description,
-				AllowFailure: policy.allowFailure, AllowFailureExitCodes: policy.allowFailureExitCodes,
-				Manual: policy.when == "manual", ManualConfirmation: manualConfirmation,
-				Retries: retries, RetryPolicy: retry, Delay: delay, ResourceGroup: resourceGroup,
-				Interruptible: policy.interruptible, Artifacts: artifacts, Caches: caches,
-			})
+			if extras.Trigger != nil {
+				command.Env = nil
+			}
+			extras.ID, extras.Action, extras.Group = jobID, command, &workflow.Group{Name: stage, Order: stageIndex[stage]}
+			extras.Description = description
+			extras.AllowFailure, extras.AllowFailureExitCodes = policy.allowFailure, policy.allowFailureExitCodes
+			extras.Manual, extras.ManualConfirmation = policy.when == "manual", manualConfirmation
+			extras.Retries, extras.RetryPolicy, extras.Delay, extras.ResourceGroup = retries, retry, delay, resourceGroup
+			extras.Interruptible, extras.Artifacts, extras.Caches = policy.interruptible, artifacts, caches
+			included = append(included, extras)
 			includedNames[jobID] = true
 			baseIDs[jobID] = name
 			jobRules[jobID] = ruleResult{when: policy.when, needs: policy.needs, needsSet: policy.needsSet}
@@ -506,6 +540,15 @@ func lower(
 		}
 		if rule := jobRules[job.ID]; rule.needsSet {
 			needsValue = rule.needs
+		}
+		if job.Trigger != nil {
+			if list, ok := needsValue.([]any); ok {
+				for _, value := range list {
+					if mapping := configMap(value); mapping != nil && mapping["artifacts"] == true {
+						return nil, []workflow.Diagnostic{diagnostic("gitlab.needs.invalid", "trigger needs:artifacts: true requires unsupported cross-pipeline artifact transfer", job.ID)}
+					}
+				}
+			}
 		}
 		needs, present, err := needs(needsValue)
 		if err != nil {
@@ -632,8 +675,10 @@ func lower(
 				return nil, []workflow.Diagnostic{diagnostic("gitlab.when.dependencies", "when: on_failure requires an earlier-stage job", job.ID)}
 			}
 		}
-		if err := linkArtifacts(job, raw, present, noArtifacts, included, baseIDs, rawJobs); err != nil {
-			return nil, []workflow.Diagnostic{diagnostic("gitlab.dependencies.invalid", err.Error(), job.ID)}
+		if job.Trigger == nil {
+			if err := linkArtifacts(job, raw, present, noArtifacts, included, baseIDs, rawJobs); err != nil {
+				return nil, []workflow.Diagnostic{diagnostic("gitlab.dependencies.invalid", err.Error(), job.ID)}
+			}
 		}
 	}
 	metadata.policies = workflowPolicies

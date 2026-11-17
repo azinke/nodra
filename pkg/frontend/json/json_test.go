@@ -63,6 +63,48 @@ func TestLoadProviderNeutralMetadataWithoutVariableValues(t *testing.T) {
 	}
 }
 
+func TestLoadStepsChildPipelinesAndLocalCapabilities(t *testing.T) {
+	result := load(t, `{"version":1,"jobs":[
+		{"id":"build","command":{"env":{"MODE":"test"},"timeout":"1m"},"tags":["linux","build"],
+		 "steps":[{"name":"compile","command":{"path":"go","args":["build","./..."]}},
+		          {"name":"test","command":{"path":"go","args":["test","./..."]}}],
+		 "coverage":"coverage: ([0-9.]+)%","hooks":{"pre_get_sources":[{"path":"echo","args":["before sources"]}]},
+		 "environment":{"name":"local/test","action":"verify"}},
+		{"id":"child","trigger":{"strategy":"mirror","workflow":{"version":1,"jobs":[
+			{"id":"nested","command":{"path":"true"}}
+		]}}}
+	]}`)
+	if len(result.Diagnostics) > 0 {
+		t.Fatalf("load: %#v", result.Diagnostics)
+	}
+	build, _ := result.Workflow.Job("build")
+	child, _ := result.Workflow.Job("child")
+	if len(build.Steps) != 2 || build.Steps[1].Name != "test" ||
+		build.Action.Timeout != time.Minute || len(build.Tags) != 2 ||
+		build.Hooks == nil || len(build.Hooks.PreGetSources) != 1 ||
+		build.Environment == nil || build.Environment.Action != "verify" ||
+		child.Trigger == nil || child.Trigger.Workflow.Len() != 1 || child.Trigger.Strategy != "mirror" {
+		t.Fatalf("lost local capability contracts: %#v %#v", build, child)
+	}
+}
+
+func TestRejectMalformedLocalExecutionContracts(t *testing.T) {
+	for _, input := range []string{
+		`{"version":1,"jobs":[{"id":"x","steps":[{"name":"a","command":{"path":"true","timeout":"bad"}}]}]}`,
+		`{"version":1,"jobs":[{"id":"x","trigger":{"strategy":"mirror"}}]}`,
+		`{"version":1,"jobs":[{"id":"x","trigger":{"workflow":{"version":2,"jobs":[]}}}]}`,
+		`{"version":1,"jobs":[{"id":"x","command":{"env":{"MODE":"ignored"}},"trigger":{"workflow":{"version":1,"jobs":[{"id":"child","command":{"path":"true"}}]}}}]}`,
+		`{"version":1,"jobs":[{"id":"x","command":{"path":"true"},"environment":{"name":"x","auto_stop_in":"-1s"}}]}`,
+		`{"version":1,"jobs":[{"id":"x","steps":[{"Name":"a","command":{"path":"true"}}]}]}`,
+		`{"version":1,"jobs":[{"id":"x","command":{"path":"true"},"hooks":{"pre_get_sources":[{"path":"true","extra":1}]}}]}`,
+	} {
+		result := load(t, input)
+		if len(result.Diagnostics) == 0 || result.Workflow.Len() != 0 {
+			t.Fatalf("malformed execution contract accepted: %s", input)
+		}
+	}
+}
+
 func TestRejectAmbiguousAndUnsupportedInput(t *testing.T) {
 	for _, input := range []string{
 		`{"version":2,"jobs":[]}`,

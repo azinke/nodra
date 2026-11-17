@@ -499,7 +499,7 @@ func TestInvocationRefAndEventDriveGitLabRuleVariables(t *testing.T) {
 func TestDiagnosticsRetainIncludedSourceMarks(t *testing.T) {
 	root := t.TempDir()
 	write(t, root, ".gitlab-ci.yml", "include: .ci/job.yml\n")
-	write(t, root, ".ci/job.yml", "bad:\n  tags: [runner]\n  script: echo invalid\n")
+	write(t, root, ".ci/job.yml", "bad:\n  tags: true\n  script: echo invalid\n")
 	result := load(t, root, ".gitlab-ci.yml")
 	if len(result.Diagnostics) != 1 {
 		t.Fatalf("diagnostics: %#v", result.Diagnostics)

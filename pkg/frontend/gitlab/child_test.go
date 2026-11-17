@@ -1,0 +1,117 @@
+package gitlab_test
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/azinke/nodra/pkg/workflow"
+)
+
+func TestLocalChildPipelineCompilesInputsAndForwarding(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, ".gitlab-ci.yml", `variables:
+  YAML_VALUE: yaml
+parent:
+  trigger:
+    include:
+      - local: child.yml
+        inputs:
+          command: echo child
+    strategy: mirror
+    forward:
+      yaml_variables: true
+      pipeline_variables: false
+`)
+	write(t, root, "child.yml", `spec:
+  inputs:
+    command:
+      type: string
+---
+child:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "parent_pipeline"'
+  script: $[[ inputs.command ]]
+`)
+	result := loadWithVariables(t, root, ".gitlab-ci.yml", map[string]string{"PIPELINE_VALUE": "not forwarded"})
+	for _, diagnostic := range result.Diagnostics {
+		if diagnostic.Severity == workflow.SeverityError {
+			t.Fatal(result.Diagnostics)
+		}
+	}
+	parent, ok := result.Workflow.Job("parent")
+	if !ok || parent.Trigger == nil || parent.Trigger.Strategy != "mirror" {
+		t.Fatalf("missing typed child pipeline: %#v", parent)
+	}
+	if len(parent.Action.Env) != 0 {
+		t.Fatal("trigger retained an unused command environment after forwarding")
+	}
+	child, ok := parent.Trigger.Workflow.Job("child")
+	if !ok || child.Action.Env["YAML_VALUE"] != "yaml" ||
+		child.Action.Env["CI_PIPELINE_SOURCE"] != "parent_pipeline" ||
+		child.Action.Env["CI_JOB_NAME"] != "child" || child.Action.Env["PIPELINE_VALUE"] != "" {
+		t.Fatalf("child context or forwarding: %#v", child)
+	}
+	if len(result.Sources) != 2 {
+		t.Fatalf("child sources missing from manifest: %#v", result.Sources)
+	}
+}
+
+func TestLocalChildPipelineRejectsCyclesAndPreservesSourceDiagnostics(t *testing.T) {
+	t.Run("cycle", func(t *testing.T) {
+		root := t.TempDir()
+		write(t, root, ".gitlab-ci.yml", "parent:\n  trigger:\n    include: child.yml\n    strategy: mirror\n")
+		write(t, root, "child.yml", "child:\n  trigger:\n    include: .gitlab-ci.yml\n    strategy: mirror\n")
+		result := load(t, root, ".gitlab-ci.yml")
+		found := false
+		for _, diagnostic := range result.Diagnostics {
+			found = found || strings.Contains(diagnostic.Message, "cycle")
+		}
+		if !found || result.Workflow.Len() != 0 {
+			t.Fatalf("child cycle accepted: %#v", result.Diagnostics)
+		}
+	})
+	t.Run("source", func(t *testing.T) {
+		root := t.TempDir()
+		write(t, root, ".gitlab-ci.yml", "parent:\n  trigger:\n    include: child.yml\n    strategy: mirror\n")
+		write(t, root, "child.yml", "\nchild:\n  script: echo ok\n  misspelled: true\n")
+		result := load(t, root, ".gitlab-ci.yml")
+		found := false
+		for _, diagnostic := range result.Diagnostics {
+			if strings.Contains(diagnostic.Message, "misspelled") {
+				found = strings.HasSuffix(diagnostic.Source, "child.yml") && diagnostic.Line == 2
+			}
+		}
+		if !found || result.Workflow.Len() != 0 {
+			t.Fatalf("child source diagnostics lost: %#v", result.Diagnostics)
+		}
+	})
+}
+
+func TestChildPipelineVariablesAreNotTransitivelyForwarded(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, ".gitlab-ci.yml", `parent:
+  trigger:
+    include: child.yml
+    strategy: mirror
+    forward:
+      pipeline_variables: true
+`)
+	write(t, root, "child.yml", `child:
+  trigger:
+    include: grandchild.yml
+    strategy: mirror
+`)
+	write(t, root, "grandchild.yml", "grandchild:\n  script: echo nested\n")
+	result := loadWithVariables(t, root, ".gitlab-ci.yml", map[string]string{"PIPELINE_VALUE": "root"})
+	for _, diagnostic := range result.Diagnostics {
+		if diagnostic.Severity == workflow.SeverityError {
+			t.Fatal(result.Diagnostics)
+		}
+	}
+	parent, _ := result.Workflow.Job("parent")
+	child, _ := parent.Trigger.Workflow.Job("child")
+	grandchild, _ := child.Trigger.Workflow.Job("grandchild")
+	if grandchild.Action.Env["PIPELINE_VALUE"] != "" {
+		t.Fatalf("pipeline variable forwarded through a second trigger without consent: %#v", grandchild.Action.Env)
+	}
+}

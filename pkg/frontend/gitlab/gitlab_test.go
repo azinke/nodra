@@ -473,9 +473,10 @@ job:
 
 func TestClassifiesGitLabKeywordsByConfigLevel(t *testing.T) {
 	tests := []struct {
-		name string
-		yaml string
-		code string
+		name        string
+		yaml        string
+		code        string
+		requirement string
 	}{
 		{
 			name: "spec must use a supported separated header",
@@ -488,9 +489,15 @@ func TestClassifiesGitLabKeywordsByConfigLevel(t *testing.T) {
 			code: "gitlab.config.invalid",
 		},
 		{
-			name: "dast configuration job keyword",
+			name:        "dast configuration job keyword",
+			yaml:        "job:\n  dast_configuration: {site_profile: staging}\n  script: echo x\n",
+			code:        "gitlab.keyword.unavailable",
+			requirement: "dast_configuration",
+		},
+		{
+			name: "malformed dast configuration job keyword",
 			yaml: "job:\n  dast_configuration: {}\n  script: echo x\n",
-			code: "gitlab.keyword.unsupported",
+			code: "gitlab.job.invalid",
 		},
 		{
 			name: "inputs job keyword",
@@ -498,9 +505,15 @@ func TestClassifiesGitLabKeywordsByConfigLevel(t *testing.T) {
 			code: "gitlab.keyword.unsupported",
 		},
 		{
-			name: "publish job keyword",
+			name:        "publish job keyword",
+			yaml:        "job:\n  publish: public\n  script: echo x\n",
+			code:        "gitlab.keyword.unavailable",
+			requirement: "publish",
+		},
+		{
+			name: "malformed publish job keyword",
 			yaml: "job:\n  publish: {}\n  script: echo x\n",
-			code: "gitlab.keyword.unsupported",
+			code: "gitlab.job.invalid",
 		},
 		{
 			name: "scheduling type is not a job keyword",
@@ -516,6 +529,11 @@ func TestClassifiesGitLabKeywordsByConfigLevel(t *testing.T) {
 			if len(result.Diagnostics) != 1 || result.Diagnostics[0].Code != test.code {
 				t.Fatalf("diagnostics = %#v, want one %s diagnostic", result.Diagnostics, test.code)
 			}
+			if test.requirement != "" {
+				assertUnavailableKeywordCannotPlan(t, result, "job", test.requirement)
+			} else if result.Diagnostics[0].Severity != workflow.SeverityError {
+				t.Fatalf("invalid keyword must retain error severity: %#v", result.Diagnostics)
+			}
 		})
 	}
 }
@@ -529,13 +547,59 @@ func TestTopLevelReservedKeywordsAndSpecialPagesJob(t *testing.T) {
 			root := t.TempDir()
 			write(t, root, ".gitlab-ci.yml", content)
 			result := load(t, root, ".gitlab-ci.yml")
+			if name == "pages special job" {
+				assertUnavailableKeywordCannotPlan(t, result, "pages", "pages")
+				return
+			}
 			if len(result.Diagnostics) != 1 || result.Diagnostics[0].Code != "gitlab.keyword.unsupported" {
 				t.Fatalf("diagnostics = %#v, want one unsupported-keyword diagnostic", result.Diagnostics)
 			}
-			if name == "pages special job" && result.Diagnostics[0].JobID != "pages" {
-				t.Fatalf("pages diagnostic job ID = %q, want pages", result.Diagnostics[0].JobID)
-			}
 		})
+	}
+}
+
+type keywordCapabilityBackend struct {
+	executions int
+}
+
+func (*keywordCapabilityBackend) Check(context.Context, workflow.Job) ([]workflow.Diagnostic, error) {
+	return nil, nil
+}
+
+func (backend *keywordCapabilityBackend) Execute(context.Context, engine.JobInvocation, engine.JobOutput) (engine.JobResult, error) {
+	backend.executions++
+	return engine.JobResult{}, errors.New("unavailable GitLab capability must not execute")
+}
+
+func assertUnavailableKeywordCannotPlan(t *testing.T, result engine.LoadResult, jobID, requirement string) {
+	t.Helper()
+	if len(result.Diagnostics) != 1 || result.Diagnostics[0].Code != "gitlab.keyword.unavailable" ||
+		result.Diagnostics[0].Severity != workflow.SeverityWarning || result.Diagnostics[0].JobID != jobID ||
+		!strings.Contains(result.Diagnostics[0].Message, requirement) || !strings.Contains(result.Diagnostics[0].Message, "cannot run") {
+		t.Fatalf("missing actionable unavailable-keyword warning: %#v", result.Diagnostics)
+	}
+	job, exists := result.Workflow.Job(jobID)
+	if !exists || len(job.Requirements) != 1 || job.Requirements[0] != requirement {
+		t.Fatalf("job must retain unavailable capability %q: %#v", requirement, job)
+	}
+	backend := &keywordCapabilityBackend{}
+	runner, err := engine.New(engine.Options{Backends: map[string]engine.Backend{"test": backend}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	planned, err := runner.Plan(context.Background(), engine.PlanRequest{Workflow: result.Workflow, Backend: "test"})
+	if err != nil || planned.Plan != nil {
+		t.Fatalf("unavailable keyword produced an executable plan: %#v error=%v", planned, err)
+	}
+	found := false
+	for _, diagnostic := range planned.Diagnostics {
+		if diagnostic.Code == "plan.capability.unavailable" && diagnostic.Severity == workflow.SeverityError &&
+			diagnostic.JobID == jobID && strings.Contains(diagnostic.Message, requirement) {
+			found = true
+		}
+	}
+	if !found || backend.executions != 0 {
+		t.Fatalf("capability gate failed: diagnostics=%#v executions=%d", planned.Diagnostics, backend.executions)
 	}
 }
 

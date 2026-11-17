@@ -15,6 +15,7 @@ import (
 // decides ordering, conditions and failure classification; the FileStore
 // only moves files.
 type fileTransfer struct {
+	sources    SourcePreparer
 	workspaces WorkspaceProvider
 	files      FileStore
 }
@@ -65,6 +66,7 @@ func (transfer *fileTransfer) producers(job workflow.Job, runID string, publishe
 
 // attemptRun is the outcome of one attempt, including its workspace stages.
 type attemptRun struct {
+	runner    string
 	result    JobResult
 	err       error
 	published bool
@@ -93,8 +95,26 @@ func (transfer *fileTransfer) run(ctx context.Context, backend Backend, invocati
 	invocation.Workspace = root
 	job := invocation.Job
 
-	transfer.restoreCaches(ctx, job, root, &run)
-	if err := transfer.materialize(ctx, producers, root); err != nil {
+	if job.Hooks != nil {
+		for _, command := range job.Hooks.PreGetSources {
+			hook := invocation
+			hook.Job = workflow.CloneJob(job)
+			hook.Job.Action = inheritedCommand(job.Action, command)
+			hook.Job.Steps, hook.Job.Hooks = nil, nil
+			run.result, run.err = backend.Execute(ctx, hook, output)
+			if run.err != nil || run.result.ExitCode != 0 || run.result.FailureKind != "" {
+				break
+			}
+		}
+	}
+	if run.err == nil && run.result.ExitCode == 0 && run.result.FailureKind == "" && transfer.sources != nil {
+		if err := transfer.sources.PrepareSources(ctx, invocation, output); err != nil {
+			run.err = fmt.Errorf("prepare sources: %w", err)
+		}
+	}
+	if run.err != nil || run.result.ExitCode != 0 || run.result.FailureKind != "" {
+		// Failed hooks/source preparation must not restore or execute sources.
+	} else if err := transfer.prepareInputs(ctx, job, producers, root, &run); err != nil {
 		run.warn("%v", err)
 		run.result = JobResult{FailureKind: workflow.FailureRunnerSystem}
 	} else {
@@ -127,6 +147,11 @@ func (transfer *fileTransfer) run(ctx context.Context, backend Backend, invocati
 		run.warn("kept failed workspace %s", root)
 	}
 	return run
+}
+
+func (transfer *fileTransfer) prepareInputs(ctx context.Context, job workflow.Job, producers []JobIdentity, root string, run *attemptRun) error {
+	transfer.restoreCaches(ctx, job, root, run)
+	return transfer.materialize(ctx, producers, root)
 }
 
 // attemptCondition classifies a finished attempt for artifact and cache

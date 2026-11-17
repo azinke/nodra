@@ -52,7 +52,7 @@ func TestPinnedGitLabSchemaKeywordManifest(t *testing.T) {
 	}
 	assertKeywordSet(t, "root unsupported", rootUnsupportedSet, rootUnsupported)
 	assertKeywordSet(t, "root extensions", topLevelExtensions, manifest.Extensions.Root)
-	wantNested := []string{"default:variables", "rules:variables:value", "workflow:rules:variables:value"}
+	wantNested := []string{"default:variables", "rules:variables:value", "workflow:rules:variables:value", "secrets:nodra"}
 	if !reflect.DeepEqual(manifest.Extensions.Nested, wantNested) {
 		t.Fatalf("nested extensions = %v, want %v", manifest.Extensions.Nested, wantNested)
 	}

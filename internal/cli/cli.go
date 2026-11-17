@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/azinke/nodra/internal/cli/logs"
@@ -167,10 +168,16 @@ func (app *application) commands() *cobra.Command {
 		cmd.Flags().String("frontend", "", "Workflow frontend (json or gitlab)")
 		cmd.Flags().String("shell", "sh", "GitLab script shell executable")
 		cmd.Flags().String("backend", "", "Execution backend (local)")
+		cmd.Flags().String("runners", "", "Explicit trusted runner profile YAML file")
+		cmd.Flags().String("gitlab-url", "https://gitlab.com", "GitLab HTTPS instance URL (does not grant source trust)")
+		cmd.Flags().StringArray("source-host", nil, "Explicitly trust an HTTPS configuration source host (repeatable)")
+		cmd.Flags().String("gitlab-token-env", "", "Environment variable holding the GitLab source credential")
+		cmd.Flags().String("gitlab-template-ref", "", "Pinned GitLab commit SHA for bundled CI templates")
 		cmd.Flags().Bool("offline", false, "Forbid source fetching (JSON always reads only local input)")
 		cmd.Flags().String("secret-provider", "", "Secret provider: keyring or env (no fallback)")
 		cmd.Flags().StringArray("secret-env", nil, "Map an approved reference: SCOPE/NAME=ENV_VAR (repeatable)")
 		cmd.Flags().StringArray("secret-grant", nil, "Approve a job binding: JOB/BINDING=SCOPE/NAME (repeatable)")
+		cmd.Flags().StringArray("child-secret-grant", nil, "Approve a direct child binding: TRIGGER/JOB/BINDING=SCOPE/NAME (repeatable)")
 		cmd.Flags().StringArray("env", nil, "Non-secret runtime variable NAME=VALUE (repeatable)")
 		cmd.Flags().StringArray("input", nil, "GitLab pipeline input NAME=YAML_VALUE (repeatable)")
 		cmd.Flags().String("ref", "", "GitLab ref for context-dependent rules")
@@ -305,6 +312,7 @@ func (app *application) failure(err error, invalid bool) error {
 type plannedJob struct {
 	Job     workflow.Job `json:"job"`
 	Backend string       `json:"backend"`
+	Runner  string       `json:"runner,omitempty"`
 }
 
 func (app *application) workflowCommand(cmd *cobra.Command, operation string, selected []string) error {
@@ -313,12 +321,21 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 		return err
 	}
 	s := effective.Settings
+	runnerFile, _ := cmd.Flags().GetString("runners")
+	runners, err := loadRunners(s.Workspace, runnerFile)
+	if err != nil {
+		return app.failure(err, true)
+	}
 	provider, grants, environment, err := app.runtimeBindings(cmd, s)
 	if err != nil {
 		return app.failure(err, true)
 	}
+	childGrants, err := childSecretGrants(cmd)
+	if err != nil {
+		return app.failure(err, true)
+	}
 	if s.Frontend == "json" {
-		for _, name := range []string{"input", "ref", "event", "changed-path", "compare-to-changes"} {
+		for _, name := range []string{"input", "ref", "event", "changed-path", "compare-to-changes", "gitlab-url", "source-host", "gitlab-token-env", "gitlab-template-ref"} {
 			if cmd.Flags().Changed(name) {
 				return app.failure(fmt.Errorf("--%s is only supported by compatible source frontends", name), true)
 			}
@@ -330,8 +347,15 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 		if err != nil {
 			return app.failure(fmt.Errorf("read shell option: %w", err), true)
 		}
+		var resolver gitlabfrontend.SourceResolver
+		if s.Frontend == "gitlab" {
+			resolver, err = app.sourceResolver(cmd, s)
+			if err != nil {
+				return app.failure(err, true)
+			}
+		}
 		frontends = map[string]engine.Frontend{
-			"json": jsonfrontend.Frontend{}, "gitlab": gitlabfrontend.Frontend{Shell: shell},
+			"json": jsonfrontend.Frontend{}, "gitlab": gitlabfrontend.Frontend{Shell: shell, Resolver: resolver},
 		}
 	}
 	frontend, exists := frontends[s.Frontend]
@@ -371,13 +395,26 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 	}
 	runnerOptions := engine.Options{
 		Backends: map[string]engine.Backend{"local": backend}, Events: app.reporter, Output: app.reporter.Output,
-		Secrets: provider, Workspaces: workspaces,
+		Secrets: provider, Workspaces: workspaces, Runners: runners, Deployments: engine.NewLocalDeployments(),
+	}
+	if sources, ok := workspaces.(engine.SourcePreparer); ok && s.WorkspaceSeed != "empty" {
+		runnerOptions.Sources = sources
 	}
 	runner, err := engine.New(runnerOptions)
 	if err != nil {
 		return app.failure(err, false)
 	}
-	planned, err := runner.Plan(cmd.Context(), engine.PlanRequest{Workflow: loaded.Workflow, Jobs: selected, Backend: s.Backend, SecretGrants: grants})
+	identity := s.File
+	if !filepath.IsAbs(identity) {
+		identity = filepath.Join(s.Workspace, identity)
+	}
+	if canonical, err := filepath.EvalSymlinks(identity); err == nil {
+		identity = canonical
+	}
+	planned, err := runner.Plan(cmd.Context(), engine.PlanRequest{
+		Workflow: loaded.Workflow, Jobs: selected, Backend: s.Backend, SecretGrants: grants,
+		WorkflowIdentity: identity, ChildSecretGrants: childGrants,
+	})
 	app.outcome.Diagnostics = append(app.outcome.Diagnostics, planned.Diagnostics...)
 	if err != nil {
 		return app.failure(err, false)
@@ -400,7 +437,7 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 	if operation == "plan" {
 		jobs := make([]plannedJob, 0, len(planned.Plan.Jobs()))
 		for _, job := range planned.Plan.Jobs() {
-			jobs = append(jobs, plannedJob{Job: job.Job(), Backend: job.Backend()})
+			jobs = append(jobs, plannedJob{Job: job.Job(), Backend: job.Backend(), Runner: job.Runner()})
 		}
 		data := map[string]any{"jobs": jobs, "sources": loaded.Sources}
 		if planned.Plan.Name() != "" {
@@ -462,6 +499,10 @@ func (app *application) executionBackend(s settings.Settings, environment map[st
 	baseEnv := make(map[string]string)
 	if path, present := app.options.LookupEnv("PATH"); present {
 		baseEnv["PATH"] = path
+	}
+	if s.Frontend == "gitlab" {
+		// The frontend applies pipeline variables and child forwarding per job.
+		environment = nil
 	}
 	for name, value := range environment {
 		for existing := range baseEnv {

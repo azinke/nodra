@@ -244,11 +244,15 @@ type Frontend interface {
 }
 
 type Options struct {
-    Backends map[string]Backend
-    Secrets  secret.Provider
-    Events   EventSink
-    Output   func(context.Context, JobIdentity) (JobOutput, error)
-    Storage  storage.Store
+    Backends    map[string]Backend
+    Runners     map[string]RunnerProfile
+    Secrets     secret.Provider
+    Events      EventSink
+    Output      func(context.Context, JobIdentity) (JobOutput, error)
+    Workspaces  WorkspaceProvider
+    Files       FileStore
+    Sources     SourcePreparer
+    Deployments DeploymentProvider
 }
 
 type EventSink interface {
@@ -276,10 +280,10 @@ contains a plan and diagnostics. Error-severity diagnostics mean no executable w
 is returned. Fatal source, transport, or infrastructure failures use `error`; command failure
 is represented by `JobResult` with exit status. A failed run still returns partial results.
 
-The engine constructor takes explicit backend bindings, a secret resolver, optional storage,
-and output/event consumers. No concrete GitLab, keyring, environment, or storage adapter is
-necessary for programmatic execution. A nil store disables persistence; requests requiring
-persistence fail explicitly rather than silently discarding data.
+The engine constructor takes explicit backend bindings, a secret resolver, optional workspace
+and transfer providers, and output/event consumers. No concrete GitLab, keyring, environment,
+or storage adapter is necessary for programmatic execution. Missing providers required by
+selected jobs fail explicitly rather than silently discarding data.
 `engine.New(Options)` validates and copies these bindings. `PlanRequest` names a default
 backend and optional per-job overrides; the CLI's `--backend local` sets that default.
 Each planned job records its chosen backend name and requirements, not credentials or live
@@ -291,8 +295,8 @@ depend on these contracts, but the engine never imports a frontend implementatio
 `PlanRequest.SecretGrants` explicitly maps each job's logical secret binding to an authorized
 `secret.Ref`. References requested by workflows cannot authorize themselves: ungranted
 bindings are plan errors. Only trusted flags/user settings or embedding code create grants.
-The plan records these references, never their values. `RunOptions.SecretGrants` must supply
-matching grants again at execution; a plan alone is not authorization.
+The plan records these references, never their values. The configured secret provider resolves
+approved references at execution. Child pipelines do not inherit their parent's grants.
 
 The composition API supports named jobs, dependency references, typed shell actions,
 environment/secret bindings, and namespaced sub-workflows. Reject duplicate IDs, dangling
@@ -307,6 +311,43 @@ goal, not a promise of Dagger's engine or caching semantics.
 Initially portable actions are commands executed by a backend. Arbitrary in-process Go
 callbacks are deferred: they cannot transparently move to a container or remote worker.
 Additional action kinds require typed contracts and explicit backend capability checks.
+
+### Local provider compatibility
+
+Provider compatibility is split into independently checked capabilities rather than treating
+accepted YAML as executable support. Informational omissions produce source-marked warnings.
+Unavailable execution requirements remain on the neutral job and prevent planning; dropping
+an identity, routing, selection, deployment, or publication requirement is not a fallback.
+
+The local extensions retain the existing command action and add ordered named command steps
+and typed child workflows. Frontends own provider syntax and child-source resolution. The
+engine owns step ordering, job-level retries, cancellation, child ownership, and shared
+execution limits. A trigger is not implemented by recursively spawning the CLI. Child jobs
+do not inherit secret grants or manual approvals.
+
+Runner profiles bind tags to configured backends, capacity, bounded queue waits, and
+controller-supplied workflow restrictions. Matching requires every requested tag; an untagged
+job requires an explicit untagged policy when profiles are configured. Profiles are local
+execution slots, not a distributed worker protocol or an isolation boundary. Tags are routing
+labels, not authorization. Runner limits apply across overlapping runs on the same engine;
+separate CLI processes do not share those limits.
+
+Source preparation is separate from workspace allocation. Deferred workspaces start empty;
+pre-source hooks run before a `SourcePreparer` materializes the run's source snapshot, followed
+by cache/artifact restoration and job execution. The local adapter materializes a local
+snapshot; it does not pretend to fetch or check out a remote Git revision. Hook-created paths
+must not conflict with source paths. Shared workspaces cannot supply this lifecycle.
+
+Remote GitLab configuration uses an explicitly injected source resolver, independently of
+local job execution. Project and component sources retain repository/revision context for
+nested includes. Fetching is opt-in, host-scoped, bounded, and digest-recorded; credentials
+are neither source identities nor cache content. Offline requests must use cached sources or
+fail explicitly. Remote configuration is executable input and must be trusted accordingly.
+
+Environment operations use a deployment-provider port. Local environment state is not a
+GitLab deployment record. Release publication, Pages hosting, external identities, and DAST
+configuration require real service adapters; producing local files does not satisfy those
+capabilities. See the [CLI compatibility contract](cli.md) for precise supported forms.
 
 ## Execution and lifecycle
 

@@ -1,0 +1,163 @@
+package gitlab
+
+import (
+	"errors"
+	"fmt"
+	"io/fs"
+	"sort"
+	"strings"
+
+	"github.com/azinke/nodra/pkg/engine"
+	"github.com/azinke/nodra/pkg/workflow"
+)
+
+const (
+	maxChildDepth     = 8
+	maxChildPipelines = 128
+)
+
+type pipelineCompiler struct {
+	loader      *sourceLoader
+	files       fs.FS
+	shell       string
+	root        string
+	active      map[string]bool
+	depth       int
+	children    int
+	diagnostics []workflow.Diagnostic
+	sourceErr   error
+}
+
+func (compiler *pipelineCompiler) compile(config map[string]any, variables map[string]string, invocation engine.InvocationContext, origin string) (workflow.Workflow, []workflow.Diagnostic, error) {
+	value, err := resolveReferences(config)
+	if err != nil {
+		return workflow.Workflow{}, invalid("gitlab.reference.invalid", err.Error(), "").Diagnostics, nil
+	}
+	config = value.(map[string]any)
+	origins := compiler.loader.origins
+	var metadata lowerMetadata
+	metadata.trigger = func(name string, raw any, _ map[string]string, yamlVariables, pipelineVariables map[string]string) (*workflow.Trigger, error) {
+		mark := origins[name]
+		if mark.file == "" {
+			// Matrix jobs use the source mark of their unexpanded definition.
+			longest := 0
+			for base, candidate := range origins {
+				if len(base) > longest && (strings.HasPrefix(name, base+"[") || strings.HasPrefix(name, base+": [")) {
+					mark = candidate
+					longest = len(base)
+				}
+			}
+		}
+		childOrigin := mark.file
+		if childOrigin == "" {
+			childOrigin = origin
+		}
+		return compiler.loadChild(raw, yamlVariables, pipelineVariables, invocation, childOrigin)
+	}
+	jobs, diagnostics := lower(
+		config, compiler.root, compiler.files, variables, invocation,
+		compiler.loader.repositoryIndex, &compiler.loader.globChecks, compiler.shell, &metadata,
+	)
+	diagnostics = append(metadata.warnings, diagnostics...)
+	attachSourceMarks(diagnostics, origins, origin)
+	if compiler.sourceErr != nil {
+		return workflow.Workflow{}, diagnostics, compiler.sourceErr
+	}
+	if hasDiagnosticErrors(diagnostics) {
+		return workflow.Workflow{}, diagnostics, nil
+	}
+	if len(jobs) == 0 {
+		diagnostics = append(diagnostics, diagnostic("gitlab.jobs.empty", "configuration does not define any runnable jobs", ""))
+		attachSourceMarks(diagnostics, origins, origin)
+		return workflow.Workflow{}, diagnostics, nil
+	}
+	graph, err := workflow.NewWithPolicies(jobs, metadata.name, metadata.variables, metadata.policies)
+	if err != nil {
+		var validation *workflow.ValidationError
+		if !errors.As(err, &validation) {
+			return workflow.Workflow{}, diagnostics, err
+		}
+		items := validation.Diagnostics()
+		attachSourceMarks(items, origins, origin)
+		return workflow.Workflow{}, append(diagnostics, items...), nil
+	}
+	return graph, diagnostics, nil
+}
+
+func (compiler *pipelineCompiler) loadChild(raw any, yamlVariables, pipelineVariables map[string]string, invocation engine.InvocationContext, origin string) (*workflow.Trigger, error) {
+	if err := compiler.loader.ctx.Err(); err != nil {
+		return nil, err
+	}
+	spec, err := parseTrigger(raw)
+	if err != nil {
+		return nil, err
+	}
+	if compiler.depth >= maxChildDepth || compiler.children >= maxChildPipelines {
+		return nil, errors.New("local child pipelines exceed the limit of 8 levels or 128 pipelines")
+	}
+	forwarded := make(map[string]string)
+	if spec.YAMLVariables {
+		for key, value := range yamlVariables {
+			forwarded[key] = value
+		}
+	}
+	if spec.PipelineVariables {
+		for key, value := range pipelineVariables {
+			forwarded[key] = value
+		}
+	}
+	delete(forwarded, "CI_JOB_NAME")
+	delete(forwarded, "CI_JOB_STAGE")
+	forwarded["CI_PIPELINE_SOURCE"] = "parent_pipeline"
+	invocation.Event = "parent_pipeline"
+	childVariables := gitLabVariables(forwarded, invocation)
+	childVariables["CI_PROJECT_DIR"] = workflow.WorkspacePlaceholder
+	previousOrigins, previousVariables, previousInvocation := compiler.loader.origins, compiler.loader.variables, compiler.loader.invocation
+	compiler.loader.origins = make(map[string]sourceMark)
+	compiler.loader.variables = gitLabVariables(forwarded, invocation)
+	compiler.loader.variables["CI_PROJECT_DIR"] = compiler.root
+	compiler.loader.invocation = invocation
+	defer func() {
+		compiler.loader.origins, compiler.loader.variables, compiler.loader.invocation = previousOrigins, previousVariables, previousInvocation
+	}()
+	config, err := compiler.loader.loadPipelineIncludes(spec.Includes, origin)
+	if err != nil {
+		var invalid configError
+		if !errors.As(err, &invalid) && compiler.sourceErr == nil {
+			compiler.sourceErr = fmt.Errorf("load local child pipeline: %w", err)
+		}
+		return nil, fmt.Errorf("load local child pipeline: %w", err)
+	}
+	identities := make([]string, 0, len(compiler.loader.origins))
+	for _, mark := range compiler.loader.origins {
+		identities = append(identities, mark.file)
+	}
+	sort.Strings(identities)
+	key := strings.Join(identities, "\x00")
+	if compiler.active[key] {
+		return nil, errors.New("local child pipeline source cycle detected")
+	}
+	compiler.active[key] = true
+	defer delete(compiler.active, key)
+	compiler.depth++
+	compiler.children++
+	defer func() { compiler.depth-- }()
+	graph, diagnostics, err := compiler.compile(config, childVariables, invocation, origin)
+	compiler.diagnostics = append(compiler.diagnostics, diagnostics...)
+	if err != nil {
+		return nil, err
+	}
+	if hasDiagnosticErrors(diagnostics) {
+		return nil, errors.New("local child pipeline is invalid; see its source diagnostics")
+	}
+	return &workflow.Trigger{Workflow: &graph, Strategy: spec.Strategy}, nil
+}
+
+func hasDiagnosticErrors(diagnostics []workflow.Diagnostic) bool {
+	for _, item := range diagnostics {
+		if item.Severity == workflow.SeverityError {
+			return true
+		}
+	}
+	return false
+}

@@ -1,0 +1,743 @@
+package gitlab
+
+import (
+	"errors"
+	"fmt"
+	"regexp"
+	"sort"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/azinke/nodra/pkg/workflow"
+)
+
+const maxKeywordItems = 100
+
+var stepNamePattern = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
+
+// lowerKeywords keeps unavailable hosted capabilities in the workflow so that
+// planning cannot accidentally turn a deployment or publication into a script.
+func lowerKeywords(name string, raw map[string]any, env map[string]string, shell string, metadata *lowerMetadata, forwarding triggerVariables) (workflow.Job, []workflow.Diagnostic, error) {
+	job := workflow.Job{}
+	if env == nil {
+		env = make(map[string]string)
+	}
+	var warnings []workflow.Diagnostic
+	if _, trigger := raw["trigger"]; trigger {
+		if _, exists := raw["dependencies"]; exists {
+			return job, warnings, errors.New("trigger dependencies require unsupported cross-pipeline artifact transfer")
+		}
+		for _, key := range []string{
+			"script", "before_script", "after_script", "image", "tags", "retry", "timeout", "resource_group",
+			"artifacts", "cache", "hooks", "secrets", "environment", "coverage",
+			"release", "pages", "publish", "id_tokens", "identity", "dast_configuration",
+		} {
+			if _, exists := raw[key]; exists {
+				return job, warnings, fmt.Errorf("trigger cannot be combined with %s; operational execution is not supported for local control jobs", key)
+			}
+		}
+	}
+	unavailable := func(keyword, reason string) {
+		job.Requirements = append(job.Requirements, keyword)
+		warnings = append(warnings, warning("gitlab.keyword.unavailable", fmt.Sprintf("job %q keyword %q requires %s; this job cannot run locally", name, keyword, reason), name))
+	}
+	var err error
+	if value, exists := raw["tags"]; exists {
+		job.Tags, err = runnerTags(value, env)
+		if err != nil {
+			return job, warnings, err
+		}
+	}
+	if value, exists := raw["coverage"]; exists {
+		job.Coverage, err = coveragePattern(value)
+		if err != nil {
+			return job, warnings, err
+		}
+	}
+	if value, exists := raw["environment"]; exists {
+		job.Environment, err = environmentValue(value, env)
+		if err != nil {
+			return job, warnings, err
+		}
+		if job.Environment != nil {
+			env["CI_ENVIRONMENT_NAME"] = job.Environment.Name
+			env["CI_ENVIRONMENT_URL"] = job.Environment.URL
+			env["CI_ENVIRONMENT_ACTION"] = job.Environment.Action
+			if job.Environment.OnStop != "" {
+				unavailable("environment:on_stop", "a hosted environment stop-job scheduler")
+			}
+			if job.Environment.AutoStopIn > 0 {
+				unavailable("environment:auto_stop_in", "a hosted environment auto-stop scheduler")
+			}
+		}
+	}
+	if value, exists := raw["hooks"]; exists {
+		job.Hooks, err = hooksValue(value, env, shell)
+		if err != nil {
+			return job, warnings, err
+		}
+	}
+	if value, exists := raw["secrets"]; exists {
+		var providers []string
+		job.Secrets, providers, err = secretsValue(value)
+		if err != nil {
+			return job, warnings, err
+		}
+		for _, provider := range providers {
+			unavailable("secrets:"+provider, "a configured "+provider+" secret provider")
+		}
+	}
+	for _, keyword := range []string{"release", "pages", "publish", "id_tokens", "identity", "dast_configuration"} {
+		if value, exists := raw[keyword]; exists {
+			if err := validateUnavailableKeyword(keyword, value); err != nil {
+				return job, warnings, err
+			}
+			if keyword != "pages" || value != false {
+				unavailable(keyword, "the GitLab "+keyword+" service")
+			} else {
+				warnings = append(warnings, warning("gitlab.pages.disabled", fmt.Sprintf("job %q keyword %q is false; Pages publication is disabled and the ordinary job can run locally", name, keyword), name))
+			}
+		}
+	}
+	if name == "pages" {
+		if _, exists := raw["pages"]; !exists {
+			unavailable("pages", "the GitLab Pages publication service")
+		}
+	}
+	if value, exists := raw["run"]; exists {
+		for _, key := range []string{"script", "before_script", "after_script", "trigger"} {
+			if _, mixed := raw[key]; mixed {
+				return job, warnings, fmt.Errorf("run cannot be combined with %s (including inherited defaults)", key)
+			}
+		}
+		var references bool
+		job.Steps, references, err = runSteps(value, env, raw["image"], shell)
+		if err != nil {
+			return job, warnings, err
+		}
+		if references {
+			unavailable("run:step", "a predefined or remote step runner")
+		}
+		job.Action.Env = env
+		job.Action.Image, err = imageName(raw["image"], env)
+	} else if value, exists := raw["trigger"]; exists {
+		if _, err := parseTrigger(value); err != nil {
+			return job, warnings, err
+		}
+		if metadata.trigger == nil {
+			return job, warnings, errors.New("trigger requires the child-pipeline source loader")
+		}
+		job.Trigger, err = metadata.trigger(name, value, env, forwarding.YAML, forwarding.Pipeline)
+		job.Action.Env = env
+		if err == nil {
+			job.Action.Image, err = imageName(raw["image"], env)
+		}
+	} else {
+		job.Action, err = lowerCommand(raw, env, shell)
+	}
+	return job, warnings, err
+}
+
+func boundedStrings(value any, field string, maximum int) ([]string, error) {
+	switch value.(type) {
+	case []any, []string:
+	default:
+		return nil, fmt.Errorf("%s must be an array of strings", field)
+	}
+	var items []string
+	var err error
+	if list, ok := value.([]string); ok {
+		items = append([]string(nil), list...)
+	} else {
+		items, err = stringList(value, field)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(items) == 0 || len(items) > maximum {
+		return nil, fmt.Errorf("%s must contain from 1 to %d entries", field, maximum)
+	}
+	for _, item := range items {
+		if strings.TrimSpace(item) == "" || len(item) > 1024 || strings.ContainsRune(item, 0) {
+			return nil, fmt.Errorf("%s entries must be non-empty, NUL-free strings of at most 1024 bytes", field)
+		}
+	}
+	return items, nil
+}
+
+func runnerTags(value any, env map[string]string) ([]string, error) {
+	switch list := value.(type) {
+	case []any:
+		if len(list) == 0 {
+			return []string{}, nil
+		}
+	case []string:
+		if len(list) == 0 {
+			return []string{}, nil
+		}
+	}
+	tags, err := boundedStrings(value, "tags", 49)
+	if err != nil {
+		return nil, err
+	}
+	seen := make(map[string]bool)
+	for i, tag := range tags {
+		tag, err = expandStringBounded(tag, env)
+		if err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(tag) == "" || len(tag) > 255 || strings.ContainsRune(tag, 0) {
+			return nil, errors.New("tags must expand to non-empty, NUL-free strings of at most 255 bytes")
+		}
+		if seen[tag] {
+			return nil, fmt.Errorf("duplicate runner tag %q", tag)
+		}
+		seen[tag], tags[i] = true, tag
+	}
+	return tags, nil
+}
+
+func coveragePattern(value any) (string, error) {
+	pattern, ok := value.(string)
+	if !ok || len(pattern) < 3 || len(pattern) > 4096 || pattern[0] != '/' || pattern[len(pattern)-1] != '/' {
+		return "", errors.New("coverage must be a /RE2 expression/ of at most 4096 bytes")
+	}
+	pattern = pattern[1 : len(pattern)-1]
+	if _, err := regexp.Compile(pattern); err != nil {
+		return "", fmt.Errorf("coverage must be a valid RE2 expression: %w", err)
+	}
+	return pattern, nil
+}
+
+func environmentValue(value any, env map[string]string) (*workflow.Environment, error) {
+	if value == nil {
+		return nil, nil
+	}
+	mapping := configMap(value)
+	if text, ok := value.(string); ok {
+		mapping = map[string]any{"name": text}
+	}
+	if mapping == nil {
+		return nil, errors.New("environment must be a name or mapping")
+	}
+	result := &workflow.Environment{Action: "start"}
+	for key := range mapping {
+		if !set("name", "url", "action", "on_stop", "auto_stop_in")[key] {
+			return nil, fmt.Errorf("environment keyword %q is not supported", key)
+		}
+	}
+	expansionEnv := make(map[string]string, len(env)+2)
+	for key, value := range env {
+		expansionEnv[key] = value
+	}
+	expansionEnv["CI_ENVIRONMENT_ACTION"] = result.Action
+	for _, key := range []string{"name", "action", "url", "on_stop", "auto_stop_in"} {
+		raw, exists := mapping[key]
+		if !exists {
+			continue
+		}
+		text, ok := raw.(string)
+		if !ok || strings.TrimSpace(text) == "" || len(text) > 4096 {
+			return nil, fmt.Errorf("environment:%s must be a non-empty string of at most 4096 bytes", key)
+		}
+		text, err := substituteVariables(text, func(name string) (string, bool, error) {
+			value, provided := expansionEnv[name]
+			if name == "CI_ENVIRONMENT_SLUG" && !provided {
+				return "", false, errors.New("CI_ENVIRONMENT_SLUG requires an explicit supplied value; GitLab-generated random/truncated slugs are not supported locally")
+			}
+			return value, true, nil
+		}, false, true)
+		if err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(text) == "" || len(text) > 4096 || strings.ContainsRune(text, 0) {
+			return nil, fmt.Errorf("environment:%s must expand to a non-empty NUL-free string of at most 4096 bytes", key)
+		}
+		switch key {
+		case "name":
+			if utf8.RuneCountInString(text) > 255 {
+				return nil, errors.New("environment:name must not exceed 255 characters")
+			}
+			result.Name = text
+			expansionEnv["CI_ENVIRONMENT_NAME"] = text
+		case "url":
+			result.URL = text
+		case "action":
+			if !set("start", "stop", "prepare", "verify", "access")[text] {
+				return nil, fmt.Errorf("environment:action %q is not supported", text)
+			}
+			result.Action = text
+			expansionEnv["CI_ENVIRONMENT_ACTION"] = text
+		case "on_stop":
+			result.OnStop = text
+		case "auto_stop_in":
+			if text == "never" {
+				continue
+			}
+			duration, err := timeoutValue(text)
+			if err != nil || duration <= 0 {
+				return nil, errors.New("environment:auto_stop_in must be never or a positive duration of at most 30 days")
+			}
+			result.AutoStopIn = duration
+		}
+	}
+	if result.Name == "" {
+		return nil, errors.New("environment requires a non-empty name")
+	}
+	return result, nil
+}
+
+func hooksValue(value any, env map[string]string, shell string) (*workflow.Hooks, error) {
+	mapping := configMap(value)
+	if mapping == nil || len(mapping) != 1 {
+		return nil, errors.New("hooks supports only pre_get_sources_script")
+	}
+	value, exists := mapping["pre_get_sources_script"]
+	if !exists {
+		return nil, errors.New("hooks supports only pre_get_sources_script")
+	}
+	commands, err := flattenNestedStringList(value, "hooks:pre_get_sources_script", maxNestedScriptDepth)
+	if err != nil || len(commands) == 0 {
+		return nil, errors.New("hooks:pre_get_sources_script requires a non-empty script")
+	}
+	return &workflow.Hooks{PreGetSources: []workflow.Command{{
+		Path: shell, Args: []string{"-e", "-c", strings.Join(commands, "\n")}, Env: env,
+	}}}, nil
+}
+
+func runSteps(value any, env map[string]string, image any, shell string) ([]workflow.Step, bool, error) {
+	list, ok := value.([]any)
+	if !ok || len(list) == 0 || len(list) > maxKeywordItems {
+		return nil, false, errors.New("run requires from 1 to 100 step mappings")
+	}
+	steps := make([]workflow.Step, 0, len(list))
+	seen := make(map[string]bool)
+	references := false
+	for _, item := range list {
+		mapping := configMap(item)
+		if mapping == nil {
+			return nil, false, errors.New("run entries must be mappings")
+		}
+		for key := range mapping {
+			if !set("name", "script", "env", "step", "inputs")[key] {
+				return nil, false, fmt.Errorf("run keyword %q is not supported", key)
+			}
+		}
+		name, ok := mapping["name"].(string)
+		if !ok || !stepNamePattern.MatchString(name) || len(name) > 255 || seen[name] {
+			return nil, false, errors.New("run step names must be unique identifiers of at most 255 bytes")
+		}
+		seen[name] = true
+		stepEnv := make(map[string]string, len(env))
+		for key, value := range env {
+			stepEnv[key] = value
+		}
+		if rawEnv, exists := mapping["env"]; exists {
+			values := configMap(rawEnv)
+			if values == nil || len(values) > maxKeywordItems {
+				return nil, false, errors.New("run:env must be a mapping of at most 100 string values")
+			}
+			for key, value := range values {
+				text, ok := value.(string)
+				if !ok || !variableNamePattern.MatchString(key) {
+					return nil, false, errors.New("run:env requires valid environment names and string values")
+				}
+				expanded, err := expandStringBounded(text, env)
+				if err != nil {
+					return nil, false, err
+				}
+				stepEnv[key] = expanded
+			}
+		}
+		_, hasScript := mapping["script"]
+		rawReference, hasReference := mapping["step"]
+		if hasScript == hasReference {
+			return nil, false, errors.New("run steps require exactly one of script or step")
+		}
+		if hasReference {
+			reference, ok := rawReference.(string)
+			if !ok || strings.TrimSpace(reference) == "" || len(reference) > 4096 {
+				return nil, false, errors.New("run:step must be a non-empty reference of at most 4096 bytes")
+			}
+			if inputs, exists := mapping["inputs"]; exists && configMap(inputs) == nil {
+				return nil, false, errors.New("run:inputs must be a mapping")
+			}
+			references = true
+			steps = append(steps, workflow.Step{Name: name, Command: workflow.Command{Path: shell, Args: []string{"-c", "exit 1"}, Env: stepEnv}})
+			continue
+		}
+		if _, exists := mapping["inputs"]; exists {
+			return nil, false, errors.New("run:inputs requires a predefined step reference")
+		}
+		command, err := lowerCommand(map[string]any{"script": mapping["script"], "image": image}, stepEnv, shell)
+		if err != nil {
+			return nil, false, fmt.Errorf("run step %q: %w", name, err)
+		}
+		if command.Image != "" {
+			command.Env["CI_JOB_IMAGE"] = command.Image
+		}
+		steps = append(steps, workflow.Step{Name: name, Command: command})
+	}
+	return steps, references, nil
+}
+
+func secretsValue(value any) (map[string]string, []string, error) {
+	mapping := configMap(value)
+	if mapping == nil || len(mapping) == 0 || len(mapping) > maxKeywordItems {
+		return nil, nil, errors.New("secrets must contain from 1 to 100 destination mappings")
+	}
+	bindings := make(map[string]string)
+	providers := make(map[string]bool)
+	for destination, value := range mapping {
+		if !variableNamePattern.MatchString(destination) {
+			return nil, nil, fmt.Errorf("invalid secret destination %q", destination)
+		}
+		definition := configMap(value)
+		if definition == nil {
+			return nil, nil, fmt.Errorf("secrets:%s must be a provider mapping", destination)
+		}
+		provider := ""
+		for key, raw := range definition {
+			switch key {
+			case "file":
+				if _, ok := raw.(bool); !ok {
+					return nil, nil, errors.New("secrets:file must be a boolean")
+				}
+			case "token":
+				if text, ok := raw.(string); !ok || text == "" {
+					return nil, nil, errors.New("secrets:token must be a non-empty string")
+				}
+			case "nodra", "vault", "gcp_secret_manager", "azure_key_vault", "aws_secrets_manager":
+				if provider != "" {
+					return nil, nil, errors.New("each secret must declare exactly one provider")
+				}
+				provider = key
+			default:
+				return nil, nil, fmt.Errorf("secret provider keyword %q is not supported", key)
+			}
+		}
+		if provider == "" {
+			return nil, nil, errors.New("each secret must declare a provider")
+		}
+		if provider != "nodra" {
+			if err := validateSecretProvider(provider, definition[provider]); err != nil {
+				return nil, nil, err
+			}
+			providers[provider] = true
+			continue
+		}
+		binding, ok := definition["nodra"].(string)
+		if !ok || strings.TrimSpace(binding) == "" || len(binding) > 255 || strings.ContainsRune(binding, 0) {
+			return nil, nil, errors.New("secrets:nodra requires a non-empty logical binding of at most 255 bytes")
+		}
+		if definition["file"] != false {
+			return nil, nil, errors.New("secrets:nodra requires explicit file: false; file secrets are unavailable")
+		}
+		if _, exists := definition["token"]; exists {
+			return nil, nil, errors.New("secrets:nodra does not support token")
+		}
+		if _, exists := bindings[binding]; exists {
+			return nil, nil, fmt.Errorf("secret binding %q is mapped more than once", binding)
+		}
+		bindings[binding] = destination
+	}
+	names := make([]string, 0, len(providers))
+	for provider := range providers {
+		names = append(names, provider)
+	}
+	sort.Strings(names)
+	return bindings, names, nil
+}
+
+func validateSecretProvider(provider string, value any) error {
+	if provider == "vault" {
+		if text, ok := value.(string); ok && strings.TrimSpace(text) != "" && len(text) <= 4096 {
+			return nil
+		}
+	}
+	mapping := configMap(value)
+	fields := map[string][]string{
+		"vault":               {"engine", "path", "field"},
+		"gcp_secret_manager":  {"name", "version"},
+		"azure_key_vault":     {"name", "version"},
+		"aws_secrets_manager": {"secret_id", "version_id", "version_stage", "region", "role_arn", "role_session_name", "field"},
+	}
+	if mapping == nil || len(mapping) == 0 {
+		return fmt.Errorf("secrets:%s must be a non-empty provider mapping", provider)
+	}
+	for key, value := range mapping {
+		allowed := false
+		for _, candidate := range fields[provider] {
+			allowed = allowed || candidate == key
+		}
+		if !allowed {
+			return fmt.Errorf("secrets:%s keyword %q is not supported", provider, key)
+		}
+		if provider == "vault" && key == "engine" {
+			engine := configMap(value)
+			if engine == nil || len(engine) == 0 {
+				return errors.New("secrets:vault:engine must be a mapping")
+			}
+			for field, raw := range engine {
+				text, ok := raw.(string)
+				if (field != "name" && field != "path") || !ok || text == "" {
+					return errors.New("secrets:vault:engine supports non-empty name and path strings")
+				}
+			}
+		} else if version, ok := integerValue(value); provider == "gcp_secret_manager" && key == "version" && ok && version > 0 {
+			continue
+		} else if text, ok := value.(string); !ok || strings.TrimSpace(text) == "" || len(text) > 4096 {
+			return fmt.Errorf("secrets:%s:%s must be a non-empty string", provider, key)
+		}
+	}
+	required := []string{"name"}
+	if provider == "vault" {
+		required = []string{"path", "field"}
+	} else if provider == "aws_secrets_manager" {
+		required = []string{"secret_id"}
+	}
+	for _, key := range required {
+		if _, exists := mapping[key]; !exists {
+			return fmt.Errorf("secrets:%s requires %s", provider, key)
+		}
+	}
+	return nil
+}
+
+func validateUnavailableKeyword(keyword string, value any) error {
+	nonemptyString := func(value any) bool {
+		text, ok := value.(string)
+		return ok && strings.TrimSpace(text) != "" && len(text) <= 4096
+	}
+	switch keyword {
+	case "identity":
+		if !nonemptyString(value) || value != "google_cloud" {
+			return errors.New("identity supports only google_cloud")
+		}
+		return nil
+	case "publish":
+		if !nonemptyString(value) {
+			return errors.New("publish must be a non-empty path string")
+		}
+		return nil
+	case "pages":
+		if _, ok := value.(bool); ok {
+			return nil
+		}
+	}
+	mapping := configMap(value)
+	if mapping == nil || len(mapping) == 0 || len(mapping) > maxKeywordItems {
+		return fmt.Errorf("%s must be a non-empty mapping of at most 100 entries", keyword)
+	}
+	if keyword == "id_tokens" {
+		for name, raw := range mapping {
+			token := configMap(raw)
+			if !variableNamePattern.MatchString(name) || token == nil || len(token) != 1 {
+				return errors.New("id_tokens entries require valid environment names and an aud field")
+			}
+			if nonemptyString(token["aud"]) {
+				continue
+			}
+			if _, err := boundedStrings(token["aud"], "id_tokens:aud", maxKeywordItems); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	allowed := map[string]map[string]bool{
+		"release":            set("tag_name", "name", "description", "ref", "milestones", "released_at", "assets"),
+		"pages":              set("publish", "path_prefix", "expire_in"),
+		"dast_configuration": set("site_profile", "scanner_profile"),
+	}
+	for key, raw := range mapping {
+		if !allowed[keyword][key] {
+			return fmt.Errorf("%s keyword %q is not supported", keyword, key)
+		}
+		if keyword == "release" && key == "milestones" {
+			if _, err := boundedStrings(raw, "release:milestones", maxKeywordItems); err != nil {
+				return err
+			}
+		} else if keyword == "release" && key == "assets" {
+			if err := validateReleaseAssets(raw); err != nil {
+				return err
+			}
+		} else if !nonemptyString(raw) {
+			return fmt.Errorf("%s:%s must be a non-empty string", keyword, key)
+		}
+	}
+	if keyword == "release" && !nonemptyString(mapping["tag_name"]) {
+		return errors.New("release requires tag_name")
+	}
+	return nil
+}
+
+func validateReleaseAssets(value any) error {
+	mapping := configMap(value)
+	if mapping == nil || len(mapping) != 1 {
+		return errors.New("release:assets supports only links")
+	}
+	links, ok := mapping["links"].([]any)
+	if !ok || len(links) == 0 || len(links) > maxKeywordItems {
+		return errors.New("release:assets:links requires from 1 to 100 link mappings")
+	}
+	for _, raw := range links {
+		link := configMap(raw)
+		if link == nil {
+			return errors.New("release asset links must be mappings")
+		}
+		for key, value := range link {
+			text, ok := value.(string)
+			if !set("name", "url", "filepath", "link_type")[key] || !ok || strings.TrimSpace(text) == "" || len(text) > 4096 {
+				return errors.New("release asset links support non-empty name, url, filepath and link_type strings")
+			}
+		}
+		for _, key := range []string{"name", "url"} {
+			if _, exists := link[key]; !exists {
+				return fmt.Errorf("release asset links require %s", key)
+			}
+		}
+	}
+	return nil
+}
+
+type triggerDefinition struct {
+	Includes          []any
+	Strategy          string
+	YAMLVariables     bool
+	PipelineVariables bool
+}
+
+type triggerVariables struct {
+	YAML     map[string]string
+	Pipeline map[string]string
+}
+
+func expandForwardVariables(definitions map[string]variable, env map[string]string) (map[string]string, error) {
+	result := make(map[string]string, len(definitions))
+	total := 0
+	for name, definition := range definitions {
+		value := definition.value
+		if definition.expand {
+			var err error
+			value, err = expandStringBounded(value, env)
+			if err != nil {
+				return nil, err
+			}
+		}
+		total += len(name) + len(value)
+		if total > 1<<20 {
+			return nil, errors.New("trigger YAML variables exceed 1 MiB")
+		}
+		result[name] = value
+	}
+	return result, nil
+}
+
+func parseTrigger(value any) (triggerDefinition, error) {
+	result := triggerDefinition{YAMLVariables: true}
+	mapping := configMap(value)
+	if mapping == nil {
+		return result, errors.New("trigger supports only a child-pipeline include mapping, not project triggers")
+	}
+	for key, raw := range mapping {
+		switch key {
+		case "include":
+			switch list := raw.(type) {
+			case []any:
+				result.Includes = append([]any(nil), list...)
+			default:
+				result.Includes = []any{raw}
+			}
+		case "strategy":
+			strategy, ok := raw.(string)
+			if !ok || !set("", "mirror", "depend")[strategy] {
+				return result, errors.New("trigger:strategy must be mirror or depend (or omitted)")
+			}
+			result.Strategy = strategy
+		case "forward":
+			forward := configMap(raw)
+			if forward == nil {
+				return result, errors.New("trigger:forward must be a mapping")
+			}
+			for key, raw := range forward {
+				enabled, ok := raw.(bool)
+				if !ok || !set("yaml_variables", "pipeline_variables")[key] {
+					return result, errors.New("trigger:forward supports only yaml_variables and pipeline_variables booleans")
+				}
+				if key == "yaml_variables" {
+					result.YAMLVariables = enabled
+				} else {
+					result.PipelineVariables = enabled
+				}
+			}
+		default:
+			return result, fmt.Errorf("trigger keyword %q requires unsupported multi-project or hosted trigger behavior", key)
+		}
+	}
+	if len(result.Includes) == 0 || len(result.Includes) > maxKeywordItems {
+		return result, errors.New("trigger:include requires from 1 to 100 local includes")
+	}
+	for i, raw := range result.Includes {
+		include := configMap(raw)
+		if text, ok := raw.(string); ok {
+			include = map[string]any{"local": text}
+		}
+		if include == nil {
+			return result, errors.New("trigger:include entries must be paths or source mappings")
+		}
+		source := ""
+		for key := range include {
+			if !set("local", "remote", "project", "template", "component", "file", "ref", "inputs", "rules", "integrity")[key] {
+				return result, fmt.Errorf("trigger:include:%s is not a supported child source", key)
+			}
+			if set("local", "remote", "project", "template", "component")[key] {
+				if source != "" {
+					return result, errors.New("trigger:include entries require exactly one source kind")
+				}
+				source = key
+			}
+		}
+		path, ok := include[source].(string)
+		if !ok || strings.TrimSpace(path) == "" || len(path) > 4096 || strings.ContainsRune(path, 0) {
+			return result, errors.New("trigger:include requires a non-empty source path")
+		}
+		if file, exists := include["file"]; exists {
+			if source != "project" {
+				return result, errors.New("trigger:include:file requires a project source")
+			}
+			switch file.(type) {
+			case string:
+				if text := file.(string); text == "" || len(text) > 4096 {
+					return result, errors.New("trigger:include:file requires a non-empty path")
+				}
+			default:
+				if _, err := boundedStrings(file, "trigger:include:file", maxKeywordItems); err != nil {
+					return result, err
+				}
+			}
+		} else if source == "project" {
+			return result, errors.New("trigger:include:project requires file")
+		}
+		if ref, exists := include["ref"]; exists {
+			if text, ok := ref.(string); source != "project" || !ok || text == "" || len(text) > 1024 {
+				return result, errors.New("trigger:include:ref requires a project source and non-empty ref")
+			}
+		}
+		if rules, exists := include["rules"]; exists {
+			list, ok := rules.([]any)
+			if !ok || len(list) > maxKeywordItems {
+				return result, errors.New("trigger:include:rules must be an array of at most 100 rules")
+			}
+		}
+		if integrity, exists := include["integrity"]; exists {
+			if text, ok := integrity.(string); source != "remote" || !ok || text == "" || len(text) > 1024 {
+				return result, errors.New("trigger:include:integrity requires a remote source and non-empty digest")
+			}
+		}
+		if inputs, exists := include["inputs"]; exists && configMap(inputs) == nil {
+			return result, errors.New("trigger:include:inputs must be a mapping")
+		}
+		result.Includes[i] = cloneMap(include)
+	}
+	return result, nil
+}

@@ -113,7 +113,13 @@ func applyDefaults(job, defaults map[string]any, inheritValue any) {
 		return
 	}
 	allowed, restricted := inheritedNames(inheritValue, "default")
+	_, trigger := job["trigger"]
 	for key, value := range defaults {
+		// GitLab bridge jobs inherit only applicable processable defaults,
+		// not runner scripts/images. Keep Nodra's default:variables extension.
+		if trigger && key != "interruptible" && key != "variables" {
+			continue
+		}
 		if restricted && !allowed[key] {
 			continue
 		}

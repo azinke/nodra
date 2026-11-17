@@ -136,6 +136,77 @@ func TestConcurrentAttemptsAreIsolated(t *testing.T) {
 	}
 }
 
+func TestDeferredSourcesMaterializeAfterHooksOnce(t *testing.T) {
+	source := t.TempDir()
+	writeFile(t, filepath.Join(source, "src", "input"), "snapshot")
+	manager := newManager(t, Options{
+		Root: filepath.Join(t.TempDir(), "workspaces"), Source: source, DeferredSources: true,
+	})
+	ctx := context.Background()
+	identity := engine.JobIdentity{RunID: "deferred", JobID: "build", Attempt: 1}
+	ws := prepare(t, manager, identity.RunID, identity.JobID, identity.Attempt)
+	defer manager.Finish(ctx, identity.RunID)
+	defer ws.Release(ctx, false)
+	if entries := listTree(t, ws.Path()); len(entries) != 0 {
+		t.Fatalf("sources were populated before hooks: %v", entries)
+	}
+	writeFile(t, filepath.Join(ws.Path(), "hook-marker"), "hook")
+	writeFile(t, filepath.Join(source, "src", "input"), "later source change")
+	invocation := engine.JobInvocation{Identity: identity, Workspace: ws.Path()}
+	for range 2 {
+		if err := manager.PrepareSources(ctx, invocation, engine.JobOutput{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := readFile(t, filepath.Join(ws.Path(), "src", "input")); got != "snapshot" {
+		t.Fatalf("materialization did not preserve the run snapshot: %q", got)
+	}
+	if got := readFile(t, filepath.Join(ws.Path(), "hook-marker")); got != "hook" {
+		t.Fatalf("hook marker changed: %q", got)
+	}
+	invocation.Workspace = t.TempDir()
+	if err := manager.PrepareSources(ctx, invocation, engine.JobOutput{}); err == nil {
+		t.Fatal("materialized sources outside the allocated attempt")
+	}
+}
+
+func TestDeferredSourcesRejectHookPathConflicts(t *testing.T) {
+	for _, symlink := range []bool{false, true} {
+		t.Run(fmt.Sprintf("symlink=%t", symlink), func(t *testing.T) {
+			if symlink && runtime.GOOS == "windows" {
+				t.Skip("symlinks require privileges on Windows")
+			}
+			source := t.TempDir()
+			writeFile(t, filepath.Join(source, "src", "input"), "source")
+			manager := newManager(t, Options{
+				Root: filepath.Join(t.TempDir(), "workspaces"), Source: source, DeferredSources: true,
+			})
+			ctx := context.Background()
+			identity := engine.JobIdentity{RunID: "conflict", JobID: "job", Attempt: 1}
+			ws := prepare(t, manager, identity.RunID, identity.JobID, identity.Attempt)
+			defer manager.Finish(ctx, identity.RunID)
+			defer ws.Release(ctx, false)
+			outside := t.TempDir()
+			if symlink {
+				if err := os.Symlink(outside, filepath.Join(ws.Path(), "src")); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				writeFile(t, filepath.Join(ws.Path(), "src", "hook"), "do not replace")
+			}
+			err := manager.PrepareSources(ctx, engine.JobInvocation{
+				Identity: identity, Workspace: ws.Path(),
+			}, engine.JobOutput{})
+			if err == nil {
+				t.Fatal("source materialization accepted a hook-created conflicting path")
+			}
+			if entries := listTree(t, outside); len(entries) != 0 {
+				t.Fatalf("source materialization escaped the attempt: %v", entries)
+			}
+		})
+	}
+}
+
 func TestCopyPreservesSymlinksAndHonorsExclude(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("symlinks require privileges on Windows")

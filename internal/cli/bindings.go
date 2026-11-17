@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 
@@ -61,6 +62,29 @@ func bindingOverrides(cmd *cobra.Command, flag string, original map[string]strin
 		result[key] = value
 	}
 	return result, nil
+}
+
+func childSecretGrants(cmd *cobra.Command) (map[string][]engine.SecretGrant, error) {
+	bindings, err := bindingOverrides(cmd, "child-secret-grant", nil)
+	if err != nil {
+		return nil, err
+	}
+	keys := make([]string, 0, len(bindings))
+	for key := range bindings {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	grants := make(map[string][]engine.SecretGrant)
+	for _, key := range keys {
+		trigger, binding, found := strings.Cut(key, "/")
+		job, jobErr := reference(binding)
+		ref, refErr := reference(bindings[key])
+		if !found || jobErr != nil || refErr != nil || (secret.Ref{Scope: trigger, Name: job.Scope}).Validate() != nil {
+			return nil, fmt.Errorf("child secret grants must be TRIGGER/JOB/BINDING=SCOPE/NAME")
+		}
+		grants[trigger] = append(grants[trigger], engine.SecretGrant{JobID: job.Scope, Binding: job.Name, Ref: ref})
+	}
+	return grants, nil
 }
 
 func (app *application) runtimeBindings(cmd *cobra.Command, s settings.Settings) (secret.Provider, []engine.SecretGrant, map[string]string, error) {

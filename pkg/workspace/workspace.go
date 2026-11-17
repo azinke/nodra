@@ -80,6 +80,9 @@ type Options struct {
 	// Containers records that attempts may run in containers, so pruning
 	// first removes them (see PruneOptions.BeforeRemove).
 	Containers bool
+	// DeferredSources allocates empty attempts and materializes their source
+	// snapshot only when PrepareSources is called, after pre-source hooks.
+	DeferredSources bool
 }
 
 // Manager provides isolated attempt workspaces. It is safe for concurrent use.
@@ -109,6 +112,13 @@ type run struct {
 	mu       sync.Mutex
 	started  bool
 	finished bool
+	sources  map[string]*sourceMaterialization
+}
+
+type sourceMaterialization struct {
+	path string
+	once sync.Once
+	err  error
 }
 
 // New validates options without touching the filesystem. The scratch root is
@@ -119,6 +129,9 @@ func New(options Options) (*Manager, error) {
 		return nil, err
 	}
 	options.Seed = seed
+	if options.DeferredSources && seed == SeedEmpty {
+		return nil, errors.New("deferred source materialization requires a copy or git seed")
+	}
 	if !filepath.IsAbs(options.Root) {
 		return nil, fmt.Errorf("workspace root %q must be absolute", options.Root)
 	}
@@ -238,7 +251,7 @@ func (m *Manager) Prepare(ctx context.Context, identity engine.JobIdentity) (eng
 	m.mu.Lock()
 	r := m.runs[identity.RunID]
 	if r == nil {
-		r = &run{dir: filepath.Join(m.options.Root, identity.RunID), done: make(chan struct{})}
+		r = &run{dir: filepath.Join(m.options.Root, identity.RunID), done: make(chan struct{}), sources: make(map[string]*sourceMaterialization)}
 		r.ctx, r.cancel = context.WithCancel(context.WithoutCancel(ctx))
 		m.runs[identity.RunID] = r
 	}
@@ -272,12 +285,57 @@ func (m *Manager) Prepare(ctx context.Context, identity engine.JobIdentity) (eng
 	if err != nil {
 		return nil, fmt.Errorf("create workspace: %w", err)
 	}
-	if m.options.Seed != SeedEmpty {
+	if m.options.Seed != SeedEmpty && !m.options.DeferredSources {
 		if err := copyTree(ctx, filepath.Join(r.dir, seedName), path, nil, nil); err != nil {
 			return nil, errors.Join(fmt.Errorf("populate workspace: %w", err), removeAll(path))
 		}
 	}
+	if m.options.DeferredSources {
+		r.mu.Lock()
+		if _, exists := r.sources[identity.AttemptID()]; exists {
+			r.mu.Unlock()
+			return nil, errors.Join(errors.New("attempt workspace already exists"), removeAll(path))
+		}
+		r.sources[identity.AttemptID()] = &sourceMaterialization{path: path}
+		r.mu.Unlock()
+	}
 	return &workspace{path: path, keep: m.options.KeepOnFailure}, nil
+}
+
+// PrepareSources materializes the run's source snapshot into its allocated
+// attempt. Existing hook-created paths are never followed or overwritten.
+func (m *Manager) PrepareSources(ctx context.Context, invocation engine.JobInvocation, _ engine.JobOutput) error {
+	if !m.options.DeferredSources {
+		return errors.New("workspace manager does not defer source materialization")
+	}
+	m.mu.Lock()
+	r := m.runs[invocation.Identity.RunID]
+	m.mu.Unlock()
+	if r == nil {
+		return errors.New("source materialization requires an allocated attempt workspace")
+	}
+	r.mu.Lock()
+	pending := r.sources[invocation.Identity.AttemptID()]
+	finished := r.finished
+	r.mu.Unlock()
+	if finished || pending == nil || pending.path != invocation.Workspace {
+		return errors.New("source materialization does not match an active attempt workspace")
+	}
+	pending.once.Do(func() {
+		info, err := os.Lstat(pending.path)
+		if err != nil {
+			pending.err = fmt.Errorf("inspect source workspace: %w", err)
+			return
+		}
+		if !info.IsDir() {
+			pending.err = errors.New("source workspace must be a directory, not a symlink")
+			return
+		}
+		if err := copyTree(ctx, filepath.Join(r.dir, seedName), pending.path, nil, nil); err != nil {
+			pending.err = fmt.Errorf("materialize attempt sources (hook-created paths must not conflict): %w", err)
+		}
+	})
+	return pending.err
 }
 
 // start leases the run directory and materializes its seed.

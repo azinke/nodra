@@ -45,6 +45,11 @@ type sourceLoader struct {
 	origins    map[string]sourceMark
 	index      *repositoryIndex
 	globChecks pathglob.Budget
+	resolver   SourceResolver
+	repository *RepositoryContext
+	remote     bool
+	contexts   map[string]sourceContext
+	offline    bool
 }
 
 type sourceMark struct {
@@ -101,10 +106,30 @@ func (loader *sourceLoader) load(path string, providedInputs map[string]any) (ma
 	if int64(len(data)) > remaining {
 		return nil, invalidConfig(errors.New("GitLab configuration exceeds 8 MiB"))
 	}
+	return loader.loadData(path, data, providedInputs, nil, false)
+}
+
+func (loader *sourceLoader) loadData(path string, data []byte, providedInputs map[string]any, repository *RepositoryContext, remote bool) (map[string]any, error) {
+	if err := loader.ctx.Err(); err != nil {
+		return nil, err
+	}
+	if loader.stack[path] {
+		return nil, invalidConfig(fmt.Errorf("GitLab include cycle at %q", path))
+	}
+	if loader.filesRead >= maxIncludeFiles {
+		return nil, invalidConfig(fmt.Errorf("GitLab configuration exceeds %d source files", maxIncludeFiles))
+	}
+	if int64(len(data)) > int64(MaxSourceBytes)-loader.bytesRead {
+		return nil, invalidConfig(errors.New("GitLab configuration exceeds 8 MiB"))
+	}
 	loader.bytesRead += int64(len(data))
 	loader.filesRead++
 	sum := sha256.Sum256(data)
 	loader.sources[path] = engine.Source{Identity: path, Digest: hex.EncodeToString(sum[:])}
+	if loader.contexts == nil {
+		loader.contexts = make(map[string]sourceContext)
+	}
+	loader.contexts[path] = sourceContext{repository: repository, remote: remote}
 
 	bodyNode, definitions, err := parseSourceDocuments(data)
 	if err != nil {
@@ -129,27 +154,13 @@ func (loader *sourceLoader) load(path string, providedInputs map[string]any) (ma
 	mapping = value.(map[string]any)
 	loader.stack[path] = true
 	defer delete(loader.stack, path)
+	previousRepository, previousRemote := loader.repository, loader.remote
+	loader.repository, loader.remote = repository, remote
+	defer func() { loader.repository, loader.remote = previousRepository, previousRemote }()
 
-	merged := make(map[string]any)
-	includes, err := includeList(mapping["include"])
+	merged, err := loader.loadIncludes(mapping["include"])
 	if err != nil {
-		return nil, invalidConfig(fmt.Errorf("GitLab include in %q: %w", path, err))
-	}
-	for _, include := range includes {
-		matches, childInputs, enabled, err := loader.localIncludes(include)
-		if err != nil {
-			return nil, invalidConfig(fmt.Errorf("GitLab include in %q: %w", path, err))
-		}
-		if !enabled {
-			continue
-		}
-		for _, match := range matches {
-			included, err := loader.load(match, childInputs)
-			if err != nil {
-				return nil, err
-			}
-			deepMerge(merged, included)
-		}
+		return nil, sourceIncludeError(fmt.Errorf("GitLab include in %q: %w", path, err))
 	}
 	delete(mapping, "include")
 	for key, mark := range sourceMarks(bodyNode, inputs, loader.variables, path) {

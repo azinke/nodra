@@ -23,6 +23,23 @@ func (e *engine) Run(ctx context.Context, plan *Plan, options RunOptions) (RunRe
 	if hasErrors(setup.diagnostics) {
 		return RunResult{Outcome: OutcomeFailed, Diagnostics: setup.diagnostics}, nil
 	}
+	if options.root == nil {
+		limit := options.Concurrency
+		if limit == 0 {
+			limit = runtime.GOMAXPROCS(0)
+		}
+		options.root = &rootExecution{slots: make(chan struct{}, limit)}
+		if options.Coordinator == nil {
+			options.Coordinator = NewCoordinator()
+		}
+		if options.CoordinationScope == "" {
+			id, err := newRunID()
+			if err != nil {
+				return RunResult{}, err
+			}
+			options.CoordinationScope = "tree:" + id
+		}
+	}
 
 	for _, planned := range plan.jobs {
 		if item, ok := e.files.check(planned.job); ok {
@@ -105,11 +122,28 @@ func (e *engine) recheckBackends(ctx context.Context, plan *Plan) ([]workflow.Di
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		if planned.job.Trigger == nil {
+			if planned.runner == "" && len(e.runners) > 0 {
+				diagnostics = append(diagnostics, errorDiagnostic("run.runner.unplanned", "execution requires a plan routed through this engine's runner profiles", planned.job.ID))
+				continue
+			}
+			eligible := e.matchingRunners(planned.job, plan.identity, planned.backend, planned.overridden)
+			invalid := false
+			for _, name := range planned.candidates {
+				if !contains(eligible, name) {
+					diagnostics = append(diagnostics, errorDiagnostic("run.runner.changed", "planned runner is unavailable or no longer permitted: "+name, planned.job.ID))
+					invalid = true
+				}
+			}
+			if invalid {
+				continue
+			}
+		}
 		backend, exists := e.backends[planned.backend]
-		if !exists {
+		if !exists && planned.job.Trigger == nil {
 			return nil, fmt.Errorf("planned backend %q is no longer configured", planned.backend)
 		}
-		checkDiagnostics, err := backend.Check(ctx, cloneWorkflowJob(planned.job))
+		checkDiagnostics, err := e.checkJob(ctx, backend, cloneWorkflowJob(planned.job))
 		if err != nil {
 			return nil, fmt.Errorf("recheck backend %q for job %q: %w", planned.backend, planned.job.ID, err)
 		}
@@ -118,6 +152,24 @@ func (e *engine) recheckBackends(ctx context.Context, plan *Plan) ([]workflow.Di
 				item.JobID = planned.job.ID
 			}
 			diagnostics = append(diagnostics, item)
+		}
+		checked := map[string]bool{planned.backend: true}
+		for _, name := range planned.candidates {
+			backendName := e.runners[name].profile.Backend
+			if checked[backendName] {
+				continue
+			}
+			checked[backendName] = true
+			items, err := e.checkJob(ctx, e.backends[backendName], cloneWorkflowJob(planned.job))
+			if err != nil {
+				return nil, err
+			}
+			for _, item := range items {
+				if item.JobID == "" {
+					item.JobID = planned.job.ID
+				}
+				diagnostics = append(diagnostics, item)
+			}
 		}
 	}
 	return diagnostics, nil
@@ -142,6 +194,8 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 	}
 	policies := plan.Policies()
 	result := RunResult{
+		ParentRunID:  options.parentRunID,
+		ParentJobID:  options.parentJobID,
 		ID:           runID,
 		WorkflowName: plan.Name(),
 		Variables:    plan.Variables(),
@@ -164,6 +218,8 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 		statuses[planned.job.ID] = StatusPending
 		resultIndex[planned.job.ID] = i
 		result.Jobs[i] = JobRunResult{
+			Runner:             planned.runner,
+			Environment:        planned.job.Environment,
 			JobID:              planned.job.ID,
 			Description:        planned.job.Description,
 			ManualConfirmation: planned.job.ManualConfirmation,
@@ -207,6 +263,7 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 		sequence++
 		event.Sequence = sequence
 		event.RunID = runID
+		event.ParentRunID, event.ParentJobID = options.parentRunID, options.parentJobID
 		if event.Message != "" {
 			message, _ := registry.filter([]byte(event.Message), true)
 			event.Message = string(message)
@@ -388,6 +445,7 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 		wrappedOutput, tracked := outputWriters(output, func(err error) {
 			recordError(fmt.Errorf("write output for job %q: %w", jobID, err))
 		})
+		wrappedOutput, coverage := coverageOutput(planned.job.Coverage, wrappedOutput)
 		wrappedOutput, finalizeOutput := registry.wrap(wrappedOutput)
 		if err := emit(Event{
 			Type: EventJobStarted, JobID: jobID, Attempt: attempt, Status: StatusRunning,
@@ -413,10 +471,20 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 		producers := e.files.producers(planned.job, runID, published)
 		go func(jobID string, number int, backend Backend, invocation JobInvocation, output JobOutput, tracked runOutput, finalize func() error, jobCtx context.Context) {
 			started := time.Now()
-			attemptRun := e.files.run(jobCtx, backend, invocation, output, producers)
+			attemptRun, children := e.executeExtended(jobCtx, planned, invocation, output, producers, options, plan.Name(), plan.identity)
 			executionCanceled := jobCtx.Err() != nil
 			outputErr := errors.Join(finalize(), tracked.stdout.Error(), tracked.stderr.Error())
+			var coverageValue *float64
+			if coverage != nil {
+				var err error
+				coverageValue, err = coverage.finish()
+				if err != nil {
+					attemptRun.warn("coverage extraction: %v", err)
+				}
+			}
 			executions <- executionResult{
+				runner:   attemptRun.runner,
+				coverage: coverageValue, children: children,
 				jobID: jobID, attempt: number, result: attemptRun.result, err: attemptRun.err, outputErr: outputErr,
 				duration: time.Since(started), slot: slot, lease: lease, canceled: executionCanceled,
 				published: attemptRun.published, warnings: attemptRun.warnings,
@@ -594,6 +662,11 @@ func processExecution(
 	index := resultIndex[execution.jobID]
 	planned := plannedByID[execution.jobID]
 	jobResult := &result.Jobs[index]
+	if execution.runner != "" {
+		jobResult.Runner = execution.runner
+	}
+	jobResult.Coverage = execution.coverage
+	result.Children = append(result.Children, execution.children...)
 	identity := JobIdentity{RunID: result.ID, JobID: execution.jobID, Attempt: execution.attempt}
 	failure := execution.result.FailureKind
 	if failure == "" && execution.result.ExitCode != 0 {
@@ -601,6 +674,8 @@ func processExecution(
 	}
 	status := StatusSuccess
 	switch {
+	case execution.result.childOutcome == OutcomeIncomplete:
+		status = StatusManual
 	case execution.err != nil && !errors.Is(execution.err, context.Canceled) && !errors.Is(execution.err, context.DeadlineExceeded):
 		status = StatusFailed
 		failure = workflow.FailureInfrastructure

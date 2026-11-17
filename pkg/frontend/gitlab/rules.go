@@ -130,6 +130,10 @@ func jobPolicy(
 	globChecks *pathglob.Budget,
 ) (jobPolicyResult, error) {
 	result := jobPolicyResult{when: "on_success"}
+	legacyIncluded, err := legacyPolicy(job, env, invocation, globChecks)
+	if err != nil {
+		return result, err
+	}
 	when := "on_success"
 	jobWhen := when
 	allowFailure := false
@@ -167,7 +171,7 @@ func jobPolicy(
 		result.when = when
 		result.allowFailure = allowFailure
 		result.allowFailureExitCodes = allowFailureExitCodes
-		result.included = true
+		result.included = legacyIncluded
 		result.startIn = startIn
 		result.startInSet = startInSet
 		result.interruptible = interruptible

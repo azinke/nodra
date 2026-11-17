@@ -23,7 +23,8 @@ const (
 )
 
 type Frontend struct {
-	Shell string
+	Shell    string
+	Resolver SourceResolver
 }
 
 func (frontend Frontend) Load(ctx context.Context, request engine.LoadRequest) (engine.LoadResult, error) {
@@ -70,10 +71,15 @@ func (frontend Frontend) Load(ctx context.Context, request engine.LoadRequest) (
 	}
 	defer rootFS.Close()
 
+	resolver := frontend.Resolver
+	if sessions, ok := resolver.(SessionSourceResolver); ok {
+		resolver = sessions.NewSession()
+	}
 	loader := sourceLoader{
 		ctx: ctx, root: root, rootFS: rootFS, variables: variables, invocation: request.Context,
 		stack: make(map[string]bool), sources: make(map[string]engine.Source), origins: make(map[string]sourceMark),
-		globChecks: pathglob.Budget{},
+		globChecks: pathglob.Budget{}, resolver: resolver, offline: request.Offline,
+		contexts: make(map[string]sourceContext),
 	}
 	config, err := loader.load(path, request.Inputs)
 	if err != nil {
@@ -90,11 +96,6 @@ func (frontend Frontend) Load(ctx context.Context, request engine.LoadRequest) (
 	if err := ctx.Err(); err != nil {
 		return engine.LoadResult{}, err
 	}
-	configValue, err := resolveReferences(config)
-	if err != nil {
-		return invalid("gitlab.reference.invalid", err.Error(), ""), nil
-	}
-	config = configValue.(map[string]any)
 	shell := frontend.Shell
 	if shell == "" {
 		shell = "sh"
@@ -102,33 +103,27 @@ func (frontend Frontend) Load(ctx context.Context, request engine.LoadRequest) (
 	if strings.TrimSpace(shell) == "" || strings.IndexByte(shell, 0) >= 0 {
 		return invalid("gitlab.shell.invalid", "shell executable must be non-empty and contain no NUL bytes", ""), nil
 	}
-	var metadata lowerMetadata
-	jobs, diagnostics := lower(config, root, rootFS.FS(), jobVariables, request.Context, loader.repositoryIndex, &loader.globChecks, shell, &metadata)
-	if len(diagnostics) > 0 {
-		attachSourceMarks(diagnostics, loader.origins, path)
-		return engine.LoadResult{Diagnostics: diagnostics}, nil
+	compiler := pipelineCompiler{
+		loader: &loader, files: rootFS.FS(), shell: shell, root: root,
+		active: make(map[string]bool),
 	}
-	warnings := metadata.warnings
-	attachSourceMarks(warnings, loader.origins, path)
-	if len(jobs) == 0 {
-		return invalid("gitlab.jobs.empty", "configuration does not define any runnable jobs", ""), nil
-	}
-	graph, err := workflow.NewWithPolicies(jobs, metadata.name, metadata.variables, metadata.policies)
+	graph, diagnostics, err := compiler.compile(config, jobVariables, request.Context, path)
+	diagnostics = append(diagnostics, compiler.diagnostics...)
 	if err != nil {
-		var validation *workflow.ValidationError
-		if errors.As(err, &validation) {
-			diagnostics := validation.Diagnostics()
-			attachSourceMarks(diagnostics, loader.origins, path)
-			return engine.LoadResult{Diagnostics: append(warnings, diagnostics...)}, nil
-		}
 		return engine.LoadResult{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return engine.LoadResult{}, err
+	}
+	if hasDiagnosticErrors(diagnostics) {
+		return engine.LoadResult{Diagnostics: diagnostics}, nil
 	}
 	sources := make([]engine.Source, 0, len(loader.sources))
 	for _, source := range loader.sources {
 		sources = append(sources, source)
 	}
 	sort.Slice(sources, func(i, j int) bool { return sources[i].Identity < sources[j].Identity })
-	return engine.LoadResult{Workflow: graph, Diagnostics: warnings, Sources: sources}, nil
+	return engine.LoadResult{Workflow: graph, Diagnostics: diagnostics, Sources: sources}, nil
 }
 
 func attachSourceMarks(diagnostics []workflow.Diagnostic, origins map[string]sourceMark, root string) {

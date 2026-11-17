@@ -1,0 +1,625 @@
+package engine
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"reflect"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/azinke/nodra/pkg/secret"
+	"github.com/azinke/nodra/pkg/workflow"
+)
+
+type extensionBackend struct {
+	execute func(context.Context, JobInvocation, JobOutput) (JobResult, error)
+	check   func(workflow.Job) error
+}
+
+func (backend extensionBackend) Check(_ context.Context, job workflow.Job) ([]workflow.Diagnostic, error) {
+	if backend.check != nil {
+		return nil, backend.check(job)
+	}
+	return nil, nil
+}
+
+func (backend extensionBackend) Execute(ctx context.Context, invocation JobInvocation, output JobOutput) (JobResult, error) {
+	return backend.execute(ctx, invocation, output)
+}
+
+func extensionEngine(t *testing.T, backend Backend, options Options) Engine {
+	t.Helper()
+	options.Backends = map[string]Backend{"fake": backend}
+	runner, err := New(options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return runner
+}
+
+func TestRunnerAllTagsIdentityAndOverrides(t *testing.T) {
+	runner := extensionEngine(t, &fakeBackend{}, Options{Runners: map[string]RunnerProfile{
+		"a": {Backend: "fake", Tags: []string{"linux"}, Concurrency: 1},
+		"b": {Backend: "fake", Tags: []string{"linux", "x64"}, Concurrency: 1, Workflows: []string{"/trusted/config"}},
+	}})
+	graph, err := workflow.NewWithName([]workflow.Job{{ID: "build", Tags: []string{"linux", "x64"}, Action: workflow.Command{Path: "build"}}}, "/trusted/config")
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := PlanRequest{Workflow: graph, Backend: "fake"}
+	for _, identity := range []string{"", "/untrusted/config"} {
+		request.WorkflowIdentity = identity
+		result, err := runner.Plan(context.Background(), request)
+		if err != nil || result.Plan != nil || !hasErrors(result.Diagnostics) {
+			t.Fatalf("workflow-authored name bypassed controller identity: %#v %v", result, err)
+		}
+	}
+	request.WorkflowIdentity = "/trusted/config"
+	result, err := runner.Plan(context.Background(), request)
+	if err != nil || result.Plan == nil || result.Plan.Jobs()[0].Runner() != "b" {
+		t.Fatalf("all-tag placement: %#v %v", result, err)
+	}
+	request.BackendOverrides = map[string]string{"build": "missing"}
+	result, err = runner.Plan(context.Background(), request)
+	if err != nil || result.Plan != nil {
+		t.Fatalf("override bypassed profiles: %#v %v", result, err)
+	}
+}
+
+func TestRunRechecksRunnerRestrictionsAcrossEngineInstances(t *testing.T) {
+	graph := newWorkflow(t, workflow.Job{ID: "job", Action: workflow.Command{Path: "run"}})
+	plain := extensionEngine(t, &fakeBackend{}, Options{})
+	unrestrictedPlan := plan(t, plain, graph)
+	profile := RunnerProfile{Backend: "fake", RunUntagged: true, Concurrency: 1}
+	profiled := extensionEngine(t, &fakeBackend{}, Options{Runners: map[string]RunnerProfile{"runner": profile}})
+	result, err := profiled.Run(context.Background(), unrestrictedPlan, RunOptions{})
+	if err != nil || result.Outcome != OutcomeFailed || !hasErrors(result.Diagnostics) {
+		t.Fatalf("unprofiled plan bypassed runtime routing: %#v %v", result, err)
+	}
+	routedPlan := plan(t, profiled, graph)
+	profile.Workflows = []string{"/other"}
+	restricted := extensionEngine(t, &fakeBackend{}, Options{Runners: map[string]RunnerProfile{"runner": profile}})
+	result, err = restricted.Run(context.Background(), routedPlan, RunOptions{})
+	if err != nil || result.Outcome != OutcomeFailed || !hasErrors(result.Diagnostics) {
+		t.Fatalf("plan bypassed changed restrictions: %#v %v", result, err)
+	}
+	result, err = plain.Run(context.Background(), routedPlan, RunOptions{})
+	if err != nil || result.Outcome != OutcomeFailed || !hasErrors(result.Diagnostics) {
+		t.Fatalf("missing runtime profile was accepted: %#v %v", result, err)
+	}
+}
+
+func TestRunnerFiltersBackendCapabilitiesBeforeChoosing(t *testing.T) {
+	unsupported := &fakeBackend{checkResult: []workflow.Diagnostic{{Severity: workflow.SeverityError, Code: "backend.image", Message: "images unavailable"}}}
+	capable := &fakeBackend{}
+	runner, err := New(Options{
+		Backends: map[string]Backend{"unsupported": unsupported, "capable": capable},
+		Runners: map[string]RunnerProfile{
+			"a": {Backend: "unsupported", Tags: []string{"linux"}, Concurrency: 1},
+			"b": {Backend: "capable", Tags: []string{"linux"}, Concurrency: 1},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	graph := newWorkflow(t, workflow.Job{ID: "job", Tags: []string{"linux"}, Action: workflow.Command{Path: "run", Image: "image"}})
+	planned, err := runner.Plan(context.Background(), PlanRequest{Workflow: graph})
+	if err != nil || planned.Plan == nil || hasErrors(planned.Diagnostics) || planned.Plan.Jobs()[0].Runner() != "b" {
+		t.Fatalf("capable matching runner ignored: %#v %v", planned, err)
+	}
+	result, err := runner.Run(context.Background(), planned.Plan, RunOptions{})
+	if err != nil || result.Outcome != OutcomeSuccess || result.Jobs[0].Runner != "b" || len(unsupported.executions) != 0 {
+		t.Fatalf("capability-filtered execution: %#v %v", result, err)
+	}
+}
+
+func TestRunnerCapacitySharedAndSpillsToIdleMatch(t *testing.T) {
+	started, release := make(chan struct{}, 2), make(chan struct{})
+	backend := extensionBackend{execute: func(ctx context.Context, _ JobInvocation, _ JobOutput) (JobResult, error) {
+		started <- struct{}{}
+		select {
+		case <-release:
+			return JobResult{}, nil
+		case <-ctx.Done():
+			return JobResult{}, ctx.Err()
+		}
+	}}
+	profile := RunnerProfile{Backend: "fake", RunUntagged: true, Concurrency: 1, QueueLimit: 1, QueueTimeout: time.Second}
+	runner := extensionEngine(t, backend, Options{Runners: map[string]RunnerProfile{"a": profile, "b": profile}})
+	resolved := plan(t, runner, newWorkflow(t, workflow.Job{ID: "job", Action: workflow.Command{Path: "run"}}))
+	results := make(chan RunResult, 2)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	run := func() {
+		result, err := runner.Run(ctx, resolved, RunOptions{Concurrency: 1})
+		if err != nil {
+			t.Error(err)
+		}
+		results <- result
+	}
+	go run()
+	<-started
+	go run()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("second matching runner stayed idle")
+	}
+	close(release)
+	first, second := <-results, <-results
+	if first.Outcome != OutcomeSuccess || second.Outcome != OutcomeSuccess || first.Jobs[0].Runner == second.Jobs[0].Runner {
+		t.Fatalf("shared capacity/spillover: %#v %#v", first, second)
+	}
+}
+
+func TestRunnerBoundedQueueTimeoutAndCancellation(t *testing.T) {
+	profile := RunnerProfile{Backend: "fake", RunUntagged: true, Concurrency: 1, QueueLimit: 1, QueueTimeout: 30 * time.Millisecond}
+	runner := extensionEngine(t, &fakeBackend{}, Options{Runners: map[string]RunnerProfile{"runner": profile}}).(*engine)
+	_, release, err := runner.acquireRunner(context.Background(), []string{"runner"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	ctx, cancel := context.WithCancel(context.Background())
+	canceled := make(chan error, 1)
+	go func() { _, _, err := runner.acquireRunner(ctx, []string{"runner"}); canceled <- err }()
+	deadline := time.After(time.Second)
+	for {
+		runner.runnerMu.Lock()
+		waiting := runner.runners["runner"].waiting
+		runner.runnerMu.Unlock()
+		if waiting == 1 {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatal("runner did not queue")
+		default:
+			time.Sleep(time.Millisecond)
+		}
+	}
+	if _, _, err := runner.acquireRunner(context.Background(), []string{"runner"}); err == nil {
+		t.Fatal("full bounded queue accepted work")
+	}
+	cancel()
+	if err := <-canceled; !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancel = %v", err)
+	}
+	if _, _, err := runner.acquireRunner(context.Background(), []string{"runner"}); err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("timeout = %v", err)
+	}
+}
+
+func TestOrderedStepsRetryWholeJobAndInheritDefaults(t *testing.T) {
+	var paths []string
+	backend := extensionBackend{execute: func(_ context.Context, invocation JobInvocation, _ JobOutput) (JobResult, error) {
+		command := invocation.Job.Action
+		paths = append(paths, command.Path)
+		if command.Image != "image" || command.Env["SHARED"] != "yes" || command.Env["OVERRIDE"] != "step" {
+			t.Errorf("missing defaults/step precedence: %#v", command)
+		}
+		if command.Path == "second" && invocation.Attempt == 1 {
+			return JobResult{ExitCode: 7}, nil
+		}
+		return JobResult{}, nil
+	}}
+	runner := extensionEngine(t, backend, Options{})
+	graph := newWorkflow(t, workflow.Job{ID: "job", Retries: 1, Action: workflow.Command{Image: "image", Env: map[string]string{"SHARED": "yes", "OVERRIDE": "default"}},
+		Steps: []workflow.Step{{Command: workflow.Command{Path: "first", Env: map[string]string{"OVERRIDE": "step"}}}, {Command: workflow.Command{Path: "second", Env: map[string]string{"OVERRIDE": "step"}}}, {Command: workflow.Command{Path: "third", Env: map[string]string{"OVERRIDE": "step"}}}}})
+	result, err := runner.Run(context.Background(), plan(t, runner, graph), RunOptions{})
+	if err != nil || result.Outcome != OutcomeSuccess || len(result.Jobs[0].Attempts) != 2 || !reflect.DeepEqual(paths, []string{"first", "second", "first", "second", "third"}) {
+		t.Fatalf("whole job retry: %#v %v %v", result, err, paths)
+	}
+}
+
+func TestStepsShareTimeoutAndStopAfterFailure(t *testing.T) {
+	var calls atomic.Int32
+	backend := extensionBackend{execute: func(ctx context.Context, _ JobInvocation, _ JobOutput) (JobResult, error) {
+		calls.Add(1)
+		select {
+		case <-time.After(35 * time.Millisecond):
+			return JobResult{}, nil
+		case <-ctx.Done():
+			return JobResult{}, ctx.Err()
+		}
+	}}
+	runner := extensionEngine(t, backend, Options{})
+	graph := newWorkflow(t, workflow.Job{ID: "job", Action: workflow.Command{Timeout: 55 * time.Millisecond},
+		Steps: []workflow.Step{{Command: workflow.Command{Path: "one"}}, {Command: workflow.Command{Path: "two"}}, {Command: workflow.Command{Path: "three"}}}})
+	result, err := runner.Run(context.Background(), plan(t, runner, graph), RunOptions{})
+	if err != nil || result.Outcome != OutcomeFailed || finalFailureKind(&result.Jobs[0]) != workflow.FailureJobTimeout || calls.Load() != 2 {
+		t.Fatalf("shared timeout: %#v %v calls=%d", result, err, calls.Load())
+	}
+}
+
+func TestChildPipelineUsesSameCapacityAndDoesNotInheritApprovals(t *testing.T) {
+	child := newWorkflow(t, workflow.Job{ID: "same", Action: workflow.Command{Path: "child"}}, workflow.Job{ID: "approval", Manual: true, Action: workflow.Command{Path: "manual"}})
+	parent := newWorkflow(t, workflow.Job{ID: "same", Manual: true, Trigger: &workflow.Trigger{Workflow: &child, Strategy: "mirror"}})
+	sink := &recordingSink{}
+	runner := extensionEngine(t, &fakeBackend{}, Options{Events: sink, Runners: map[string]RunnerProfile{"one": {Backend: "fake", RunUntagged: true, Concurrency: 1}}})
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	result, err := runner.Run(ctx, plan(t, runner, parent), RunOptions{Concurrency: 1, ApprovedManualJobs: []string{"same"}})
+	if err != nil || result.Outcome != OutcomeIncomplete || len(result.Children) != 1 || result.Children[0].ParentRunID != result.ID || result.Children[0].ParentJobID != "same" || result.Children[0].Jobs[1].Status != StatusManual {
+		t.Fatalf("child deadlock/approval/parentage: %#v %v", result, err)
+	}
+	foundChildEvent := false
+	for _, event := range sink.events {
+		if event.ParentRunID == result.ID && event.RunID == result.Children[0].ID {
+			foundChildEvent = true
+		}
+	}
+	if !foundChildEvent {
+		t.Fatal("child log lifecycle events were not emitted")
+	}
+}
+
+func TestChildStrategiesPropagateFailureAndWarnForLocalDefault(t *testing.T) {
+	for _, strategy := range []string{"", "mirror", "depend"} {
+		t.Run(strategy, func(t *testing.T) {
+			child := newWorkflow(t, workflow.Job{ID: "child", Action: workflow.Command{Path: "run"}})
+			parent := newWorkflow(t, workflow.Job{ID: "parent", Trigger: &workflow.Trigger{Workflow: &child, Strategy: strategy}})
+			runner := extensionEngine(t, &fakeBackend{exitCodes: map[string][]int{"child": {7}}}, Options{})
+			planned, err := runner.Plan(context.Background(), PlanRequest{Workflow: parent, Backend: "fake"})
+			if err != nil || planned.Plan == nil {
+				t.Fatalf("plan %#v %v", planned, err)
+			}
+			warned := false
+			for _, item := range planned.Diagnostics {
+				if item.Code == "plan.trigger.local_sync" {
+					warned = true
+				}
+			}
+			if warned != (strategy == "") {
+				t.Fatalf("local default strategy warning: %#v", planned.Diagnostics)
+			}
+			result, err := runner.Run(context.Background(), planned.Plan, RunOptions{Concurrency: 1})
+			if err != nil || result.Outcome != OutcomeFailed || len(result.Children) != 1 || result.Children[0].Outcome != OutcomeFailed || result.Jobs[0].Status != StatusFailed {
+				t.Fatalf("child failure propagation %#v %v", result, err)
+			}
+		})
+	}
+}
+
+func TestChildSecretsRequireIndependentGrantsAndCancelDrains(t *testing.T) {
+	child := newWorkflow(t, workflow.Job{ID: "secret", Action: workflow.Command{Path: "run"}, Secrets: map[string]string{"token": "TOKEN"}})
+	parent := newWorkflow(t, workflow.Job{ID: "parent", Trigger: &workflow.Trigger{Workflow: &child}})
+	runner := extensionEngine(t, &fakeBackend{}, Options{})
+	rejected, err := runner.Plan(context.Background(), PlanRequest{Workflow: parent, Backend: "fake"})
+	if err != nil || rejected.Plan != nil || !hasErrors(rejected.Diagnostics) {
+		t.Fatalf("child secrets silently inherited: %#v %v", rejected, err)
+	}
+	started, finished := make(chan struct{}), make(chan struct{})
+	backend := extensionBackend{execute: func(ctx context.Context, _ JobInvocation, _ JobOutput) (JobResult, error) {
+		close(started)
+		<-ctx.Done()
+		close(finished)
+		return JobResult{}, ctx.Err()
+	}}
+	runner = extensionEngine(t, backend, Options{})
+	child = newWorkflow(t, workflow.Job{ID: "work", Action: workflow.Command{Path: "run"}})
+	parent = newWorkflow(t, workflow.Job{ID: "parent", Trigger: &workflow.Trigger{Workflow: &child, Strategy: "depend"}})
+	ctx, cancel := context.WithCancel(context.Background())
+	results := make(chan RunResult, 1)
+	go func() {
+		result, _ := runner.Run(ctx, plan(t, runner, parent), RunOptions{Concurrency: 1})
+		results <- result
+	}()
+	<-started
+	cancel()
+	select {
+	case result := <-results:
+		select {
+		case <-finished:
+		default:
+			t.Fatal("child escaped root lifetime")
+		}
+		if result.Outcome != OutcomeCanceled || len(result.Children) != 1 || result.Children[0].Outcome != OutcomeCanceled {
+			t.Fatalf("child cancellation: %#v", result)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("child cancellation deadlocked")
+	}
+}
+
+func TestExplicitChildSecretGrantsAreIndependentSnapshots(t *testing.T) {
+	provider := &testSecrets{}
+	backend := extensionBackend{execute: func(_ context.Context, invocation JobInvocation, _ JobOutput) (JobResult, error) {
+		if len(invocation.Secrets["TOKEN"].Reveal()) == 0 || len(invocation.Secrets) != 1 {
+			return JobResult{}, errors.New("independent child grant missing")
+		}
+		return JobResult{}, nil
+	}}
+	runner := extensionEngine(t, backend, Options{Secrets: provider})
+	child := newWorkflow(t, workflow.Job{ID: "private", Action: workflow.Command{Path: "run"}, Secrets: map[string]string{"binding": "TOKEN"}})
+	parent := newWorkflow(t, workflow.Job{ID: "trigger", Trigger: &workflow.Trigger{Workflow: &child, Strategy: "mirror"}})
+	request := PlanRequest{Workflow: parent, Backend: "fake", ChildSecretGrants: map[string][]SecretGrant{
+		"trigger": {{JobID: "private", Binding: "binding", Ref: secret.Ref{Scope: "default", Name: "child"}}},
+	}}
+	planned, err := runner.Plan(context.Background(), request)
+	if err != nil || planned.Plan == nil {
+		t.Fatalf("explicit child grant rejected: %#v %v", planned, err)
+	}
+	request.ChildSecretGrants["trigger"][0].Ref.Name = "changed"
+	result, err := runner.Run(context.Background(), planned.Plan, RunOptions{Concurrency: 1})
+	if err != nil || result.Outcome != OutcomeSuccess || len(provider.calls) != 1 || provider.calls[0].Name != "child" {
+		t.Fatalf("child grant snapshot: %#v %v refs=%v", result, err, provider.calls)
+	}
+	request.ChildSecretGrants["missing"] = request.ChildSecretGrants["trigger"]
+	rejected, err := runner.Plan(context.Background(), request)
+	if err != nil || rejected.Plan != nil || !hasErrors(rejected.Diagnostics) {
+		t.Fatalf("unknown child grant key accepted: %#v %v", rejected, err)
+	}
+}
+
+func TestSingleTriggerCanUseRequestedChildFanout(t *testing.T) {
+	started, release := make(chan struct{}, 4), make(chan struct{})
+	backend := extensionBackend{execute: func(ctx context.Context, _ JobInvocation, _ JobOutput) (JobResult, error) {
+		started <- struct{}{}
+		select {
+		case <-release:
+			return JobResult{}, nil
+		case <-ctx.Done():
+			return JobResult{}, ctx.Err()
+		}
+	}}
+	runner := extensionEngine(t, backend, Options{})
+	child := newWorkflow(t,
+		workflow.Job{ID: "one", Action: workflow.Command{Path: "run"}},
+		workflow.Job{ID: "two", Action: workflow.Command{Path: "run"}},
+		workflow.Job{ID: "three", Action: workflow.Command{Path: "run"}},
+		workflow.Job{ID: "four", Action: workflow.Command{Path: "run"}},
+	)
+	parent := newWorkflow(t, workflow.Job{ID: "only", Trigger: &workflow.Trigger{Workflow: &child, Strategy: "mirror"}})
+	resolved := plan(t, runner, parent)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	results := make(chan RunResult, 1)
+	go func() { result, _ := runner.Run(ctx, resolved, RunOptions{Concurrency: 4}); results <- result }()
+	for i := 0; i < 4; i++ {
+		select {
+		case <-started:
+		case <-ctx.Done():
+			t.Fatal("root job count incorrectly capped child concurrency")
+		}
+	}
+	close(release)
+	if result := <-results; result.Outcome != OutcomeSuccess {
+		t.Fatalf("fanout: %#v", result)
+	}
+}
+
+func TestNestedChildrenShareRootLimitAndResourceCoordinator(t *testing.T) {
+	var active, maxActive atomic.Int32
+	backend := extensionBackend{execute: func(ctx context.Context, _ JobInvocation, _ JobOutput) (JobResult, error) {
+		count := active.Add(1)
+		for old := maxActive.Load(); count > old && !maxActive.CompareAndSwap(old, count); old = maxActive.Load() {
+		}
+		defer active.Add(-1)
+		select {
+		case <-ctx.Done():
+			return JobResult{}, ctx.Err()
+		case <-time.After(10 * time.Millisecond):
+			return JobResult{}, nil
+		}
+	}}
+	runner := extensionEngine(t, backend, Options{})
+	child := newWorkflow(t, workflow.Job{ID: "one", ResourceGroup: "deploy", Action: workflow.Command{Path: "one"}}, workflow.Job{ID: "two", ResourceGroup: "deploy", Action: workflow.Command{Path: "two"}})
+	parent := newWorkflow(t, workflow.Job{ID: "a", Trigger: &workflow.Trigger{Workflow: &child, Strategy: "mirror"}}, workflow.Job{ID: "b", Trigger: &workflow.Trigger{Workflow: &child, Strategy: "mirror"}})
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	result, err := runner.Run(ctx, plan(t, runner, parent), RunOptions{Concurrency: 2})
+	if err != nil || result.Outcome != OutcomeSuccess || len(result.Children) != 2 || maxActive.Load() != 1 {
+		t.Fatalf("resource group not shared across child tree: %#v %v max=%d", result, err, maxActive.Load())
+	}
+}
+
+func TestCoverageRedactionChunkBoundariesAndLastAttempt(t *testing.T) {
+	var output bytes.Buffer
+	backend := extensionBackend{execute: func(_ context.Context, invocation JobInvocation, out JobOutput) (JobResult, error) {
+		for _, chunk := range []string{"coverage ", "9", "9", "%\n", "coverage 8", "4.25", "%\n"} {
+			if _, err := io.WriteString(out.Stdout, chunk); err != nil {
+				return JobResult{}, err
+			}
+		}
+		if invocation.Attempt == 1 {
+			return JobResult{ExitCode: 1}, nil
+		}
+		_, err := io.WriteString(out.Stdout, "coverage 76.5%")
+		return JobResult{}, err
+	}}
+	runner := extensionEngine(t, backend, Options{Output: func(context.Context, JobIdentity) (JobOutput, error) { return JobOutput{Stdout: &output}, nil }})
+	graph := newWorkflow(t, workflow.Job{ID: "job", Retries: 1, Action: workflow.Command{Path: "run"}, Coverage: `coverage [0-9.]+%`})
+	result, err := runner.Run(context.Background(), plan(t, runner, graph), RunOptions{})
+	if err != nil || result.Jobs[0].Coverage == nil || *result.Jobs[0].Coverage != 76.5 {
+		t.Fatalf("coverage: %#v %v", result, err)
+	}
+	registry := &redactions{}
+	registry.add([]byte("99"))
+	var redacted bytes.Buffer
+	out, tracked := outputWriters(JobOutput{Stdout: &redacted}, nil)
+	out, collector := coverageOutput(`coverage [0-9.]+%`, out)
+	out, finish := registry.wrap(out)
+	for _, chunk := range []string{"coverage 9", "9%\n"} {
+		if _, err := io.WriteString(out.Stdout, chunk); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := errors.Join(finish(), tracked.stdout.Error()); err != nil {
+		t.Fatal(err)
+	}
+	value, err := collector.finish()
+	if err != nil || value != nil || strings.Contains(redacted.String(), "99") {
+		t.Fatalf("coverage consumed secret before redaction: %v %v %q", value, err, redacted.String())
+	}
+}
+
+func TestCoverageOversizedLineIsBoundedAndReported(t *testing.T) {
+	out, collector := coverageOutput(`coverage [0-9.]+%`, JobOutput{Stdout: io.Discard, Stderr: io.Discard})
+	_, _ = io.WriteString(out.Stdout, strings.Repeat("x", maxCoverageLine*3)+"coverage 99%\ncoverage 42%\n")
+	value, err := collector.finish()
+	if err == nil || value == nil || *value != 42 || len(collector.streams[0].data) > maxCoverageLine {
+		t.Fatalf("bounded coverage: %v %v", value, err)
+	}
+}
+
+func TestCoverageUsesLastMatchFirstNumberAndSeparateStreamOrdering(t *testing.T) {
+	out, collector := coverageOutput(`coverage [^\n]+`, JobOutput{Stdout: io.Discard, Stderr: io.Discard})
+	_, _ = io.WriteString(out.Stdout, "coverage 10% of 20 files\ncoverage 30% of 40")
+	_, _ = io.WriteString(out.Stderr, "coverage 50% of 60\n")
+	value, err := collector.finish()
+	if err != nil || value == nil || *value != 50 {
+		t.Fatalf("first numeric fragment and stream order = %v %v", value, err)
+	}
+	out, collector = coverageOutput(`coverage [0-9.]+%`, JobOutput{Stdout: io.Discard, Stderr: io.Discard})
+	_, _ = io.WriteString(out.Stdout, "coverage ")
+	_, _ = io.WriteString(out.Stderr, "90%\n")
+	value, err = collector.finish()
+	if err != nil || value != nil {
+		t.Fatalf("combined unrelated stream fragments = %v %v", value, err)
+	}
+	out, collector = coverageOutput(`coverage [0-9]+%`, JobOutput{Stdout: io.Discard, Stderr: io.Discard})
+	_, _ = io.WriteString(out.Stdout, "coverage 10% ; coverage 20%\n")
+	value, err = collector.finish()
+	if err != nil || value == nil || *value != 20 {
+		t.Fatalf("last regex match = %v %v", value, err)
+	}
+}
+
+func TestChildTreeDoesNotMultiplyRootConcurrency(t *testing.T) {
+	var active, maxActive atomic.Int32
+	backend := extensionBackend{execute: func(ctx context.Context, _ JobInvocation, _ JobOutput) (JobResult, error) {
+		count := active.Add(1)
+		for old := maxActive.Load(); count > old && !maxActive.CompareAndSwap(old, count); old = maxActive.Load() {
+		}
+		defer active.Add(-1)
+		select {
+		case <-ctx.Done():
+			return JobResult{}, ctx.Err()
+		case <-time.After(10 * time.Millisecond):
+			return JobResult{}, nil
+		}
+	}}
+	runner := extensionEngine(t, backend, Options{})
+	child := newWorkflow(t, workflow.Job{ID: "one", Action: workflow.Command{Path: "one"}}, workflow.Job{ID: "two", Action: workflow.Command{Path: "two"}})
+	parent := newWorkflow(t, workflow.Job{ID: "a", Trigger: &workflow.Trigger{Workflow: &child}}, workflow.Job{ID: "b", Trigger: &workflow.Trigger{Workflow: &child}})
+	resolved := plan(t, runner, parent)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	result, err := runner.Run(ctx, resolved, RunOptions{Concurrency: 2})
+	if err != nil || result.Outcome != OutcomeSuccess || maxActive.Load() != 2 {
+		t.Fatalf("root concurrency multiplied: %#v %v max=%d", result, err, maxActive.Load())
+	}
+}
+
+type sourcePreparerFunc func(context.Context, JobInvocation, JobOutput) error
+
+func (prepare sourcePreparerFunc) PrepareSources(ctx context.Context, invocation JobInvocation, output JobOutput) error {
+	return prepare(ctx, invocation, output)
+}
+
+type lifecycleWorkspace struct{ order *[]string }
+
+func (lifecycleWorkspace) Finish(context.Context, string) error { return nil }
+
+func (provider lifecycleWorkspace) Prepare(context.Context, JobIdentity) (Workspace, error) {
+	*provider.order = append(*provider.order, "workspace")
+	return lifecycleRoot{provider.order}, nil
+}
+
+type lifecycleRoot struct{ order *[]string }
+
+func (lifecycleRoot) Path() string { return "/attempt" }
+func (root lifecycleRoot) Release(context.Context, bool) (bool, error) {
+	*root.order = append(*root.order, "release")
+	return false, nil
+}
+
+func TestSourceHooksRequireRealPreparerAndRunBeforeSources(t *testing.T) {
+	var order []string
+	backend := extensionBackend{execute: func(_ context.Context, invocation JobInvocation, _ JobOutput) (JobResult, error) {
+		order = append(order, invocation.Job.Action.Path)
+		return JobResult{}, nil
+	}}
+	graph := newWorkflow(t, workflow.Job{ID: "job", Action: workflow.Command{Path: "execute"}, Hooks: &workflow.Hooks{PreGetSources: []workflow.Command{{Path: "hook"}}}})
+	runner := extensionEngine(t, backend, Options{})
+	result, err := runner.Plan(context.Background(), PlanRequest{Workflow: graph, Backend: "fake"})
+	if err != nil || result.Plan != nil {
+		t.Fatalf("hooks accepted without source lifecycle: %#v %v", result, err)
+	}
+	runner = extensionEngine(t, backend, Options{Workspaces: lifecycleWorkspace{&order}, Sources: sourcePreparerFunc(func(_ context.Context, invocation JobInvocation, _ JobOutput) error {
+		if invocation.Workspace != "/attempt" {
+			return fmt.Errorf("wrong workspace %q", invocation.Workspace)
+		}
+		order = append(order, "sources")
+		return nil
+	})})
+	executed, err := runner.Run(context.Background(), plan(t, runner, graph), RunOptions{})
+	if err != nil || executed.Outcome != OutcomeSuccess || !reflect.DeepEqual(order, []string{"workspace", "hook", "sources", "execute", "release"}) {
+		t.Fatalf("source order %v: %#v %v", order, executed, err)
+	}
+}
+
+func TestHookAndStepOutputSecretsAreRedactedBeforeCoverage(t *testing.T) {
+	var order []string
+	var output bytes.Buffer
+	backend := extensionBackend{execute: func(_ context.Context, invocation JobInvocation, out JobOutput) (JobResult, error) {
+		if invocation.Job.Action.Image != "base" {
+			t.Errorf("hook/step did not inherit image: %#v", invocation.Job.Action)
+		}
+		raw := invocation.Secrets["TOKEN"].Reveal()
+		if len(raw) == 0 {
+			return JobResult{}, errors.New("approved hook/step secret missing")
+		}
+		for _, part := range [][]byte{raw[:3], raw[3:], []byte("\n")} {
+			if _, err := out.Stdout.Write(part); err != nil {
+				return JobResult{}, err
+			}
+		}
+		order = append(order, invocation.Job.Action.Path)
+		return JobResult{}, nil
+	}}
+	runner := extensionEngine(t, backend, Options{
+		Secrets: &testSecrets{}, Workspaces: lifecycleWorkspace{&order},
+		Sources: sourcePreparerFunc(func(context.Context, JobInvocation, JobOutput) error { return nil }),
+		Output:  func(context.Context, JobIdentity) (JobOutput, error) { return JobOutput{Stdout: &output}, nil },
+	})
+	graph := newWorkflow(t, workflow.Job{ID: "private", Action: workflow.Command{Image: "base"}, Steps: []workflow.Step{{Command: workflow.Command{Path: "step"}}},
+		Secrets: map[string]string{"binding": "TOKEN"}, Hooks: &workflow.Hooks{PreGetSources: []workflow.Command{{Path: "hook"}}}, Coverage: `credential-[0-9]+`})
+	planned, err := runner.Plan(context.Background(), PlanRequest{Workflow: graph, Backend: "fake", SecretGrants: []SecretGrant{{JobID: "private", Binding: "binding", Ref: secret.Ref{Scope: "default", Name: "token"}}}})
+	if err != nil || planned.Plan == nil {
+		t.Fatalf("plan %#v %v", planned, err)
+	}
+	result, err := runner.Run(context.Background(), planned.Plan, RunOptions{})
+	if err != nil || result.Outcome != OutcomeSuccess || result.Jobs[0].Coverage != nil || strings.Contains(output.String(), "credential") ||
+		strings.Count(output.String(), "[REDACTED]") != 2 || !reflect.DeepEqual(order, []string{"workspace", "hook", "step", "release"}) {
+		t.Fatalf("secret hook/step pipeline: %#v %v output=%q order=%v", result, err, output.String(), order)
+	}
+}
+
+func TestEnvironmentProviderLifecycleAndUnavailableRequirements(t *testing.T) {
+	provider := NewLocalDeployments()
+	runner := extensionEngine(t, &fakeBackend{}, Options{Deployments: provider})
+	graph := newWorkflow(t, workflow.Job{ID: "deploy", Action: workflow.Command{Path: "deploy"}, Environment: &workflow.Environment{Name: "review", Action: "start", URL: "http://localhost"}})
+	result, err := runner.Run(context.Background(), plan(t, runner, graph), RunOptions{})
+	records := provider.Records()
+	if err != nil || result.Outcome != OutcomeSuccess || len(records) != 1 || !records[0].Finished || records[0].Deployment.Identity.RunID != result.ID || result.Jobs[0].Environment.Name != "review" {
+		t.Fatalf("deployment %#v: %#v %v", records, result, err)
+	}
+	child := newWorkflow(t, workflow.Job{ID: "child", Action: workflow.Command{Path: "run"}})
+	for _, job := range []workflow.Job{
+		{ID: "unsupported", Action: workflow.Command{Path: "run"}, Requirements: []string{"id_tokens"}},
+		{ID: "trigger", Trigger: &workflow.Trigger{Workflow: &child, Strategy: "mirror"}, Requirements: []string{"id_tokens"}},
+		{ID: "stop", Action: workflow.Command{Path: "run"}, Environment: &workflow.Environment{Name: "review", OnStop: "destroy"}},
+	} {
+		rejected, err := runner.Plan(context.Background(), PlanRequest{Workflow: newWorkflow(t, job), Backend: "fake"})
+		if err != nil || rejected.Plan != nil || !hasErrors(rejected.Diagnostics) {
+			t.Fatalf("unavailable operation accepted %#v %v", rejected, err)
+		}
+	}
+}

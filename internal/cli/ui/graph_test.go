@@ -52,6 +52,47 @@ func TestPlanGraphDisplaysManualConfirmation(t *testing.T) {
 	}
 }
 
+func TestChildEventsDoNotMutateParentGraph(t *testing.T) {
+	var output bytes.Buffer
+	reporter, err := New(Options{Stdout: &output, Stderr: &output})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reporter.Close()
+	if err := reporter.SetPlan(graphPlan(t, workflow.Job{ID: "same"})); err != nil {
+		t.Fatal(err)
+	}
+	for _, event := range []engine.Event{
+		{Type: engine.EventRunStarted, RunID: "parent"},
+		{Type: engine.EventJobStarted, RunID: "parent", JobID: "same", Attempt: 1},
+		{Type: engine.EventRunStarted, RunID: "child"},
+		{Type: engine.EventJobFinished, RunID: "child", JobID: "same", Attempt: 1, Status: engine.StatusFailed},
+		{Type: engine.EventRunFinished, RunID: "child", Outcome: engine.OutcomeFailed},
+	} {
+		if err := reporter.Emit(context.Background(), event); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if reporter.runID != "parent" || reporter.graph.jobs["same"].status != string(engine.StatusRunning) {
+		t.Fatalf("run=%q, job=%#v", reporter.runID, reporter.graph.jobs["same"])
+	}
+	identity := engine.JobIdentity{RunID: "child", JobID: "same", Attempt: 1}
+	streams, err := reporter.Output(context.Background(), identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(streams.Stdout, "child output\n"); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(output.String(), "child output") {
+		t.Fatalf("child output lost: %s", output.String())
+	}
+	reporter.LogReady(identity)
+	if len(reporter.jobLogs["same"]) != 0 || !reporter.savedLogs[identity.AttemptID()] {
+		t.Fatal("child log was attached to the parent graph")
+	}
+}
+
 func TestDependencyGraphForkJoinAndDisconnectedJob(t *testing.T) {
 	plan := graphPlan(t,
 		workflow.Job{ID: "build"},

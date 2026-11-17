@@ -11,61 +11,9 @@ import (
 	"github.com/azinke/nodra/pkg/pathglob"
 )
 
-func (loader *sourceLoader) localIncludes(value any) ([]string, map[string]any, bool, error) {
-	local := ""
-	var childInputs map[string]any
-	var rules any
-	hasRules := false
-	switch include := value.(type) {
-	case string:
-		local = include
-	case map[string]any:
-		var ok bool
-		local, ok = include["local"].(string)
-		if !ok {
-			return nil, nil, false, errors.New("only include:local is supported; remote, project, template, and component includes are not available")
-		}
-		for key := range include {
-			if key != "local" && key != "rules" && key != "inputs" {
-				return nil, nil, false, fmt.Errorf("include keyword %q is not supported", key)
-			}
-		}
-		if rawInputs, exists := include["inputs"]; exists {
-			childInputs = configMap(rawInputs)
-			if childInputs == nil {
-				return nil, nil, false, errors.New("include:inputs must be a mapping")
-			}
-		}
-		rules, hasRules = include["rules"]
-	default:
-		return nil, nil, false, errors.New("include entries must be local path strings or {local: PATH}")
-	}
-	if strings.Contains(local, "://") {
-		return nil, nil, false, errors.New("remote includes are not supported in this milestone")
-	}
-	local = filepath.ToSlash(filepath.FromSlash(local))
-	if err := pathglob.Validate(local); err != nil {
-		return nil, nil, false, err
-	}
-	if _, err := pathglob.Compile(local); err != nil {
-		return nil, nil, false, fmt.Errorf("invalid include:local pattern %q: %w", local, err)
-	}
-	if hasRules {
-		matched, err := loader.evaluateIncludeRules(rules)
-		if err != nil {
-			return nil, nil, false, err
-		}
-		if !matched {
-			return nil, nil, false, nil
-		}
-	}
-	matches, inputs, err := loader.includeMatches(local, childInputs)
-	return matches, inputs, true, err
-}
-
 func (loader *sourceLoader) includeMatches(local string, childInputs map[string]any) ([]string, map[string]any, error) {
 	if strings.Contains(local, "://") {
-		return nil, nil, errors.New("remote includes are not supported in this milestone")
+		return nil, nil, errors.New("include:local must be a workspace path, not a URL")
 	}
 	local = filepath.ToSlash(filepath.FromSlash(local))
 	if err := pathglob.Validate(local); err != nil {

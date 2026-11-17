@@ -2,6 +2,7 @@ package workflow
 
 import (
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -141,6 +142,13 @@ func BindWorkspace(command Command, root string) Command {
 }
 
 type Job struct {
+	Tags                  []string      `json:"tags,omitempty"`
+	Steps                 []Step        `json:"steps,omitempty"`
+	Trigger               *Trigger      `json:"trigger,omitempty"`
+	Environment           *Environment  `json:"environment,omitempty"`
+	Coverage              string        `json:"coverage,omitempty"`
+	Hooks                 *Hooks        `json:"hooks,omitempty"`
+	Requirements          []string      `json:"requirements,omitempty"`
 	ID                    string        `json:"id"`
 	Description           string        `json:"description,omitempty"`
 	Action                Command       `json:"command"`
@@ -159,6 +167,28 @@ type Job struct {
 	Secrets   map[string]string `json:"secrets,omitempty"`
 	Artifacts *ArtifactSpec     `json:"artifacts,omitempty"`
 	Caches    []CacheSpec       `json:"caches,omitempty"`
+}
+
+type Step struct {
+	Name    string  `json:"name,omitempty"`
+	Command Command `json:"command"`
+}
+
+type Trigger struct {
+	Workflow *Workflow `json:"workflow,omitempty"`
+	Strategy string    `json:"strategy,omitempty"`
+}
+
+type Environment struct {
+	Name       string        `json:"name"`
+	URL        string        `json:"url,omitempty"`
+	Action     string        `json:"action,omitempty"`
+	OnStop     string        `json:"on_stop,omitempty"`
+	AutoStopIn time.Duration `json:"auto_stop_in_ns,omitempty"`
+}
+
+type Hooks struct {
+	PreGetSources []Command `json:"pre_get_sources,omitempty"`
 }
 
 // VariableDefinition contains public workflow metadata, never a variable value.
@@ -196,6 +226,7 @@ func NewWithMetadata(jobs []Job, name string, variables []VariableDefinition) (W
 func NewWithPolicies(jobs []Job, name string, variables []VariableDefinition, policies Policies) (Workflow, error) {
 	copyOfJobs := cloneJobs(jobs)
 	diagnostics := validateJobs(copyOfJobs)
+	diagnostics = append(diagnostics, validateChildren(copyOfJobs, make(map[*Workflow]bool), 0, new(int))...)
 	diagnostics = append(diagnostics, validatePolicies(policies)...)
 	if len(diagnostics) > 0 {
 		return Workflow{}, newValidationError(diagnostics)
@@ -238,6 +269,7 @@ func (w Workflow) Len() int {
 
 func (w Workflow) Validate() []Diagnostic {
 	diagnostics := validateJobs(cloneJobs(w.jobs))
+	diagnostics = append(diagnostics, validateChildren(w.jobs, make(map[*Workflow]bool), 0, new(int))...)
 	return append(diagnostics, validatePolicies(w.policies)...)
 }
 
@@ -254,9 +286,10 @@ func validateJobs(jobs []Job) []Diagnostic {
 			continue
 		}
 		byID[job.ID] = job
-		if strings.TrimSpace(job.Action.Path) == "" {
+		if strings.TrimSpace(job.Action.Path) == "" && len(job.Steps) == 0 && job.Trigger == nil {
 			diagnostics = append(diagnostics, diagnostic("workflow.command.path.empty", "command path must not be empty", job.ID))
 		}
+		diagnostics = append(diagnostics, validateExtensions(job)...)
 		if job.Retries < 0 {
 			diagnostics = append(diagnostics, diagnostic("workflow.retries.negative", "retry count must not be negative", job.ID))
 		}
@@ -529,15 +562,58 @@ func validateCaches(job Job) []Diagnostic {
 }
 
 func cloneJobs(jobs []Job) []Job {
+	return cloneJobsGraph(jobs, make(map[*Workflow]*Workflow))
+}
+
+func cloneJobsGraph(jobs []Job, seen map[*Workflow]*Workflow) []Job {
 	cloned := make([]Job, len(jobs))
 	for i, job := range jobs {
-		cloned[i] = CloneJob(job)
+		cloned[i] = cloneJobGraph(job, seen)
 	}
 	return cloned
 }
 
 // CloneJob returns a deep copy of job.
 func CloneJob(job Job) Job {
+	return cloneJobGraph(job, make(map[*Workflow]*Workflow))
+}
+
+func cloneJobGraph(job Job, seen map[*Workflow]*Workflow) Job {
+	job.Tags = append([]string(nil), job.Tags...)
+	job.Requirements = append([]string(nil), job.Requirements...)
+	job.Steps = append([]Step(nil), job.Steps...)
+	for i := range job.Steps {
+		job.Steps[i].Command = BindWorkspace(job.Steps[i].Command, WorkspacePlaceholder)
+	}
+	if job.Hooks != nil {
+		hooks := *job.Hooks
+		hooks.PreGetSources = append([]Command(nil), hooks.PreGetSources...)
+		for i := range hooks.PreGetSources {
+			hooks.PreGetSources[i] = BindWorkspace(hooks.PreGetSources[i], WorkspacePlaceholder)
+		}
+		job.Hooks = &hooks
+	}
+	if job.Environment != nil {
+		env := *job.Environment
+		job.Environment = &env
+	}
+	if job.Trigger != nil {
+		trigger := *job.Trigger
+		if source := trigger.Workflow; source != nil {
+			snapshot, ok := seen[source]
+			if !ok {
+				snapshot = &Workflow{name: source.name, policies: source.policies,
+					variables: cloneVariableDefinitions(source.variables), byID: make(map[string]int, len(source.byID))}
+				seen[source] = snapshot
+				snapshot.jobs = cloneJobsGraph(source.jobs, seen)
+				for id, index := range source.byID {
+					snapshot.byID[id] = index
+				}
+			}
+			trigger.Workflow = snapshot
+		}
+		job.Trigger = &trigger
+	}
 	if job.Artifacts != nil {
 		spec := *job.Artifacts
 		spec.Paths = append([]string(nil), spec.Paths...)
@@ -545,6 +621,7 @@ func CloneJob(job Job) Job {
 		spec.Producers = append([]string(nil), spec.Producers...)
 		job.Artifacts = &spec
 	}
+
 	if job.Caches != nil {
 		caches := make([]CacheSpec, len(job.Caches))
 		for index, spec := range job.Caches {
@@ -582,6 +659,105 @@ func CloneJob(job Job) Job {
 		job.RetryPolicy = &policy
 	}
 	return job
+}
+
+func validateExtensions(job Job) []Diagnostic {
+	var diagnostics []Diagnostic
+	invalid := func(message string) {
+		diagnostics = append(diagnostics, diagnostic("workflow.extension.invalid", message, job.ID))
+	}
+	for _, list := range [][]string{job.Tags, job.Requirements} {
+		seen := make(map[string]bool)
+		for _, value := range list {
+			if strings.TrimSpace(value) == "" || strings.IndexByte(value, 0) >= 0 || seen[value] {
+				invalid("tags and requirements must be nonempty, NUL-free and unique")
+			}
+			seen[value] = true
+		}
+	}
+	checkCommand := func(command Command) {
+		if strings.TrimSpace(command.Path) == "" || command.Timeout < 0 {
+			invalid("step and hook commands require a path and nonnegative timeout")
+		}
+		for name := range command.Env {
+			for _, destination := range job.Secrets {
+				if strings.EqualFold(name, destination) {
+					invalid("secret destination conflicts with step or hook environment")
+				}
+			}
+		}
+	}
+	for _, step := range job.Steps {
+		if strings.IndexByte(step.Name, 0) >= 0 {
+			invalid("step names must be NUL-free")
+		}
+		checkCommand(step.Command)
+	}
+	if job.Hooks != nil {
+		for _, command := range job.Hooks.PreGetSources {
+			checkCommand(command)
+		}
+	}
+	if job.Trigger != nil {
+		if job.Trigger.Workflow == nil {
+			invalid("trigger requires an embedded workflow snapshot")
+		}
+		if len(job.Steps) != 0 || job.Action.Path != "" {
+			invalid("trigger cannot also execute a command or steps")
+		}
+		if len(job.Tags) > 0 || len(job.Secrets) > 0 || job.Artifacts != nil || len(job.Caches) > 0 ||
+			job.Hooks != nil || job.Environment != nil || job.ResourceGroup != "" || job.Coverage != "" ||
+			len(job.Action.Args) > 0 || len(job.Action.Env) > 0 || job.Action.Image != "" || job.Action.Dir != "" {
+			invalid("trigger jobs cannot own runner tags, secrets, artifacts, caches, hooks, environments, resource groups, coverage, or command arguments/environment/image/directory; declare these on child jobs")
+		}
+		switch job.Trigger.Strategy {
+		case "", "mirror", "depend":
+		default:
+			invalid("unknown trigger strategy")
+		}
+	}
+	if job.Coverage != "" {
+		if len(job.Coverage) > 8192 {
+			invalid("coverage regexp exceeds 8192 bytes")
+		} else if _, err := regexp.Compile(job.Coverage); err != nil {
+			invalid("invalid coverage regexp: " + err.Error())
+		}
+	}
+	if env := job.Environment; env != nil {
+		if strings.TrimSpace(env.Name) == "" || strings.ContainsAny(env.Name+env.URL+env.OnStop, "\x00") || env.AutoStopIn < 0 {
+			invalid("environment requires a name, NUL-free metadata and nonnegative auto-stop duration")
+		}
+		switch env.Action {
+		case "", "start", "prepare", "stop", "verify", "access":
+		default:
+			invalid("unknown environment action")
+		}
+	}
+	return diagnostics
+}
+
+func validateChildren(jobs []Job, active map[*Workflow]bool, depth int, count *int) []Diagnostic {
+	var diagnostics []Diagnostic
+	for _, job := range jobs {
+		if job.Trigger == nil || job.Trigger.Workflow == nil {
+			continue
+		}
+		child := job.Trigger.Workflow
+		*count++
+		if active[child] || depth >= 8 || *count > 128 {
+			diagnostics = append(diagnostics, diagnostic("workflow.trigger.limit", "child workflow cycle or depth/count limit exceeded (8/128)", job.ID))
+			continue
+		}
+		if len(child.jobs) == 0 {
+			diagnostics = append(diagnostics, diagnostic("workflow.trigger.empty", "child workflow must not be empty", job.ID))
+		}
+		active[child] = true
+		diagnostics = append(diagnostics, validateJobs(child.jobs)...)
+		diagnostics = append(diagnostics, validatePolicies(child.policies)...)
+		diagnostics = append(diagnostics, validateChildren(child.jobs, active, depth+1, count)...)
+		delete(active, child)
+	}
+	return diagnostics
 }
 
 func cloneVariableDefinitions(variables []VariableDefinition) []VariableDefinition {
