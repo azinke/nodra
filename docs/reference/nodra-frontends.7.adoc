@@ -1,0 +1,349 @@
+= nodra-frontends(7)
+:doctype: manpage
+:idprefix:
+:idseparator: -
+:gitlab-schema-commit: a737ed955802829ec0b6717dc528e928a627f46a
+:gitlab-schema-revision: `{gitlab-schema-commit}`
+ifdef::backend-html5[]
+:gitlab-schema-revision: https://gitlab.com/gitlab-org/gitlab/-/blob/{gitlab-schema-commit}/app/assets/javascripts/editor/schema/ci.json[`{gitlab-schema-commit}`]
+endif::[]
+
+== NAME
+
+nodra-frontends - Source loading, compatibility, and provider boundaries.
+
+== DESCRIPTION
+
+=== GitLab frontend and source resolution
+
+Implement loading as ordered, independently testable passes:
+
+[arabic]
+. Resolve the root source through an injected source resolver.
+. Parse each document, retaining tags, anchors, merge keys, and source marks.
+. Resolve includes/components and inputs using only variables available in that phase.
+Evaluate supported include rules here, detect cycles, and record resolved identities.
+. Apply YAML constructs separately from GitLab merging, inheritance, and `!reference`.
+Capture the exact precedence and expansion order in compatibility fixtures.
+. Evaluate pipeline/job eligibility using explicit invocation context, and lower supported
+dependencies, policies, and runtime bindings into the neutral workflow.
+. Return the workflow, structured diagnostics, and a resolved-source manifest.
+
+Loading is not universally context-independent: GitLab include rules can change the source
+graph. A changed load context requires reloading unless a cache key covers all relevant inputs.
+Expressions that require job-runtime values remain typed bindings with an explicit resolver,
+not raw GitLab expressions leaked into the engine. Defer unsupported runtime forms with an
+error diagnostic until a faithful binding contract exists.
+
+Publish a target GitLab version and a supported/partial/unsupported feature matrix.
+Unknown execution-affecting syntax is an error by default. Warnings must not authorize
+execution with silently changed semantics.
+
+The resolver owns controlled filesystem/network access. Record immutable revisions or content
+digests for remote sources; cache by resolved identity and enforce include depth/size limits.
+Offline mode permits only local/cached inputs and reports missing dependencies explicitly.
+Parsing itself performs no hidden network access. `validate` and `plan` never execute jobs;
+they may fetch declared sources unless `--offline` is set.
+
+==== Local provider compatibility
+
+Provider compatibility is split into independently checked capabilities rather than treating
+accepted YAML as executable support. Informational omissions produce source-marked warnings.
+Unavailable execution requirements remain on the neutral job and prevent planning; dropping
+an identity, routing, selection, deployment, or publication requirement is not a fallback.
+
+The local extensions retain the existing command action and add ordered named command steps
+and typed child workflows. Frontends own provider syntax and child-source resolution. The
+engine owns step ordering, job-level retries, cancellation, child ownership, and shared
+execution limits. A trigger is not implemented by recursively spawning the CLI. Child jobs
+do not inherit secret grants or manual approvals.
+
+Runner profiles bind tags to configured backends, capacity, bounded queue waits, and
+controller-supplied workflow restrictions. Matching requires every requested tag; an untagged
+job requires an explicit untagged policy when profiles are configured. Profiles are local
+execution slots, not a distributed worker protocol or an isolation boundary. Tags are routing
+labels, not authorization. Runner limits apply across overlapping runs on the same engine;
+separate CLI processes do not share those limits.
+
+Source preparation is separate from workspace allocation. Deferred workspaces start empty;
+pre-source hooks run before a `SourcePreparer` materializes the run's source snapshot, followed
+by cache/artifact restoration and job execution. The local adapter materializes a local
+snapshot; it does not pretend to fetch or check out a remote Git revision. Hook-created paths
+must not conflict with source paths. Shared workspaces cannot supply this lifecycle.
+
+Remote GitLab configuration uses an explicitly injected source resolver, independently of
+local job execution. Project and component sources retain repository/revision context for
+nested includes. Fetching is opt-in, host-scoped, bounded, and digest-recorded; credentials
+are neither source identities nor cache content. Offline requests must use cached sources or
+fail explicitly. Remote configuration is executable input and must be trusted accordingly.
+
+Environment operations use a deployment-provider port. Local environment state is not a
+GitLab deployment record. Release publication, Pages hosting, external identities, and DAST
+configuration require real service adapters; producing local files does not satisfy those
+capabilities. See xref:nodra-cli.1.adoc[NODRA-CLI(1)] for invocation options and examples.
+
+=== Workflow input
+
+The default source is `nod.workflow.json`. The `json` frontend implements the
+file; `--offline` guarantees no fetching and is inherently satisfied by this
+frontend. Inputs must be regular local files and are limited to 8 MiB and 16
+nesting levels. Unknown
+fields (including incorrect case), null values, duplicate object members,
+multiple documents, invalid versions, invalid graphs, and unsupported execution
+fields are rejected. `validate` and `plan` check local executables/directories
+without executing commands or resolving secrets.
+Neutral JSON workflows may also specify a top-level `name`, per-job
+`description`, and a `variables` map containing display metadata
+(`description`, `options`, and `expand`); this map does not set environment
+values.
+
+Select `--frontend gitlab --file .gitlab-ci.yml` (or set `frontend: gitlab` in
+settings) to load GitLab CI YAML. Keyword scope is compared with GitLab's editor
+schema pinned at revision {gitlab-schema-revision}.
+That moving editor schema is a compatibility baseline, not a complete normative
+specification.
+
+Loading and merge::
+Local includes and opt-in remote sources; see source resolution below.
+
+Inputs::
+A separated `spec:inputs` header supports `string`, `number`, `boolean`, and `array` types, required/default values, options, regex, and descriptions (up to 20 inputs per file). `include:inputs` is scoped to that include occurrence. `$++[[++ inputs.name ++]]++` preserves a whole value's type and splices array inputs in lists; embedded interpolation produces strings. The supported functions are `expand++_++vars` and `truncate(offset, length)`. Input rules and component contexts remain unsupported. Job-level `inputs` is rejected: although the pinned editor schema has a job-keyword shape for it, the supported runtime input scopes here are only `spec:inputs` and `include:inputs`. This does not imply support for `trigger:inputs` or `run`-step inputs.
+
+Defaults and variables::
+`default` keys `image`, `before++_++script`, `after++_++script`, `retry`, `timeout`, `interruptible`, `cache`, and `artifacts` (root `cache` is accepted as the legacy global default); `inherit:default` and `inherit:variables` independently accept booleans or lists to select inherited defaults and top-level variables. Explicit job keywords and supplied pipeline variables are preserved. Root variables support `value`, `description`, `options`, and `expand`; job variables support `value` and `expand`. Scalar YAML values are converted to strings. `--env NAME=VALUE` supplies higher-precedence pipeline variables. `default:variables`, scalar `inherit` selectors, and rule variable `+{value: ...}+` mappings are Nodra extensions.
+
+Pipeline and jobs::
+`stages`, `workflow:name`, `workflow:rules`, `workflow:auto++_++cancel`, job `description`, `stage`, `script`, `before++_++script`, `after++_++script`, `image`/`image:name`, `extends`, `variables`, `parallel`/`parallel:matrix`, `resource++_++group`, and `interruptible`. Script and stage arrays can be nested up to 10 levels (including the outer array), with at most 100,000 values. The default stages are `.pre`, `build`, `test`, `deploy`, `.post`. Matrix expansion produces deterministic job IDs with `+[axis-value_...]+` suffixes and generates `CI++_++NODE++_++INDEX`, `CI++_++NODE++_++TOTAL`, `CI++_++MATRIX++_*++`, and `matrix.++*++` environment variables. Up to 128 matrix entries per job. `needs` can select specific matrix combinations using selector syntax (e.g., `job++[++ruby-2.7++]++`), while plain `needs: job` matches all expanded instances. Matrix expressions (e.g., `$++[[++ matrix.ruby ++]]++`) in `needs` are not implemented; GitLab evaluates them at compile time, and Nodra currently supports its documented selector syntax and plain job-name fanout instead.
+
+Eligibility and graph::
+Ordered first-match job `rules` with `if`, `exists`, `changes`, `needs`, `when`, boolean `allow++_++failure`, `variables`, `start++_++in`, and `interruptible`; `rules:needs` replaces job-level needs (including with `++[]++`). Workflow rules also support targeted `auto++_++cancel` overrides. `needs` lists, `optional`, `needs: ++[]++`, and `needs:artifacts` remain supported, along with implicit prior-stage barriers. `rules:if` supports variables, parentheses, `!`, `&&`, `++||++`, `==`, `!=`, `=~`, and `!~`.
+
+Artifacts and caches::
+`artifacts:paths`, `exclude`, and `when` (variables expanded; a leading `$CI++_++PROJECT++_++DIR/` or `./` is dropped); `name`, `expire++_++in`, `expose++_++as`, `public`, and `access` are accepted and ignored, `reports` is ignored with a warning, and `untracked: true` is rejected. Jobs download artifacts from all earlier-stage jobs, or from `needs` entries unless `artifacts: false`, narrowed by `dependencies` (`++[]++` downloads none). Every such dependency that declares artifact paths is a producer, including optional `needs` and the earlier stages of `when: on++_++failure` jobs; producers that are absent, skipped, or did not publish are omitted. Later stages overwrite earlier files. `cache` accepts a mapping or up to 4 mappings with `key` (default `default`), `key:files` (up to 2 files) with optional `key:prefix`, `paths`, `policy`, `when`, and `fallback++_++keys`; `unprotect` is ignored and `untracked: true` is rejected. `key:files` hashes file contents (GitLab uses the files' latest commit), and falls back to `default` when no file exists.
+
+Runtime policies::
+`when: on++_++success`, `on++_++failure`, `always`, `manual`, and paired `delayed`/`start++_++in`; boolean or `allow++_++failure:exit++_++codes`; retries from 0 to 2 with `script++_++failure`, `job++_++execution++_++timeout`, `always`, and/or `exit++_++codes`; positive Go-duration or GitLab-style human-readable `timeout` values. `manual++_++confirmation` text is retained and displayed beside manual jobs; approval remains explicit through `--approve`.
+
+Local coordination::
+`resource++_++group` uses FIFO keyed locks within a caller-owned engine `Coordinator` and `CoordinationScope`. One CLI run has its own coordinator and cannot exclude jobs in another CLI process. Newer-run cancellation requires an embedder to reuse a coordinator/scope and explicitly supply ref/commit supersession context. No Git polling, daemon, hosted pipeline coordinator, or cross-process lock is provided.
+
+Image execution::
+`image` names run as OCI containers using the first available `podman` or `docker` on the explicitly configured `PATH`. Each container is named, labeled `nod.run=++<++run ID++>++`, and force-removed after the attempt. The job's workspace (the attempt copy when isolated) is mounted read-write at `/workspace`; `--offline` disables image pulls.
+
+GitLab scripts default to `sh`. Use `--shell bash` (or an executable path) with
+`validate`, `plan`, or `run` to select another POSIX-style shell; the executable
+must be available locally or in the job image. The Go frontend API also accepts
+`gitlab.Frontend++{++Shell: "bash"}`.
+
+Root and job keywords have distinct scopes: `services` is a
+reserved global keyword and unsupported, root `cache` is the legacy global cache default, while `environment` and `description`
+remain available for ordinary jobs. `$schema` is accepted as a string metadata
+field and has no execution effect. The legacy job named `pages` is recognized,
+but actual Pages publication remains capability-gated. YAML
+`!reference` is supported as a source-composition tag, not as a general YAML
+custom-tag mechanism.
+
+[cols=",",options="header",]
+|===
+|Compatibility status |Forms
+|Supported |`$schema` string metadata (ignored during execution).
+|Partial |The forms in the feature table above; the frontend deliberately supports only a strict subset of each schema keyword's GitLab behavior.
+|Local capabilities |Routing, selection, inline steps, child runs, hooks, secrets and coverage below.
+|Service-gated |Release/Pages publication, identity issuance/federation, DAST and external secrets.
+|Unsupported |Service containers, job `inputs`, other custom YAML tags and hosted retry categories.
+|===
+
+The root `retry` and `timeout` keywords, `default:variables`, and rule
+variable `+{value: ...}+` mappings are existing Nodra extensions outside this
+pinned schema baseline; their supported forms remain restricted as described
+above. A mapping-valued `timeout`, or a
+`retry` mapping containing job fields, is classified as a job with that name;
+the root extension forms remain available.
+
+The `spec` header is accepted only as a separated first YAML document containing
+`spec:inputs`; other header keys (including `spec:component`, `spec:include`,
+and conditional input rules) are rejected. Inputs are evaluated in the file
+that defines them. Values supplied with `--input NAME=YAML++_++VALUE` apply only
+to the root file; each `include:inputs` mapping applies only to that particular
+include occurrence. `--input` values are parsed as YAML, so quote string values
+(for example, `--input 'release="2024"'`); an unquoted `2024` is a number.
+Input values are interpolated before include path/rule
+evaluation, then included sources are merged, `!reference` tags are resolved,
+and `extends`/defaults are applied. An input may be interpolated as an entire
+YAML value (preserving its type) or embedded in a string. Input expressions are
+limited to 1023 bytes and interpolated input values to less than 1 MB.
+
+Workflow names are expanded using pipeline and matched workflow-rule variables,
+trimmed, and truncated to 255 characters after expansion. Job descriptions are
+literal strings of at most 128 characters. Global variable descriptions,
+options, and explicit expansion flags are retained as workflow metadata; supplied
+variable values are not copied into that metadata. `expand: false` preserves a
+variable's literal value, including when referenced by another variable.
+Rules compare unexpanded variable values. Unknown references in job variables
+remain literal; in workflow names they expand to empty. Cycles, excessive
+expansion depth, and expanded values exceeding the frontend's size bound are
+errors.
+Direct undefined references in image names expand to empty; an image name that
+then becomes empty is rejected. Unlike GitLab Runner, Nodra preserves unknown
+references embedded in job-variable values, including values used in images;
+supply all variables needed for image selection explicitly.
+
+GitLab-style timeouts include forms such as `1 hour 30 minutes`, `2h20min`,
+`one hour`, and `1:20`; they must be shorter than 30 days. Existing positive Go
+durations remain accepted, including those of 30 days or longer. Human-readable
+parsing is bounded to 256 bytes and 32 components. Some ChronicDuration fraction and
+ordinal expressions are not supported and are rejected rather than guessed.
+
+[source,yaml]
+----
+stages: [build, test]
+default:
+  image: golang:1.26
+variables:
+  GOFLAGS: -mod=readonly
+build:
+  stage: build
+  script:
+    - go build ./...
+test:
+  stage: test
+  needs: [build]
+  script:
+    - go test ./...
+----
+
+`rules:exists` checks workspace-relative file and directory paths and supports
+`++*++`, `?`, character classes, `++**++` path segments, and comma-separated brace
+alternatives. `rules:exists:++{++project,ref}` and extglob patterns are rejected.
+`rules:changes` accepts path lists or `++{++paths, compare++_++to}` objects; it matches
+the explicit changed-path set against those glob patterns. Pass `--changed-path PATH` for each changed path, or repeat `--compare-to-changes REF=PATH` for each
+path associated with a `compare++_++to` ref. Include and rule glob comparisons use
+a per-load budget of at least one million, scaled to 100 comparisons per
+repository-index or explicit diff path, and capped at 10 million. A supplied
+empty set is distinct from missing context (`--changed-path=` or
+`--compare-to-changes REF=` supplies an empty set). Nodra does not invoke Git
+or guess a diff. `--ref` and `--event` populate
+`CI++_++COMMIT++_++REF++_++NAME` and `CI++_++PIPELINE++_++SOURCE` unless overridden by `--env`.
+References to other `CI++_++COMMIT++_*++`, `CI++_++PIPELINE++_*++`, `CI++_++MERGE++_++REQUEST++_*++`, or
+`CI++_++PROJECT++_*++` variables in `rules:if` require explicit values via `--env`;
+missing contextual variables produce an error rather than being treated as an
+empty value. `CI++_++PROJECT++_++DIR` resolves to each job attempt's isolated workspace
+(`/workspace` for image jobs) unless supplied with `--env`; load-time features such
+as `rules:exists` and `include:local` read the real project directory. `CI++_++JOB++_++NAME` and `CI++_++JOB++_++STAGE` are provided for lowered
+jobs. `before++_++script` and `script` share a shell;
+`after++_++script` runs in a fresh shell and does not change the job exit status.
+
+The frontend rejects unsupported include rule keys and input forms.
+Service containers, hosted interactive manual gates, and GitLab-hosted
+execution services are not implemented. Local
+delayed jobs wait without holding an execution slot and become eligible after
+their dependencies/stage are ready; their `start++_++in` timer is cancellable with
+the run. Delays must be from 1 second to 1 week and must be paired with
+`when: delayed` in the same job or matching rule.
+
+`allow++_++failure:exit++_++codes` classifies only a completed script failure whose
+actual exit code matches; timeouts, cancellations, backend/infrastructure
+errors, and output errors cannot be made successful by a synthetic exit code.
+The final attempt determines job and dependency outcomes. Retry selectors are
+ORed: `exit++_++codes` can be combined with `when`; local `always` covers script
+failures and action timeouts. Retries are additional attempts, stop at the
+configured maximum, and do not retry output/preflight failures or cancellation.
+GitLab failure reasons requiring hosted runner state are diagnosed as
+unsupported.
+
+Manual jobs are not auto-approved and commands do not prompt. The
+`manual++_++confirmation` message is display metadata shown in text plan/status
+output and JSON results; `nod run JOB --approve JOB` remains the explicit
+approval mechanism. `resource++_++group` keys are expanded for scheduling but are
+omitted from stored plan snapshots because they can contain supplied variable
+values. Resource locks are fair for queued jobs in the same coordinator scope,
+but do not coordinate across processes.
+
+`workflow:auto++_++cancel` is opt-in; when present, omitted `on++_++new++_++commit` and
+`on++_++job++_++failure` values default to `conservative` and `none`, respectively.
+The engine does not infer a newer commit from parallel invocations. An embedder
+must pass `RunOptions.Coordinator`,
+`CoordinationScope`, and explicit `SupersessionContext++{++Ref, Commit, NewCommit}`
+to activate new-commit behavior. `conservative` protects a run after any
+non-interruptible job starts; `interruptible` cancels interruptible running and
+pending jobs only. `on++_++job++_++failure: all` cancels remaining work after a final,
+non-allowed failure, not after a retryable or allowed failure. CLI invocations
+remain isolated, and there is no hosted pipeline coordinator or network
+service.
+
+OCI containers are *not a security sandbox*. They receive the job's
+workspace read-write (the caller's workspace itself in `shared` isolation mode) and run with the container runtime's configured privileges
+and network access. Images may be pulled unless `--offline` is set. A canceled
+container job stops the runtime client; container cleanup behavior ultimately
+depends on the installed OCI runtime.
+
+[source,json]
+----
+{
+  "version": 1,
+  "policies": {
+    "auto_cancel": {
+      "on_new_commit": "interruptible"
+    }
+  },
+  "jobs": [
+    {
+      "id": "build",
+      "command": {
+        "path": "/bin/sh",
+        "args": ["-c", "printf 'building\\n'"],
+        "dir": ".",
+        "env": {"MODE": "test"},
+        "timeout": "30s"
+      },
+      "retries": 1,
+      "retry_policy": {
+        "when": ["script_failure"],
+        "exit_codes": [17]
+      },
+      "allow_failure_exit_codes": [17]
+    },
+    {
+      "id": "review",
+      "command": {"path": "/bin/true"},
+      "dependencies": [{"job": "build", "condition": "success"}],
+      "manual": true,
+      "manual_confirmation": "Confirm the deployment",
+      "allow_failure": false
+    },
+    {
+      "id": "deploy",
+      "command": {"path": "/bin/true"},
+      "dependencies": [{"job": "review", "condition": "success"}],
+      "delay": "5s",
+      "resource_group": "production",
+      "interruptible": true
+    }
+  ]
+}
+----
+
+Dependencies use `job`, `condition` (`success`, `failure`, or `always`; default
+`success`), and `optional`. Jobs default to automatic, no retries, and disallowed
+failure. `allow++_++failure++_++exit++_++codes`, `retry++_++policy`, `delay`,
+`manual++_++confirmation`, `resource++_++group`, and `interruptible` are provider-neutral
+job fields; workflow policies use `policies.auto++_++cancel`. `artifacts` uses
+`paths`, `exclude` (matches files only, not directories), `when` (`on++_++success`,
+`on++_++failure`, or `always`), and `producers` (jobs it depends on; producers that
+did not publish are omitted at run time); `caches` lists `key`,
+`fallback++_++keys`, `paths`, `policy` (`pull`, `push`, or `pull-push`), and `when`. `retry++_++policy` selects
+failure kinds and/or exit codes. Retries count *additional* attempts.
+Selecting jobs includes their dependencies, not unrelated jobs.
+`nod run review --approve review` explicitly authorizes a manual job; there are
+no implicit approvals or ordinary-command prompts. Unapproved blocking manual
+jobs make the result incomplete; optional manual jobs remain allowed failures.
+Concurrency zero uses the available processor count; negative values are invalid.
+Timeouts accept values such as `30s` or `5m`; zero disables the timeout.
+
+== SEE ALSO
+
+xref:nodra-cli.1.adoc[NODRA-CLI(1)], xref:nodra-engine.7.adoc[NODRA-ENGINE(7)].
+
+ifdef::backend-html5[]
+link:index.html[Back to the Nodra manual]
+endif::[]

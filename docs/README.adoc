@@ -1,0 +1,18 @@
+= Building the Nodra manual
+
+The AsciiDoc files in `docs/reference/` are the source for both the website
+and Unix manpages. Install Asciidoctor, then run these commands from the
+repository root:
+
+* `make docs` builds the searchable website in `build/docs/`.
+  Open `build/docs/index.html` locally or publish the contents of `build/docs/`
+  to a static web host.
+* `make manpages` builds the section 1, 5, and 7 manpages in `build/man/`.
+  For example, read the CLI reference with `man -l build/man/nodra-cli.1`.
+
+Do not commit the generated files. Edit the `.adoc` sources and use
+`xref:nodra-config.5.adoc[NODRA-CONFIG(5)]` syntax for cross-references to
+other manual pages. The searchable landing page in `docs/reference/index.html`
+and the generated reference pages share `docs/reference/manual.css` and the
+navigation in `docs/reference/docinfo-header.html`. When adding a topic, point
+its sidebar link and landing-page card to the same generated `.html` page.

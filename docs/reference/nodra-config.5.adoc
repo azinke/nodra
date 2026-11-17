@@ -1,0 +1,101 @@
+= nodra-config(5)
+:doctype: manpage
+:idprefix:
+:idseparator: -
+
+== NAME
+
+nodra-config - user and project settings for the nod command.
+
+== DESCRIPTION
+
+=== Settings
+
+Schema-versioned YAML settings are merged per field, highest priority first:
+
+[arabic]
+. Explicit command flags (including explicit `false`/`0`).
+. Documented `NOD++_*++` environment variables.
+. Workspace `.nod.yaml`, or replacement `--config PATH`.
+. User config at the platform config directory's `nod/config.yaml`.
+. Built-in defaults.
+
+Optional missing files are ignored, but an explicitly requested file must exist.
+Malformed files, unknown fields, invalid values, and empty environment settings
+are errors. Relative file/workspace/storage paths in config files resolve from
+that config file's directory; flag/environment paths resolve from the invocation
+directory. Workspace selection determines the default project settings location.
+
+[source,yaml]
+----
+version: 1
+frontend: json
+file: nod.workflow.json
+backend: local
+concurrency: 0
+offline: false
+format: text
+quiet: false
+no_color: false
+non_interactive: true
+grace_period: 2s
+isolation: isolated
+workspace_seed: copy
+keep_failed_workspaces: false
+environment:
+  TOOL_HOME: /opt/tools
+----
+
+User-only settings may additionally include `storage: ++{++root: /private/nod}`,
+`scratch++_++root`, `secret++_++provider`, `secret++_++env`, and `secret++_++grants` (see
+xref:nodra-secrets.7.adoc[NODRA-SECRETS(7)]).
+Project configuration cannot select storage roots or grant credentials/trust.
+The root is used for persisted logs and shared content storage. Changing it never
+migrates or deletes old data; old roots require an explicit cleanup invocation
+using `--storage-root OLD-PATH`.
+Linux defaults to `$XDG++_++STATE++_++HOME/nod` or `~/.local/state/nod`. Other platforms
+use the operating system's user-state directory.
+
+Environment variables are `NOD++_++WORKSPACE`, `NOD++_++FRONTEND`, `NOD++_++FILE`,
+`NOD++_++BACKEND`, `NOD++_++CONCURRENCY`, `NOD++_++OFFLINE`, `NOD++_++FORMAT`, `NOD++_++QUIET`,
+`NOD++_++NO++_++COLOR`, `NOD++_++NON++_++INTERACTIVE`, `NOD++_++STORAGE++_++ROOT`, `NOD++_++GRACE++_++PERIOD`,
+`NOD++_++ISOLATION`, `NOD++_++WORKSPACE++_++SEED`, `NOD++_++KEEP++_++FAILED++_++WORKSPACES`,
+`NOD++_++SCRATCH++_++ROOT`, and `NOD++_++SECRET++_++PROVIDER`.
+
+`config show` reports effective values plus field origins, without running a
+backend or accessing credentials. `config set KEY VALUE` atomically updates
+only the user configuration, with a cross-process lock protecting concurrent
+read-modify-write updates. Supported keys correspond to YAML fields, plus
+`storage.root`; paths supplied to `set` become absolute. It validates before
+publishing and uses restrictive permissions.
+Map settings replace the previous map as a field; `config set environment.NAME VALUE`
+updates one entry in the user map. The same entry-update syntax supports
+`secret++_++env.SCOPE/NAME` and `secret++_++grants.JOB/BINDING`.
+To replace a whole map, pass a JSON object, for example
+`nod config set environment '++{++"MODE":"development"}'`; `++{++}` clears the user map.
+
+Global flags are settings/output selection (`--config`, `--workspace`,
+`--format`, `--quiet`, `--no-color`, `--non-interactive`, `--storage-root`).
+Workflow operations (`validate`, `plan`, `run`, and `graph` without a `RUN-ID`)
+also accept `--file`, `--frontend`, `--shell`, `--backend`, `--runners`,
+`--offline`, `--gitlab-url`, `--source-host`, `--gitlab-token-env`,
+`--gitlab-template-ref`, `--secret-provider`, `--ref`, and `--event`. These
+workflow flags are repeatable: `--source-host`, `--env`, `--secret-env`,
+`--secret-grant`, `--child-secret-grant`, `--input`, `--changed-path`, and
+`--compare-to-changes`. Flag overrides take precedence over matching user
+settings; duplicate binding entries are errors. `graph RUN-ID` reads a stored
+run and does not resolve a workflow.
+
+`run` alone accepts `--verbose` (`-v`), `--concurrency`, repeatable `--approve`,
+`--grace-period`, `--isolation`, `--workspace-seed`, and
+`--keep-failed-workspaces`. Settings (not every CLI-only flag) are shown by
+`config show`; settings unrelated to a command's operation have no execution
+effect (for example, concurrency never makes `plan` execute).
+
+== SEE ALSO
+
+xref:nodra-cli.1.adoc[NODRA-CLI(1)], xref:nodra-secrets.7.adoc[NODRA-SECRETS(7)], xref:nodra-storage.7.adoc[NODRA-STORAGE(7)].
+
+ifdef::backend-html5[]
+link:index.html[Back to the Nodra manual]
+endif::[]

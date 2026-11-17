@@ -1,0 +1,482 @@
+= nodra-engine(7)
+:doctype: manpage
+:idprefix:
+:idseparator: -
+
+== NAME
+
+nodra-engine - Public API, execution lifecycle, and backend contracts.
+
+== DESCRIPTION
+
+=== Public Go API and custom workflows
+
+The CLI is a consumer of public packages, not the privileged owner of orchestration.
+Embedding applications construct options and inject effects directly. The library does not
+discover config files, inspect `NOD++_*++`, open the OS keyring, prompt, or register signal handlers.
+
+Illustrative contracts below belong in `pkg/engine`; referenced types are public contracts
+in the indicated package. Exact constructors are finalized during the first implementation.
+
+[source,go]
+----
+type Frontend interface {
+    Load(ctx context.Context, req LoadRequest) (LoadResult, error)
+}
+
+type Options struct {
+    Backends    map[string]Backend
+    Runners     map[string]RunnerProfile
+    Secrets     secret.Provider
+    Events      EventSink
+    Output      func(context.Context, JobIdentity) (JobOutput, error)
+    Workspaces  WorkspaceProvider
+    Files       FileStore
+    Sources     SourcePreparer
+    Deployments DeploymentProvider
+}
+
+type EventSink interface {
+    Emit(ctx context.Context, event Event) error
+}
+
+type Backend interface {
+    Check(ctx context.Context, job workflow.Job) ([]workflow.Diagnostic, error)
+    Execute(ctx context.Context, job JobInvocation, output JobOutput) (JobResult, error)
+}
+
+type Engine interface {
+    Plan(ctx context.Context, req PlanRequest) (PlanResult, error)
+    Run(ctx context.Context, plan *Plan, opts RunOptions) (RunResult, error)
+}
+----
+
+`LoadResult` contains a workflow, diagnostics, and resolved-source manifest. Diagnostics
+may include source identity and line/column marks when a frontend can preserve them.
+`LoadRequest` also carries explicit, provider-neutral invocation context and typed
+inputs; repository-dependent source frontends must distinguish unavailable context
+from an explicitly empty result. `PlanRequest`
+accepts that workflow or one built in Go; it does not require a frontend. `PlanResult`
+contains a plan and diagnostics. Error-severity diagnostics mean no executable workflow/plan
+is returned. Fatal source, transport, or infrastructure failures use `error`; command failure
+is represented by `JobResult` with exit status. A failed run still returns partial results.
+
+The engine constructor takes explicit backend bindings, a secret resolver, optional workspace
+and transfer providers, and output/event consumers. No concrete GitLab, keyring, environment,
+or storage adapter is necessary for programmatic execution. Missing providers required by
+selected jobs fail explicitly rather than silently discarding data.
+`engine.New(Options)` validates and copies these bindings. `PlanRequest` names a default
+backend and optional per-job overrides; the CLI's `--backend local` sets that default.
+Each planned job records its chosen backend name and requirements, not credentials or live
+handles. Missing names are diagnostics. `Plan` calls the selected backend's `Check` for each
+job; `Run` resolves names against the same engine and rechecks constraints before execution.
+`LoadRequest` and `LoadResult` live in `pkg/engine` with the frontend port; a frontend can
+depend on these contracts, but the engine never imports a frontend implementation.
+
+`PlanRequest.SecretGrants` explicitly maps each job's logical secret binding to an authorized
+`secret.Ref`. References requested by workflows cannot authorize themselves: ungranted
+bindings are plan errors. Only trusted flags/user settings or embedding code create grants.
+The plan records these references, never their values. The configured secret provider resolves
+approved references at execution. Child pipelines do not inherit their parent's grants.
+
+The composition API supports named jobs, dependency references, typed shell actions,
+environment/secret bindings, and namespaced sub-workflows. Reject duplicate IDs, dangling
+references, and cycles when constructing/planning a workflow. Sub-workflow inclusion rewrites
+internal references deterministically while keeping external inputs/outputs explicit.
+
+A Go application can build a reusable build/test sub-workflow, include it under a namespace,
+call `Plan`, inspect diagnostics, and call `Run` with a local backend. It need not create
+GitLab YAML, a CLI process, or provider metadata. This is the initial Dagger-like composition
+goal, not a promise of Dagger's engine or caching semantics.
+
+Initially portable actions are commands executed by a backend. Arbitrary in-process Go
+callbacks are deferred: they cannot transparently move to a container or remote worker.
+Additional action kinds require typed contracts and explicit backend capability checks.
+
+=== Execution and lifecycle
+
+The engine owns dependency readiness, concurrency limits, attempts, retry/allowed-failure
+policy, manual approval decisions, cancellation, and aggregate outcome. Define legal state
+transitions centrally: created, pending, running, success, failed, skipped, canceled, manual.
+Manual jobs without explicit approval stay gated; non-interactive runs never prompt to
+change the plan. Required unresolved gates produce an incomplete outcome, not success.
+Job state, per-attempt state, and aggregate run outcome are separate enums. Run job states are
+pending, running, success, failed, skipped, canceled, and manual. Retrying creates a new
+attempt and returns the job to pending; an incomplete run is not a job state.
+Define dependency outcome predicates and legal policy transitions before phase 1 exits.
+
+The backend receives a prepared `JobInvocation`: job/attempt identity, action, attempt
+workspace path (empty in shared mode, meaning the backend's configured workspace), resolved environment, authorized secret bindings, and timeout. `JobOutput` provides
+caller-routed stdout/stderr writers. It must not choose job dependencies, evaluate provider
+rules, prompt, or render progress.
+
+`Check` reports unsupported action kinds, images, services, workspace requirements, or other
+capabilities before any job starts. `Execute` honors cancellation, terminates its process
+tree, waits for cleanup, and reports exit status separately from launch/transport failure.
+Retries never happen silently inside an adapter; they are engine policy.
+Cancellation is context-driven, not a separate global cancel API. The local backend exposes
+a configured termination grace period; after it expires, it forcibly terminates the job.
+
+The initial public library uses this dependency-policy truth table. Each dependency waits
+until its predecessor reaches a terminal state; a condition mismatch skips the dependent job.
+An absent optional dependency adds no wait or predicate.
+
+[cols=",,,",options="header",]
+|===
+|Condition |Predecessor state |Allowed failure |Matches
+|`success` |success |either |yes
+|`success` |failed |yes |yes
+|`success` |failed, skipped, canceled, manual |no, or any other state |no
+|`failure` |failed |no |yes
+|`failure` |failed |yes |no
+|`failure` |success, skipped, canceled, manual |either |no
+|`always` |any terminal state, including allowed failure |either |yes
+|any condition |pending or running |either |not ready
+|===
+
+`allowFailure` preserves the job's `failed` state while treating that failure as acceptable
+for aggregate run outcome and `success` dependencies. Retries are additional attempts after a
+nonzero command exit; backend/infrastructure errors are returned and are not retried. A
+manual job runs only when explicitly approved for that run; otherwise it ends in `manual`,
+and the aggregate outcome is `incomplete` unless a non-allowed failure takes precedence.
+`always` dependencies may proceed after a manual gate; `success` and `failure` do not match it.
+Zero concurrency selects `runtime.GOMAXPROCS(0)`; negative concurrency is invalid.
+
+The engine emits lifecycle events synchronously from its scheduler, assigning increasing
+per-run sequence numbers. This provides bounded backpressure without an unbounded event queue;
+event-sink and output-writer failures cancel active work and are returned. Backends must honor
+context cancellation and return after cleanup.
+
+Start with the local backend, which runs with the caller's permissions and is not isolated
+from the host. Workspace ownership is explicit: an optional `engine.WorkspaceProvider` port
+(`Prepare(identity) Workspace`, `Finish(runID)`) gives every attempt a private directory, and
+`Workspace.Release(failed)` removes it or keeps it for inspection. `pkg/workspace` implements
+the port: a run snapshot (`copy`, `git`, or `empty` seed) is materialized once under
+`++<++scratch++>++/++<++run ID++>++/`, each attempt receives its own copy, and a lease file locked for the
+run's lifetime lets `workspace.Prune` remove only leftovers of runs no longer active in any
+process. The user's working tree is only ever a read-only seed source and is never cleaned.
+
+The engine's file-transfer stage wraps each attempt: prepare, restore caches, extract
+producer artifacts, execute, publish artifacts and save caches matching the attempt
+condition, release. Workspace preparation failures are infrastructure errors; artifact
+transfer failures fail only the attempt; cache and cleanup problems become `warning` events
+and `run.warning` diagnostics, emitted serially by the scheduler and redacted like output.
+The engine decides ordering, conditions, and failure classification but moves files only
+through the `engine.FileStore` port (restore/publish artifacts, restore/save a cache key);
+`pkg/transfer` implements it with `pkg/artifact`, `pkg/cache`, and `pkg/pathglob` over an
+`ExpiringStore` scope, so the engine imports no storage package. Workflows refer to the attempt
+directory through the `++{{++nod.workspace}}` placeholder, which backends bind (`/workspace` in
+containers). In isolated mode, command directories must stay inside the workspace. The OCI
+backend names and labels containers with their run ID, force-removes them after each attempt,
+and only then gives foreign-owned files back to the owner of the mount, which also holds for
+rootless runtimes. When removal cannot be confirmed it wraps `engine.ErrWorkspaceBusy`, and the
+engine leaves that workspace unreleased. Runs that may use containers record so in their lease
+file; `nod workspace prune` removes their containers before their directory and keeps the run
+when that cannot be confirmed. Without a provider (shared mode), jobs run in
+the configured workspace, nothing is transferred, and planning warns when a job declares
+artifacts or caches. With a provider, running jobs that transfer files requires an injected
+`FileStore`; a missing one is reported before any job starts.
+New backends run the same contract suite, not a forked scheduler.
+
+=== Local capability slices
+
+These features use local execution, not GitLab's hosted runner service. Each
+slice is checked independently. Known service-only keywords produce warnings
+and retain execution requirements that prevent the affected job from running.
+Warnings do not turn an unperformed operation into a successful job.
+
+==== Runner profiles and legacy selection
+
+Use `--runners FILE` to explicitly load trusted runner configuration:
+
+[source,yaml]
+----
+runners:
+  build:
+    backend: local
+    tags: [linux, build]
+    run_untagged: true
+    concurrency: 2
+    queue_limit: 16
+----
+
+Every job tag must match. `tags: ++[]++` clears inherited tags; untagged jobs require
+`run++_++untagged` when profiles are configured. Profiles enforce bounded capacity
+and queue waits across runs on the same engine, not across CLI processes.
+An unmatched job fails planning. Busy runners wait only within configured limits.
+Runner profiles are controller-owned local slots, not worker daemons or security
+sandboxes. A workflow cannot authorize itself by choosing tags.
+The optional `workflows` allowlist uses the CLI-selected canonical workflow path,
+not the YAML display name.
+An omitted allowlist is unrestricted and is suitable only for trusted local jobs.
+
+Legacy `only` and `except` support a bounded set of ref, event, variable and
+changed-path selectors. They cannot be combined with job `rules`. Supply the
+necessary context using `--ref`, `--event`, `--env` and `--changed-path`;
+missing context is an error, not an assumed match or non-match. Unsupported
+selectors remain explicit errors.
+
+==== Steps, coverage, secrets and source hooks
+
+Inline `run` steps execute in order with separate shells and per-step `env`:
+
+[source,yaml]
+----
+test:
+  run:
+    - name: build
+      script: go build ./...
+    - name: test
+      script: go test ./...
+      env:
+        MODE: test
+  coverage: '/coverage: [0-9.]+%/'
+----
+
+Steps share the attempt workspace and job deadline. A failed step stops the
+attempt; retries restart the job, not just the failed step. Do not mix `run`
+with `script`, `before++_++script`, `after++_++script` or `trigger`. Referenced
+predefined/remote steps are capability-gated, not silently replaced by scripts.
+Shell exports do not automatically become later steps' environment variables.
+
+`coverage` accepts a slash-delimited RE2 expression, not arbitrary PCRE syntax.
+Extraction is streaming and bounded, operates on redacted output, and is
+reported in job results. It does not implement coverage-report artifacts.
+
+The local `secrets:nodra` extension binds a destination to an existing logical
+secret grant:
+
+[source,yaml]
+----
+test:
+  script: test -n "$API_TOKEN"
+  secrets:
+    API_TOKEN:
+      nodra: token
+      file: false
+----
+
+The value comes from an existing environment mapping or keyring provider; YAML
+does not grant secret access.
+File-backed and external-provider secrets require additional capabilities.
+Logs are redacted; arbitrary artifacts and files are not automatically scrubbed.
+
+`hooks:pre++_++get++_++sources++_++script` runs in an empty isolated attempt before source
+materialization, then cache/artifact restoration and job execution. The local
+source is a per-run snapshot, not a remote checkout. Hook-created paths must not
+conflict with source paths. Shared or empty-seed workspaces cannot provide this
+source lifecycle.
+
+==== Local child pipelines
+
+[source,yaml]
+----
+child:
+  trigger:
+    include:
+      - local: child.yml
+        inputs:
+          target: test
+    strategy: mirror
+    forward:
+      yaml_variables: true
+      pipeline_variables: false
+----
+
+The frontend compiles the child configuration through the same bounded loader;
+the engine starts a typed child run, not another `nod` process. Children retain
+their own job identities and results, with shared root execution limits.
+Secret grants and manual approvals are not inherited. Forwarded variables do
+not automatically propagate through subsequent triggers.
+GitLab pipeline variables are bound per job, not installed as backend-wide
+defaults; disabling forwarding therefore also removes them from child processes.
+Consequently, `+--env PATH=...+` changes job paths, not host OCI runtime discovery.
+Set the CLI process's `PATH` to locate a non-default Podman or Docker executable.
+Authorize a direct child's binding explicitly with
+`--child-secret-grant TRIGGER/JOB/BINDING=SCOPE/NAME`. This authorizes only the
+named trigger's direct child; grandchildren do not inherit those grants.
+Nested grandchild secret authorization is not currently exposed.
+
+`mirror` and `depend` wait for the child's outcome. An omitted strategy also
+waits and propagates the child outcome locally, with an explicit compatibility
+warning: GitLab's asynchronous trigger-creation semantics are not emulated.
+The engine owns child runs, and cancellation cleans up descendants.
+Recursion is bounded to 8 levels and 128 compiled child pipelines, also subject
+to the shared source-file and byte budgets. Remote project pipeline execution
+and dynamic artifact-generated child configurations are not implemented.
+Parent/child artifact forwarding is not implemented; ordinary child-internal
+artifact and cache transfer continues to use the existing engine contracts.
+Trigger jobs retain dependency ordering but do not download implicit artifacts.
+Explicit artifact transfer or other unsupported execution fields on a trigger
+are rejected, rather than accepted and ignored.
+
+==== Remote source resolution
+
+Local paths/globs, conditional `include:rules`, and per-occurrence
+`include:inputs` are supported. Includes merge in order and the root wins.
+Anchors, aliases, map merge keys, hidden templates and `extends` deep merges
+remain supported; arrays are replaced. Alias expansion is bounded to 100,000
+decoded nodes and 8 MiB of repeated scalar/key data. `!reference` runs before
+inheritance/defaults across the merged source graph, with limits of 100,000
+references and 8 MiB.
+
+Remote fetching is opt-in through explicit trusted hosts:
+
+[source,sh]
+----
+nod validate --frontend gitlab --file .gitlab-ci.yml \
+  --source-host gitlab.com --gitlab-url https://gitlab.com
+----
+
+Supported remote source kinds are `include:remote`, `project`, `template` and
+`component`. Components support `templates/NAME.yml` and
+`templates/NAME/template.yml`, with existing typed inputs. Project/component
+refs resolve to immutable commits; templates use a pinned GitLab revision.
+For templates, supply `--gitlab-template-ref` with a 40-character commit SHA.
+Each online load refreshes mutable refs; files and children within that load
+share the resolved revision, even when the frontend is reused.
+Nested local includes retain the remote repository/revision context. A generic
+remote URL has no repository context, so nested local includes are rejected.
+
+Use `--gitlab-token-env NAME` for credentials, never a token literal in YAML.
+Tokens are scoped to their exact trusted host, omitted from cache/diagnostics,
+and are not forwarded through redirects. Sources share the 32-file/8-MiB
+configuration budget and are recorded by canonical identity and SHA-256 digest.
+The private source cache lives beneath the storage root. `--offline` permits
+cache-only resolution and fails explicitly on a miss. Remote configuration is
+executable input: trust its content, not merely its host.
+Source-cache eviction is not automatic; account for it when sizing local storage.
+
+==== Environments and unavailable services
+
+Local environment operations use `engine.DeploymentProvider`; they are not
+GitLab deployment records. Environment names, URLs and supported actions are
+retained in local run results. Automatic stop timers and `on++_++stop` job scheduling
+remain unavailable and prevent execution when requested.
+Scripts receive `CI++_++ENVIRONMENT++_++NAME`, `CI++_++ENVIRONMENT++_++URL`, and
+`CI++_++ENVIRONMENT++_++ACTION`. No GitLab slug is fabricated; metadata that references
+`CI++_++ENVIRONMENT++_++SLUG` requires an explicitly supplied value.
+
+`release`, `pages`/legacy `publish`, `id++_++tokens`, `identity`,
+`dast++_++configuration`, and external secret providers are recognized but require
+real service adapters. The special legacy `pages` job is treated as a publication
+request unless explicitly disabled with `pages: false`. Local artifact
+collection is not publication; locally generated tokens are not GitLab identity.
+Malformed syntax still fails validation. Unsupported operational keywords are
+never ignored to let an otherwise restricted job execute.
+
+Neutral JSON workflows expose corresponding `tags`, `steps`, `coverage`,
+`hooks`, `environment`, `requirements`, and embedded `trigger` fields.
+Each step has `name` and `command`; hooks use `pre++_++get++_++sources` commands.
+An embedded trigger has `strategy` and `workflow` containing a version-1 JSON
+workflow. JSON command timeouts and environment `auto++_++stop++_++in` accept values such
+as `30s` or `5m`.
+
+=== Execution and cancellation
+
+Local execution is *not a sandbox*. It has the caller's filesystem and OS
+permissions. By default each job attempt runs in its own disposable copy of the
+workspace (see xref:job-workspaces[Job workspaces]); the caller's workspace itself is
+never modified or deleted, except in `shared` isolation mode.
+Only the backend's explicit base environment and each command's declared `env`
+are passed to children, not the CLI process's environment. The CLI explicitly
+copies only `PATH` into the base environment so installed tools can be located;
+declare required tool-specific variables in the workflow or the non-secret
+`environment` settings map (or repeatable `--env NAME=VALUE` flags). Workflow
+identifiers, with no case-only duplicates, and values cannot contain NUL. Do not put secret
+values in workflows or non-secret settings. Local process execution
+supports Linux, macOS, and Windows 10/Server 2016 or later. Windows resolves native
+`.exe` commands through the explicit PATH; batch files are not executed implicitly.
+
+`--workspace` defaults to the invocation directory. Relative command directories
+resolve against the job's workspace; in isolated mode, command directories must stay
+inside it; relative workflow file paths follow their
+setting's declaring origin. `Ctrl-C` (and SIGTERM on Unix) cancel the context,
+terminate active process trees, and wait for cleanup. `--grace-period 2s` configures the
+termination grace before forced kill. A command timeout produces exit 124, a
+normal job failure eligible for workflow retry. Launch, writer, and cleanup
+failures are infrastructure errors, not normal command exits.
+
+Timeouts constrain foreground execution; cleanup has its own bounded grace.
+Remaining descendants are stopped after normal foreground exits too: background
+services do not outlive an attempt. Unix uses process groups with the leader kept
+unreaped until cleanup; Windows assigns a Job Object at creation. Windows requests
+`CTRL++_++BREAK` when a shared console is available and force-terminates the job after
+the grace period otherwise. Unix processes that deliberately leave their group
+are not covered; lingering inherited output pipes are bounded and reported.
+
+=== Job workspaces
+
+With `isolation: isolated` (the default), every job *attempt* runs in a fresh
+private directory, so concurrent jobs and retries never observe each other's
+writes. Files move between jobs only through declared artifacts and caches:
+
+[source,text]
+----
+<scratch_root>/<run ID>/
+  lease                     locked while the run is active in a process
+  seed/                     run snapshot, materialized once per run
+  <job>-a<N>-<random>/      attempt workspace copied from the seed
+----
+
+`scratch++_++root` defaults to `++<++storage.root++>++/workspaces` and may only be set in user
+configuration. `workspace++_++seed` (`--workspace-seed`) selects the snapshot:
+
+[cols=",",options="header",]
+|===
+|Seed |Content
+|`copy` (default) |The whole workspace, including `.git`; the storage and scratch roots are excluded.
+|`git` |Tracked and untracked, non-ignored files reported by `git`.
+|`empty` |Nothing; jobs start from artifacts and caches only.
+|===
+
+Each attempt goes through the same stages: restore caches (key, then
+`fallback++_++keys`), extract producer artifacts in declared order, execute, publish
+artifacts and save caches whose `when` matches the attempt, then release the
+workspace. Artifact selection never follows symbolic links and is limited to
+regular files. An artifact transfer failure fails the attempt as a
+`runner++_++system++_++failure` (retryable when the retry policy lists it); cache and
+cleanup problems are reported as warning diagnostics (code `run.warning`, also in
+JSON output) and never fail a job. Timed-out,
+canceled, and errored attempts publish nothing.
+
+Artifacts and caches are stored in the private content store, scoped per
+workspace path. Artifacts are retained for 24 hours; caches for 7 days after
+the first save of their key (later saves keep that expiry). One job's artifacts are limited to 256 files, 16 MiB per file and
+64 MiB in total; one cache archive to 64 MiB. Only file contents and the
+executable bit are preserved.
+
+`--keep-failed-workspaces` (`keep++_++failed++_++workspaces`) keeps the directory of a
+failed attempt and reports its path as a warning. Run directories are removed when
+the run finishes; leftovers from interrupted runs and kept workspaces older than
+7 days are removed by `nod workspace prune`. Before deleting a run that used
+containers, prune force-removes containers labeled with its run ID, and keeps the
+run when that fails or no container runtime is available. If a job's container
+cannot be confirmed removed, its workspace is left in place with a warning for a
+later prune. Files a rootful container left in an interrupted run may need to be
+removed by hand (for example with `sudo`) if prune cannot delete them.
+Prune only operates on a scratch root created by `nod` (marked with
+`.nod-workspaces`) and only on run directories holding a lease file; directories
+of runs active in any process are never pruned. The scratch root must be empty or
+already marked when first used, and must not contain the workspace.
+
+Workflows refer to the job's workspace with the `++{{++nod.workspace}}` placeholder in
+command paths, directories, arguments, and environment values. Backends replace it
+with the host path, or `/workspace` inside containers; the GitLab frontend sets
+`CI++_++PROJECT++_++DIR` to it.
+
+`isolation: shared` (`--isolation shared`) runs every job directly in the
+workspace, as earlier versions did. Artifacts and caches are then not transferred
+(jobs see each other's files) and a warning is reported; with concurrency other
+than 1, concurrent jobs may interfere. Rootful container runtimes can leave
+root-owned files in a shared workspace; in isolated mode, after the container is
+removed, they are given back to the owner of the workspace mount with `chown` in
+the job image before cleanup.
+
+== SEE ALSO
+
+xref:nodra-cli.1.adoc[NODRA-CLI(1)], xref:nodra-secrets.7.adoc[NODRA-SECRETS(7)], xref:nodra-storage.7.adoc[NODRA-STORAGE(7)].
+
+ifdef::backend-html5[]
+link:index.html[Back to the Nodra manual]
+endif::[]

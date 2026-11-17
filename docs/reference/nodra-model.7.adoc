@@ -1,0 +1,51 @@
+= nodra-model(7)
+:doctype: manpage
+:idprefix:
+:idseparator: -
+
+== NAME
+
+nodra-model - Workflow representations, lowering, and semantics.
+
+== DESCRIPTION
+
+=== Models, ownership, and semantic lowering
+
+Keep the following representations distinct:
+
+* *Provider source:* YAML nodes, tags, anchors, source locations, and provider expressions.
+Owned by the frontend and never exposed through the common workflow API.
+* *Load context:* provider source/ref metadata, changed paths, and permitted compile-time
+variables. Required where provider rules affect which sources are loaded.
+* *Workflow:* provider-neutral jobs, typed actions, dependencies, completion policies,
+environment bindings, secret references, capability requirements, and provenance.
+* *Plan request:* explicit job selection, dependency closure, concurrency, manual-job
+approvals, and backend bindings. Missing required inputs are diagnostics, not guesses.
+* *Execution plan:* validated selected graph and policies, with no processes, open files,
+provider YAML, or resolved secret bytes.
+* *Run results/events:* state transitions, attempts, output references, exit statuses,
+cancellation, and infrastructure failures. These are not compilation diagnostics.
+
+The GitLab frontend owns all GitLab expression evaluation and variable expansion phases.
+It lowers stage barriers, `needs`, `workflow:rules`, job rules, `when`, and `allow++_++failure`
+into common dependencies and policies. The scheduler must not interpret GitLab keywords.
+An ordering dependency is distinct from an artifact-transfer dependency.
+
+Do not reduce every dependency to "all parents must succeed". The common model separates
+waiting for predecessors to finish from the outcome predicate: success, failure, or always.
+Explicit policies cover allowed failures, manual gates, retries, and canceled predecessors.
+The frontend must demonstrate these mappings with fixtures; reject unsupported semantics
+rather than approximating them. No provider-specific expression evaluator runs in the engine.
+
+Treat workflows and plans as immutable snapshots: constructors validate and defensively copy
+caller-owned slices/maps. Concurrent runs must not mutate shared graphs. Retain source
+provenance and transformation origin so diagnostics can identify definitions and uses.
+The initial engine is in-memory and single-process; durable resume is not implied.
+
+== SEE ALSO
+
+xref:nodra-overview.7.adoc[NODRA-OVERVIEW(7)], xref:nodra-frontends.7.adoc[NODRA-FRONTENDS(7)], xref:nodra-engine.7.adoc[NODRA-ENGINE(7)].
+
+ifdef::backend-html5[]
+link:index.html[Back to the Nodra manual]
+endif::[]

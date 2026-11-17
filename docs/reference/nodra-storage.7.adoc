@@ -1,0 +1,212 @@
+= nodra-storage(7)
+:doctype: manpage
+:idprefix:
+:idseparator: -
+
+== NAME
+
+nodra-storage - Artifacts, caches, workspaces, persistence, and retention.
+
+== DESCRIPTION
+
+=== Artifact transfer foundation
+
+`pkg/artifact` owns provider-neutral output/input contracts, secure workspace collection,
+dotenv parsing, and immutable scoped run/job/attempt manifests. It does not own a storage
+directory, temporary-file store, or blob implementation. `PublishWorkspace` streams files
+directly through the injected `storage.Store`, then publishes the manifest through the same
+store; `Publish` accepts an immutable snapshot source. `Load` returns an indexed manifest
+whose concurrent `Copy` operations use the store's verified replay and leases. Manifest
+handles need no close; the caller owns the injected store's lifetime.
+
+Linux workspace collection pins one directory and uses `openat2` with
+`RESOLVE++_++BENEATH++|++RESOLVE++_++NO++_++SYMLINKS++|++RESOLVE++_++NO++_++XDEV`, rejecting symlinks, mounts,
+multiply-linked files, and non-regular files. Collection supports Linux and fixed local
+Windows NTFS volumes; macOS fails closed. The Windows
+path is covered by platform tests but has not been validated natively in this environment.
+Capture rejects symlinked workspace ancestors; on Windows, writers must also close their
+file handles before capture. Producers must stop writing before collection: observed changes
+are rejected, but this is not a filesystem point-in-time snapshot against malicious same-UID
+writers. File bytes and the owner-executable bit are retained; other modes are not. Collection checks cancellation
+between bounded copy operations; a blocked OS filesystem call cannot be interrupted.
+Limits are 256 files, 16 MiB per file, and 64 MiB total, not a store-wide disk quota.
+Failed publications may leave records that expire after 24 hours and are reclaimed by storage
+pruning. The storage root must be trusted and private; scopes partition records but are not
+authorization boundaries. Identical artifacts share blobs across scopes, so anyone with direct
+blob-store access can test for known contents. A close error after publication may accompany
+a committed result. Callers must discard partial output on read errors. The neutral
+workflow artifact selection contract requires an ordering dependency (optional or any-of
+included, since every planned dependency finishes first) for each selected producer. The bounded
+`artifact.ParseDotenv` parser rejects duplicate names and control characters rather than using
+GitLab's last duplicate value.
+
+Transfer is engine-integrated through the workspace port (see Execution). A consumer's
+`ArtifactSpec.Producers` lists the dependencies whose latest published attempt is
+extracted, in declared order, into the consumer's attempt workspace with
+`artifact.Materialize`; later producers overwrite earlier files. Producer upload selection uses
+the producer's own attempt outcome, not downstream `allow++_++failure` classification:
+`on++_++success` after a clean exit, `on++_++failure` after a script failure, `always` for both, and
+nothing after a timeout, cancellation, or infrastructure error (as GitLab, `when: always` does
+not upload after a timeout). A producer that is skipped, manual, failed without a matching
+`when`, or selected no files publishes nothing and does not fail its consumers; a recorded
+artifact that cannot be loaded or extracted fails the consumer attempt as a
+`runner++_++system++_++failure`.
+
+The GitLab loader lowers `artifacts:paths/exclude/when`, `dependencies`, `needs:artifacts`, and
+job, `default:`, and legacy top-level `cache`. Same-stage downloads require `needs`; a
+`dependencies` entry must be an earlier-stage job or listed in `needs`. Reports, dotenv
+propagation, `untracked`, services, archives, and configured artifact expiry remain unsupported.
+
+=== Local storage, lifecycle, and isolation
+
+The implemented storage slice provides `pkg/storage` blob/record contracts and
+`pkg/storage/local`, wired to a CLI log recorder after engine redaction. Attempt
+IDs are distinct from content digests; each retry has its own record. Log records
+expire 30 days after completion, with lazy cleanup on run/replay and explicit
+`nod log prune`. The terminal clears successful job windows and retains failed
+job tails, with full output in the F2 viewer or `nod log show ID`. Redacted display
+plans and run results share the content-addressed store; `nod graph` resolves
+the current plan, and `nod graph RUN-ID` renders a stored execution separately
+from normal run output. Jobs run in isolated attempt workspaces by default, with artifact
+and cache transfer through the same store (`nod workspace prune` removes leftovers).
+See xref:persisted-logs-and-content-storage[Persisted logs and content storage] for
+log replay, retention, and expiration behavior.
+
+There is one persistence mechanism: logs, run snapshots, artifact files/manifests, and
+byte-stream caches all use `storage.Store`. The generic package owns blob and record
+operations; `storage/local` is its filesystem implementation. Artifact-specific identities,
+path selection, and manifests stay in `artifact`; display-only run snapshot types stay in
+`engine`. Neither the storage contract nor its local implementation imports workflow, engine,
+or artifact types. Dotenv is an artifact report parser, not a separate persistence mechanism.
+Configuration, keyring inventory, and transient terminal-viewer files have separate purposes
+and are not content-store records.
+
+Use an injected storage port for source caches, persisted redacted logs, and artifacts.
+The CLI wires a local adapter rooted at `storage.root`; embedding applications inject their
+own store and the library never discovers a root or environment variable. The local adapter
+uses Git-inspired content-addressed immutable blobs, not a Git repository or a dependency on
+the Git executable. It stores versioned metadata records separately, scoped by data kind,
+workspace identity, and, for logs/artifacts, run and job identity. A digest identifies bytes,
+not authorization: record lookup and access checks must not accept a guessed digest alone.
+
+Blob writes stream to a private temporary file, compute SHA-256, and atomically publish a
+complete verified blob on the same filesystem; existing blobs are verified before reuse.
+Record updates are atomic, and readers see either the old or the complete new record.
+Concurrent writers, readers, and garbage collection coordinate with a root-scoped
+cross-process lock or equivalent leases so live reads and unpublished writes remain safe;
+interrupted writes leave only reclaimable temporary files, never published partial records.
+Read failures, corruption, permission errors, and full disks surface explicitly. Cached
+source identity includes all relevant inputs and immutable revisions or content digests;
+the content digest alone is not a cache key for context-dependent source resolution.
+An error syncing a directory after atomic publication may be returned after the record
+is already visible; callers must inspect that record before retrying. Verified replay
+hashes the complete retained blob before emitting bytes. Consumer copy limits and context
+checks do not bound or interrupt that initial verification pass; the private store remains
+a trusted boundary, not a defense against arbitrary same-user modifications.
+
+`pkg/storage.Cache` provides bounded byte-stream cache records in a separate namespace.
+Callers supply a nonempty stable project/tenant scope, key, and expiry; only a
+length-encoded hash of scope and key is stored as the record ID. The hash is not an
+authorization mechanism or a way to conceal guessable secrets. Publication and replay
+are limited to 64 MiB per payload. Cache blobs contain exactly the source bytes and
+deduplicate with logs and artifacts. A generic per-publication record revision, separate
+from the content digest, prevents stale updates/replays after same-content replacement.
+Existing records without revisions remain readable; their next update assigns a revision.
+Updates retain the original expiry and reject changes to it; an expired key can be
+conditionally replaced without pruning other records. Concurrent writers can conflict
+and need a fresh source to retry. Cache requires the generic `storage.ExpiringStore`
+capability for conditional expired-record replacement and a consistent clock. The local
+store provides it without cache-specific methods or policies, and checks expiry for every
+record kind immediately before publication.
+Replay returns a miss separately from storage and corruption errors;
+callers must discard partial output on error. Failed publications may leave unreferenced
+blobs until storage pruning. `pkg/cache` layers bounded tar archives of workspace files on
+top of it: restore validates the whole archive before writing through `os.Root`, and save
+retries conflicting concurrent publications.
+
+Create a dedicated managed subdirectory under the configured root with owner-only directory
+and file permissions where supported; validate ownership and reject unsafe existing
+permissions rather than silently weakening them. On platforms without equivalent POSIX
+permissions, enforce an owner-restricted ACL or fail with actionable guidance. Never put
+secret values in metadata, filenames, or cache keys. Persist logs only after the shared
+redaction stage; redaction is best effort, and logs and artifacts may still contain sensitive
+data. The store is not encrypted by default: its root must be on trusted private storage,
+and operators are responsible for encryption at rest and CI retention controls. Record
+scoping prevents accidental cross-run lookup, not access by untrusted processes running as
+the same OS user; the local backend is not a security sandbox.
+
+Storage operations use validated opaque identifiers, never user-supplied paths as internal
+paths. Reject traversal, absolute paths, and symlink escapes during artifact import/export;
+perform filesystem operations relative to verified directory handles where supported.
+Do not follow untrusted links into or out of the managed directory. Export only to an
+explicit caller-selected destination with a documented overwrite policy: artifacts and caches
+are only written into the attempt's disposable workspace and overwrite existing files there.
+
+Persisted logs and artifact retention are explicit policies; caches are disposable and may
+be evicted. Document defaults, size limits, retention, and cleanup commands before enabling
+persistence. Garbage collection removes only unreferenced blobs and expired managed records,
+under the same lock, and never deletes the configured root or user workspaces. Runs using
+ephemeral CI roots can remove those roots through the CI platform after `nod` exits. The CLI
+wires persisted logs, run snapshots, artifacts (24-hour retention), and job caches (7 days
+after the first save of a key), scoped per workspace path.
+
+=== Persisted logs and content storage
+
+`nod runs` lists retained run IDs, start times and outcomes, newest first.
+An `incomplete` outcome means the run completed with a blocking manual job
+unapproved. It is a final result, not an active run. Use an ID with
+`nod graph RUN-ID` to inspect its stored graph. JSON output contains an array of
+objects with `id`, `created`, and `status` fields.
+
+`nod log show JOB-ID` displays a complete attempt log without headers,
+truncation, or job prefixes. Text output from `nod runs` and `nod log show`
+automatically uses `less -FX` when both stdin and stdout are terminals. This
+requires `less` on PATH; use `--non-interactive` to bypass the pager. Redirected
+output and JSON are never paged. Before paging, sanitized output is spooled to a
+private temporary file which is removed afterward. `nod log show ID --interactive`
+continues to offer the built-in scrolling viewer. A crash or forced termination
+can leave a plaintext spool behind in the system temporary directory (or, for
+the built-in viewer, the user cache directory).
+
+The ID can be full or an unambiguous lowercase
+hexadecimal prefix of at least two characters. `nod graph RUN-ID` uses the same
+prefix rule in the run namespace. Short prefixes are accepted only when unique;
+add characters when ambiguous. Unknown, expired, malformed, or
+ambiguous IDs fail explicitly; ambiguity reports matching full IDs. `--format json`
+streams one result containing `data.record` and sanitized `data.content`, without
+buffering the complete log in memory. Stored terminal escapes are removed on replay.
+
+The CLI records output only after the engine's secret-redaction stage. Stdout and
+stderr are sanitized independently before merging, so fragmented escape sequences
+cannot hide the other stream. CRLF is normalized to one newline. Redaction
+is best effort: logs can still contain sensitive information not registered as a
+secret. Storage is private but *not encrypted*; use a trusted disk and encryption
+at rest where needed. A storage failure is an infrastructure error (exit 3), not a
+successful run with silently missing logs. `validate` and `plan` do not create logs.
+
+Resolved run display plans and final results are stored in the same content-addressed
+store, indexed by run ID. Display plans retain only job IDs, dependency policies,
+backend names, and manual/allowed-failure flags, not commands, environment values,
+or secret bindings. An initial plan is published before execution and updated with
+the result afterward, including failed and canceled runs. This is a display
+snapshot, not an executable plan or a mechanism to resume execution.
+
+Logs expire *30 days after the attempt finishes*; run snapshots are retained
+for 30 days after run start. Expired records cannot be read;
+cleanup runs automatically before `run`, `runs`, `log show`, and stored `graph` queries. `nod log prune` also
+performs cleanup explicitly. This is lazy expiration, not a background daemon:
+active leases protect long-running attempts. Owner-only permissions are enforced
+on Unix, and owner-restricted ACLs on Windows. Unsafe storage paths are rejected.
+No automatic size quota is imposed within the retention window; ensure sufficient
+disk space. Artifact records have a 24-hour retention; job caches expire 7 days
+after the first save of their key. Neither adds a background cleanup service.
+
+For command exit statuses, see xref:nodra-cli.1.adoc[NODRA-CLI(1)].
+
+== SEE ALSO
+
+xref:nodra-cli.1.adoc[NODRA-CLI(1)], xref:nodra-config.5.adoc[NODRA-CONFIG(5)], xref:nodra-engine.7.adoc[NODRA-ENGINE(7)].
+
+ifdef::backend-html5[]
+link:index.html[Back to the Nodra manual]
+endif::[]

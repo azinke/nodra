@@ -1,0 +1,96 @@
+= nodra-overview(7)
+:doctype: manpage
+:idprefix:
+:idseparator: -
+
+== NAME
+
+nodra-overview - Product scope, boundaries, and goals.
+
+== DESCRIPTION
+
+=== Context and goals
+
+Nodra is a Go workflow execution library with a `nod` CLI. Its first CI frontend translates
+GitLab configuration, including supported includes, components, merges, inheritance, and
+references. Go applications can also construct and execute workflows without YAML, GitLab,
+the CLI, or a terminal.
+
+The first implementation slice is the public Go library in `pkg/workflow` and `pkg/engine`.
+Phase 2 adds the local backend, a strict neutral JSON frontend, and the shared `nod`
+CLI/settings/reporter. See xref:nodra-cli.1.adoc[NODRA-CLI(1)] for implemented commands and
+contracts. The bounded GitLab frontend and private content-addressed log storage
+are implemented, as are isolated job workspaces with artifact and cache transfer. This
+document also describes future architecture, including broader GitLab compatibility.
+
+Target users are developers running CI locally and Go projects embedding workflow execution.
+Their main needs are understandable compatibility, reusable workflows, predictable output,
+and headless execution without reliance on an OS keyring.
+
+Goals:
+
+* Offer `nod validate`, `nod plan`, and `nod run`, OS-keyring and explicit CI environment secrets.
+* Provide configurable, private local storage for cached data, logs, and artifacts.
+* Expose a public Go API used by the CLI itself, not an inaccessible `internal` application API.
+* Separate CI configuration frontends from execution backends, allowing either to be replaced.
+* Support reusable, programmatic Go workflows through the same planner and runner.
+* Keep terminal input, rendering, progress, and process exit handling in one CLI frontend.
+* Organize code into cohesive package families rather than many packages at repository root.
+
+Non-goals for the initial release:
+
+* Full GitLab compatibility or a hosted CI control plane.
+* Dagger engine/API parity, content-addressed execution, or transparent distributed caching.
+* Dynamic Go plugins, a DI container, or an arbitrary expression-language framework.
+* Sandboxing untrusted code with the local process backend.
+
+=== Architecture and terminology
+
+Use a ports-and-adapters architecture with three explicit boundaries:
+
+[arabic]
+. *CI frontend:* translate provider-specific input and invocation context into a workflow.
+. *Library engine:* validate, select, plan, and schedule provider-neutral workflows.
+. *Execution backend:* execute prepared jobs locally, in containers, or through an adapter.
+
+"CI frontend" means a configuration dialect, such as GitLab or a future provider.
+"Execution backend" means where/how jobs run, not the CI YAML dialect. A remote CI service
+adapter may implement an execution backend only for capabilities it can faithfully support;
+submitting an entire provider pipeline is a separate future contract, not a forced fit here.
+The "CLI frontend" is the user interface and is independent of both extension axes.
+
+[source,mermaid]
+----
+flowchart TD
+    CLI[nod: commands, config, UI] --> API[Public engine API]
+    CLI --> GL[GitLab CI frontend]
+    Other[Other CI frontend] --> WF[Provider-neutral workflow]
+    GL --> WF
+    Go[Go workflow composition] --> WF
+    WF --> API
+    API --> Plan[Validation and planning]
+    Plan --> Run[Scheduling and lifecycle]
+    Run --> Port[Execution backend port]
+    Port --> Local[Local process backend]
+    Port -. future .-> Container[Container or remote backend]
+    CLI --> Keyring[OS-keyring adapter]
+    CLI --> Env[Explicit environment secret adapter]
+    Keyring --> Secrets[Secret resolver port]
+    Env --> Secrets
+    Run --> Secrets
+    Run --> Store[Injected blob storage port]
+    Run --> Events[Structured events and job streams]
+    Events --> UI[CLI renderer or caller-owned consumer]
+----
+
+Core packages must not import CLI code, a CI provider, keyring implementations, YAML types,
+or concrete execution backends. Adapters depend inward. All dependency wiring is explicit,
+per engine instance; no global registries or `init()` registration.
+
+== SEE ALSO
+
+xref:nodra-model.7.adoc[NODRA-MODEL(7)], xref:nodra-frontends.7.adoc[NODRA-FRONTENDS(7)], xref:nodra-cli.1.adoc[NODRA-CLI(1)].
+
+ifdef::backend-html5[]
+link:index.html[Back to the Nodra manual]
+endif::[]

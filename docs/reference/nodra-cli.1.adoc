@@ -1,0 +1,422 @@
+= nodra-cli(1)
+:doctype: manpage
+:idprefix:
+:idseparator: -
+
+== NAME
+
+nodra-cli - validate, plan, run, and inspect local workflows.
+
+== SYNOPSIS
+
+[source,text]
+----
+nod validate [OPTIONS]
+nod plan [JOB...] [OPTIONS]
+nod run [JOB...] [OPTIONS]
+nod graph [RUN-ID] [OPTIONS]
+nod runs [OPTIONS]
+nod log show JOB-ID [OPTIONS]
+nod log prune [OPTIONS]
+nod workspace prune [OPTIONS]
+nod config show [OPTIONS]
+nod config set KEY VALUE [OPTIONS]
+nod secret set NAME [OPTIONS]
+nod secret list [OPTIONS]
+nod secret remove NAME [OPTIONS]
+nod version [OPTIONS]
+nod help [COMMAND...]
+----
+
+== DESCRIPTION
+
+The CLI supports provider-neutral JSON workflows and an intentionally
+bounded GitLab CI frontend. GitLab syntax is lowered to the shared workflow
+model; image jobs run through Podman or Docker, while jobs without an image use
+local processes. This is not GitLab Runner parity: unavailable execution
+capabilities fail closed. Harmless omissions are reported as warnings rather
+than being silently ignored.
+
+== COMMANDS
+
+`validate`::
+Checks a workflow without running jobs.
+
+`plan`::
+Resolves the workflow and optionally limits the plan to the named jobs and
+their dependencies.
+
+`run`::
+Executes the selected jobs, or the whole workflow when no jobs are named.
+
+`graph`::
+Displays the current workflow graph when given workflow options, or loads a
+stored run graph when given a `RUN-ID`.
+
+`runs`::
+Lists retained runs.
+
+`log show JOB-ID`::
+Displays a job-attempt log.
+
+`log prune`::
+Removes expired logs and unreferenced content.
+
+`workspace prune`::
+Removes workspaces and containers from finished or abandoned runs.
+
+`config show`::
+Displays effective settings and their origins.
+
+`config set KEY VALUE`::
+Updates a user setting.
+
+`secret set NAME`::
+Stores a secret in the OS keyring.
+
+`secret list`::
+Lists secrets managed through the OS keyring.
+
+`secret remove NAME`, `secret rm NAME`::
+Removes a secret from the OS keyring. `rm` is an alias for `remove`.
+
+`version`::
+Displays the result schema version.
+
+`+help [COMMAND...]+`::
+Displays help for the CLI or a command.
+
+== OPTIONS
+
+Options are shown only with short aliases that the CLI accepts. Unless noted,
+the global options are available to every command.
+
+=== Global options
+
+`--config`::
+Use this YAML file for project settings instead of the
+default project settings file.
+
+`--workspace`::
+Set the workspace root; defaults to the current directory.
+
+`--format`::
+Select the result format: `text` or `json`.
+
+`--quiet`::
+Disable progress output while retaining errors and job output.
+
+`--no-color`::
+Disable color while preserving text and Unicode graph
+characters.
+
+`--non-interactive`::
+Disable interactive features and forbid prompts.
+
+`--storage-root`::
+Set the private storage root for persisted runs, logs,
+and related content.
+
+`--help, -h`::
+Show help for the selected command.
+
+=== Workflow options
+
+These options are accepted by `validate`, `plan`, `run`, and `graph`.
+
+`--file`::
+Read the workflow from this file; this is separate from the
+settings file.
+
+`--frontend`::
+Select the workflow format: `json` or `gitlab`.
+
+`--shell`::
+Set the script shell executable for GitLab workflows; defaults
+to `sh`.
+
+`--backend`::
+Select the execution backend; `local` is supported.
+
+`--runners`::
+Load runner profiles from this explicitly trusted YAML file.
+
+`--gitlab-url`::
+Set the GitLab HTTPS instance URL; defaults to
+`https://gitlab.com`. This does not by itself trust configuration sources.
+
+`--source-host`::
+Explicitly trust an HTTPS configuration-source host; may
+be repeated.
+
+`--gitlab-token-env`::
+Name the environment variable containing the GitLab
+source credential.
+
+`--gitlab-template-ref`::
+Pin bundled GitLab CI templates to a commit SHA.
+
+`--offline`::
+Forbid fetching remote sources. JSON workflows always use
+local input.
+
+`--secret-provider`::
+Select `keyring` or `env` for workflow secrets;
+providers do not fall back to one another.
+
+`--secret-env`::
+Map an approved secret reference to an environment
+variable as `SCOPE/NAME=ENV++_++VAR`; may be repeated.
+
+`--secret-grant`::
+Approve a job secret binding as
+`JOB/BINDING=SCOPE/NAME`; may be repeated.
+
+`--child-secret-grant`::
+Approve a direct child-workflow binding as
+`TRIGGER/JOB/BINDING=SCOPE/NAME`; may be repeated.
+
+`--env`::
+Set a non-secret runtime variable as `NAME=VALUE`; may be
+repeated.
+
+`--input`::
+Set a GitLab pipeline input as `NAME=YAML++_++VALUE`; may be
+repeated.
+
+`--ref`::
+Set the GitLab ref used to evaluate context-dependent rules.
+
+`--event`::
+Set the GitLab event source used to evaluate context-dependent
+rules.
+
+`--changed-path`::
+Supply a changed repository path for GitLab
+`rules:changes`; may be repeated.
+
+`--compare-to-changes`::
+Supply a changed path for a GitLab `compare++_++to`
+ref as `REF=PATH`; may be repeated.
+
+=== Run options
+
+These options are accepted only by `run`.
+
+`--verbose, -v`::
+Stream all sanitized job output continuously instead of
+showing an animated, bounded output tail.
+
+`--concurrency`::
+Set the maximum number of parallel jobs; `0` uses the
+available processor count.
+
+`--approve`::
+Explicitly approve a manual job by name; may be repeated.
+
+`--grace-period`::
+Set the time allowed for a job to stop after
+cancellation, for example `2s`.
+
+`--isolation`::
+Select job workspace handling: `isolated` gives each
+attempt a private copy; `shared` uses the workspace directly.
+
+`--workspace-seed`::
+Choose the contents of isolated workspaces: `copy`,
+`git` (tracked and unignored files), or `empty`.
+
+`--keep-failed-workspaces`::
+Keep failed-attempt workspaces for
+inspection; retained workspaces are eventually removed by pruning.
+
+=== Other command options
+
+`--interactive`::
+With `log show`, open a scrollable viewer for the full
+log; requires interactive terminal input/output and text format.
+
+`--scope`::
+With `secret set`, `secret list`, or `secret remove`, select
+the secret scope; defaults to `default`.
+
+`--stdin`::
+With `secret set`, read the secret value from standard input
+rather than prompting.
+
+`--yes`::
+With `secret set`, confirm storing or overwriting; with the
+remove command, confirm removal. Required for these operations when
+non-interactive.
+
+[source,sh]
+----
+nod validate --file examples/workflow.json
+nod validate --frontend gitlab --file .gitlab-ci.yml
+nod plan report --file examples/workflow.json --format json
+nod run report --file examples/workflow.json --concurrency 2
+nod run --frontend gitlab --file .gitlab-ci.yml --verbose
+nod graph
+nod graph 8cff
+nod runs
+nod log show 1a2b3c4d
+nod log show 1a --interactive
+nod log prune
+nod workspace prune
+nod run --file examples/workflow.json --quiet --format json >result.json
+nod config show --format json
+nod config set concurrency 4
+nod config set storage.root /private/nod
+nod run --help
+----
+
+=== Output and interaction
+
+`--format text` sends final results to stdout; diagnostics, progress, and job
+stdout/stderr go to stderr. Normal runs show job names and aligned status text,
+separately from the dependency diagram. On supported terminals, circles are
+green for success, red for failure, and amber (ANSI palette 214) for jobs
+that fail but are configured to allow failure (also labeled explicitly). These are ordinary
+text glyphs, not emoji: `○` waiting, `⠋` running, and `●` finished.
+Pending, manual, skipped, and canceled jobs
+have distinct status labels; dependency conditions other than success are
+annotated on the graph.
+GitLab runs group jobs vertically by their declared stages, using the exact stage
+names and stage order from the CI YAML (or GitLab's default stages when omitted).
+Group summaries count all members, including jobs outside the visible window.
+On interactive terminals, arrow keys, Page Up/Down, and Home/End navigate the
+bounded job list; Enter collapses or expands the selected job's stage. Hidden
+children are not rendered. Navigation keeps the selected viewport stable as job
+statuses change instead of continuing to follow running jobs automatically.
+Stage groups show membership, not execution barriers:
+explicit `needs` still controls eligibility independently of stage grouping.
+Grouped live views show status rows rather than inline log tails; use F2 for
+full output. Final summaries retain failed-job output and log commands.
+Text terminals use a bounded live job/output window with the spinner
+`⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏`. Ungrouped running jobs show up to five recent log
+lines. Each successful job's output window clears automatically, leaving its
+name and final status visible, including in the final run summary. Failures retain
+the last five output lines and log commands; skipped/blocked, manual, and canceled
+jobs also remain visible. Successful jobs retain their status row without output
+or log commands. Elapsed time sums execution time
+across retries, excluding queue time; retry counts appear only after a retry.
+Each attempt has a distinct ID; retries do not reuse IDs. Job status rows include
+the latest attempt's eight-character ID, including on success. Use it with
+`nod log show ID` to retrieve that attempt's output.
+
+[source,text]
+----
+Run 8cffec788e: failed
+  ●  test     Failed · exit 1 · 2.8s · id 1a2b3c4d
+     auth.test.ts:42 - expected 200, received 401
+     log: nod log show 1a2b3c4d
+  ○  publish  Blocked by test
+----
+
+While a run is active, `F2` opens full output in a separate scrollable terminal
+screen. Arrow keys, Page Up/Down, Home/End navigate; `F2`, `q`, or Esc returns to
+the run. Output is spooled to a private temporary file, not retained unboundedly
+in memory; the spool is removed and terminal input restored on completion.
+This viewer requires supported terminal input/output and is disabled by
+`--non-interactive`, `--quiet`, `--verbose`, and JSON output. Runs still exit
+normally on failure; use `nod log show ID` to browse afterward.
+
+`nod run --verbose` (`-v`) disables animation and streams *all* sanitized job output live,
+with job/attempt labels, without clearing or truncating it. Retries retain their
+own output. Interleaved partial lines are separated and relabeled so concurrent
+jobs remain identifiable. Default tails indicate truncated lines as well as
+omitted lines. The live window is clamped to terminal dimensions and falls back to
+streaming on a single-row terminal. Complete, secret-redacted and terminal-sanitized
+logs are persisted
+for every attempt, including empty logs, failures, retries, and cancellation.
+Redirecting either output stream disables animation and ANSI output;
+nonterminal job output streams directly with backpressure rather than growing
+an in-memory log. Use `2++>++tools.log` to capture full tool output in a caller-owned
+file. `--quiet` disables progress but retains errors and job output.
+Windows console cursor rendering enables virtual-terminal processing and restores
+the original mode; unsupported consoles fall back to plaintext streaming.
+`--no-color` disables colors while preserving Unicode connectors and status text;
+redirected output never includes reporter-generated ANSI. Ordinary commands never
+prompt; `--non-interactive` also disables viewer key handling. Job terminal escapes and control
+characters are sanitized in every output mode.
+
+`--format json` reserves stdout for exactly *one* schema-versioned result,
+including argument, validation, execution, and infrastructure failures. Help
+and version are also structured. No progress animation or tool byte stream is
+written to JSON stdout. Job output still goes to stderr. The envelope contains:
+
+[source,json]
+----
+{"version":1,"command":"nod run","exit_code":0,"data":{"id":"...","outcome":"success","jobs":[]}}
+----
+
+Optional `diagnostics` and `error` fields describe failures. Diagnostic severities
+are numeric (`1` warning, `2` error). Run data includes each job's status, allowed
+failure flag, and attempt IDs/numbers/exit codes and `duration++_++ns` execution timing. Plan data contains selected jobs
+and backend names; `timeout++_++ns` is the normalized duration in nanoseconds.
+Source manifests record absolute identities and SHA-256 digests.
+
+=== Dependency graphs
+
+`nod graph` resolves the current workflow without executing it or resolving runtime
+secrets. It supports the workflow input flags, including `--file`, `--frontend`,
+`--env`, and `--backend`, and displays what would run with waiting states.
+`nod graph RUN-ID` instead loads the stored resolved graph with completed execution
+statuses, timings, and the latest attempt's eight-character job ID, without
+needing the original workflow file or executables. Jobs that have not been
+attempted have no execution ID.
+Both support `--format json`; graph JSON contains a versioned display plan and,
+for an executed run, its result.
+
+GitLab graphs show an expanded, vertical list grouped by stage. Stage names and
+job names are preserved without title-casing. Each job lists its actual `needs`;
+tree branches indicate group membership, not additional dependencies.
+Plain graph output and final run summaries include all jobs, without interactive
+controls or hidden-row placeholders. Stage metadata is retained in new stored
+runs; older snapshots without it continue to use dependency rails.
+
+[source,text]
+----
+○ build  0/2 passed · 2 waiting
+  ╭─ ○ build:linux    Waiting
+  ╰─ ○ build:windows  Waiting
+○ test  0/1 passed · 1 waiting
+  ╰─ ○ test           Waiting · needs build:linux
+----
+
+Workflows without stage metadata retain the dependency diagram:
+
+[source,text]
+----
+●  build  Done · 1.4s · id 5e6f7a8b
+│
+●  test   Done · 2.8s · id 1a2b3c4d
+----
+
+Rails are dim; rounded connectors mark forks and joins. Straight pipelines have
+no arrows, boxes, or graph header. The dotted crossing `┊` passes through an
+unrelated dependency lane without joining it. Graphs wider than twelve concurrent
+lanes collapse to explicit `needs` lists. Text status labels preserve meaning
+without color. `--no-color` preserves the Unicode graph, rather than switching to
+ASCII or terminal graphics.
+
+== EXIT STATUS
+
+[cols=",",options="header",]
+|===
+|Code |Meaning
+|0 |Successful operation
+|1 |Failed or incomplete workflow
+|2 |Invalid arguments, settings, workflow, or unavailable executable
+|3 |Infrastructure, keyring access/unavailability, source I/O, output, or cleanup failure
+|130 |Interruption
+|===
+
+== SEE ALSO
+
+xref:nodra-config.5.adoc[NODRA-CONFIG(5)], xref:nodra-development.7.adoc[NODRA-DEVELOPMENT(7)],
+xref:nodra-frontends.7.adoc[NODRA-FRONTENDS(7)], xref:nodra-engine.7.adoc[NODRA-ENGINE(7)], xref:nodra-secrets.7.adoc[NODRA-SECRETS(7)], xref:nodra-storage.7.adoc[NODRA-STORAGE(7)].
+
+ifdef::backend-html5[]
+link:index.html[Back to the Nodra manual]
+endif::[]
