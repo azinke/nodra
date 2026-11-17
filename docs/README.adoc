@@ -16,3 +16,9 @@ other manual pages. The searchable landing page in `docs/reference/index.html`
 and the generated reference pages share `docs/reference/manual.css` and the
 navigation in `docs/reference/docinfo-header.html`. When adding a topic, point
 its sidebar link and landing-page card to the same generated `.html` page.
+
+The manual uses a square-edged, monochrome layout. The shared sidebar's
+Appearance selector offers System (the default), Light, and Dark modes.
+Explicit choices override the system color scheme and are saved in browser
+local storage across manual pages and visits. If storage is unavailable,
+the selector still works for the current page.

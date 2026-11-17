@@ -753,7 +753,7 @@ func TestMatrixJobExpansion(t *testing.T) {
 matrix-job:
   stage: test
   script:
-    - echo "Running on $CI_MATRIX_RUBY $CI_MATRIX_OS"
+    - echo "Running on $ruby $os"
   parallel:
     matrix:
       - ruby: ["2.7", "3.0"]
@@ -788,11 +788,19 @@ matrix-job:
 			t.Fatalf("job %q: CI_NODE_INDEX missing", job.ID)
 		}
 
-		// Check CI_MATRIX_* variables
-		rubyVal := job.Action.Env["CI_MATRIX_RUBY"]
-		osVal := job.Action.Env["CI_MATRIX_OS"]
+		rubyVal := job.Action.Env["ruby"]
+		osVal := job.Action.Env["os"]
 		if rubyVal == "" || osVal == "" {
 			t.Fatalf("job %q: missing matrix variables (ruby=%q os=%q)", job.ID, rubyVal, osVal)
+		}
+		if want := fmt.Sprintf("matrix-job: [%s, %s]", rubyVal, osVal); job.ID != want {
+			t.Errorf("job ID = %q, want %q", job.ID, want)
+		}
+		if job.Action.Env["CI_JOB_NAME"] != job.ID {
+			t.Errorf("job %q: CI_JOB_NAME = %q", job.ID, job.Action.Env["CI_JOB_NAME"])
+		}
+		if job.Action.Env["CI_MATRIX_RUBY"] != rubyVal || job.Action.Env["CI_MATRIX_OS"] != osVal {
+			t.Errorf("job %q: matrix aliases differ from named variables", job.ID)
 		}
 
 		combination := rubyVal + "_" + osVal
@@ -868,7 +876,7 @@ matrix-job:
   stage: test
   script: echo $COMBINED
   variables:
-    COMBINED: "ruby=$CI_MATRIX_RUBY os=$CI_MATRIX_OS"
+    COMBINED: "ruby=$ruby os=$os"
   parallel:
     matrix:
       - ruby: ["2.7"]
@@ -885,10 +893,83 @@ matrix-job:
 	}
 
 	job := jobs[0]
-	// The COMBINED variable should have expanded CI_MATRIX_* values
 	combined := job.Action.Env["COMBINED"]
-	if !strings.Contains(combined, "ruby=") || !strings.Contains(combined, "os=") {
+	if combined != "ruby=2.7 os=linux" {
 		t.Fatalf("COMBINED variable not properly expanded: %q", combined)
+	}
+}
+
+func TestParallelJobDependencies(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		parallel string
+		need     string
+		want     []string
+	}{
+		{"matrix fan-in", "{matrix: [{COMPONENT: [api, worker], MODE: [fast, full]}]}", "build",
+			[]string{"build: [api, fast]", "build: [api, full]", "build: [worker, fast]", "build: [worker, full]"}},
+		{"numbered fan-in", "3", "build", []string{"build 1/3", "build 2/3", "build 3/3"}},
+		{"exact matrix name", "{matrix: [{COMPONENT: [api, worker]}]}", "build: [api]", []string{"build: [api]"}},
+		{"exact numbered name", "2", "build 2/2", []string{"build 2/2"}},
+		{"legacy selector", "{matrix: [{COMPONENT: [api, worker]}]}", "build[COMPONENT-api]", []string{"build: [api]"}},
+		{"single matrix selector", "{matrix: [{COMPONENT: api}]}", "build[COMPONENT-api]", []string{"build: [api]"}},
+		{"declared axis order", "{matrix: [{MODE: [fast], COMPONENT: [api]}]}", "build", []string{"build: [fast, api]"}},
+		{"entries expand independently", "{matrix: [{PROVIDER: aws, STACK: [one, two]}, {PROVIDER: gcp}]}", "build",
+			[]string{"build: [aws, one]", "build: [aws, two]", "build: [gcp]"}},
+		{"exact name in declared order", "{matrix: [{MODE: [fast, full], COMPONENT: api}]}", "build: [full, api]", []string{"build: [full, api]"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			root := t.TempDir()
+			write(t, root, ".gitlab-ci.yml", fmt.Sprintf(`stages: [build, test]
+build:
+  stage: build
+  parallel: %s
+  script: echo build
+  needs: []
+verify:
+  stage: test
+  script: echo verify
+  needs: [%q]
+`, test.parallel, test.need))
+			result := load(t, root, ".gitlab-ci.yml")
+			if len(result.Diagnostics) != 0 {
+				t.Fatal(result.Diagnostics)
+			}
+			job, ok := result.Workflow.Job("verify")
+			if !ok || len(job.Dependencies) != len(test.want) {
+				t.Fatalf("verify dependencies = %#v, want %v", job.Dependencies, test.want)
+			}
+			for i, want := range test.want {
+				if job.Dependencies[i].JobID != want {
+					t.Errorf("dependency %d = %q, want %q", i, job.Dependencies[i].JobID, want)
+				}
+			}
+			for _, job := range result.Workflow.Jobs() {
+				if job.ID != "verify" && len(job.Dependencies) != 0 {
+					t.Errorf("expanded job %q did not retain needs: []", job.ID)
+				}
+			}
+		})
+	}
+}
+
+func TestParallelExactNeedOnExcludedInstance(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, ".gitlab-ci.yml", `stages: [build, test]
+build:
+  stage: build
+  parallel: {matrix: [{COMPONENT: [api, worker]}]}
+  script: echo build
+  rules:
+    - if: $COMPONENT == "worker"
+verify:
+  stage: test
+  script: echo verify
+  needs: ["build: [api]"]
+`)
+	result := load(t, root, ".gitlab-ci.yml")
+	if len(result.Diagnostics) != 1 || result.Diagnostics[0].Code != "gitlab.needs.excluded" {
+		t.Fatalf("diagnostics = %#v, want gitlab.needs.excluded", result.Diagnostics)
 	}
 }
 
@@ -903,6 +984,7 @@ matrix-job:
   script: echo $CI_NODE_INDEX
   variables:
     CI_NODE_INDEX: "job-override"
+    ruby: "job-override"
   parallel:
     matrix:
       - ruby: ["2.7"]
@@ -922,6 +1004,9 @@ matrix-job:
 	nodeIndex := job.Action.Env["CI_NODE_INDEX"]
 	if nodeIndex != "1" {
 		t.Fatalf("CI_NODE_INDEX should be matrix value '1', got %q", nodeIndex)
+	}
+	if jobs[0].Action.Env["ruby"] != "2.7" {
+		t.Fatalf("ruby should be matrix value '2.7', got %q", jobs[0].Action.Env["ruby"])
 	}
 }
 
@@ -947,7 +1032,7 @@ test-job:
 	}
 
 	// Check job IDs and CI_NODE_* variables
-	expectedSuffixes := []string{"[00]", "[01]", "[02]"}
+	expectedSuffixes := []string{" 1/3", " 2/3", " 3/3"}
 	for i, job := range jobs {
 		expectedID := "test-job" + expectedSuffixes[i]
 		if job.ID != expectedID {
@@ -1001,11 +1086,11 @@ test-job:
 		ids[job.ID] = true
 	}
 
-	if !ids["test-job[00]"] {
-		t.Errorf("missing test-job[00]")
+	if !ids["test-job 1/2"] {
+		t.Errorf("missing test-job 1/2")
 	}
-	if !ids["test-job[01]"] {
-		t.Errorf("missing test-job[01]")
+	if !ids["test-job 2/2"] {
+		t.Errorf("missing test-job 2/2")
 	}
 }
 

@@ -113,7 +113,23 @@ Defaults and variables::
 `default` keys `image`, `before++_++script`, `after++_++script`, `retry`, `timeout`, `interruptible`, `cache`, and `artifacts` (root `cache` is accepted as the legacy global default); `inherit:default` and `inherit:variables` independently accept booleans or lists to select inherited defaults and top-level variables. Explicit job keywords and supplied pipeline variables are preserved. Root variables support `value`, `description`, `options`, and `expand`; job variables support `value` and `expand`. Scalar YAML values are converted to strings. `--env NAME=VALUE` supplies higher-precedence pipeline variables. `default:variables`, scalar `inherit` selectors, and rule variable `+{value: ...}+` mappings are Nodra extensions.
 
 Pipeline and jobs::
-`stages`, `workflow:name`, `workflow:rules`, `workflow:auto++_++cancel`, job `description`, `stage`, `script`, `before++_++script`, `after++_++script`, `image`/`image:name`, `extends`, `variables`, `parallel`/`parallel:matrix`, `resource++_++group`, and `interruptible`. Script and stage arrays can be nested up to 10 levels (including the outer array), with at most 100,000 values. The default stages are `.pre`, `build`, `test`, `deploy`, `.post`. Matrix expansion produces deterministic job IDs with `+[axis-value_...]+` suffixes and generates `CI++_++NODE++_++INDEX`, `CI++_++NODE++_++TOTAL`, `CI++_++MATRIX++_*++`, and `matrix.++*++` environment variables. Up to 128 matrix entries per job. `needs` can select specific matrix combinations using selector syntax (e.g., `job++[++ruby-2.7++]++`), while plain `needs: job` matches all expanded instances. Matrix expressions (e.g., `$++[[++ matrix.ruby ++]]++`) in `needs` are not implemented; GitLab evaluates them at compile time, and Nodra currently supports its documented selector syntax and plain job-name fanout instead.
+`stages`, `workflow:name`, `workflow:rules`, `workflow:auto++_++cancel`, job `description`, `stage`, `script`, `before++_++script`, `after++_++script`, `image`/`image:name`, `extends`, `variables`, `parallel`/`parallel:matrix`, `resource++_++group`, and `interruptible`. Script and stage arrays can be nested up to 10 levels (including the outer array), with at most 100,000 values. The default stages are `.pre`, `build`, `test`, `deploy`, `.post`.
+
+Parallel jobs use GitLab-style names: `job 1/3` for numbered jobs and
+`+job: [value1, value2]+` for matrix jobs, with values separated by comma-space.
+Values appear in the order their variables are declared. Each `parallel:matrix`
+list item expands independently, and the generated job set is the union of
+those expansions.
+Each matrix value is exported under its declared variable name (for example,
+`COMPONENT` and `MODE`). The existing `CI++_++MATRIX++_*++` and `matrix.++*++`
+aliases remain available, along with one-based `CI++_++NODE++_++INDEX` and
+`CI++_++NODE++_++TOTAL`. Up to 128 matrix entries per job.
+Plain `needs: job` matches all expanded instances. Quote an exact expanded job
+name in `needs` to select one instance; the existing axis-value selector syntax
+(e.g., `job++[++ruby-2.7++]++`) also remains supported.
+Matrix expressions (e.g., `$++[[++ matrix.ruby ++]]++`) in `needs` are not
+implemented; GitLab evaluates them at compile time, and Nodra currently supports
+its documented selector syntax and plain job-name fanout instead.
 
 Eligibility and graph::
 Ordered first-match job `rules` with `if`, `exists`, `changes`, `needs`, `when`, boolean `allow++_++failure`, `variables`, `start++_++in`, and `interruptible`; `rules:needs` replaces job-level needs (including with `++[]++`). Workflow rules also support targeted `auto++_++cancel` overrides. `needs` lists, `optional`, `needs: ++[]++`, and `needs:artifacts` remain supported, along with implicit prior-stage barriers. `rules:if` supports variables, parentheses, `!`, `&&`, `++||++`, `==`, `!=`, `=~`, and `!~`.

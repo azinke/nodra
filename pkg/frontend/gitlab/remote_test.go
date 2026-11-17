@@ -194,6 +194,45 @@ func TestRemoteRejectUnsupportedVariants(t *testing.T) {
 	}
 }
 
+func TestParallelChildPipelinePreservesRemoteOrigin(t *testing.T) {
+	for _, parallel := range []any{
+		2,
+		map[string]any{"matrix": []any{map[string]any{"COMPONENT": []any{"api", "worker"}}}},
+	} {
+		t.Run(fmt.Sprint(parallel), func(t *testing.T) {
+			loader := newTestSourceLoader(t, resolverFunc(func(_ context.Context, request SourceRequest) (ResolvedSource, error) {
+				if request.Host != "trusted.test" || request.Project != "group/repo" ||
+					request.Ref != testCommit || request.File != "child.yml" {
+					t.Fatalf("parallel trigger lost its source context: %#v", request)
+				}
+				return ResolvedSource{Identity: "child", Data: []byte("child-job: {script: echo child}\n")}, nil
+			}))
+			loader.contexts = map[string]sourceContext{
+				"remote-parent": {remote: true, repository: &RepositoryContext{Host: "trusted.test", Project: "group/repo", Ref: testCommit}},
+			}
+			loader.origins["parent"] = sourceMark{file: "remote-parent", line: 1}
+			compiler := pipelineCompiler{loader: loader, files: loader.rootFS.FS(), root: loader.root, shell: "sh", active: make(map[string]bool)}
+			graph, diagnostics, err := compiler.compile(map[string]any{
+				"parent": map[string]any{
+					"parallel": parallel,
+					"trigger":  map[string]any{"include": "child.yml", "strategy": "mirror"},
+				},
+			}, nil, engine.InvocationContext{}, "local-root")
+			if err != nil || len(diagnostics) != 0 {
+				t.Fatalf("compile parallel triggers: %v, %#v", err, diagnostics)
+			}
+			if graph.Len() != 2 {
+				t.Fatalf("got %d parallel triggers, want 2", graph.Len())
+			}
+			for _, job := range graph.Jobs() {
+				if job.Trigger == nil || job.Trigger.Workflow.Len() != 1 {
+					t.Fatalf("missing child pipeline on %q", job.ID)
+				}
+			}
+		})
+	}
+}
+
 func newHTTPTestResolver(t *testing.T, server *httptest.Server, options RemoteOptions) *HTTPSourceResolver {
 	t.Helper()
 	options.Endpoint = server.URL

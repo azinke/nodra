@@ -39,14 +39,7 @@ func (compiler *pipelineCompiler) compile(config map[string]any, variables map[s
 	metadata.trigger = func(name string, raw any, _ map[string]string, yamlVariables, pipelineVariables map[string]string) (*workflow.Trigger, error) {
 		mark := origins[name]
 		if mark.file == "" {
-			// Matrix jobs use the source mark of their unexpanded definition.
-			longest := 0
-			for base, candidate := range origins {
-				if len(base) > longest && (strings.HasPrefix(name, base+"[") || strings.HasPrefix(name, base+": [")) {
-					mark = candidate
-					longest = len(base)
-				}
-			}
+			mark = origins[metadata.baseIDs[name]]
 		}
 		childOrigin := mark.file
 		if childOrigin == "" {

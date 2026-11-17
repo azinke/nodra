@@ -2,7 +2,6 @@ package gitlab
 
 import (
 	"fmt"
-	"strings"
 	"testing"
 )
 
@@ -50,16 +49,21 @@ func TestMatrixParseAndExpand(t *testing.T) {
 			wantLen: 0,
 		},
 		{
-			name:    "simple matrix 2x2",
+			name:    "matrix entries expand independently",
 			config:  map[string]any{"matrix": []any{map[string]any{"ruby": "2.7", "os": "linux"}, map[string]any{"ruby": "3.0", "os": "ubuntu"}}},
 			wantErr: false,
-			wantLen: 4, // 2 unique ruby values * 2 unique os values = 4 combinations
+			wantLen: 2,
 		},
 		{
-			name:    "matrix with varying axis values",
-			config:  map[string]any{"matrix": []any{map[string]any{"ruby": "2.7", "os": "linux"}, map[string]any{"ruby": "2.7", "os": "macos"}, map[string]any{"ruby": "3.0", "os": "linux"}}},
+			name:    "matrix entries with list values",
+			config:  map[string]any{"matrix": []any{map[string]any{"ruby": []any{"2.7", "3.0"}, "os": "linux"}, map[string]any{"ruby": "2.7", "os": "macos"}, map[string]any{"ruby": "3.0", "os": "linux"}}},
 			wantErr: false,
-			wantLen: 4, // 2 unique ruby values * 2 unique os values = 4 combinations
+			wantLen: 4, // 2 + 1 + 1
+		},
+		{
+			name:    "matrix expansion exceeds max",
+			config:  map[string]any{"matrix": []any{map[string]any{"A": matrixSeq(100)}, map[string]any{"B": matrixSeq(29)}}},
+			wantErr: true,
 		},
 		{
 			name:    "duplicate values across entries",
@@ -91,6 +95,14 @@ func TestMatrixParseAndExpand(t *testing.T) {
 			}
 		})
 	}
+}
+
+func matrixSeq(n int) []any {
+	values := make([]any, n)
+	for i := range values {
+		values[i] = fmt.Sprintf("v%d", i)
+	}
+	return values
 }
 
 func TestMatrixValueToString(t *testing.T) {
@@ -148,14 +160,8 @@ func TestMatrixNameSuffix(t *testing.T) {
 		}
 
 		suffix := entry.NameSuffix(config)
-		if suffix == "" {
-			t.Errorf("NameSuffix() returned empty string")
-		}
-		if !strings.Contains(suffix, "ruby-2.7") {
-			t.Errorf("NameSuffix() = %q, should contain ruby-2.7", suffix)
-		}
-		if !strings.Contains(suffix, "os-linux") {
-			t.Errorf("NameSuffix() = %q, should contain os-linux", suffix)
+		if suffix != ": [2.7, linux]" {
+			t.Errorf("NameSuffix() = %q, want %q", suffix, ": [2.7, linux]")
 		}
 	})
 
@@ -170,10 +176,9 @@ func TestMatrixNameSuffix(t *testing.T) {
 			t.Fatalf("expected 5 entries, got %d", len(entries))
 		}
 
-		// Check that numeric parallel suffixes are like [00], [01], etc.
 		for i, entry := range entries {
 			suffix := entry.NameSuffix(config)
-			expected := fmt.Sprintf("[%02d]", i)
+			expected := fmt.Sprintf(" %d/5", i+1)
 			if suffix != expected {
 				t.Errorf("NameSuffix() entry %d = %q, want %q", i, suffix, expected)
 			}

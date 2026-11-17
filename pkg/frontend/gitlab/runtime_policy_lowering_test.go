@@ -269,7 +269,7 @@ no_defaults:
 	if !ok || delayed.Delay != 2*time.Minute || delayed.Interruptible {
 		t.Fatalf("rule-delayed job = %#v, found %t", delayed, ok)
 	}
-	for _, id := range []string{"matrix[OS-linux]", "matrix[OS-mac]"} {
+	for _, id := range []string{"matrix: [linux]", "matrix: [mac]"} {
 		job, ok := result.Workflow.Job(id)
 		if !ok || job.ResourceGroup == "" || !reflect.DeepEqual(job.AllowFailureExitCodes, []int{7}) {
 			t.Errorf("%s policy = %#v, found %t", id, job, ok)

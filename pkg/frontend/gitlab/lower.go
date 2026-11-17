@@ -76,6 +76,7 @@ func isTopLevelKeyword(config map[string]any, key string) bool {
 
 type lowerMetadata struct {
 	name      string
+	baseIDs   map[string]string
 	variables []workflow.VariableDefinition
 	policies  workflow.Policies
 	warnings  []workflow.Diagnostic
@@ -277,8 +278,10 @@ func lower(
 	var included []workflow.Job
 	includedNames := make(map[string]bool)
 	baseIDs := make(map[string]string)
+	metadata.baseIDs = baseIDs
 	jobRules := make(map[string]ruleResult)
 	matrixJobs := make(map[string]*MatrixConfig) // track which jobs have matrix, for needs expansion
+	matrixEntries := make(map[string]MatrixEntry)
 
 	for _, name := range names {
 		if strings.HasPrefix(name, ".") {
@@ -296,9 +299,20 @@ func lower(
 			return nil, []workflow.Diagnostic{diagnostic("gitlab.parallel.invalid", err.Error(), name)}
 		}
 
-		if len(expansions) > 1 {
+		// Record every expansion, including rule-excluded ones, so exact needs
+		// references resolve to their base job and report exclusion correctly.
+		for _, expansion := range expansions {
+			if previous, exists := baseIDs[expansion.ID]; exists {
+				return nil, []workflow.Diagnostic{diagnostic("gitlab.parallel.invalid", fmt.Sprintf("job name %q is produced by both %q and %q", expansion.ID, previous, name), name)}
+			}
+			baseIDs[expansion.ID] = name
+		}
+		if expansions[0].MatrixConfig != nil {
 			// This is a matrix job
 			matrixJobs[name] = expansions[0].MatrixConfig
+			for _, expansion := range expansions {
+				matrixEntries[expansion.ID] = expansion.MatrixEntry
+			}
 		}
 
 		// Process each expansion (usually just one for non-matrix jobs)
@@ -354,7 +368,7 @@ func lower(
 			for key, value := range supplied {
 				jobDefinitions[key] = value
 			}
-			// Finally add matrix-generated variables (CI_NODE_*, CI_MATRIX_*, matrix.*)
+			// Finally add matrix-generated variables and named axes.
 			for key, value := range expansion.Variables {
 				jobDefinitions[key] = value
 				yamlDefinitions[key] = value
@@ -499,7 +513,6 @@ func lower(
 			extras.Interruptible, extras.Artifacts, extras.Caches = policy.interruptible, artifacts, caches
 			included = append(included, extras)
 			includedNames[jobID] = true
-			baseIDs[jobID] = name
 			jobRules[jobID] = ruleResult{when: policy.when, needs: policy.needs, needsSet: policy.needsSet}
 		}
 	}
@@ -507,7 +520,7 @@ func lower(
 	hasRegularStageJob := false
 	for _, job := range included {
 		stage := "test"
-		if value, ok := resolved[job.ID]["stage"].(string); ok {
+		if value, ok := resolved[baseIDs[job.ID]]["stage"].(string); ok {
 			stage = value
 		}
 		if stage != ".pre" && stage != ".post" {
@@ -523,17 +536,7 @@ func lower(
 		job := &included[i]
 		when := jobRules[job.ID].when
 
-		// Determine the base job name (without matrix suffix)
-		baseJobID := job.ID
-		for name := range rawJobs {
-			if strings.HasPrefix(job.ID, name+"[") && job.ID != name {
-				// This is a matrix-expanded job
-				baseJobID = name
-				break
-			}
-		}
-
-		raw := resolved[baseJobID]
+		raw := resolved[baseIDs[job.ID]]
 		needsValue := raw["needs"]
 		if rawNeeds, exists := raw["needs"]; exists && rawNeeds == nil {
 			return nil, []workflow.Diagnostic{diagnostic("gitlab.needs.invalid", "needs must be a list", job.ID)}
@@ -559,12 +562,18 @@ func lower(
 			for _, need := range needs {
 				// Check if this need references a matrix job
 				selector := parseMatrixSelector(need.job)
+				exactJob := baseIDs[need.job]
+				if _, exists := rawJobs[need.job]; exists || exactJob != "" {
+					selector = nil
+				}
 
 				// Find matching included jobs
 				matchedJobs := make([]string, 0)
 				baseNeedJob := need.job
 				if selector != nil {
 					baseNeedJob = selector.Job
+				} else if exactJob != "" {
+					baseNeedJob = exactJob
 				}
 
 				// First, verify the base job exists in rawJobs
@@ -578,13 +587,7 @@ func lower(
 				// Find all included jobs that match
 				for _, candidate := range included {
 					// Check if this candidate matches the base job
-					candidateBase := candidate.ID
-					for name := range rawJobs {
-						if strings.HasPrefix(candidate.ID, name+"[") && candidate.ID != name {
-							candidateBase = name
-							break
-						}
-					}
+					candidateBase := baseIDs[candidate.ID]
 
 					if candidateBase != baseNeedJob {
 						continue
@@ -593,17 +596,8 @@ func lower(
 					// If we have a selector, check if it matches
 					if selector != nil {
 						if matrixConfig, hasMatrix := matrixJobs[baseNeedJob]; hasMatrix {
-							// Extract the matrix entry from the job ID
-							// Format: "jobname[axis1-val1_axis2-val2]"
-							suffixStart := strings.Index(candidate.ID, "[")
-							if suffixStart > 0 && strings.HasSuffix(candidate.ID, "]") {
-								entry := MatrixEntry{}
-								// Parse the matrix values from the job ID
-								// This is a simplified check - in production we'd store the entry
-								// For now, we do a string match
-								if selector.Matches(entry, matrixConfig) || len(selector.Conditions) == 0 {
-									matchedJobs = append(matchedJobs, candidate.ID)
-								}
+							if selector.Matches(matrixEntries[candidate.ID], matrixConfig) {
+								matchedJobs = append(matchedJobs, candidate.ID)
 							}
 						} else {
 							// Not a matrix job, just check exact match
@@ -613,7 +607,7 @@ func lower(
 						}
 					} else {
 						// No selector - add all matching jobs (usually just one for non-matrix)
-						if candidate.ID == need.job || (candidateBase == baseNeedJob && selector == nil) {
+						if candidate.ID == need.job || exactJob == "" {
 							matchedJobs = append(matchedJobs, candidate.ID)
 						}
 					}
@@ -859,6 +853,7 @@ func expandMatrixJobs(
 			}
 			if val, exists := entry.Vars[axis.Name]; exists {
 				valStr := valueToString(val)
+				vars[axis.Name] = variable{value: valStr, expand: false}
 				vars[fmt.Sprintf("CI_MATRIX_%s", strings.ToUpper(axis.Name))] = variable{value: valStr, expand: false}
 				// Also set as matrix.name for reference in expressions
 				vars[fmt.Sprintf("matrix.%s", axis.Name)] = variable{value: valStr, expand: false}

@@ -1,5 +1,5 @@
 <aside class="manual-sidebar">
-  <a class="brand" href="index.html"><span class="brand-mark" aria-hidden="true"></span><span>Nodra <span class="brand-label">/ Manual</span></span></a>
+  <a class="brand" href="index.html"><span class="brand-mark" aria-hidden="true"></span><span>Nodra <span class="brand-label">/ Reference</span></span></a>
   <div class="eyebrow">Manual</div>
   <nav aria-label="Reference navigation">
     <a href="nodra-overview.7.html">Overview</a>
@@ -12,5 +12,52 @@
     <a href="nodra-storage.7.html">Storage</a>
     <a href="nodra-development.7.html">Development</a>
   </nav>
-  <p class="aside-note">Focused references for users, integrators, and contributors.</p>
+  <div class="sidebar-footer">
+    <label class="theme-control" for="theme">
+      Appearance
+      <select id="theme">
+        <option value="system">System</option>
+        <option value="light">Light</option>
+        <option value="dark">Dark</option>
+      </select>
+    </label>
+    <p class="aside-note">Focused references for users, integrators, and contributors.</p>
+  </div>
 </aside>
+<script>
+  (() => {
+    const theme = document.querySelector("#theme");
+    const applyTheme = (value) => {
+      if (value === "light" || value === "dark") {
+        document.documentElement.dataset.theme = value;
+      } else {
+        document.documentElement.removeAttribute("data-theme");
+      }
+    };
+
+    try {
+      const saved = localStorage.getItem("nodra-theme");
+      if (saved === "light" || saved === "dark") {
+        theme.value = saved;
+      }
+    } catch (error) {
+      console.warn("Unable to read the saved appearance preference.", error);
+    }
+    applyTheme(theme.value);
+
+    theme.addEventListener("change", () => {
+      applyTheme(theme.value);
+      try {
+        localStorage.setItem("nodra-theme", theme.value);
+      } catch (error) {
+        console.warn("Unable to save the appearance preference.", error);
+      }
+    });
+
+    for (const link of document.querySelectorAll(".manual-sidebar a")) {
+      if (new URL(link.href).pathname === location.pathname) {
+        link.setAttribute("aria-current", "page");
+      }
+    }
+  })();
+</script>

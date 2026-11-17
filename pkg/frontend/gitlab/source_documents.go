@@ -287,11 +287,53 @@ func decodeYAMLNodeWithBudget(node *yaml.Node, active map[*yaml.Node]bool, sourc
 				return nil, err
 			}
 			result[key.Value] = decoded
+			if key.Value == "parallel" {
+				annotateMatrixKeyOrder(decoded, value)
+			}
 		}
 		return result, nil
 	default:
 		return nil, fmt.Errorf("unsupported YAML node kind %d", node.Kind)
 	}
+}
+
+// annotateMatrixKeyOrder records the declared key order of each decoded
+// parallel:matrix entry, because decoded mappings are unordered.
+func annotateMatrixKeyOrder(decoded any, node *yaml.Node) {
+	parallel, ok := decoded.(map[string]any)
+	if !ok {
+		return
+	}
+	entries, ok := parallel["matrix"].([]any)
+	if !ok {
+		return
+	}
+	sequence := mappingValue(resolveYAMLAlias(node), "matrix")
+	sequence = resolveYAMLAlias(sequence)
+	if sequence == nil || sequence.Kind != yaml.SequenceNode || len(sequence.Content) != len(entries) {
+		return
+	}
+	for i, item := range sequence.Content {
+		entry, ok := entries[i].(map[string]any)
+		item = resolveYAMLAlias(item)
+		if !ok || item == nil || item.Kind != yaml.MappingNode {
+			continue
+		}
+		order := make([]any, 0, len(item.Content)/2)
+		for j := 0; j+1 < len(item.Content); j += 2 {
+			if key := item.Content[j]; key.Kind == yaml.ScalarNode && key.Tag == "!!str" {
+				order = append(order, key.Value)
+			}
+		}
+		entry[matrixKeyOrderKey] = order
+	}
+}
+
+func resolveYAMLAlias(node *yaml.Node) *yaml.Node {
+	for depth := 0; node != nil && node.Kind == yaml.AliasNode && depth < 100; depth++ {
+		node = node.Alias
+	}
+	return node
 }
 
 func mergeYAMLDefaults(destination map[string]any, value any) error {

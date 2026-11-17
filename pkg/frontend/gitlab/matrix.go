@@ -21,8 +21,11 @@ type MatrixValue struct {
 
 // MatrixConfig represents the full matrix configuration for a job.
 type MatrixConfig struct {
-	Axes   []*MatrixAxis       // dimensions in axis order
+	Axes   []*MatrixAxis       // union of all dimensions, sorted by name
 	Titles map[string][]string // per-axis strings for jobs
+	// Groups holds each parallel:matrix list item with axes in declaration
+	// order. Each group is expanded independently, as GitLab does.
+	Groups [][]*MatrixAxis
 }
 
 // MatrixEntry is a single expansion of a matrix (one combination across all axes).
@@ -30,7 +33,15 @@ type MatrixEntry struct {
 	Index int            // sequential index of this entry
 	Total int            // total number of entries
 	Vars  map[string]any // matrix.* variable values for this entry
+	Names []string       // axis names in declaration order, used for job naming
 }
+
+// matrixKeyOrderKey is a reserved key that the YAML decoder adds to each
+// parallel:matrix entry to retain the declared axis order. The NUL byte keeps it
+// distinct from user keys.
+const matrixKeyOrderKey = "\x00nodra:matrix-key-order"
+
+const maxMatrixJobs = 128
 
 // parseParallel parses the parallel keyword from a job config.
 // Returns the parsed MatrixConfig and any error.
@@ -90,10 +101,9 @@ func parseParallel(value any) (*MatrixConfig, error) {
 			Titles: make(map[string][]string),
 		}
 
-		// Collect all axes and their values from all matrix entries
-		// For each axis, we build a list of all unique values across all entries
 		axisValues := make(map[string]map[string]bool) // axis -> value -> seen
-		axisList := make(map[string][]MatrixValue)     // axis -> sorted values
+		axisList := make(map[string][]MatrixValue)     // axis -> union of values
+		jobs := 0
 
 		for _, raw := range matrixList {
 			entry := configMap(raw)
@@ -101,13 +111,14 @@ func parseParallel(value any) (*MatrixConfig, error) {
 				return nil, fmt.Errorf("each parallel:matrix entry must be a mapping")
 			}
 
-			// Process each axis in this entry
-			for axisName, axisValue := range entry {
+			group := make([]*MatrixAxis, 0, len(entry))
+			combinations := 1
+			for _, axisName := range matrixEntryKeys(entry) {
+				axisValue := entry[axisName]
 				if axisValues[axisName] == nil {
 					axisValues[axisName] = make(map[string]bool)
 				}
 
-				// Handle both scalar and list values
 				values := make([]any, 0)
 				switch v := axisValue.(type) {
 				case []any:
@@ -116,11 +127,16 @@ func parseParallel(value any) (*MatrixConfig, error) {
 					values = []any{v}
 				}
 
-				// Record all values for this axis
+				axis := &MatrixAxis{Name: axisName}
+				seen := make(map[string]bool, len(values))
 				for _, val := range values {
 					str := valueToString(val)
 					if str == "" {
 						return nil, fmt.Errorf("parallel:matrix %s value must be a non-empty string or convertible to string", axisName)
+					}
+					if !seen[str] {
+						seen[str] = true
+						axis.Values = append(axis.Values, MatrixValue{Raw: val, Str: str, Index: len(axis.Values)})
 					}
 					if !axisValues[axisName][str] {
 						axisValues[axisName][str] = true
@@ -131,10 +147,26 @@ func parseParallel(value any) (*MatrixConfig, error) {
 						})
 					}
 				}
+				if len(axis.Values) == 0 {
+					continue
+				}
+				group = append(group, axis)
+				combinations *= len(axis.Values)
+				if combinations > maxMatrixJobs {
+					return nil, fmt.Errorf("parallel:matrix expands to more than %d jobs", maxMatrixJobs)
+				}
 			}
+			if len(group) == 0 {
+				continue
+			}
+			jobs += combinations
+			if jobs > maxMatrixJobs {
+				return nil, fmt.Errorf("parallel:matrix expands to more than %d jobs", maxMatrixJobs)
+			}
+			config.Groups = append(config.Groups, group)
 		}
 
-		// Sort axis names for deterministic ordering
+		// Sort axis names for deterministic ordering of the axis union
 		sortedAxisNames := make([]string, 0, len(axisValues))
 		for name := range axisValues {
 			sortedAxisNames = append(sortedAxisNames, name)
@@ -197,6 +229,30 @@ func parseParallel(value any) (*MatrixConfig, error) {
 	}, nil
 }
 
+// matrixEntryKeys returns the axis names of a parallel:matrix entry in
+// declaration order when known; any other keys follow alphabetically.
+func matrixEntryKeys(entry map[string]any) []string {
+	keys := make([]string, 0, len(entry))
+	seen := make(map[string]bool, len(entry))
+	if order, ok := entry[matrixKeyOrderKey].([]any); ok {
+		for _, item := range order {
+			key, ok := item.(string)
+			if _, exists := entry[key]; ok && exists && key != matrixKeyOrderKey && !seen[key] {
+				seen[key] = true
+				keys = append(keys, key)
+			}
+		}
+	}
+	rest := make([]string, 0, len(entry))
+	for key := range entry {
+		if key != matrixKeyOrderKey && !seen[key] {
+			rest = append(rest, key)
+		}
+	}
+	sort.Strings(rest)
+	return append(keys, rest...)
+}
+
 // valueToString converts a value to its string representation for matrix naming.
 // Numeric types are converted to decimal strings without scientific notation.
 func valueToString(val any) string {
@@ -231,42 +287,59 @@ func (mc *MatrixConfig) Expand() []MatrixEntry {
 	if mc == nil || len(mc.Axes) == 0 {
 		return nil
 	}
+	if len(mc.Groups) > 0 {
+		var entries []MatrixEntry
+		for _, group := range mc.Groups {
+			entries = append(entries, expandAxes(group, len(entries))...)
+		}
+		for i := range entries {
+			entries[i].Total = len(entries)
+		}
+		return entries
+	}
+	entries := expandAxes(mc.Axes, 0)
+	for i := range entries {
+		entries[i].Total = len(entries)
+	}
+	return entries
+}
 
-	// Calculate total combinations
+// expandAxes computes the product of axes in the given order. Total is left
+// for the caller to fill in.
+func expandAxes(axes []*MatrixAxis, offset int) []MatrixEntry {
 	total := 1
-	for _, axis := range mc.Axes {
+	for _, axis := range axes {
 		if len(axis.Values) == 0 {
 			return nil
 		}
 		total *= len(axis.Values)
 	}
 
+	names := make([]string, len(axes))
+	for j, axis := range axes {
+		names[j] = axis.Name
+	}
 	entries := make([]MatrixEntry, total)
-	indices := make([]int, len(mc.Axes))
+	indices := make([]int, len(axes))
 
 	for i := 0; i < total; i++ {
-		vars := make(map[string]any, len(mc.Axes))
+		vars := make(map[string]any, len(axes))
 
-		// Compute indices for this entry
 		remaining := i
-		for j := len(mc.Axes) - 1; j >= 0; j-- {
-			axisLen := len(mc.Axes[j].Values)
+		for j := len(axes) - 1; j >= 0; j-- {
+			axisLen := len(axes[j].Values)
 			indices[j] = remaining % axisLen
 			remaining /= axisLen
 		}
 
-		// Build the variable map
-		for j, axis := range mc.Axes {
-			valueIdx := indices[j]
-			if valueIdx < len(axis.Values) {
-				vars[axis.Name] = axis.Values[valueIdx].Raw
-			}
+		for j, axis := range axes {
+			vars[axis.Name] = axis.Values[indices[j]].Raw
 		}
 
 		entries[i] = MatrixEntry{
-			Index: i,
-			Total: total,
+			Index: offset + i,
 			Vars:  vars,
+			Names: names,
 		}
 	}
 
@@ -274,8 +347,8 @@ func (mc *MatrixConfig) Expand() []MatrixEntry {
 }
 
 // NameSuffix generates the suffix for expanded job names based on matrix values.
-// For numeric parallel: "job[00]", "job[01]", etc.
-// For matrix: "job[ruby-2.7_os-linux]"
+// For numeric parallel: "job 1/3", "job 2/3", etc.
+// For matrix: "job: [2.7, linux]".
 func (entry MatrixEntry) NameSuffix(config *MatrixConfig) string {
 	if config == nil || len(config.Axes) == 0 {
 		return ""
@@ -283,20 +356,26 @@ func (entry MatrixEntry) NameSuffix(config *MatrixConfig) string {
 
 	// Special case: numeric parallel has a single synthetic axis with empty name
 	if len(config.Axes) == 1 && config.Axes[0].Name == "" {
-		// For numeric parallel, use the entry index formatted with zero-padding
-		return fmt.Sprintf("[%02d]", entry.Index)
+		return fmt.Sprintf(" %d/%d", entry.Index+1, entry.Total)
 	}
 
-	parts := make([]string, 0, len(config.Axes))
-	for _, axis := range config.Axes {
-		if val, exists := entry.Vars[axis.Name]; exists {
-			parts = append(parts, fmt.Sprintf("%s-%s", axis.Name, valueToString(val)))
+	names := entry.Names
+	if names == nil {
+		names = make([]string, 0, len(config.Axes))
+		for _, axis := range config.Axes {
+			names = append(names, axis.Name)
+		}
+	}
+	parts := make([]string, 0, len(names))
+	for _, name := range names {
+		if val, exists := entry.Vars[name]; exists {
+			parts = append(parts, valueToString(val))
 		}
 	}
 	if len(parts) == 0 {
 		return ""
 	}
-	return "[" + strings.Join(parts, "_") + "]"
+	return ": [" + strings.Join(parts, ", ") + "]"
 }
 
 // CINodeVariables returns the CI_NODE_* environment variables for this entry.
