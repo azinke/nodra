@@ -26,6 +26,9 @@ type Options struct {
 	Workspace   string
 	Environment map[string]string
 	GracePeriod time.Duration
+	// Isolated declares that jobs run in per-attempt copies of Workspace, so
+	// Check rejects command directories outside it.
+	Isolated bool
 }
 
 // Backend executes workflow commands in isolated process groups.
@@ -33,6 +36,7 @@ type Backend struct {
 	workspace   string
 	environment map[string]string
 	gracePeriod time.Duration
+	isolated    bool
 }
 
 var _ engine.Backend = (*Backend)(nil)
@@ -64,16 +68,20 @@ func New(options Options) (*Backend, error) {
 		workspace:   workspace,
 		environment: cloneEnvironment(options.Environment),
 		gracePeriod: grace,
+		isolated:    options.Isolated,
 	}, nil
 }
 
-// Check validates a job without starting its command.
+// Check validates a job without starting its command, against the
+// configured workspace.
 func (backend *Backend) Check(ctx context.Context, job workflow.Job) ([]workflow.Diagnostic, error) {
-	diagnostics, _, _, err := backend.check(ctx, job)
+	diagnostics, _, _, err := backend.check(ctx, job, backend.workspace, backend.isolated)
 	return diagnostics, err
 }
 
-func (backend *Backend) check(ctx context.Context, job workflow.Job) ([]workflow.Diagnostic, string, map[string]string, error) {
+// check validates job with its command bound to workspace. A contained
+// command directory must stay inside workspace.
+func (backend *Backend) check(ctx context.Context, job workflow.Job, workspace string, contained bool) ([]workflow.Diagnostic, string, map[string]string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, "", nil, err
 	}
@@ -103,8 +111,11 @@ func (backend *Backend) check(ctx context.Context, job workflow.Job) ([]workflow
 		}
 	}
 
-	workDir := backend.commandDirectory(job.Action.Dir)
-	if info, err := os.Stat(workDir); err != nil {
+	job.Action = workflow.BindWorkspace(job.Action, workspace)
+	workDir, err := CommandDirectory(workspace, job.Action.Dir, contained)
+	if err != nil {
+		addDiagnostic("local.command.directory", err.Error())
+	} else if info, err := os.Stat(workDir); err != nil {
 		addDiagnostic("local.command.directory", fmt.Sprintf("cannot access command directory %q: %v", workDir, err))
 	} else if !info.IsDir() {
 		addDiagnostic("local.command.directory", fmt.Sprintf("command directory %q is not a directory", workDir))
@@ -134,8 +145,13 @@ func (backend *Backend) check(ctx context.Context, job workflow.Job) ([]workflow
 
 // Execute revalidates the action before starting it.
 func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvocation, output engine.JobOutput) (engine.JobResult, error) {
+	workspace, contained := backend.workspace, invocation.Workspace != ""
+	if contained {
+		workspace = invocation.Workspace
+	}
 	job := invocation.Job
-	diagnostics, commandPath, environment, err := backend.check(ctx, job)
+	job.Action = workflow.BindWorkspace(job.Action, workspace)
+	diagnostics, commandPath, environment, err := backend.check(ctx, job, workspace, contained)
 	if err != nil {
 		return engine.JobResult{}, fmt.Errorf("check local command: %w", err)
 	}
@@ -167,7 +183,11 @@ func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvoca
 	}
 	defer cancel()
 
-	exitCode, interrupted, runErr := runProcess(runContext, commandPath, job.Action.Args, backend.commandDirectory(job.Action.Dir), environmentList(environment), output, backend.gracePeriod)
+	workDir, err := CommandDirectory(workspace, job.Action.Dir, contained)
+	if err != nil {
+		return engine.JobResult{}, err
+	}
+	exitCode, interrupted, runErr := runProcess(runContext, commandPath, job.Action.Args, workDir, environmentList(environment), output, backend.gracePeriod)
 	if interrupted {
 		// The first cancellation decides the outcome: a caller cancellation
 		// arriving during timeout cleanup does not turn the timeout into a
@@ -199,14 +219,22 @@ func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvoca
 // errActionTimeout marks the action deadline as the cause of interruption.
 var errActionTimeout = errors.New("action timeout")
 
-func (backend *Backend) commandDirectory(dir string) string {
+// CommandDirectory resolves a command directory against workspace. When
+// contained is set, the directory must lexically stay inside workspace.
+func CommandDirectory(workspace, dir string, contained bool) (string, error) {
+	resolved := filepath.Clean(dir)
 	if dir == "" {
-		return backend.workspace
+		resolved = workspace
+	} else if !filepath.IsAbs(dir) {
+		resolved = filepath.Join(workspace, dir)
 	}
-	if filepath.IsAbs(dir) {
-		return filepath.Clean(dir)
+	if contained {
+		relative, err := filepath.Rel(workspace, resolved)
+		if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+			return "", fmt.Errorf("command directory %q is outside the job workspace", dir)
+		}
 	}
-	return filepath.Join(backend.workspace, dir)
+	return resolved, nil
 }
 
 func cloneEnvironment(environment map[string]string) map[string]string {

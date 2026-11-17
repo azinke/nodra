@@ -73,7 +73,6 @@ func TestLowerCommandFlattensAllScriptSections(t *testing.T) {
 			"after_script":  []any{"after one", []any{"after two"}},
 		},
 		nil,
-		".",
 		"sh",
 	)
 	if err != nil {

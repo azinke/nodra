@@ -24,6 +24,15 @@ func (e *engine) Run(ctx context.Context, plan *Plan, options RunOptions) (RunRe
 		return RunResult{Outcome: OutcomeFailed, Diagnostics: setup.diagnostics}, nil
 	}
 
+	for _, planned := range plan.jobs {
+		if item, ok := e.files.check(planned.job); ok {
+			setup.diagnostics = append(setup.diagnostics, item)
+		}
+	}
+	if hasErrors(setup.diagnostics) {
+		return RunResult{Outcome: OutcomeFailed, Diagnostics: setup.diagnostics}, nil
+	}
+
 	diagnostics, err := e.recheckBackends(ctx, plan)
 	if err != nil {
 		return RunResult{}, err
@@ -198,6 +207,10 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 		sequence++
 		event.Sequence = sequence
 		event.RunID = runID
+		if event.Message != "" {
+			message, _ := registry.filter([]byte(event.Message), true)
+			event.Message = string(message)
+		}
 		if err := e.events.Emit(ctx, event); err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
 				return nil
@@ -270,6 +283,17 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 			cancel()
 		}
 	}
+	// warn reports a non-fatal problem both as a run diagnostic and an event.
+	warn := func(jobID string, attempt int, message string) {
+		redacted, _ := registry.filter([]byte(message), true)
+		message = string(redacted)
+		result.Diagnostics = append(result.Diagnostics, workflow.Diagnostic{
+			Severity: workflow.SeverityWarning, Code: "run.warning", Message: message, JobID: jobID,
+		})
+		if err := emit(Event{Type: EventWarning, JobID: jobID, Attempt: attempt, Message: message}); err != nil {
+			recordError(err)
+		}
+	}
 	hasError := func() bool {
 		firstErrMu.Lock()
 		defer firstErrMu.Unlock()
@@ -336,6 +360,8 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 			}
 		}
 	}
+	// published maps each job to the attempt whose artifacts consumers use.
+	published := make(map[string]int)
 	startExecution := func(jobID string, slot *slotReservation, lease *ResourceLease) {
 		planned := plannedByID[jobID]
 		attempt := len(result.Jobs[resultIndex[jobID]].Attempts) + 1
@@ -382,15 +408,18 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 		jobCtx, jobCancel := context.WithCancel(runCtx)
 		jobCancels[jobID] = jobCancel
 		backend := e.backends[planned.backend]
-		invocation := JobInvocation{Job: cloneWorkflowJob(planned.job), Attempt: attempt, Secrets: secrets}
+		identity := JobIdentity{RunID: runID, JobID: jobID, Attempt: attempt}
+		invocation := JobInvocation{Job: cloneWorkflowJob(planned.job), Attempt: attempt, Identity: identity, Secrets: secrets}
+		producers := e.files.producers(planned.job, runID, published)
 		go func(jobID string, number int, backend Backend, invocation JobInvocation, output JobOutput, tracked runOutput, finalize func() error, jobCtx context.Context) {
 			started := time.Now()
-			jobResult, executeErr := backend.Execute(jobCtx, invocation, output)
+			attemptRun := e.files.run(jobCtx, backend, invocation, output, producers)
 			executionCanceled := jobCtx.Err() != nil
 			outputErr := errors.Join(finalize(), tracked.stdout.Error(), tracked.stderr.Error())
 			executions <- executionResult{
-				jobID: jobID, attempt: number, result: jobResult, err: executeErr, outputErr: outputErr,
+				jobID: jobID, attempt: number, result: attemptRun.result, err: attemptRun.err, outputErr: outputErr,
 				duration: time.Since(started), slot: slot, lease: lease, canceled: executionCanceled,
+				published: attemptRun.published, warnings: attemptRun.warnings,
 			}
 		}(jobID, attempt, backend, invocation, wrappedOutput, tracked, finalizeOutput, jobCtx)
 	}
@@ -480,6 +509,14 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 			delete(waitingResources, execution.jobID)
 			execution.lease.Release()
 			execution.slot.release()
+			// Only the latest attempt's artifacts count, as with GitLab retries.
+			delete(published, execution.jobID)
+			if execution.published {
+				published[execution.jobID] = execution.attempt
+			}
+			for _, message := range execution.warnings {
+				warn(execution.jobID, execution.attempt, message)
+			}
 			if !processExecution(execution, plannedByID, resultIndex, statuses, &result, emit, recordError,
 				func() bool { return runCtx.Err() == nil && !hasError() }, finish) {
 				ready = append(ready, execution.jobID)
@@ -532,6 +569,9 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 		}
 	}
 
+	if err := e.files.finish(ctx, runID); err != nil {
+		warn("", 0, fmt.Sprintf("release run workspaces: %v", err))
+	}
 	result.Outcome = outcomeFor(result.Jobs, ctx.Err() != nil, getError() != nil)
 	if err := emit(Event{Type: EventRunFinished, Outcome: result.Outcome}); err != nil {
 		recordError(err)

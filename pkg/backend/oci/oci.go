@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/azinke/nodra/pkg/backend/local"
 	"github.com/azinke/nodra/pkg/engine"
 	"github.com/azinke/nodra/pkg/secret"
 	"github.com/azinke/nodra/pkg/workflow"
@@ -64,10 +65,17 @@ func New(local engine.Backend, options Options) (*Backend, error) {
 	}, nil
 }
 
+// Check validates a job against the configured workspace.
 func (backend *Backend) Check(ctx context.Context, job workflow.Job) ([]workflow.Diagnostic, error) {
 	if job.Action.Image == "" {
 		return backend.local.Check(ctx, job)
 	}
+	return backend.check(ctx, job, backend.workspace)
+}
+
+// check validates an image job whose command directory is bound to the host
+// workspace that will be mounted.
+func (backend *Backend) check(ctx context.Context, job workflow.Job, workspace string) ([]workflow.Diagnostic, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -96,17 +104,15 @@ func (backend *Backend) Check(ctx context.Context, job workflow.Job) ([]workflow
 	if err := validateEnvironment(jobEnvironment); err != nil {
 		add("oci.environment.invalid", err.Error())
 	}
-	hostDirectory, err := backend.hostDirectory(job.Action.Dir)
+	hostDirectory, err := local.CommandDirectory(workspace, workflow.BindWorkspace(job.Action, workspace).Dir, true)
 	if err != nil {
-		add("oci.command.directory", err.Error())
-	} else if _, _, err := backend.containerDirectory(job.Action.Dir); err != nil {
 		add("oci.command.directory", err.Error())
 	} else if info, statErr := os.Stat(hostDirectory); statErr != nil {
 		add("oci.command.directory", fmt.Sprintf("cannot access container working directory %q: %v", hostDirectory, statErr))
 	} else if !info.IsDir() {
 		add("oci.command.directory", fmt.Sprintf("container working directory %q is not a directory", hostDirectory))
 	}
-	if strings.Contains(backend.workspace, ",") {
+	if strings.Contains(workspace, ",") {
 		add("oci.workspace.path", "workspace paths containing commas cannot be mounted by the OCI runtime")
 	}
 	if _, err := backend.runtimePath(); err != nil {
@@ -118,12 +124,16 @@ func (backend *Backend) Check(ctx context.Context, job workflow.Job) ([]workflow
 	return diagnostics, nil
 }
 
-func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvocation, output engine.JobOutput) (engine.JobResult, error) {
+func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvocation, output engine.JobOutput) (_ engine.JobResult, resultErr error) {
 	job := invocation.Job
 	if job.Action.Image == "" {
 		return backend.local.Execute(ctx, invocation, output)
 	}
-	diagnostics, err := backend.Check(ctx, job)
+	workspace := backend.workspace
+	if invocation.Workspace != "" {
+		workspace = invocation.Workspace
+	}
+	diagnostics, err := backend.check(ctx, job, workspace)
 	if err != nil {
 		return engine.JobResult{}, fmt.Errorf("check OCI job: %w", err)
 	}
@@ -134,10 +144,21 @@ func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvoca
 	if err != nil {
 		return engine.JobResult{}, err
 	}
-	workspacePath, containerDirectory, err := backend.containerDirectory(job.Action.Dir)
+	containerDirectory, err := containerDirectory(workspace, workflow.BindWorkspace(job.Action, workspace).Dir)
 	if err != nil {
 		return engine.JobResult{}, err
 	}
+	// Inside the container, the workspace is always mounted at /workspace.
+	job.Action = workflow.BindWorkspace(job.Action, containerWorkspace)
+	name, err := containerName(invocation.Identity.RunID)
+	if err != nil {
+		return engine.JobResult{}, err
+	}
+	defer func() {
+		if err := backend.cleanup(runtimePath, name, job.Action.Image, workspace, invocation.Workspace != ""); err != nil {
+			resultErr = errors.Join(resultErr, err)
+		}
+	}()
 
 	environment := cloneEnvironment(backend.environment)
 	forwarded := make(map[string]bool, len(backend.environment)+len(job.Action.Env)+len(invocation.Secrets))
@@ -163,7 +184,9 @@ func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvoca
 	}
 	sort.Strings(variables)
 
-	args := containerArguments(job, workspacePath, containerDirectory, variables, backend.offline)
+	args := containerArguments(job, container{
+		name: name, runID: invocation.Identity.RunID, workspace: workspace, directory: containerDirectory,
+	}, variables, backend.offline)
 
 	runContext := ctx
 	cancel := func() {}
@@ -204,12 +227,28 @@ func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvoca
 	return engine.JobResult{}, nil
 }
 
-func containerArguments(job workflow.Job, workspace, directory string, variables []string, offline bool) []string {
-	args := []string{
-		"run", "--rm", "--init",
-		"--mount", "type=bind,source=" + workspace + ",target=/workspace",
-		"--workdir", directory,
+const containerWorkspace = "/workspace"
+
+// container describes one job container and its workspace mount.
+type container struct {
+	name      string
+	runID     string
+	workspace string
+	directory string
+}
+
+func containerArguments(job workflow.Job, target container, variables []string, offline bool) []string {
+	args := []string{"run", "--rm", "--init"}
+	if target.name != "" {
+		args = append(args, "--name", target.name)
 	}
+	if target.runID != "" {
+		args = append(args, "--label", runLabel+"="+target.runID)
+	}
+	args = append(args,
+		"--mount", "type=bind,source="+target.workspace+",target="+containerWorkspace,
+		"--workdir", target.directory,
+	)
 	if offline {
 		args = append(args, "--pull=never")
 	}
@@ -257,34 +296,21 @@ func (backend *Backend) runtimePath() (string, error) {
 	return "", errors.New("neither podman nor docker is available on the configured PATH")
 }
 
-func (backend *Backend) containerDirectory(directory string) (string, string, error) {
-	hostPath, err := backend.hostDirectory(directory)
+// containerDirectory maps a host command directory inside workspace to its
+// path in the container.
+func containerDirectory(workspace, directory string) (string, error) {
+	hostPath, err := local.CommandDirectory(workspace, directory, true)
 	if err != nil {
-		return "", "", err
+		return "", errors.New("container working directory must remain inside the workspace")
 	}
-	relative, err := filepath.Rel(backend.workspace, hostPath)
-	if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
-		return "", "", errors.New("container working directory must remain inside the workspace")
-	}
-	containerPath := "/workspace"
-	if relative != "." {
-		containerPath = filepath.ToSlash(filepath.Join(containerPath, relative))
-	}
-	return backend.workspace, containerPath, nil
-}
-
-func (backend *Backend) hostDirectory(directory string) (string, error) {
-	hostPath := directory
-	if hostPath == "" {
-		hostPath = backend.workspace
-	} else if !filepath.IsAbs(hostPath) {
-		hostPath = filepath.Join(backend.workspace, hostPath)
-	}
-	hostPath, err := filepath.Abs(hostPath)
+	relative, err := filepath.Rel(workspace, hostPath)
 	if err != nil {
 		return "", fmt.Errorf("resolve container working directory: %w", err)
 	}
-	return hostPath, nil
+	if relative == "." {
+		return containerWorkspace, nil
+	}
+	return filepath.ToSlash(filepath.Join(containerWorkspace, relative)), nil
 }
 
 func executableNames(name string) []string {

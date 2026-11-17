@@ -8,6 +8,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/azinke/nodra/pkg/engine"
+	"github.com/azinke/nodra/pkg/pathglob"
 	"github.com/azinke/nodra/pkg/workflow"
 )
 
@@ -126,7 +127,7 @@ func jobPolicy(
 	workspace string,
 	invocation engine.InvocationContext,
 	index func() (*repositoryIndex, error),
-	globChecks *globCheckBudget,
+	globChecks *pathglob.Budget,
 ) (jobPolicyResult, error) {
 	result := jobPolicyResult{when: "on_success"}
 	when := "on_success"
@@ -234,7 +235,7 @@ func evaluateRules(
 	workspace string,
 	invocation engine.InvocationContext,
 	index func() (*repositoryIndex, error),
-	globChecks *globCheckBudget,
+	globChecks *pathglob.Budget,
 ) (bool, map[string]variable, *workflow.AutoCancelPolicy, error) {
 	if err := validateRuleDefinitions(rules, true); err != nil {
 		return false, nil, nil, err
@@ -279,7 +280,7 @@ func evaluateRuleConditions(
 	_ string,
 	invocation engine.InvocationContext,
 	index func() (*repositoryIndex, error),
-	globChecks *globCheckBudget,
+	globChecks *pathglob.Budget,
 ) (bool, error) {
 	if condition, exists := rule["if"]; exists {
 		expression := condition.(string)
@@ -369,7 +370,7 @@ func existencePatterns(value any) ([]string, error) {
 	}
 	for i, pattern := range patterns {
 		pattern = filepathToSlash(pattern)
-		if _, err := compileGitLabGlob(pattern); err != nil {
+		if _, err := pathglob.Compile(pattern); err != nil {
 			return nil, fmt.Errorf("rules:exists: %w", err)
 		}
 		patterns[i] = pattern
@@ -403,7 +404,7 @@ func changeDefinition(value any) ([]string, string, error) {
 	}
 	for i, pattern := range patterns {
 		pattern = filepathToSlash(pattern)
-		if _, err := compileGitLabGlob(pattern); err != nil {
+		if _, err := pathglob.Compile(pattern); err != nil {
 			return nil, "", fmt.Errorf("rules:changes: %w", err)
 		}
 		patterns[i] = pattern
@@ -411,7 +412,7 @@ func changeDefinition(value any) ([]string, string, error) {
 	return patterns, compareTo, nil
 }
 
-func changesMatch(value any, invocation engine.InvocationContext, globChecks *globCheckBudget) (bool, error) {
+func changesMatch(value any, invocation engine.InvocationContext, globChecks *pathglob.Budget) (bool, error) {
 	patterns, compareTo, err := changeDefinition(value)
 	if err != nil {
 		return false, err
@@ -426,10 +427,10 @@ func changesMatch(value any, invocation engine.InvocationContext, globChecks *gl
 	} else if paths == nil {
 		return false, errors.New("rules:changes requires explicit changed-path context")
 	}
-	globChecks.scaleForEntries(len(paths))
-	globs := make([]gitLabGlob, len(patterns))
+	globChecks.ScaleForEntries(len(paths))
+	globs := make([]pathglob.Pattern, len(patterns))
 	for i, pattern := range patterns {
-		globs[i], err = compileGitLabGlob(filepathToSlash(pattern))
+		globs[i], err = pathglob.Compile(filepathToSlash(pattern))
 		if err != nil {
 			return false, err
 		}
@@ -440,7 +441,7 @@ func changesMatch(value any, invocation engine.InvocationContext, globChecks *gl
 			return false, fmt.Errorf("invalid changed path %q: %w", changed, err)
 		}
 		for _, glob := range globs {
-			matched, err := glob.match(candidate, globChecks)
+			matched, err := glob.Match(candidate, globChecks)
 			if err != nil {
 				return false, err
 			}

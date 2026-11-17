@@ -1,0 +1,48 @@
+package engine
+
+import (
+	"context"
+	"errors"
+
+	"github.com/azinke/nodra/pkg/workflow"
+)
+
+// ErrWorkspaceBusy is wrapped by backends that cannot confirm that nothing
+// still writes to an attempt workspace, such as a container that could not be
+// removed. The engine then leaves the workspace for pruning instead of
+// releasing it.
+var ErrWorkspaceBusy = errors.New("workspace may still be in use")
+
+// WorkspaceProvider creates an isolated working tree for every job attempt.
+// Implementations must be safe for concurrent use.
+type WorkspaceProvider interface {
+	// Prepare returns a fresh workspace owned exclusively by the attempt.
+	Prepare(ctx context.Context, identity JobIdentity) (Workspace, error)
+	// Finish releases run-scoped resources once every attempt is released.
+	Finish(ctx context.Context, runID string) error
+}
+
+// Workspace is an attempt-owned directory.
+type Workspace interface {
+	// Path is the absolute host path of the workspace root.
+	Path() string
+	// Release removes the workspace. A failed attempt may be kept for
+	// inspection by provider policy, which is reported through kept.
+	Release(ctx context.Context, failed bool) (kept bool, err error)
+}
+
+// FileStore keeps job artifacts and caches between attempt workspaces. The
+// engine decides which files move when; implementations only store them.
+// Implementations must be safe for concurrent use.
+type FileStore interface {
+	// RestoreArtifacts extracts the artifacts producer published into root.
+	RestoreArtifacts(ctx context.Context, producer JobIdentity, root string) error
+	// PublishArtifacts publishes the files of spec under root as the
+	// artifacts of identity, and reports false when no file was selected.
+	PublishArtifacts(ctx context.Context, identity JobIdentity, spec workflow.ArtifactSpec, root string) (bool, error)
+	// RestoreCache extracts the cache saved under key into root, and reports
+	// false when there is none.
+	RestoreCache(ctx context.Context, key, root string) (bool, error)
+	// SaveCache saves the files of spec under root as the cache of spec.Key.
+	SaveCache(ctx context.Context, spec workflow.CacheSpec, root string) error
+}

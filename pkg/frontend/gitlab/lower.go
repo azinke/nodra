@@ -3,6 +3,7 @@ package gitlab
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"regexp"
 	"sort"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/azinke/nodra/pkg/engine"
+	"github.com/azinke/nodra/pkg/pathglob"
 	"github.com/azinke/nodra/pkg/workflow"
 )
 
@@ -17,21 +19,21 @@ var (
 	variableNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 	topLevelKeywords    = set(
 		"$schema", "stages", "variables", "default", "include", "workflow",
-		"image", "before_script", "after_script",
+		"image", "before_script", "after_script", "cache",
 	)
 	topLevelExtensions               = set("retry", "timeout")
-	defaultKeywords                  = set("image", "before_script", "after_script", "retry", "timeout", "variables", "interruptible")
+	defaultKeywords                  = set("image", "before_script", "after_script", "retry", "timeout", "variables", "interruptible", "cache", "artifacts")
 	needKeywords                     = set("job", "optional", "artifacts")
-	knownUnsupportedTopLevelKeywords = set("cache", "services", "spec")
+	knownUnsupportedTopLevelKeywords = set("services", "spec")
 	topLevelSpecialJobs              = set("pages")
 	jobKeywords                      = set(
 		"script", "stage", "extends", "variables", "before_script", "after_script",
 		"image", "needs", "when", "allow_failure", "retry", "timeout", "rules", "inherit", "description", "parallel",
 		"resource_group", "interruptible", "start_in", "manual_confirmation",
+		"artifacts", "dependencies", "cache",
 	)
 	knownUnsupportedJobKeywords = set(
-		"only", "except", "dependencies", "environment", "tags", "services",
-		"cache", "artifacts", "trigger", "release",
+		"only", "except", "environment", "tags", "services", "trigger", "release",
 		"coverage", "dast_configuration", "secrets", "id_tokens", "identity",
 		"hooks", "pages", "run", "inputs", "publish",
 	)
@@ -75,15 +77,17 @@ type lowerMetadata struct {
 	name      string
 	variables []workflow.VariableDefinition
 	policies  workflow.Policies
+	warnings  []workflow.Diagnostic
 }
 
 func lower(
 	config map[string]any,
 	workspace string,
+	files fs.FS,
 	suppliedVariables map[string]string,
 	invocation engine.InvocationContext,
 	repositoryIndex func() (*repositoryIndex, error),
-	globChecks *globCheckBudget,
+	globChecks *pathglob.Budget,
 	shell string,
 	metadata *lowerMetadata,
 ) ([]workflow.Job, []workflow.Diagnostic) {
@@ -115,7 +119,7 @@ func lower(
 	if defaults == nil {
 		defaults = make(map[string]any)
 	}
-	for _, key := range []string{"image", "before_script", "after_script", "retry", "timeout", "interruptible"} {
+	for _, key := range []string{"image", "before_script", "after_script", "retry", "timeout", "interruptible", "cache"} {
 		if value, ok := config[key]; ok && isTopLevelKeyword(config, key) {
 			if _, exists := defaults[key]; !exists {
 				defaults[key] = value
@@ -268,6 +272,7 @@ func lower(
 	}
 	var included []workflow.Job
 	includedNames := make(map[string]bool)
+	baseIDs := make(map[string]string)
 	jobRules := make(map[string]ruleResult)
 	matrixJobs := make(map[string]*MatrixConfig) // track which jobs have matrix, for needs expansion
 
@@ -366,10 +371,8 @@ func lower(
 					jobDefinitions[key] = value
 				}
 			}
-			if resolvedJob["image"] != nil {
-				jobDefinitions["CI_PROJECT_DIR"] = variable{value: "/workspace", expand: false}
-			} else if _, exists := jobDefinitions["CI_PROJECT_DIR"]; !exists {
-				jobDefinitions["CI_PROJECT_DIR"] = variable{value: workspace, expand: false}
+			if _, exists := jobDefinitions["CI_PROJECT_DIR"]; !exists || resolvedJob["image"] != nil {
+				jobDefinitions["CI_PROJECT_DIR"] = variable{value: workflow.WorkspacePlaceholder, expand: false}
 			}
 			env, err = expandVariables(jobDefinitions)
 			if err != nil {
@@ -408,12 +411,9 @@ func lower(
 					return nil, []workflow.Diagnostic{diagnostic("gitlab.resource_group.invalid", err.Error(), jobID)}
 				}
 			}
-			command, err := lowerCommand(resolvedJob, env, workspace, shell)
+			command, err := lowerCommand(resolvedJob, env, shell)
 			if err != nil {
 				return nil, []workflow.Diagnostic{diagnostic("gitlab.job.invalid", err.Error(), jobID)}
-			}
-			if _, exists := command.Env["CI_PROJECT_DIR"]; !exists {
-				command.Env["CI_PROJECT_DIR"] = workspace
 			}
 			if _, exists := command.Env["CI_JOB_NAME"]; !exists {
 				command.Env["CI_JOB_NAME"] = jobID
@@ -430,8 +430,18 @@ func lower(
 				}
 			}
 			if command.Image != "" {
-				command.Env["CI_PROJECT_DIR"] = "/workspace"
 				command.Env["CI_JOB_IMAGE"] = command.Image
+			}
+			artifacts, artifactWarnings, err := artifactOutput(resolvedJob["artifacts"], env)
+			if err != nil {
+				return nil, []workflow.Diagnostic{diagnostic("gitlab.artifacts.invalid", err.Error(), jobID)}
+			}
+			for _, message := range artifactWarnings {
+				metadata.warnings = append(metadata.warnings, warning("gitlab.artifacts.ignored", message, jobID))
+			}
+			caches, err := cacheSpecs(resolvedJob["cache"], env, files)
+			if err != nil {
+				return nil, []workflow.Diagnostic{diagnostic("gitlab.cache.invalid", err.Error(), jobID)}
 			}
 			retries := 0
 			var retry *workflow.RetryPolicy
@@ -452,9 +462,10 @@ func lower(
 				AllowFailure: policy.allowFailure, AllowFailureExitCodes: policy.allowFailureExitCodes,
 				Manual: policy.when == "manual", ManualConfirmation: manualConfirmation,
 				Retries: retries, RetryPolicy: retry, Delay: delay, ResourceGroup: resourceGroup,
-				Interruptible: policy.interruptible,
+				Interruptible: policy.interruptible, Artifacts: artifacts, Caches: caches,
 			})
 			includedNames[jobID] = true
+			baseIDs[jobID] = name
 			jobRules[jobID] = ruleResult{when: policy.when, needs: policy.needs, needsSet: policy.needsSet}
 		}
 	}
@@ -500,6 +511,7 @@ func lower(
 		if err != nil {
 			return nil, []workflow.Diagnostic{diagnostic("gitlab.needs.invalid", err.Error(), job.ID)}
 		}
+		noArtifacts := make(map[string]bool)
 		if present {
 			for _, need := range needs {
 				// Check if this need references a matrix job
@@ -588,34 +600,40 @@ func lower(
 						JobID: matchedID, Condition: conditionFor(when), Optional: need.optional,
 						AnyOf: when == "on_failure",
 					})
+					if !need.artifacts {
+						noArtifacts[matchedID] = true
+					}
 				}
 			}
 			if when == "on_failure" && len(job.Dependencies) == 0 {
 				return nil, []workflow.Diagnostic{diagnostic("gitlab.when.dependencies", "when: on_failure requires at least one dependency", job.ID)}
 			}
-			continue
-		}
-		jobStage := "test"
-		if value, ok := raw["stage"].(string); ok {
-			jobStage = value
-		}
-		jobStageIndex := stageIndex[jobStage]
-		for _, earlier := range included {
-			if earlier.ID == job.ID {
-				continue
+		} else {
+			jobStage := "test"
+			if value, ok := raw["stage"].(string); ok {
+				jobStage = value
 			}
-			earlierStage := "test"
-			if earlier.Group != nil {
-				earlierStage = earlier.Group.Name
+			jobStageIndex := stageIndex[jobStage]
+			for _, earlier := range included {
+				if earlier.ID == job.ID {
+					continue
+				}
+				earlierStage := "test"
+				if earlier.Group != nil {
+					earlierStage = earlier.Group.Name
+				}
+				if stageIndex[earlierStage] < jobStageIndex {
+					job.Dependencies = append(job.Dependencies, workflow.Dependency{
+						JobID: earlier.ID, Condition: conditionFor(when), AnyOf: when == "on_failure",
+					})
+				}
 			}
-			if stageIndex[earlierStage] < jobStageIndex {
-				job.Dependencies = append(job.Dependencies, workflow.Dependency{
-					JobID: earlier.ID, Condition: conditionFor(when), AnyOf: when == "on_failure",
-				})
+			if when == "on_failure" && len(job.Dependencies) == 0 {
+				return nil, []workflow.Diagnostic{diagnostic("gitlab.when.dependencies", "when: on_failure requires an earlier-stage job", job.ID)}
 			}
 		}
-		if when == "on_failure" && len(job.Dependencies) == 0 {
-			return nil, []workflow.Diagnostic{diagnostic("gitlab.when.dependencies", "when: on_failure requires an earlier-stage job", job.ID)}
+		if err := linkArtifacts(job, raw, present, noArtifacts, included, baseIDs, rawJobs); err != nil {
+			return nil, []workflow.Diagnostic{diagnostic("gitlab.dependencies.invalid", err.Error(), job.ID)}
 		}
 	}
 	metadata.policies = workflowPolicies
@@ -652,8 +670,9 @@ func stages(value any) ([]string, error) {
 }
 
 type need struct {
-	job      string
-	optional bool
+	job       string
+	optional  bool
+	artifacts bool
 }
 
 func needs(value any) ([]need, bool, error) {
@@ -677,7 +696,7 @@ func needs(value any) ([]need, bool, error) {
 			if strings.Contains(value, "$[[") && strings.Contains(value, "]]") {
 				return nil, false, fmt.Errorf("matrix expressions in needs are not supported (found %q); use selector syntax instead, e.g., \"job[value]\" or plain \"job\" for all entries", value)
 			}
-			result = append(result, need{job: value})
+			result = append(result, need{job: value, artifacts: true})
 		case map[string]any:
 			for key := range value {
 				if !hasKey(needKeywords, key) {
@@ -700,16 +719,15 @@ func needs(value any) ([]need, bool, error) {
 					return nil, false, errors.New("needs:optional must be a boolean")
 				}
 			}
-			if artifacts, exists := value["artifacts"]; exists {
-				enabled, ok := artifacts.(bool)
+			artifacts := true
+			if raw, exists := value["artifacts"]; exists {
+				var ok bool
+				artifacts, ok = raw.(bool)
 				if !ok {
 					return nil, false, errors.New("needs:artifacts must be a boolean")
 				}
-				if enabled {
-					return nil, false, errors.New("needs:artifacts requires artifact transfer, which is not yet available")
-				}
 			}
-			result = append(result, need{job: name, optional: optional})
+			result = append(result, need{job: name, optional: optional, artifacts: artifacts})
 		default:
 			return nil, false, errors.New("needs entries must be job names or mappings")
 		}

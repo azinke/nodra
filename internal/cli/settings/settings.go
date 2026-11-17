@@ -15,18 +15,25 @@ import (
 
 // Settings contains only non-secret settings supported by schema version 1.
 type Settings struct {
-	Version        int               `json:"version"`
-	Workspace      string            `json:"workspace"`
-	Frontend       string            `json:"frontend"`
-	File           string            `json:"file"`
-	Backend        string            `json:"backend"`
-	Concurrency    int               `json:"concurrency"`
-	Offline        bool              `json:"offline"`
-	Format         string            `json:"format"`
-	Quiet          bool              `json:"quiet"`
-	NoColor        bool              `json:"no_color"`
-	NonInteractive bool              `json:"non_interactive"`
-	StorageRoot    string            `json:"storage_root"`
+	Version        int    `json:"version"`
+	Workspace      string `json:"workspace"`
+	Frontend       string `json:"frontend"`
+	File           string `json:"file"`
+	Backend        string `json:"backend"`
+	Concurrency    int    `json:"concurrency"`
+	Offline        bool   `json:"offline"`
+	Format         string `json:"format"`
+	Quiet          bool   `json:"quiet"`
+	NoColor        bool   `json:"no_color"`
+	NonInteractive bool   `json:"non_interactive"`
+	StorageRoot    string `json:"storage_root"`
+	// Isolation is "isolated" (a private workspace per job attempt) or
+	// "shared" (all jobs run directly in Workspace).
+	Isolation            string `json:"isolation"`
+	WorkspaceSeed        string `json:"workspace_seed"`
+	KeepFailedWorkspaces bool   `json:"keep_failed_workspaces"`
+	// ScratchRoot holds isolated workspaces; empty means StorageRoot/workspaces.
+	ScratchRoot    string            `json:"scratch_root,omitempty"`
 	GracePeriod    time.Duration     `json:"grace_period"`
 	Environment    map[string]string `json:"environment"`
 	SecretProvider string            `json:"secret_provider"`
@@ -90,6 +97,10 @@ var fields = []struct{ key, env string }{
 	{"no_color", "NOD_NO_COLOR"},
 	{"non_interactive", "NOD_NON_INTERACTIVE"},
 	{"storage.root", "NOD_STORAGE_ROOT"},
+	{"isolation", "NOD_ISOLATION"},
+	{"workspace_seed", "NOD_WORKSPACE_SEED"},
+	{"keep_failed_workspaces", "NOD_KEEP_FAILED_WORKSPACES"},
+	{"scratch_root", "NOD_SCRATCH_ROOT"},
 	{"grace_period", "NOD_GRACE_PERIOD"},
 	{"secret_provider", "NOD_SECRET_PROVIDER"},
 }
@@ -187,6 +198,7 @@ func Load(opts Options) (Effective, error) {
 			Version: 1, Workspace: dir, Frontend: "json",
 			File: filepath.Join(dir, "nod.workflow.json"), Backend: "local",
 			Format: "text", StorageRoot: storage, GracePeriod: 2 * time.Second,
+			Isolation: "isolated", WorkspaceSeed: "copy",
 			Environment: make(map[string]string), SecretProvider: "keyring",
 			SecretEnv: make(map[string]string), SecretGrants: make(map[string]string),
 		},
@@ -347,6 +359,18 @@ func assign(s *Settings, key, value, dir string) error {
 		s.File = resolvePath(value, dir)
 	case "storage.root":
 		s.StorageRoot = resolvePath(value, dir)
+	case "scratch_root":
+		s.ScratchRoot = resolvePath(value, dir)
+	case "isolation":
+		if value != "isolated" && value != "shared" {
+			return invalidf("isolation must be isolated or shared")
+		}
+		s.Isolation = value
+	case "workspace_seed":
+		if value != "copy" && value != "git" && value != "empty" {
+			return invalidf("workspace_seed must be copy, git or empty")
+		}
+		s.WorkspaceSeed = value
 	case "frontend":
 		s.Frontend = value
 	case "backend":
@@ -400,7 +424,7 @@ func assign(s *Settings, key, value, dir string) error {
 			return err
 		}
 		s.SecretGrants = values
-	case "offline", "quiet", "no_color", "non_interactive":
+	case "offline", "quiet", "no_color", "non_interactive", "keep_failed_workspaces":
 		b, err := strconv.ParseBool(value)
 		if err != nil {
 			return invalidf("%s must be a boolean", key)
@@ -414,6 +438,8 @@ func assign(s *Settings, key, value, dir string) error {
 			s.NoColor = b
 		case "non_interactive":
 			s.NonInteractive = b
+		case "keep_failed_workspaces":
+			s.KeepFailedWorkspaces = b
 		}
 	default:
 		return invalidf("unknown setting %q", key)

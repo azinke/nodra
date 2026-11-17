@@ -187,6 +187,10 @@ func (reporter *Reporter) Emit(_ context.Context, event engine.Event) error {
 	if event.RunID != "" {
 		reporter.runID = event.RunID
 	}
+	if event.Type == engine.EventWarning {
+		// Warnings are also run diagnostics, reported once when finishing.
+		return nil
+	}
 	if !reporter.tty {
 		if reporter.options.Quiet {
 			return nil
@@ -882,7 +886,10 @@ func (writer *streamWriter) writeSanitized(data []byte, retainTail bool) error {
 				reporter.stream = nil
 			}
 			if writer.lineStart {
-				chunk = append(chunk, []byte(fmt.Sprintf("[%s · attempt %d] ", safeInline(writer.job.identity.JobID), writer.job.identity.Attempt))...)
+				chunk = append(chunk,
+					fmt.Appendf(nil, "[%s · attempt %d] ",
+						safeInline(writer.job.identity.JobID),
+						writer.job.identity.Attempt)...)
 			}
 			reporter.stream = writer
 			if safe == '\n' {

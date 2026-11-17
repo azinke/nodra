@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/azinke/nodra/pkg/artifact"
+	"github.com/azinke/nodra/pkg/pathglob"
 	"github.com/azinke/nodra/pkg/secret"
 )
 
@@ -81,12 +82,62 @@ type Group struct {
 	Order int    `json:"order"`
 }
 
+// WorkspacePlaceholder stands for the job's workspace root in command paths,
+// arguments, directories and environment values. Backends substitute it with
+// BindWorkspace once the attempt workspace is known.
+const WorkspacePlaceholder = "{{nod.workspace}}"
+
 // ArtifactSpec keeps artifact selection separate from ordering dependencies.
-// Paths are exact relative file names, not patterns or directories.
+// Paths and Exclude are workspace-relative pathglob patterns; a matching
+// directory selects every regular file beneath it.
 type ArtifactSpec struct {
 	Paths     []string      `json:"paths,omitempty"`
+	Exclude   []string      `json:"exclude,omitempty"`
 	When      artifact.When `json:"when,omitempty"`
 	Producers []string      `json:"producers,omitempty"`
+}
+
+type CachePolicy string
+
+const (
+	CachePull     CachePolicy = "pull"
+	CachePush     CachePolicy = "push"
+	CachePullPush CachePolicy = "pull-push"
+)
+
+// CacheSpec restores and saves workspace paths across runs under a key.
+// FallbackKeys are tried in order when Key misses; only Key is saved.
+type CacheSpec struct {
+	Key          string        `json:"key"`
+	FallbackKeys []string      `json:"fallback_keys,omitempty"`
+	Paths        []string      `json:"paths"`
+	Policy       CachePolicy   `json:"policy,omitempty"`
+	When         artifact.When `json:"when,omitempty"`
+}
+
+// Pulls reports whether the cache is restored before the job runs.
+func (spec CacheSpec) Pulls() bool { return spec.Policy != CachePush }
+
+// Pushes reports whether the cache is saved after the job runs.
+func (spec CacheSpec) Pushes() bool { return spec.Policy != CachePull }
+
+// BindWorkspace substitutes WorkspacePlaceholder with root in a command.
+func BindWorkspace(command Command, root string) Command {
+	bind := func(value string) string { return strings.ReplaceAll(value, WorkspacePlaceholder, root) }
+	command.Path = bind(command.Path)
+	command.Dir = bind(command.Dir)
+	command.Args = append([]string(nil), command.Args...)
+	for index, arg := range command.Args {
+		command.Args[index] = bind(arg)
+	}
+	if command.Env != nil {
+		env := make(map[string]string, len(command.Env))
+		for name, value := range command.Env {
+			env[name] = bind(value)
+		}
+		command.Env = env
+	}
+	return command
 }
 
 type Job struct {
@@ -107,6 +158,7 @@ type Job struct {
 	// Secrets maps logical binding names to destination environment variable names.
 	Secrets   map[string]string `json:"secrets,omitempty"`
 	Artifacts *ArtifactSpec     `json:"artifacts,omitempty"`
+	Caches    []CacheSpec       `json:"caches,omitempty"`
 }
 
 // VariableDefinition contains public workflow metadata, never a variable value.
@@ -177,7 +229,7 @@ func (w Workflow) Job(id string) (Job, bool) {
 	if !ok {
 		return Job{}, false
 	}
-	return cloneJob(w.jobs[index]), true
+	return CloneJob(w.jobs[index]), true
 }
 
 func (w Workflow) Len() int {
@@ -241,16 +293,20 @@ func validateJobs(jobs []Job) []Diagnostic {
 		if job.Artifacts != nil {
 			spec := job.Artifacts
 			if len(spec.Paths) != 0 {
-				if _, err := artifact.NewOutput(spec.Paths, spec.When); err != nil {
+				if err := validatePatterns(spec.Paths, spec.Exclude); err != nil {
 					diagnostics = append(diagnostics, diagnostic("workflow.artifact.output", err.Error(), job.ID))
 				}
-			} else if spec.When != "" {
-				diagnostics = append(diagnostics, diagnostic("workflow.artifact.output", "artifact condition requires output paths", job.ID))
+				if !validWhen(spec.When) {
+					diagnostics = append(diagnostics, diagnostic("workflow.artifact.output", fmt.Sprintf("unsupported artifact output condition %q", spec.When), job.ID))
+				}
+			} else if spec.When != "" || len(spec.Exclude) != 0 {
+				diagnostics = append(diagnostics, diagnostic("workflow.artifact.output", "artifact condition and exclusions require output paths", job.ID))
 			}
 			if _, err := artifact.NewInput(spec.Producers); err != nil {
 				diagnostics = append(diagnostics, diagnostic("workflow.artifact.input", err.Error(), job.ID))
 			}
 		}
+		diagnostics = append(diagnostics, validateCaches(job)...)
 		if job.Action.Timeout < 0 {
 			diagnostics = append(diagnostics, diagnostic("workflow.timeout.negative", "command timeout must not be negative", job.ID))
 		}
@@ -300,13 +356,13 @@ func validateJobs(jobs []Job) []Diagnostic {
 				}
 				ordered := false
 				for _, dependency := range job.Dependencies {
-					if dependency.JobID == producer && !dependency.Optional && !dependency.AnyOf {
+					if dependency.JobID == producer {
 						ordered = true
 						break
 					}
 				}
 				if !ordered {
-					diagnostics = append(diagnostics, diagnostic("workflow.artifact.order", fmt.Sprintf("artifact producer %q requires a mandatory ordering dependency", producer), job.ID))
+					diagnostics = append(diagnostics, diagnostic("workflow.artifact.order", fmt.Sprintf("artifact producer %q requires an ordering dependency", producer), job.ID))
 				}
 			}
 		}
@@ -414,20 +470,89 @@ func hasErrors(diagnostics []Diagnostic) bool {
 	return false
 }
 
+func validWhen(when artifact.When) bool {
+	return when == "" || when == artifact.OnSuccess || when == artifact.OnFailure || when == artifact.Always
+}
+
+func validatePatterns(include, exclude []string) error {
+	if len(include) > artifact.MaxFiles || len(exclude) > artifact.MaxFiles {
+		return fmt.Errorf("path lists must contain at most %d patterns", artifact.MaxFiles)
+	}
+	for _, pattern := range append(append([]string(nil), include...), exclude...) {
+		if _, err := pathglob.Compile(pattern); err != nil {
+			return fmt.Errorf("invalid path pattern %q: %w", pattern, err)
+		}
+	}
+	return nil
+}
+
+// ValidCacheKey reports whether key can name a cache entry.
+func ValidCacheKey(key string) bool {
+	return key != "" && len(key) <= 255 && key != "." && key != ".." &&
+		!strings.ContainsAny(key, "/\\\x00") && strings.TrimSpace(key) == key
+}
+
+func validateCaches(job Job) []Diagnostic {
+	var diagnostics []Diagnostic
+	keys := make(map[string]bool, len(job.Caches))
+	for _, spec := range job.Caches {
+		invalid := func(message string) {
+			diagnostics = append(diagnostics, diagnostic("workflow.cache.invalid", message, job.ID))
+		}
+		if !ValidCacheKey(spec.Key) {
+			invalid(fmt.Sprintf("invalid cache key %q", spec.Key))
+		}
+		if keys[spec.Key] {
+			invalid(fmt.Sprintf("duplicate cache key %q", spec.Key))
+		}
+		keys[spec.Key] = true
+		for _, key := range spec.FallbackKeys {
+			if !ValidCacheKey(key) {
+				invalid(fmt.Sprintf("invalid cache fallback key %q", key))
+			}
+		}
+		if len(spec.Paths) == 0 {
+			invalid("cache requires at least one path")
+		} else if err := validatePatterns(spec.Paths, nil); err != nil {
+			invalid(err.Error())
+		}
+		switch spec.Policy {
+		case "", CachePull, CachePush, CachePullPush:
+		default:
+			invalid(fmt.Sprintf("unsupported cache policy %q", spec.Policy))
+		}
+		if !validWhen(spec.When) {
+			invalid(fmt.Sprintf("unsupported cache condition %q", spec.When))
+		}
+	}
+	return diagnostics
+}
+
 func cloneJobs(jobs []Job) []Job {
 	cloned := make([]Job, len(jobs))
 	for i, job := range jobs {
-		cloned[i] = cloneJob(job)
+		cloned[i] = CloneJob(job)
 	}
 	return cloned
 }
 
-func cloneJob(job Job) Job {
+// CloneJob returns a deep copy of job.
+func CloneJob(job Job) Job {
 	if job.Artifacts != nil {
 		spec := *job.Artifacts
 		spec.Paths = append([]string(nil), spec.Paths...)
+		spec.Exclude = append([]string(nil), spec.Exclude...)
 		spec.Producers = append([]string(nil), spec.Producers...)
 		job.Artifacts = &spec
+	}
+	if job.Caches != nil {
+		caches := make([]CacheSpec, len(job.Caches))
+		for index, spec := range job.Caches {
+			spec.FallbackKeys = append([]string(nil), spec.FallbackKeys...)
+			spec.Paths = append([]string(nil), spec.Paths...)
+			caches[index] = spec
+		}
+		job.Caches = caches
 	}
 	if job.Group != nil {
 		group := *job.Group

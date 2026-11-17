@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/azinke/nodra/pkg/pathglob"
 )
 
 func (loader *sourceLoader) localIncludes(value any) ([]string, map[string]any, bool, error) {
@@ -42,10 +44,10 @@ func (loader *sourceLoader) localIncludes(value any) ([]string, map[string]any, 
 		return nil, nil, false, errors.New("remote includes are not supported in this milestone")
 	}
 	local = filepath.ToSlash(filepath.FromSlash(local))
-	if err := validateLocalPattern(local); err != nil {
+	if err := pathglob.Validate(local); err != nil {
 		return nil, nil, false, err
 	}
-	if _, err := compileGitLabGlob(local); err != nil {
+	if _, err := pathglob.Compile(local); err != nil {
 		return nil, nil, false, fmt.Errorf("invalid include:local pattern %q: %w", local, err)
 	}
 	if hasRules {
@@ -66,7 +68,7 @@ func (loader *sourceLoader) includeMatches(local string, childInputs map[string]
 		return nil, nil, errors.New("remote includes are not supported in this milestone")
 	}
 	local = filepath.ToSlash(filepath.FromSlash(local))
-	if err := validateLocalPattern(local); err != nil {
+	if err := pathglob.Validate(local); err != nil {
 		return nil, nil, err
 	}
 	var matches []string
@@ -95,7 +97,7 @@ func (loader *sourceLoader) includeMatches(local string, childInputs map[string]
 		if err != nil {
 			return nil, nil, err
 		}
-		glob, err := compileGitLabGlob(local)
+		glob, err := pathglob.Compile(local)
 		if err != nil {
 			return nil, nil, fmt.Errorf("invalid include:local pattern %q: %w", local, err)
 		}
@@ -103,7 +105,7 @@ func (loader *sourceLoader) includeMatches(local string, childInputs map[string]
 			if entry.directory {
 				continue
 			}
-			matched, err := glob.match(entry.name, &loader.globChecks)
+			matched, err := glob.Match(entry.name, &loader.globChecks)
 			if err != nil {
 				return nil, nil, fmt.Errorf("invalid include:local pattern %q: %w", local, err)
 			}

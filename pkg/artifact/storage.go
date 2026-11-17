@@ -35,9 +35,16 @@ type Snapshot interface {
 }
 
 type entry struct {
-	Path   string         `json:"path"`
-	Size   int64          `json:"size"`
-	Record storage.Record `json:"record"`
+	Path       string         `json:"path"`
+	Size       int64          `json:"size"`
+	Executable bool           `json:"executable,omitempty"`
+	Record     storage.Record `json:"record"`
+}
+
+// executableSnapshot is optionally implemented by snapshots that preserve
+// the executable file mode, such as Stored.
+type executableSnapshot interface {
+	Executable(string) bool
 }
 
 type manifest struct {
@@ -85,20 +92,21 @@ func Publish(ctx context.Context, store storage.Store, scope string, snapshot Sn
 	if ctx == nil || store == nil || snapshot == nil {
 		return Stored{}, errors.New("artifact publication requires context, store and snapshot")
 	}
-	return publish(ctx, store, scope, snapshot.Identity(), snapshot.Paths(), func(path string, destination io.Writer, limit int64) (int64, [32]byte, error) {
+	modes, _ := snapshot.(executableSnapshot)
+	return publish(ctx, store, scope, snapshot.Identity(), snapshot.Paths(), func(path string, destination io.Writer, limit int64) (int64, [32]byte, bool, error) {
 		size, ok := snapshot.Size(path)
 		digest, hasDigest := snapshot.Digest(path)
 		if !ok || !hasDigest || size < 0 || size > limit {
-			return 0, [32]byte{}, errors.New("invalid artifact size or digest")
+			return 0, [32]byte{}, false, errors.New("invalid artifact size or digest")
 		}
-		return size, digest, snapshot.Copy(ctx, path, destination)
+		return size, digest, modes != nil && modes.Executable(path), snapshot.Copy(ctx, path, destination)
 	})
 }
 
 // PublishWorkspace captures exact files from one pinned workspace directory
 // directly into the shared blob store. The producer must have stopped writing
-// before capture. It does not evaluate the output condition or materialize
-// files for a consumer. A close error may accompany a committed result.
+// before capture. It does not evaluate the output condition. Execute
+// permission is recorded where the platform has one. A close error may accompany a committed result.
 func PublishWorkspace(ctx context.Context, store storage.Store, scope, workspace string, id Identity, output Output) (result Stored, resultErr error) {
 	if workspace == "" {
 		return Stored{}, errors.New("artifact workspace must not be empty")
@@ -119,12 +127,12 @@ func PublishWorkspace(ctx context.Context, store storage.Store, scope, workspace
 			resultErr = errors.Join(resultErr, err)
 		}
 	}()
-	return publish(ctx, store, scope, id, paths, func(path string, destination io.Writer, limit int64) (int64, [32]byte, error) {
-		return root.CopyFile(ctx, path, destination, limit)
+	return publish(ctx, store, scope, id, paths, func(path string, destination io.Writer, limit int64) (int64, [32]byte, bool, error) {
+		return root.capture(ctx, path, destination, limit)
 	})
 }
 
-func publish(ctx context.Context, store storage.Store, scope string, id Identity, paths []string, copyFile func(string, io.Writer, int64) (int64, [32]byte, error)) (Stored, error) {
+func publish(ctx context.Context, store storage.Store, scope string, id Identity, paths []string, copyFile func(string, io.Writer, int64) (int64, [32]byte, bool, error)) (Stored, error) {
 	if ctx == nil || store == nil || !validScope(scope) || id.validate() != nil {
 		return Stored{}, errors.New("artifact publication requires a valid scope, identity, context and store")
 	}
@@ -150,7 +158,7 @@ func publish(ctx context.Context, store storage.Store, scope string, id Identity
 		hash := sha256.New()
 		limit := min(int64(MaxFileBytes), int64(MaxTotalBytes)-total)
 		limited := &boundedWriter{ctx: ctx, dst: io.MultiWriter(writer, hash), remaining: limit}
-		size, digest, copyErr := copyFile(path, limited, limit)
+		size, digest, executable, copyErr := copyFile(path, limited, limit)
 		if copyErr == nil && (size < 0 || size != limit-limited.remaining || !bytes.Equal(hash.Sum(nil), digest[:])) {
 			copyErr = errors.New("artifact content does not match snapshot")
 		}
@@ -168,7 +176,7 @@ func publish(ctx context.Context, store storage.Store, scope string, id Identity
 			return Stored{}, err
 		}
 		total += size
-		m.Files = append(m.Files, entry{Path: path, Size: size, Record: record})
+		m.Files = append(m.Files, entry{Path: path, Size: size, Executable: executable, Record: record})
 	}
 	data, err := json.Marshal(m)
 	if err != nil || len(data) > maxManifest {
@@ -273,6 +281,12 @@ func (s Stored) Digest(name string) ([32]byte, bool) {
 	return digest, err == nil
 }
 
+// Executable reports whether name was captured with an execute permission bit.
+func (s Stored) Executable(name string) bool {
+	index, ok := s.byPath[name]
+	return ok && s.manifest.Files[index].Executable
+}
+
 func (s Stored) Paths() []string {
 	paths := make([]string, 0, len(s.manifest.Files))
 	for _, file := range s.manifest.Files {
@@ -282,7 +296,7 @@ func (s Stored) Paths() []string {
 }
 
 // Copy verifies size and digest; callers must discard partial destination data
-// on any error. It does not create or replace workspace paths.
+// on any error. It does not create or replace workspace paths; see Materialize.
 func (s Stored) Copy(ctx context.Context, name string, destination io.Writer) error {
 	if ctx == nil || destination == nil || s.store == nil {
 		return errors.New("artifact copy requires context, destination and store")

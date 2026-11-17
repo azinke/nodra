@@ -11,8 +11,8 @@ The first implementation slice is the public Go library in `pkg/workflow` and `p
 Phase 2 adds the local backend, a strict neutral JSON frontend, and the shared `nod`
 CLI/settings/reporter. See [CLI documentation](cli.md) for implemented commands and
 contracts. The bounded GitLab frontend and private content-addressed log storage
-are implemented. This document also describes future architecture, including
-artifact/cache transfer and broader GitLab compatibility.
+are implemented, as are isolated job workspaces with artifact and cache transfer. This
+document also describes future architecture, including broader GitLab compatibility.
 
 Target users are developers running CI locally and Go projects embedding workflow execution.
 Their main needs are understandable compatibility, reusable workflows, predictable output,
@@ -100,6 +100,11 @@ pkg/secret/env/                explicitly mapped environment secret adapter
 pkg/storage/                   blob and record contracts
 pkg/storage/local/             private local content-addressed storage adapter
 pkg/artifact/                  artifact contracts, collection, manifests over pkg/storage
+pkg/cache/                     job cache archives (save/restore) over storage.Cache
+pkg/workspace/                 per-attempt isolated workspaces, seeds, lease-based pruning
+pkg/transfer/                  engine FileStore adapter: artifacts and caches in a store scope
+pkg/pathglob/                  bounded GitLab-style glob matching and file selection
+pkg/fsroot/                    os.Root-relative file writes shared by artifacts and caches
 ```
 
 Add a sibling CI frontend or execution backend only when implementing it. Keep planner,
@@ -164,7 +169,7 @@ path is covered by platform tests but has not been validated natively in this en
 Capture rejects symlinked workspace ancestors; on Windows, writers must also close their
 file handles before capture. Producers must stop writing before collection: observed changes
 are rejected, but this is not a filesystem point-in-time snapshot against malicious same-UID
-writers. Only file bytes are retained, not executable modes. Collection checks cancellation
+writers. File bytes and the owner-executable bit are retained; other modes are not. Collection checks cancellation
 between bounded copy operations; a blocked OS filesystem call cannot be interrupted.
 Limits are 256 files, 16 MiB per file, and 64 MiB total, not a store-wide disk quota.
 Failed publications may leave records that expire after 24 hours and are reclaimed by storage
@@ -172,30 +177,27 @@ pruning. The storage root must be trusted and private; scopes partition records 
 authorization boundaries. Identical artifacts share blobs across scopes, so anyone with direct
 blob-store access can test for known contents. A close error after publication may accompany
 a committed result. Callers must discard partial output on read errors. The neutral
-workflow artifact selection contract requires a mandatory ordering dependency for each selected
-producer; the planner rejects its execution until safe transfer is available. The bounded
+workflow artifact selection contract requires an ordering dependency (optional or any-of
+included, since every planned dependency finishes first) for each selected producer. The bounded
 `artifact.ParseDotenv` parser rejects duplicate names and control characters rather than using
 GitLab's last duplicate value.
 
-This is a storage/contract building block, not yet engine-integrated transfer. Snapshot
-readers can stream bytes to an explicitly chosen destination, but no safe workspace
-materialization API is provided. The local backend executes jobs against a shared workspace
-and the backend interface exposes no isolated job filesystem. Overlaying inputs there would
-risk clobbering workspace files, so the GitLab loader
-rejects producer `artifacts:` and `dependencies:`. `needs` downloads default to enabled;
-legacy plain `needs` remains accepted with Phase 1-5 scheduling-only behavior; that does not
-implement or guarantee GitLab artifact downloads. Explicit `needs:artifacts: true` remains
-rejected, while `artifacts: false` retains scheduling-only behavior. GitLab dotenv propagation,
-job cache execution, services, archives, configured artifact expiry/deletion,
-upload-on-timeout/failure policy integration, and actual producer/consumer execution remain
-unsupported. A future backend capability must provide isolated workspace context before these
-YAML forms can be accepted. In particular, producer upload selection must use the producer's
-actual success/failure/timeout outcome (not downstream `allow_failure` classification):
-GitLab `artifacts:when: always` still does not upload after a job timeout. A completed
-producer that is skipped, manual, or has no artifacts must not fail an eligible consumer,
-whereas a required artifact that expired or disappeared must fail it. Same-stage artifact
-downloads require `needs`; combining `needs` and `dependencies` needs a separately validated
-policy. None of those transfer/runtime rules are claimed by this slice.
+Transfer is engine-integrated through the workspace port (see Execution). A consumer's
+`ArtifactSpec.Producers` lists the dependencies whose latest published attempt is
+extracted, in declared order, into the consumer's attempt workspace with
+`artifact.Materialize`; later producers overwrite earlier files. Producer upload selection uses
+the producer's own attempt outcome, not downstream `allow_failure` classification:
+`on_success` after a clean exit, `on_failure` after a script failure, `always` for both, and
+nothing after a timeout, cancellation, or infrastructure error (as GitLab, `when: always` does
+not upload after a timeout). A producer that is skipped, manual, failed without a matching
+`when`, or selected no files publishes nothing and does not fail its consumers; a recorded
+artifact that cannot be loaded or extracted fails the consumer attempt as a
+`runner_system_failure`.
+
+The GitLab loader lowers `artifacts:paths/exclude/when`, `dependencies`, `needs:artifacts`, and
+job, `default:`, and legacy top-level `cache`. Same-stage downloads require `needs`; a
+`dependencies` entry must be an earlier-stage job or listed in `needs`. Reports, dotenv
+propagation, `untracked`, services, archives, and configured artifact expiry remain unsupported.
 
 ## GitLab frontend and source resolution
 
@@ -318,8 +320,8 @@ pending, running, success, failed, skipped, canceled, and manual. Retrying creat
 attempt and returns the job to pending; an incomplete run is not a job state.
 Define dependency outcome predicates and legal policy transitions before phase 1 exits.
 
-The backend receives a prepared `JobInvocation`: job/attempt identity, action, workspace
-handle, resolved environment, authorized secret bindings, and timeout. `JobOutput` provides
+The backend receives a prepared `JobInvocation`: job/attempt identity, action, attempt
+workspace path (empty in shared mode, meaning the backend's configured workspace), resolved environment, authorized secret bindings, and timeout. `JobOutput` provides
 caller-routed stdout/stderr writers. It must not choose job dependencies, evaluate provider
 rules, prompt, or render progress.
 
@@ -358,10 +360,35 @@ per-run sequence numbers. This provides bounded backpressure without an unbounde
 event-sink and output-writer failures cancel active work and are returned. Backends must honor
 context cancellation and return after cleanup.
 
-Start with the local backend, which runs with the caller's permissions and is not isolated.
-Define workspace ownership and cleanup explicitly; never clean a user's working tree as
-if it were a disposable workspace. Artifact/cache support needs typed transfer contracts
-and isolation rules when implemented; an artifact requirement is rejected until then.
+Start with the local backend, which runs with the caller's permissions and is not isolated
+from the host. Workspace ownership is explicit: an optional `engine.WorkspaceProvider` port
+(`Prepare(identity) Workspace`, `Finish(runID)`) gives every attempt a private directory, and
+`Workspace.Release(failed)` removes it or keeps it for inspection. `pkg/workspace` implements
+the port: a run snapshot (`copy`, `git`, or `empty` seed) is materialized once under
+`<scratch>/<run ID>/`, each attempt receives its own copy, and a lease file locked for the
+run's lifetime lets `workspace.Prune` remove only leftovers of runs no longer active in any
+process. The user's working tree is only ever a read-only seed source and is never cleaned.
+
+The engine's file-transfer stage wraps each attempt: prepare, restore caches, extract
+producer artifacts, execute, publish artifacts and save caches matching the attempt
+condition, release. Workspace preparation failures are infrastructure errors; artifact
+transfer failures fail only the attempt; cache and cleanup problems become `warning` events
+and `run.warning` diagnostics, emitted serially by the scheduler and redacted like output.
+The engine decides ordering, conditions, and failure classification but moves files only
+through the `engine.FileStore` port (restore/publish artifacts, restore/save a cache key);
+`pkg/transfer` implements it with `pkg/artifact`, `pkg/cache`, and `pkg/pathglob` over an
+`ExpiringStore` scope, so the engine imports no storage package. Workflows refer to the attempt
+directory through the `{{nod.workspace}}` placeholder, which backends bind (`/workspace` in
+containers). In isolated mode, command directories must stay inside the workspace. The OCI
+backend names and labels containers with their run ID, force-removes them after each attempt,
+and only then gives foreign-owned files back to the owner of the mount, which also holds for
+rootless runtimes. When removal cannot be confirmed it wraps `engine.ErrWorkspaceBusy`, and the
+engine leaves that workspace unreleased. Runs that may use containers record so in their lease
+file; `nod workspace prune` removes their containers before their directory and keeps the run
+when that cannot be confirmed. Without a provider (shared mode), jobs run in
+the configured workspace, nothing is transferred, and planning warns when a job declares
+artifacts or caches. With a provider, running jobs that transfer files requires an injected
+`FileStore`; a missing one is reported before any job starts.
 New backends run the same contract suite, not a forked scheduler.
 
 ## CLI frontend and configuration
@@ -550,7 +577,8 @@ expire 30 days after completion, with lazy cleanup on run/replay and explicit
 job tails, with full output in the F2 viewer or `nod log show ID`. Redacted display
 plans and run results share the content-addressed store; `nod graph` resolves
 the current plan, and `nod graph RUN-ID` renders a stored execution separately
-from normal run output. Artifact/cache transfer is not enabled by this slice.
+from normal run output. Jobs run in isolated attempt workspaces by default, with artifact
+and cache transfer through the same store (`nod workspace prune` removes leftovers).
 See [CLI storage contracts](cli.md#persisted-logs-and-content-storage) for the
 implemented layout, permissions, replay, and expiration behavior.
 
@@ -602,8 +630,9 @@ store provides it without cache-specific methods or policies, and checks expiry 
 record kind immediately before publication.
 Replay returns a miss separately from storage and corruption errors;
 callers must discard partial output on error. Failed publications may leave unreferenced
-blobs until storage pruning. This API does not restore workspace files or enable GitLab
-cache execution.
+blobs until storage pruning. `pkg/cache` layers bounded tar archives of workspace files on
+top of it: restore validates the whole archive before writing through `os.Root`, and save
+retries conflicting concurrent publications.
 
 Create a dedicated managed subdirectory under the configured root with owner-only directory
 and file permissions where supported; validate ownership and reject unsafe existing
@@ -620,18 +649,16 @@ Storage operations use validated opaque identifiers, never user-supplied paths a
 paths. Reject traversal, absolute paths, and symlink escapes during artifact import/export;
 perform filesystem operations relative to verified directory handles where supported.
 Do not follow untrusted links into or out of the managed directory. Export only to an
-explicit caller-selected destination with a documented overwrite policy. Cache and artifact
-transfer remain typed backend capabilities: unsupported requirements fail during planning,
-not by pretending that a blob store alone implements transfer.
+explicit caller-selected destination with a documented overwrite policy: artifacts and caches
+are only written into the attempt's disposable workspace and overwrite existing files there.
 
 Persisted logs and artifact retention are explicit policies; caches are disposable and may
 be evicted. Document defaults, size limits, retention, and cleanup commands before enabling
 persistence. Garbage collection removes only unreferenced blobs and expired managed records,
 under the same lock, and never deletes the configured root or user workspaces. Runs using
-ephemeral CI roots can remove those roots through the CI platform after `nod` exits. Until
-the transfer and retention contracts are implemented, reject artifact/cache requirements
-and do not claim artifact/cache transfer is available. The CLI currently wires persisted
-logs and run snapshots; artifact and byte-stream cache persistence are library APIs.
+ephemeral CI roots can remove those roots through the CI platform after `nod` exits. The CLI
+wires persisted logs, run snapshots, artifacts (24-hour retention), and job caches (7 days
+after the first save of a key), scoped per workspace path.
 
 ## Validation and acceptance criteria
 

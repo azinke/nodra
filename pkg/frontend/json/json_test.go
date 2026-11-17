@@ -120,3 +120,31 @@ func TestLoadCancellationAndMissingFile(t *testing.T) {
 		t.Fatalf("non-regular source accepted: %#v %v", result, err)
 	}
 }
+
+func TestLoadArtifactsAndCaches(t *testing.T) {
+	result := load(t, `{"version":1,"jobs":[
+		{"id":"build","command":{"path":"make"},"artifacts":{"paths":["dist/"],"exclude":["dist/*.tmp"],"when":"always"},
+		 "caches":[{"key":"deps","fallback_keys":["main"],"paths":["vendor/"],"policy":"pull"}]},
+		{"id":"test","command":{"path":"true"},"dependencies":[{"job":"build"}],"artifacts":{"producers":["build"]}}
+	]}`)
+	if len(result.Diagnostics) != 0 {
+		t.Fatalf("load: %#v", result.Diagnostics)
+	}
+	build, _ := result.Workflow.Job("build")
+	test, _ := result.Workflow.Job("test")
+	if build.Artifacts == nil || build.Artifacts.Paths[0] != "dist/" || build.Artifacts.Exclude[0] != "dist/*.tmp" ||
+		build.Artifacts.When != "always" || len(build.Caches) != 1 || build.Caches[0].Key != "deps" ||
+		build.Caches[0].FallbackKeys[0] != "main" || build.Caches[0].Policy != workflow.CachePull ||
+		test.Artifacts == nil || test.Artifacts.Producers[0] != "build" {
+		t.Fatalf("artifact or cache lowering: %#v %#v", build, test)
+	}
+	for name, input := range map[string]string{
+		"unknown artifact member": `{"version":1,"jobs":[{"id":"a","command":{"path":"true"},"artifacts":{"name":"x"}}]}`,
+		"unknown cache member":    `{"version":1,"jobs":[{"id":"a","command":{"path":"true"},"caches":[{"key":"k","paths":["p"],"untracked":true}]}]}`,
+		"unordered producer":      `{"version":1,"jobs":[{"id":"a","command":{"path":"true"},"artifacts":{"paths":["p"]}},{"id":"b","command":{"path":"true"},"artifacts":{"producers":["a"]}}]}`,
+	} {
+		if result := load(t, input); len(result.Diagnostics) == 0 {
+			t.Errorf("%s: accepted invalid workflow", name)
+		}
+	}
+}

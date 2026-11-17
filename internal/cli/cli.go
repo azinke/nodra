@@ -18,6 +18,7 @@ import (
 	gitlabfrontend "github.com/azinke/nodra/pkg/frontend/gitlab"
 	jsonfrontend "github.com/azinke/nodra/pkg/frontend/json"
 	"github.com/azinke/nodra/pkg/secret"
+	"github.com/azinke/nodra/pkg/transfer"
 	"github.com/azinke/nodra/pkg/workflow"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
@@ -181,6 +182,9 @@ func (app *application) commands() *cobra.Command {
 			cmd.Flags().Int("concurrency", 0, "Maximum parallel jobs; 0 uses GOMAXPROCS")
 			cmd.Flags().StringArray("approve", nil, "Explicitly approve manual jobs (repeatable)")
 			cmd.Flags().String("grace-period", "", "Termination grace period, e.g. 2s")
+			cmd.Flags().String("isolation", "", "Job workspaces: isolated (private copy per attempt) or shared")
+			cmd.Flags().String("workspace-seed", "", "Isolated workspace content: copy, git (tracked and unignored files) or empty")
+			cmd.Flags().Bool("keep-failed-workspaces", false, "Keep workspaces of failed attempts for inspection")
 		}
 		root.AddCommand(cmd)
 	}
@@ -212,6 +216,7 @@ func (app *application) commands() *cobra.Command {
 	root.AddCommand(app.secretCommand())
 	root.AddCommand(app.logCommand())
 	root.AddCommand(app.runsCommand())
+	root.AddCommand(app.workspaceCommand())
 	root.AddCommand(config, &cobra.Command{
 		Use: "version", Short: "Show the CLI result schema version", Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -232,7 +237,8 @@ func (app *application) configure(cmd *cobra.Command) (settings.Effective, error
 	overrides := make(map[string]string)
 	cmd.Flags().Visit(func(flag *pflag.Flag) {
 		switch flag.Name {
-		case "workspace", "file", "frontend", "backend", "concurrency", "offline", "format", "quiet", "no-color", "non-interactive", "storage-root", "grace-period", "secret-provider":
+		case "workspace", "file", "frontend", "backend", "concurrency", "offline", "format", "quiet", "no-color", "non-interactive", "storage-root", "grace-period", "secret-provider",
+			"isolation", "workspace-seed", "keep-failed-workspaces":
 			key := strings.ReplaceAll(flag.Name, "-", "_")
 			if flag.Name == "storage-root" {
 				key = "storage.root"
@@ -352,34 +358,20 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 		app.outcome.ExitCode = 2
 		return nil
 	}
-	baseEnv := make(map[string]string)
-	if path, present := app.options.LookupEnv("PATH"); present {
-		baseEnv["PATH"] = path
-	}
-	for name, value := range environment {
-		for existing := range baseEnv {
-			if strings.EqualFold(name, existing) {
-				delete(baseEnv, existing)
-			}
-		}
-		baseEnv[name] = value
-	}
-	localBackend, err := local.New(local.Options{Workspace: s.Workspace, GracePeriod: s.GracePeriod, Environment: baseEnv})
+	backend, err := app.executionBackend(s, environment)
 	if err != nil {
 		return app.failure(err, false)
 	}
-	var backend engine.Backend = localBackend
-	if s.Frontend == "gitlab" {
-		backend, err = ocibackend.New(localBackend, ocibackend.Options{
-			Workspace: s.Workspace, Environment: baseEnv, Offline: s.Offline,
-		})
-		if err != nil {
-			return app.failure(err, false)
-		}
+	workspaces, err := workspaceProvider(s, loaded.Workflow)
+	if err != nil {
+		return app.failure(err, false)
+	}
+	if item, ok := sharedWorkspaceWarning(s); ok && operation == "run" {
+		app.outcome.Diagnostics = append(app.outcome.Diagnostics, item)
 	}
 	runnerOptions := engine.Options{
 		Backends: map[string]engine.Backend{"local": backend}, Events: app.reporter, Output: app.reporter.Output,
-		Secrets: provider,
+		Secrets: provider, Workspaces: workspaces,
 	}
 	runner, err := engine.New(runnerOptions)
 	if err != nil {
@@ -432,7 +424,11 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 	}
 	recorder := logs.New(store, app.reporter, app.reporter.Output, app.reporter.LogReady)
 	recorder.SetPlan(planned.Plan)
-	runnerOptions.Events, runnerOptions.Output = recorder, recorder.Output
+	files, err := transfer.New(store, storeScope(s))
+	if err != nil {
+		return app.failure(errors.Join(err, recorder.Close(), store.Close()), false)
+	}
+	runnerOptions.Events, runnerOptions.Output, runnerOptions.Files = recorder, recorder.Output, files
 	runner, err = engine.New(runnerOptions)
 	if err != nil {
 		return app.failure(errors.Join(err, recorder.Close(), store.Close()), false)
@@ -458,6 +454,35 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 		app.outcome.ExitCode = 1
 	}
 	return nil
+}
+
+// executionBackend builds the local backend, wrapped by the OCI backend for
+// frontends whose jobs may name images.
+func (app *application) executionBackend(s settings.Settings, environment map[string]string) (engine.Backend, error) {
+	baseEnv := make(map[string]string)
+	if path, present := app.options.LookupEnv("PATH"); present {
+		baseEnv["PATH"] = path
+	}
+	for name, value := range environment {
+		for existing := range baseEnv {
+			if strings.EqualFold(name, existing) {
+				delete(baseEnv, existing)
+			}
+		}
+		baseEnv[name] = value
+	}
+	localBackend, err := local.New(local.Options{
+		Workspace: s.Workspace, GracePeriod: s.GracePeriod, Environment: baseEnv, Isolated: s.Isolation != "shared",
+	})
+	if err != nil {
+		return nil, err
+	}
+	if s.Frontend != "gitlab" {
+		return localBackend, nil
+	}
+	return ocibackend.New(localBackend, ocibackend.Options{
+		Workspace: s.Workspace, Environment: baseEnv, Offline: s.Offline,
+	})
 }
 
 func parseInputs(cmd *cobra.Command) (map[string]any, error) {

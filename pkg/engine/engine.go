@@ -28,6 +28,13 @@ type Options struct {
 	// Output may be called concurrently across runs and jobs.
 	Output  func(context.Context, JobIdentity) (JobOutput, error)
 	Secrets secret.Provider
+	// Workspaces gives every attempt its own workspace. Without it, all jobs
+	// share each backend's configured workspace and artifacts and caches are
+	// not transferred, because jobs already see each other's files.
+	Workspaces WorkspaceProvider
+	// Files keeps artifacts and caches between workspaces. Running jobs that
+	// declare artifacts or caches requires it when Workspaces is set.
+	Files FileStore
 }
 
 type Engine interface {
@@ -40,6 +47,7 @@ type engine struct {
 	events   EventSink
 	output   func(context.Context, JobIdentity) (JobOutput, error)
 	secrets  secret.Provider
+	files    *fileTransfer
 }
 
 // New validates and copies backend bindings for an engine instance.
@@ -62,6 +70,7 @@ func New(options Options) (Engine, error) {
 		events:   options.Events,
 		output:   options.Output,
 		secrets:  options.Secrets,
+		files:    &fileTransfer{workspaces: options.Workspaces, files: options.Files},
 	}, nil
 }
 
@@ -90,16 +99,13 @@ func (e *engine) Plan(ctx context.Context, request PlanRequest) (PlanResult, err
 		return PlanResult{Diagnostics: diagnostics}, nil
 	}
 
+	if item, ok := e.files.sharedWarning(ordered); ok {
+		diagnostics = append(diagnostics, item)
+	}
 	planned := make([]PlannedJob, 0, len(ordered))
 	for _, job := range ordered {
 		if err := ctx.Err(); err != nil {
 			return PlanResult{}, err
-		}
-		// Transfer cannot run safely until the backend provides isolated
-		// workspaces and race-safe, non-clobbering materialization.
-		if job.Artifacts != nil && (len(job.Artifacts.Paths) > 0 || len(job.Artifacts.Producers) > 0) {
-			diagnostics = append(diagnostics, errorDiagnostic("plan.artifact.unsupported", "artifact transfer requires isolated workspaces and safe materialization, which are not available", job.ID))
-			continue
 		}
 		backendName := request.Backend
 		if override, ok := request.BackendOverrides[job.ID]; ok {
@@ -236,39 +242,4 @@ func hasErrors(diagnostics []workflow.Diagnostic) bool {
 	return false
 }
 
-func cloneWorkflowJob(job workflow.Job) workflow.Job {
-	if job.Artifacts != nil {
-		spec := *job.Artifacts
-		spec.Paths = append([]string(nil), spec.Paths...)
-		spec.Producers = append([]string(nil), spec.Producers...)
-		job.Artifacts = &spec
-	}
-	if job.Group != nil {
-		group := *job.Group
-		job.Group = &group
-	}
-	if job.Secrets != nil {
-		bindings := make(map[string]string, len(job.Secrets))
-		for name, destination := range job.Secrets {
-			bindings[name] = destination
-		}
-		job.Secrets = bindings
-	}
-	job.Action.Args = append([]string(nil), job.Action.Args...)
-	if job.Action.Env != nil {
-		env := make(map[string]string, len(job.Action.Env))
-		for key, value := range job.Action.Env {
-			env[key] = value
-		}
-		job.Action.Env = env
-	}
-	job.Dependencies = append([]workflow.Dependency(nil), job.Dependencies...)
-	job.AllowFailureExitCodes = append([]int(nil), job.AllowFailureExitCodes...)
-	if job.RetryPolicy != nil {
-		policy := *job.RetryPolicy
-		policy.When = append([]workflow.FailureKind(nil), policy.When...)
-		policy.ExitCodes = append([]int(nil), policy.ExitCodes...)
-		job.RetryPolicy = &policy
-	}
-	return job
-}
+func cloneWorkflowJob(job workflow.Job) workflow.Job { return workflow.CloneJob(job) }

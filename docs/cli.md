@@ -19,6 +19,7 @@ nod runs
 nod log show 1a2b3c4d
 nod log show 1a --interactive
 nod log prune
+nod workspace prune
 nod run --file examples/workflow.json --quiet --format json >result.json
 nod config show --format json
 nod config set concurrency 4
@@ -54,12 +55,13 @@ runtime specification. Only the forms below are implemented:
 | --- | --- |
 | Loading and merge | Local `include` paths/globs under the workspace, conditional `include:rules`, and per-occurrence `include:inputs`; include files merge in order and the root file wins. YAML anchors/aliases, map merge keys, hidden job templates, and `extends` deep merges are supported. Alias expansion is bounded to 100,000 decoded nodes and 8 MiB of repeated scalar/key data. `!reference` resolves paths across the merged local source graph, including nested references and array splicing, before `extends` and defaults; expansion is bounded to 100,000 references and 8 MiB. Arrays are replaced by merge operations. |
 | Inputs | A separated `spec:inputs` header supports `string`, `number`, `boolean`, and `array` types, required/default values, options, regex, and descriptions (up to 20 inputs per file). `include:inputs` is scoped to that include occurrence. `$[[ inputs.name ]]` preserves a whole value's type and splices array inputs in lists; embedded interpolation produces strings. The supported functions are `expand_vars` and `truncate(offset, length)`. Input rules and component contexts remain unsupported. Job-level `inputs` is rejected: although the pinned editor schema has a job-keyword shape for it, the supported runtime input scopes here are only `spec:inputs` and `include:inputs`. This does not imply support for `trigger:inputs` or `run`-step inputs. |
-| Defaults and variables | `default` keys `image`, `before_script`, `after_script`, `retry`, `timeout`, and `interruptible`; `inherit:default` and `inherit:variables` independently accept booleans or lists to select inherited defaults and top-level variables. Explicit job keywords and supplied pipeline variables are preserved. Root variables support `value`, `description`, `options`, and `expand`; job variables support `value` and `expand`. Scalar YAML values are converted to strings. `--env NAME=VALUE` supplies higher-precedence pipeline variables. `default:variables`, scalar `inherit` selectors, and rule variable `{value: ...}` mappings are Nodra extensions. |
+| Defaults and variables | `default` keys `image`, `before_script`, `after_script`, `retry`, `timeout`, `interruptible`, `cache`, and `artifacts` (root `cache` is accepted as the legacy global default); `inherit:default` and `inherit:variables` independently accept booleans or lists to select inherited defaults and top-level variables. Explicit job keywords and supplied pipeline variables are preserved. Root variables support `value`, `description`, `options`, and `expand`; job variables support `value` and `expand`. Scalar YAML values are converted to strings. `--env NAME=VALUE` supplies higher-precedence pipeline variables. `default:variables`, scalar `inherit` selectors, and rule variable `{value: ...}` mappings are Nodra extensions. |
 | Pipeline and jobs | `stages`, `workflow:name`, `workflow:rules`, `workflow:auto_cancel`, job `description`, `stage`, `script`, `before_script`, `after_script`, `image`/`image:name`, `extends`, `variables`, `parallel`/`parallel:matrix`, `resource_group`, and `interruptible`. Script and stage arrays can be nested up to 10 levels (including the outer array), with at most 100,000 values. The default stages are `.pre`, `build`, `test`, `deploy`, `.post`. Matrix expansion produces deterministic job IDs with `[axis-value_...]` suffixes and generates `CI_NODE_INDEX`, `CI_NODE_TOTAL`, `CI_MATRIX_*`, and `matrix.*` environment variables. Up to 128 matrix entries per job. `needs` can select specific matrix combinations using selector syntax (e.g., `job[ruby-2.7]`), while plain `needs: job` matches all expanded instances. Matrix expressions (e.g., `$[[ matrix.ruby ]]`) in `needs` are not implemented; GitLab evaluates them at compile time, and Nodra currently supports its documented selector syntax and plain job-name fanout instead. |
-| Eligibility and graph | Ordered first-match job `rules` with `if`, `exists`, `changes`, `needs`, `when`, boolean `allow_failure`, `variables`, `start_in`, and `interruptible`; `rules:needs` replaces job-level needs (including with `[]`). Workflow rules also support targeted `auto_cancel` overrides. `needs` lists, `optional`, `needs: []`, and `needs:artifacts: false` remain supported, along with implicit prior-stage barriers. `rules:if` supports variables, parentheses, `!`, `&&`, `||`, `==`, `!=`, `=~`, and `!~`. |
+| Eligibility and graph | Ordered first-match job `rules` with `if`, `exists`, `changes`, `needs`, `when`, boolean `allow_failure`, `variables`, `start_in`, and `interruptible`; `rules:needs` replaces job-level needs (including with `[]`). Workflow rules also support targeted `auto_cancel` overrides. `needs` lists, `optional`, `needs: []`, and `needs:artifacts` remain supported, along with implicit prior-stage barriers. `rules:if` supports variables, parentheses, `!`, `&&`, `||`, `==`, `!=`, `=~`, and `!~`. |
+| Artifacts and caches | `artifacts:paths`, `exclude`, and `when` (variables expanded; a leading `$CI_PROJECT_DIR/` or `./` is dropped); `name`, `expire_in`, `expose_as`, `public`, and `access` are accepted and ignored, `reports` is ignored with a warning, and `untracked: true` is rejected. Jobs download artifacts from all earlier-stage jobs, or from `needs` entries unless `artifacts: false`, narrowed by `dependencies` (`[]` downloads none). Every such dependency that declares artifact paths is a producer, including optional `needs` and the earlier stages of `when: on_failure` jobs; producers that are absent, skipped, or did not publish are omitted. Later stages overwrite earlier files. `cache` accepts a mapping or up to 4 mappings with `key` (default `default`), `key:files` (up to 2 files) with optional `key:prefix`, `paths`, `policy`, `when`, and `fallback_keys`; `unprotect` is ignored and `untracked: true` is rejected. `key:files` hashes file contents (GitLab uses the files' latest commit), and falls back to `default` when no file exists. |
 | Runtime policies | `when: on_success`, `on_failure`, `always`, `manual`, and paired `delayed`/`start_in`; boolean or `allow_failure:exit_codes`; retries from 0 to 2 with `script_failure`, `job_execution_timeout`, `always`, and/or `exit_codes`; positive Go-duration or GitLab-style human-readable `timeout` values. `manual_confirmation` text is retained and displayed beside manual jobs; approval remains explicit through `--approve`. |
 | Local coordination | `resource_group` uses FIFO keyed locks within a caller-owned engine `Coordinator` and `CoordinationScope`. One CLI run has its own coordinator and cannot exclude jobs in another CLI process. Newer-run cancellation requires an embedder to reuse a coordinator/scope and explicitly supply ref/commit supersession context. No Git polling, daemon, hosted pipeline coordinator, or cross-process lock is provided. |
-| Image execution | `image` names run as OCI containers using the first available `podman` or `docker` on the explicitly configured `PATH`. The workspace is mounted read-write at `/workspace`; `--offline` disables image pulls. |
+| Image execution | `image` names run as OCI containers using the first available `podman` or `docker` on the explicitly configured `PATH`. Each container is named, labeled `nod.run=<run ID>`, and force-removed after the attempt. The job's workspace (the attempt copy when isolated) is mounted read-write at `/workspace`; `--offline` disables image pulls. |
 
 GitLab scripts default to `sh`. Use `--shell bash` (or an executable path) with
 `validate`, `plan`, or `run` to select another POSIX-style shell; the executable
@@ -68,8 +70,8 @@ must be available locally or in the job image. The Go frontend API also accepts
 
 The pinned keyword manifest is
 [`ci-schema-keywords.json`](../pkg/frontend/gitlab/testdata/ci-schema-keywords.json).
-It distinguishes root keywords from job keywords: `cache` and `services` are
-reserved global keywords and unsupported, while `environment` and `description`
+It distinguishes root keywords from job keywords: `services` is a
+reserved global keyword and unsupported, root `cache` is the legacy global cache default, while `environment` and `description`
 remain available for ordinary jobs. `$schema` is accepted as a string metadata
 field and has no execution effect. `pages` is a reserved top-level special job
 and is rejected because GitLab Pages semantics are not implemented. YAML
@@ -80,7 +82,7 @@ custom-tag mechanism.
 | --- | --- |
 | Supported | `$schema` string metadata (ignored during execution). |
 | Partial | The forms in the feature table above; the frontend deliberately supports only a strict subset of each schema keyword's GitLab behavior. |
-| Unsupported | Root `cache` and `services`; `spec` except the separated `spec:inputs` header described above; the special `pages` job; job keywords `artifacts`, `cache`, `coverage`, `dast_configuration`, `dependencies`, `environment`, `except`, `hooks`, `id_tokens`, `identity`, `inputs`, `only`, `pages`, `publish`, `release`, `run`, `secrets`, `services`, `tags`, and `trigger`; hosted runner retry categories such as `api_failure`, `stuck_or_timeout_failure`, and `runner_system_failure`; and other YAML custom tags. Unsupported behavior is rejected, not ignored. |
+| Unsupported | Root `services`; `spec` except the separated `spec:inputs` header described above; the special `pages` job; job keywords `coverage`, `dast_configuration`, `environment`, `except`, `hooks`, `id_tokens`, `identity`, `inputs`, `only`, `pages`, `publish`, `release`, `run`, `secrets`, `services`, `tags`, and `trigger`; hosted runner retry categories such as `api_failure`, `stuck_or_timeout_failure`, and `runner_system_failure`; and other YAML custom tags. Unsupported behavior is rejected, not ignored. |
 
 The root `retry` and `timeout` keywords, `default:variables`, and rule
 variable `{value: ...}` mappings are existing Nodra extensions outside this
@@ -158,14 +160,15 @@ an empty non-nil slice means no changes. `--ref` and `--event` populate
 References to other `CI_COMMIT_*`, `CI_PIPELINE_*`, `CI_MERGE_REQUEST_*`, or
 `CI_PROJECT_*` variables in `rules:if` require explicit values via `--env`;
 missing contextual variables produce an error rather than being treated as an
-empty value. `CI_PROJECT_DIR` is derived from the workspace (or `/workspace`
-for image jobs). `CI_JOB_NAME` and `CI_JOB_STAGE` are provided for lowered
+empty value. `CI_PROJECT_DIR` resolves to each job attempt's isolated workspace
+(`/workspace` for image jobs) unless supplied with `--env`; load-time features such
+as `rules:exists` and `include:local` read the real project directory. `CI_JOB_NAME` and `CI_JOB_STAGE` are provided for lowered
 jobs. `before_script` and `script` share a shell;
 `after_script` runs in a fresh shell and does not change the job exit status.
 
 The frontend rejects remote/project/template/component includes, unsupported
 include rule keys and input forms, and the unsupported keywords listed above.
-Artifact/cache transfer, service containers, runner tags, hosted interactive
+Service containers, runner tags, hosted interactive
 manual gates, and external GitLab integrations are not implemented. Local
 delayed jobs wait without holding an execution slot and become eligible after
 their dependencies/stage are ready; their `start_in` timer is cancellable with
@@ -202,8 +205,8 @@ non-allowed failure, not after a retryable or allowed failure. CLI invocations
 remain isolated, and there is no hosted pipeline coordinator or network
 service.
 
-OCI containers are **not a security sandbox**. They receive the caller's
-workspace read-write and run with the container runtime's configured privileges
+OCI containers are **not a security sandbox**. They receive the job's
+workspace read-write (the caller's workspace itself in `shared` isolation mode) and run with the container runtime's configured privileges
 and network access. Images may be pulled unless `--offline` is set. A canceled
 container job stops the runtime client; container cleanup behavior ultimately
 depends on the installed OCI runtime.
@@ -258,7 +261,11 @@ Dependencies use `job`, `condition` (`success`, `failure`, or `always`; default
 `success`), and `optional`. Jobs default to automatic, no retries, and disallowed
 failure. `allow_failure_exit_codes`, `retry_policy`, `delay`,
 `manual_confirmation`, `resource_group`, and `interruptible` are provider-neutral
-job fields; workflow policies use `policies.auto_cancel`. `retry_policy` selects
+job fields; workflow policies use `policies.auto_cancel`. `artifacts` uses
+`paths`, `exclude` (matches files only, not directories), `when` (`on_success`,
+`on_failure`, or `always`), and `producers` (jobs it depends on; producers that
+did not publish are omitted at run time); `caches` lists `key`,
+`fallback_keys`, `paths`, `policy` (`pull`, `push`, or `pull-push`), and `when`. `retry_policy` selects
 failure kinds and/or exit codes. Retries count **additional** attempts.
 Selecting jobs includes their dependencies, not unrelated jobs.
 `nod run review --approve review` explicitly authorizes a manual job; there are
@@ -276,7 +283,9 @@ two workflows with the same ref.
 ## Execution and cancellation
 
 Local execution is **not a sandbox**. It has the caller's filesystem and OS
-permissions, runs in a caller-owned workspace, and never deletes that workspace.
+permissions. By default each job attempt runs in its own disposable copy of the
+workspace (see [Job workspaces](#job-workspaces)); the caller's workspace itself is
+never modified or deleted, except in `shared` isolation mode.
 Only the backend's explicit base environment and each command's declared `env`
 are passed to children, not the CLI process's environment. The CLI explicitly
 copies only `PATH` into the base environment so installed tools can be located;
@@ -291,7 +300,8 @@ supports Linux, macOS, and Windows 10/Server 2016 or later. Windows resolves nat
 `.exe` commands through the explicit PATH; batch files are not executed implicitly.
 
 `--workspace` defaults to the invocation directory. Relative command directories
-resolve against that workspace; relative workflow file paths follow their
+resolve against the job's workspace; in isolated mode, command directories must stay
+inside it; relative workflow file paths follow their
 setting's declaring origin. `Ctrl-C` (and SIGTERM on Unix) cancel the context,
 terminate active process trees, and wait for cleanup. `--grace-period 2s` configures the
 termination grace before forced kill. A command timeout produces exit 124, a
@@ -305,6 +315,71 @@ unreaped until cleanup; Windows assigns a Job Object at creation. Windows reques
 `CTRL_BREAK` when a shared console is available and force-terminates the job after
 the grace period otherwise. Unix processes that deliberately leave their group
 are not covered; lingering inherited output pipes are bounded and reported.
+
+## Job workspaces
+
+With `isolation: isolated` (the default), every job **attempt** runs in a fresh
+private directory, so concurrent jobs and retries never observe each other's
+writes. Files move between jobs only through declared artifacts and caches:
+
+```text
+<scratch_root>/<run ID>/
+  lease                     locked while the run is active in a process
+  seed/                     run snapshot, materialized once per run
+  <job>-a<N>-<random>/      attempt workspace copied from the seed
+```
+
+`scratch_root` defaults to `<storage.root>/workspaces` and may only be set in user
+configuration. `workspace_seed` (`--workspace-seed`) selects the snapshot:
+
+| Seed | Content |
+| --- | --- |
+| `copy` (default) | The whole workspace, including `.git`; the storage and scratch roots are excluded. |
+| `git` | Tracked and untracked, non-ignored files reported by `git`. |
+| `empty` | Nothing; jobs start from artifacts and caches only. |
+
+Each attempt goes through the same stages: restore caches (key, then
+`fallback_keys`), extract producer artifacts in declared order, execute, publish
+artifacts and save caches whose `when` matches the attempt, then release the
+workspace. Artifact selection never follows symbolic links and is limited to
+regular files. An artifact transfer failure fails the attempt as a
+`runner_system_failure` (retryable when the retry policy lists it); cache and
+cleanup problems are reported as warning diagnostics (code `run.warning`, also in
+JSON output) and never fail a job. Timed-out,
+canceled, and errored attempts publish nothing.
+
+Artifacts and caches are stored in the private content store, scoped per
+workspace path. Artifacts are retained for 24 hours; caches for 7 days after
+the first save of their key (later saves keep that expiry). One job's artifacts are limited to 256 files, 16 MiB per file and
+64 MiB in total; one cache archive to 64 MiB. Only file contents and the
+executable bit are preserved.
+
+`--keep-failed-workspaces` (`keep_failed_workspaces`) keeps the directory of a
+failed attempt and reports its path as a warning. Run directories are removed when
+the run finishes; leftovers from interrupted runs and kept workspaces older than
+7 days are removed by `nod workspace prune`. Before deleting a run that used
+containers, prune force-removes containers labeled with its run ID, and keeps the
+run when that fails or no container runtime is available. If a job's container
+cannot be confirmed removed, its workspace is left in place with a warning for a
+later prune. Files a rootful container left in an interrupted run may need to be
+removed by hand (for example with `sudo`) if prune cannot delete them.
+Prune only operates on a scratch root created by `nod` (marked with
+`.nod-workspaces`) and only on run directories holding a lease file; directories
+of runs active in any process are never pruned. The scratch root must be empty or
+already marked when first used, and must not contain the workspace.
+
+Workflows refer to the job's workspace with the `{{nod.workspace}}` placeholder in
+command paths, directories, arguments, and environment values. Backends replace it
+with the host path, or `/workspace` inside containers; the GitLab frontend sets
+`CI_PROJECT_DIR` to it.
+
+`isolation: shared` (`--isolation shared`) runs every job directly in the
+workspace, as earlier versions did. Artifacts and caches are then not transferred
+(jobs see each other's files) and a warning is reported; with concurrency other
+than 1, concurrent jobs may interfere. Rootful container runtimes can leave
+root-owned files in a shared workspace; in isolated mode, after the container is
+removed, they are given back to the owner of the workspace mount with `chown` in
+the job image before cleanup.
 
 Go callers can construct jobs with `workflow.New`, inject `local.New(local.Options)`
 into `engine.New`, and call `Plan`/`Run` without this CLI or any source file.
@@ -509,8 +584,9 @@ immutable content from retaining records:
 SHA-256 identifies the **content**, not the attempt. Equal logs, artifact files, or
 cache payloads share the same blob while retaining distinct records and expiry.
 Artifact collection and manifests belong to `pkg/artifact`, not a second store;
-dotenv parsing does not persist data by itself. These library APIs do not yet enable
-GitLab artifact/report transfer, dotenv propagation, or job cache execution.
+dotenv parsing does not persist data by itself. Artifact and cache transfer between
+jobs uses these records (see [Job workspaces](#job-workspaces)); GitLab artifact
+reports and dotenv propagation are not supported.
 Writes stream to disk, sync, and publish
 atomically under a cross-process lock. Reads verify the digest before replay;
 pruning uses the same lock. New records include an opaque revision token independent of
@@ -520,8 +596,8 @@ Abandoned temporary files are reclaimed after 30 days;
 active leases protect long-running attempts. Owner-only permissions are enforced
 on Unix, and owner-restricted ACLs on Windows. Unsafe storage paths are rejected.
 No automatic size quota is imposed within the retention window; ensure sufficient
-disk space. Library artifact records have a 24-hour retention; byte-stream cache
-callers must supply an expiry. Neither adds a background cleanup service.
+disk space. Artifact records have a 24-hour retention; job caches expire 7 days
+after the first save of their key. Neither adds a background cleanup service.
 
 Exit codes:
 
@@ -561,13 +637,16 @@ quiet: false
 no_color: false
 non_interactive: true
 grace_period: 2s
+isolation: isolated
+workspace_seed: copy
+keep_failed_workspaces: false
 environment:
   MODE: development
   TOOL_HOME: /opt/tools
 ```
 
 User-only settings may additionally include `storage: {root: /private/nod}`,
-`secret_provider`, `secret_env`, and `secret_grants` (see below).
+`scratch_root`, `secret_provider`, `secret_env`, and `secret_grants` (see below).
 Project configuration cannot select storage roots or grant credentials/trust.
 The root is used for persisted logs and shared content storage. Changing it never
 migrates or deletes old data; old roots require an explicit cleanup invocation
@@ -578,7 +657,8 @@ package documentation for other platform defaults.
 Environment variables are `NOD_WORKSPACE`, `NOD_FRONTEND`, `NOD_FILE`,
 `NOD_BACKEND`, `NOD_CONCURRENCY`, `NOD_OFFLINE`, `NOD_FORMAT`, `NOD_QUIET`,
 `NOD_NO_COLOR`, `NOD_NON_INTERACTIVE`, `NOD_STORAGE_ROOT`, `NOD_GRACE_PERIOD`,
-and `NOD_SECRET_PROVIDER`.
+`NOD_ISOLATION`, `NOD_WORKSPACE_SEED`, `NOD_KEEP_FAILED_WORKSPACES`,
+`NOD_SCRATCH_ROOT`, and `NOD_SECRET_PROVIDER`.
 
 `config show` reports effective values plus field origins, without running a
 backend or accessing credentials. `config set KEY VALUE` atomically updates

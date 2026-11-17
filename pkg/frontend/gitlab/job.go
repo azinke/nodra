@@ -19,7 +19,7 @@ const (
 	gitLabHumanTimeoutLimit = 30 * 24 * time.Hour
 )
 
-func lowerCommand(job map[string]any, environment map[string]string, workspace, shell string) (workflow.Command, error) {
+func lowerCommand(job map[string]any, environment map[string]string, shell string) (workflow.Command, error) {
 	script, err := flattenNestedStringList(job["script"], "script", maxNestedScriptDepth)
 	if err != nil {
 		return workflow.Command{}, err
@@ -51,7 +51,7 @@ func lowerCommand(job map[string]any, environment map[string]string, workspace, 
 		return workflow.Command{}, err
 	}
 	return workflow.Command{
-		Path: shell, Args: args, Dir: workspace, Env: environment, Image: image,
+		Path: shell, Args: args, Env: environment, Image: image,
 	}, nil
 }
 

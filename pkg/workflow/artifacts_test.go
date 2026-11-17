@@ -8,11 +8,9 @@ func TestArtifactSelectionRequiresExplicitOrderingAndCopies(t *testing.T) {
 	if _, err := New([]Job{producer, consumer}); err == nil {
 		t.Fatal("selection without ordering succeeded")
 	}
-	consumer.Dependencies = []Dependency{{JobID: "build", Condition: OnSuccess, AnyOf: true}}
-	if _, err := New([]Job{producer, consumer}); err == nil {
-		t.Fatal("OR ordering succeeded")
-	}
-	consumer.Dependencies[0].AnyOf = false
+	// Any dependency orders the producer first, since every planned
+	// dependency finishes before its dependent starts.
+	consumer.Dependencies = []Dependency{{JobID: "build", Condition: OnSuccess, AnyOf: true, Optional: true}}
 	model, err := New([]Job{producer, consumer})
 	if err != nil {
 		t.Fatal(err)

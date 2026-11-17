@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/azinke/nodra/pkg/engine"
+	"github.com/azinke/nodra/pkg/pathglob"
 	"gopkg.in/yaml.v3"
 )
 
@@ -43,7 +44,7 @@ type sourceLoader struct {
 	sources    map[string]engine.Source
 	origins    map[string]sourceMark
 	index      *repositoryIndex
-	globChecks globCheckBudget
+	globChecks pathglob.Budget
 }
 
 type sourceMark struct {

@@ -115,6 +115,29 @@ func (c *Cache) Publish(ctx context.Context, scope, key string, expires time.Tim
 	}
 }
 
+// Expiry returns the expiry of a live scoped cache record so callers can
+// republish it with the same expiry. ErrNotFound indicates a miss.
+func (c *Cache) Expiry(ctx context.Context, scope, key string) (time.Time, error) {
+	if c == nil || c.store == nil || ctx == nil {
+		return time.Time{}, errors.New("cache expiry lookup requires context and store")
+	}
+	id, err := cacheID(scope, key)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return time.Time{}, err
+	}
+	record, err := c.store.Lookup(cacheKind, id, c.store.Now())
+	if err != nil {
+		return time.Time{}, err
+	}
+	if !validCacheRecord(record, id) {
+		return time.Time{}, errors.New("invalid cache record")
+	}
+	return record.Expires, nil
+}
+
 // Restore streams a scoped cache hit. ErrNotFound indicates a miss; corruption,
 // conflicts, cancellation and storage errors are returned separately. Discard
 // bytes written to destination if an error is returned.

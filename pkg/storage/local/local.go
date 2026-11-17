@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/azinke/nodra/internal/filelock"
+	"github.com/azinke/nodra/internal/privatefs"
 	"github.com/azinke/nodra/pkg/storage"
 )
 
@@ -114,7 +115,7 @@ func (store *Store) open(name string, flags int, directory bool) (*os.File, erro
 	if err != nil {
 		return nil, err
 	}
-	if err := privateFile(file, directory); err != nil {
+	if err := privatefs.Check(file, directory); err != nil {
 		return nil, errors.Join(err, file.Close())
 	}
 	return file, nil
@@ -167,7 +168,7 @@ func (store *Store) temporary() (*os.File, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	if err := privateFile(file, false); err != nil {
+	if err := privatefs.Check(file, false); err != nil {
 		return nil, "", errors.Join(err, file.Close(), store.root.Remove(name))
 	}
 	return file, name, nil

@@ -1,0 +1,102 @@
+package transfer
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/azinke/nodra/pkg/engine"
+	storagelocal "github.com/azinke/nodra/pkg/storage/local"
+	"github.com/azinke/nodra/pkg/workflow"
+)
+
+func newFiles(t *testing.T, scope string) *Files {
+	t.Helper()
+	store, err := storagelocal.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	files, err := New(store, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return files
+}
+
+func write(t *testing.T, root, name, content string, mode os.FileMode) {
+	t.Helper()
+	path := filepath.Join(root, filepath.FromSlash(name))
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), mode); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestArtifactsRoundTripBetweenWorkspaces(t *testing.T) {
+	ctx := context.Background()
+	files := newFiles(t, "scope")
+	producer, consumer := t.TempDir(), t.TempDir()
+	write(t, producer, "out/app", "binary", 0o755)
+	write(t, producer, "out/debug.log", "noise", 0o644)
+	write(t, producer, "src/main.go", "package main", 0o644)
+	identity := engine.JobIdentity{RunID: "run", JobID: "build", Attempt: 1}
+
+	published, err := files.PublishArtifacts(ctx, identity, workflow.ArtifactSpec{Paths: []string{"out/"}, Exclude: []string{"**/*.log"}}, producer)
+	if err != nil || !published {
+		t.Fatalf("publish = %v, %v", published, err)
+	}
+	if err := files.RestoreArtifacts(ctx, identity, consumer); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(filepath.Join(consumer, "out", "app"))
+	if err != nil || info.Mode()&0o100 == 0 {
+		t.Fatalf("restored app = %v, %v", info, err)
+	}
+	for _, name := range []string{"out/debug.log", "src/main.go"} {
+		if _, err := os.Stat(filepath.Join(consumer, filepath.FromSlash(name))); !os.IsNotExist(err) {
+			t.Fatalf("%s was transferred: %v", name, err)
+		}
+	}
+	empty, err := files.PublishArtifacts(ctx, engine.JobIdentity{RunID: "run", JobID: "lint", Attempt: 1}, workflow.ArtifactSpec{Paths: []string{"missing/"}}, producer)
+	if err != nil || empty {
+		t.Fatalf("publish without files = %v, %v", empty, err)
+	}
+}
+
+func TestCachesAreScoped(t *testing.T) {
+	ctx := context.Background()
+	store, err := storagelocal.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	mine, err := New(store, "mine")
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := New(store, "other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, target := t.TempDir(), t.TempDir()
+	write(t, source, ".deps/lib", "cached", 0o644)
+	if err := mine.SaveCache(ctx, workflow.CacheSpec{Key: "deps", Paths: []string{".deps/"}}, source); err != nil {
+		t.Fatal(err)
+	}
+	if found, err := other.RestoreCache(ctx, "deps", target); err != nil || found {
+		t.Fatalf("other scope restore = %v, %v", found, err)
+	}
+	if found, err := mine.RestoreCache(ctx, "deps", target); err != nil || !found {
+		t.Fatalf("restore = %v, %v", found, err)
+	}
+	if data, err := os.ReadFile(filepath.Join(target, ".deps", "lib")); err != nil || string(data) != "cached" {
+		t.Fatalf("restored = %q, %v", data, err)
+	}
+	if _, err := New(store, ""); err == nil {
+		t.Fatal("accepted an empty scope")
+	}
+}

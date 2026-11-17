@@ -1,6 +1,7 @@
 // Package artifact provides bounded, provider-neutral job artifact contracts.
 // Artifact contents and manifests use the shared storage.Store blob mechanism.
-// Workspace transfer is not connected to engine/backend execution.
+// PublishWorkspace captures files from a producer workspace and Materialize
+// writes a stored attempt into a consumer workspace.
 package artifact
 
 import (

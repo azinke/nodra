@@ -1,0 +1,164 @@
+package cache_test
+
+import (
+	"archive/tar"
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
+	"testing"
+	"time"
+
+	"github.com/azinke/nodra/pkg/cache"
+	"github.com/azinke/nodra/pkg/storage"
+	"github.com/azinke/nodra/pkg/storage/local"
+)
+
+func newCache(t *testing.T) *storage.Cache {
+	t.Helper()
+	store, err := local.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	c, err := storage.NewCache(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func writeFile(t *testing.T, root, name, content string, mode os.FileMode) {
+	t.Helper()
+	path := filepath.Join(root, filepath.FromSlash(name))
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), mode); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, mode); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSaveRestoreRoundTrip(t *testing.T) {
+	c := newCache(t)
+	ctx := context.Background()
+	source := t.TempDir()
+	writeFile(t, source, "deps/bin/tool", "tool", 0o700)
+	writeFile(t, source, "deps/lib/a/b.txt", "data", 0o600)
+	outside := filepath.Join(t.TempDir(), "secret")
+	writeFile(t, filepath.Dir(outside), "secret", "secret", 0o600)
+	if err := os.Symlink(outside, filepath.Join(source, "deps", "link")); err != nil {
+		t.Fatal(err)
+	}
+	files := []string{"deps/bin/tool", "deps/lib/a/b.txt", "deps/link", "deps/vanished"}
+	if err := cache.Save(ctx, c, "project", "key", source, files, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+
+	target := t.TempDir()
+	writeFile(t, target, "deps/lib/a/b.txt", "stale", 0o644)
+	found, err := cache.Restore(ctx, c, "project", "key", target)
+	if err != nil || !found {
+		t.Fatalf("restore = %v, %v", found, err)
+	}
+	for name, want := range map[string]struct {
+		content string
+		mode    os.FileMode
+	}{"deps/bin/tool": {"tool", 0o755}, "deps/lib/a/b.txt": {"data", 0o644}} {
+		path := filepath.Join(target, filepath.FromSlash(name))
+		data, err := os.ReadFile(path)
+		info, statErr := os.Stat(path)
+		if err != nil || statErr != nil || string(data) != want.content {
+			t.Fatalf("%s = %q, %v, %v", name, data, err, statErr)
+		}
+		if runtime.GOOS != "windows" && info.Mode().Perm() != want.mode {
+			t.Fatalf("%s mode = %v", name, info.Mode())
+		}
+	}
+	for _, name := range []string{"deps/link", "deps/vanished"} {
+		if _, err := os.Lstat(filepath.Join(target, filepath.FromSlash(name))); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s restored: %v", name, err)
+		}
+	}
+}
+
+func TestRestoreMiss(t *testing.T) {
+	found, err := cache.Restore(context.Background(), newCache(t), "project", "missing", t.TempDir())
+	if found || err != nil {
+		t.Fatalf("miss = %v, %v", found, err)
+	}
+}
+
+func TestSaveKeepsLiveExpiry(t *testing.T) {
+	c := newCache(t)
+	ctx := context.Background()
+	source := t.TempDir()
+	writeFile(t, source, "file", "one", 0o644)
+	if err := cache.Save(ctx, c, "project", "key", source, []string{"file"}, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	first, err := c.Expiry(ctx, "project", "key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, source, "file", "two", 0o644)
+	if err := cache.Save(ctx, c, "project", "key", source, []string{"file"}, 2*time.Hour); err != nil {
+		t.Fatalf("re-save: %v", err)
+	}
+	if second, err := c.Expiry(ctx, "project", "key"); err != nil || !second.Equal(first) {
+		t.Fatalf("expiry = %v, %v; want %v", second, err, first)
+	}
+	target := t.TempDir()
+	if _, err := cache.Restore(ctx, c, "project", "key", target); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(filepath.Join(target, "file")); err != nil || string(data) != "two" {
+		t.Fatalf("file = %q, %v", data, err)
+	}
+}
+
+func TestRestoreRejectsUnsafeArchives(t *testing.T) {
+	c := newCache(t)
+	ctx := context.Background()
+	for name, header := range map[string]*tar.Header{
+		"parent":   {Typeflag: tar.TypeReg, Name: "../escape", Mode: 0o644},
+		"absolute": {Typeflag: tar.TypeReg, Name: "/escape", Mode: 0o644},
+		"unclean":  {Typeflag: tar.TypeReg, Name: "a/../escape", Mode: 0o644},
+		"symlink":  {Typeflag: tar.TypeSymlink, Name: "link", Linkname: "/etc/passwd", Mode: 0o777},
+		"dir":      {Typeflag: tar.TypeDir, Name: "dir", Mode: 0o755},
+		"setuid":   {Typeflag: tar.TypeReg, Name: "file", Mode: 0o4755},
+		// tar.Writer drops GNU.sparse records; the key is patched in below.
+		"sparse": {Typeflag: tar.TypeReg, Name: "sparse", Mode: 0o644, Format: tar.FormatPAX,
+			PAXRecords: map[string]string{"GNU.spars3.numblocks": "1", "GNU.spars3.map": "0,0", "GNU.spars3.size": "1099511627776"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var archive bytes.Buffer
+			writer := tar.NewWriter(&archive)
+			// A valid entry first shows nothing is written before validation.
+			for _, h := range []*tar.Header{{Typeflag: tar.TypeReg, Name: "first", Mode: 0o644}, header} {
+				if err := writer.WriteHeader(h); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := writer.Close(); err != nil {
+				t.Fatal(err)
+			}
+			patched := bytes.ReplaceAll(archive.Bytes(), []byte("GNU.spars3."), []byte("GNU.sparse."))
+			if err := c.Publish(ctx, "project", name, time.Now().Add(time.Hour), bytes.NewReader(patched)); err != nil {
+				t.Fatal(err)
+			}
+			target := t.TempDir()
+			if found, err := cache.Restore(ctx, c, "project", name, target); !found || err == nil {
+				t.Fatalf("restore = %v, %v", found, err)
+			}
+			if entries, _ := os.ReadDir(target); len(entries) != 0 {
+				t.Fatalf("restored entries: %v", entries)
+			}
+		})
+	}
+}

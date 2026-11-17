@@ -1,0 +1,458 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/azinke/nodra/pkg/artifact"
+	"github.com/azinke/nodra/pkg/pathglob"
+	"github.com/azinke/nodra/pkg/workflow"
+)
+
+// fakeWorkspaces gives every attempt a fresh directory and records releases.
+type fakeWorkspaces struct {
+	root     string
+	mu       sync.Mutex
+	prepared []string
+	released map[string]bool
+	finished []string
+	// keepFailed keeps failed workspaces instead of removing them.
+	keepFailed bool
+}
+
+func newFakeWorkspaces(t *testing.T) *fakeWorkspaces {
+	return &fakeWorkspaces{root: t.TempDir(), released: make(map[string]bool)}
+}
+
+func (provider *fakeWorkspaces) Prepare(_ context.Context, identity JobIdentity) (Workspace, error) {
+	path := filepath.Join(provider.root, fmt.Sprintf("%s-a%d", identity.JobID, identity.Attempt))
+	if err := os.Mkdir(path, 0o700); err != nil {
+		return nil, err
+	}
+	provider.mu.Lock()
+	provider.prepared = append(provider.prepared, path)
+	provider.mu.Unlock()
+	return fakeWorkspace{provider: provider, path: path}, nil
+}
+
+func (provider *fakeWorkspaces) Finish(_ context.Context, runID string) error {
+	provider.mu.Lock()
+	defer provider.mu.Unlock()
+	provider.finished = append(provider.finished, runID)
+	return nil
+}
+
+type fakeWorkspace struct {
+	provider *fakeWorkspaces
+	path     string
+}
+
+func (workspace fakeWorkspace) Path() string { return workspace.path }
+
+func (workspace fakeWorkspace) Release(_ context.Context, failed bool) (bool, error) {
+	workspace.provider.mu.Lock()
+	defer workspace.provider.mu.Unlock()
+	workspace.provider.released[workspace.path] = failed
+	if failed && workspace.provider.keepFailed {
+		return true, nil
+	}
+	return false, os.RemoveAll(workspace.path)
+}
+
+// scriptBackend runs a Go function per job inside the attempt workspace.
+type scriptBackend struct {
+	scripts map[string]func(workspace string, attempt int) (int, error)
+}
+
+func (backend scriptBackend) Check(context.Context, workflow.Job) ([]workflow.Diagnostic, error) {
+	return nil, nil
+}
+
+func (backend scriptBackend) Execute(_ context.Context, invocation JobInvocation, _ JobOutput) (JobResult, error) {
+	if invocation.Workspace == "" {
+		return JobResult{}, errors.New("no attempt workspace")
+	}
+	script := backend.scripts[invocation.Job.ID]
+	if script == nil {
+		return JobResult{}, nil
+	}
+	code, err := script(invocation.Workspace, invocation.Attempt)
+	return JobResult{ExitCode: code}, err
+}
+
+// memoryFiles is an in-memory FileStore keeping file contents by name.
+type memoryFiles struct {
+	mu        sync.Mutex
+	artifacts map[JobIdentity]map[string][]byte
+	caches    map[string]map[string][]byte
+}
+
+func newMemoryFiles() *memoryFiles {
+	return &memoryFiles{artifacts: make(map[JobIdentity]map[string][]byte), caches: make(map[string]map[string][]byte)}
+}
+
+func (files *memoryFiles) RestoreArtifacts(_ context.Context, producer JobIdentity, root string) error {
+	files.mu.Lock()
+	defer files.mu.Unlock()
+	stored, ok := files.artifacts[producer]
+	if !ok {
+		return errors.New("no artifacts")
+	}
+	return writeTree(root, stored)
+}
+
+func (files *memoryFiles) PublishArtifacts(ctx context.Context, identity JobIdentity, spec workflow.ArtifactSpec, root string) (bool, error) {
+	selected, err := readTree(ctx, root, spec.Paths, spec.Exclude)
+	if err != nil || len(selected) == 0 {
+		return false, err
+	}
+	files.mu.Lock()
+	defer files.mu.Unlock()
+	files.artifacts[identity] = selected
+	return true, nil
+}
+
+func (files *memoryFiles) RestoreCache(_ context.Context, key, root string) (bool, error) {
+	files.mu.Lock()
+	defer files.mu.Unlock()
+	stored, ok := files.caches[key]
+	if !ok {
+		return false, nil
+	}
+	return true, writeTree(root, stored)
+}
+
+func (files *memoryFiles) SaveCache(ctx context.Context, spec workflow.CacheSpec, root string) error {
+	selected, err := readTree(ctx, root, spec.Paths, nil)
+	if err != nil {
+		return err
+	}
+	files.mu.Lock()
+	defer files.mu.Unlock()
+	files.caches[spec.Key] = selected
+	return nil
+}
+
+func readTree(ctx context.Context, root string, include, exclude []string) (map[string][]byte, error) {
+	names, err := pathglob.Select(ctx, root, include, exclude, 100)
+	if err != nil {
+		return nil, err
+	}
+	tree := make(map[string][]byte, len(names))
+	for _, name := range names {
+		if tree[name], err = os.ReadFile(filepath.Join(root, filepath.FromSlash(name))); err != nil {
+			return nil, err
+		}
+	}
+	return tree, nil
+}
+
+func writeTree(root string, tree map[string][]byte) error {
+	for name, data := range tree {
+		path := filepath.Join(root, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			return err
+		}
+		if err := os.WriteFile(path, data, 0o644); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func newTransferEngine(t *testing.T, backend Backend, workspaces WorkspaceProvider, events EventSink) Engine {
+	t.Helper()
+	runner, err := New(Options{
+		Backends: map[string]Backend{"fake": backend}, Events: events,
+		Workspaces: workspaces, Files: newMemoryFiles(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return runner
+}
+
+func writeFile(t *testing.T, root, name, content string) {
+	t.Helper()
+	path := filepath.Join(root, filepath.FromSlash(name))
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func runTransfer(t *testing.T, runner Engine, graph workflow.Workflow) RunResult {
+	t.Helper()
+	result, err := runner.Run(context.Background(), plan(t, runner, graph), RunOptions{Concurrency: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return result
+}
+
+func TestRunTransfersArtifactsBetweenIsolatedWorkspaces(t *testing.T) {
+	var buildWorkspace string
+	backend := scriptBackend{scripts: map[string]func(string, int) (int, error){
+		"build": func(root string, _ int) (int, error) {
+			buildWorkspace = root
+			writeFile(t, root, "out/app", "binary")
+			writeFile(t, root, "out/debug.log", "noise")
+			writeFile(t, root, "scratch", "private")
+			return 0, nil
+		},
+		"test": func(root string, _ int) (int, error) {
+			if root == buildWorkspace {
+				return 1, errors.New("consumer reused the producer workspace")
+			}
+			if data, err := os.ReadFile(filepath.Join(root, "out", "app")); err != nil || string(data) != "binary" {
+				return 1, fmt.Errorf("artifact = %q, %v", data, err)
+			}
+			for _, name := range []string{"out/debug.log", "scratch"} {
+				if _, err := os.Stat(filepath.Join(root, name)); !errors.Is(err, os.ErrNotExist) {
+					return 1, fmt.Errorf("%s leaked into the consumer: %v", name, err)
+				}
+			}
+			return 0, nil
+		},
+	}}
+	workspaces := newFakeWorkspaces(t)
+	runner := newTransferEngine(t, backend, workspaces, nil)
+	result := runTransfer(t, runner, newWorkflow(t,
+		workflow.Job{ID: "build", Action: workflow.Command{Path: "build"},
+			Artifacts: &workflow.ArtifactSpec{Paths: []string{"out/"}, Exclude: []string{"out/*.log"}}},
+		workflow.Job{ID: "test", Action: workflow.Command{Path: "test"},
+			Dependencies: []workflow.Dependency{{JobID: "build", Condition: workflow.OnSuccess}},
+			Artifacts:    &workflow.ArtifactSpec{Producers: []string{"build"}}},
+	))
+	if result.Outcome != OutcomeSuccess {
+		t.Fatalf("outcome = %s: %#v", result.Outcome, result.Jobs)
+	}
+	if len(workspaces.prepared) != 2 || len(workspaces.released) != 2 || !slices.Equal(workspaces.finished, []string{result.ID}) {
+		t.Fatalf("workspaces prepared=%v released=%v finished=%v", workspaces.prepared, workspaces.released, workspaces.finished)
+	}
+	for _, path := range workspaces.prepared {
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("workspace %s was not released", path)
+		}
+	}
+}
+
+func TestRunPublishesArtifactsOnlyForMatchingCondition(t *testing.T) {
+	for _, test := range []struct {
+		when      artifact.When
+		exitCode  int
+		published bool
+	}{
+		{"", 0, true}, {"", 1, false},
+		{artifact.OnFailure, 1, true}, {artifact.OnFailure, 0, false},
+		{artifact.Always, 1, true},
+	} {
+		t.Run(fmt.Sprintf("%s/exit%d", test.when, test.exitCode), func(t *testing.T) {
+			backend := scriptBackend{scripts: map[string]func(string, int) (int, error){
+				"build": func(root string, _ int) (int, error) {
+					writeFile(t, root, "report.txt", "report")
+					return test.exitCode, nil
+				},
+				"inspect": func(root string, _ int) (int, error) {
+					_, err := os.Stat(filepath.Join(root, "report.txt"))
+					if test.published != (err == nil) {
+						return 1, fmt.Errorf("report present = %v, want %v", err == nil, test.published)
+					}
+					return 0, nil
+				},
+			}}
+			runner := newTransferEngine(t, backend, newFakeWorkspaces(t), nil)
+			result := runTransfer(t, runner, newWorkflow(t,
+				workflow.Job{ID: "build", Action: workflow.Command{Path: "build"},
+					Artifacts: &workflow.ArtifactSpec{Paths: []string{"report.txt"}, When: test.when}},
+				workflow.Job{ID: "inspect", Action: workflow.Command{Path: "inspect"},
+					Dependencies: []workflow.Dependency{{JobID: "build", Condition: workflow.Always}},
+					Artifacts:    &workflow.ArtifactSpec{Producers: []string{"build"}}},
+			))
+			for _, job := range result.Jobs {
+				if job.JobID == "inspect" && job.Status != StatusSuccess {
+					t.Fatalf("inspect = %#v", job)
+				}
+			}
+		})
+	}
+}
+
+func TestRunRestoresCacheSavedByEarlierRun(t *testing.T) {
+	var restored []bool
+	backend := scriptBackend{scripts: map[string]func(string, int) (int, error){
+		"deps": func(root string, _ int) (int, error) {
+			data, err := os.ReadFile(filepath.Join(root, "vendor", "lib"))
+			restored = append(restored, err == nil && string(data) == "cached")
+			writeFile(t, root, "vendor/lib", "cached")
+			return 0, nil
+		},
+	}}
+	runner := newTransferEngine(t, backend, newFakeWorkspaces(t), nil)
+	graph := newWorkflow(t, workflow.Job{ID: "deps", Action: workflow.Command{Path: "deps"},
+		Caches: []workflow.CacheSpec{{Key: "deps", Paths: []string{"vendor/"}}}})
+	for range 2 {
+		if result := runTransfer(t, runner, graph); result.Outcome != OutcomeSuccess {
+			t.Fatalf("outcome = %s", result.Outcome)
+		}
+	}
+	if !slices.Equal(restored, []bool{false, true}) {
+		t.Fatalf("restored = %v", restored)
+	}
+}
+
+func TestRunReportsKeptFailedWorkspaceAsWarning(t *testing.T) {
+	sink := &recordingSink{}
+	workspaces := newFakeWorkspaces(t)
+	workspaces.keepFailed = true
+	backend := scriptBackend{scripts: map[string]func(string, int) (int, error){
+		"build": func(string, int) (int, error) { return 1, nil },
+	}}
+	runner := newTransferEngine(t, backend, workspaces, sink)
+	result := runTransfer(t, runner, newWorkflow(t, workflow.Job{ID: "build", Action: workflow.Command{Path: "build"}}))
+	if result.Outcome != OutcomeFailed {
+		t.Fatalf("outcome = %s", result.Outcome)
+	}
+	if len(result.Diagnostics) != 1 || result.Diagnostics[0].Code != "run.warning" ||
+		result.Diagnostics[0].Severity != workflow.SeverityWarning || result.Diagnostics[0].JobID != "build" {
+		t.Fatalf("warning diagnostics = %#v", result.Diagnostics)
+	}
+	for _, event := range sink.events {
+		if event.Type == EventWarning && event.JobID == "build" && strings.Contains(event.Message, "kept failed workspace") {
+			return
+		}
+	}
+	t.Fatalf("no kept-workspace warning in %#v", sink.events)
+}
+
+func TestRunWithoutStoreRejectsFileTransfers(t *testing.T) {
+	backend := scriptBackend{}
+	runner, err := New(Options{Backends: map[string]Backend{"fake": backend}, Workspaces: newFakeWorkspaces(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	graph := newWorkflow(t, workflow.Job{ID: "build", Action: workflow.Command{Path: "build"},
+		Artifacts: &workflow.ArtifactSpec{Paths: []string{"out/"}}})
+	result, err := runner.Run(context.Background(), plan(t, runner, graph), RunOptions{})
+	if err != nil || result.Outcome != OutcomeFailed || len(result.Diagnostics) == 0 || result.Diagnostics[0].Code != "run.files.store" {
+		t.Fatalf("result = %#v, %v", result, err)
+	}
+}
+
+func TestPlanWarnsThatSharedWorkspacesDoNotTransferFiles(t *testing.T) {
+	runner := newTestEngine(t, &fakeBackend{})
+	graph := newWorkflow(t, workflow.Job{ID: "build", Action: workflow.Command{Path: "build"},
+		Artifacts: &workflow.ArtifactSpec{Paths: []string{"out/"}}})
+	result, err := runner.Plan(context.Background(), PlanRequest{Workflow: graph, Backend: "fake"})
+	if err != nil || result.Plan == nil {
+		t.Fatalf("plan = %#v, %v", result, err)
+	}
+	codes := make([]string, 0, len(result.Diagnostics))
+	for _, item := range result.Diagnostics {
+		codes = append(codes, item.Code)
+	}
+	if !slices.Contains(codes, "plan.files.shared") {
+		t.Fatalf("diagnostics = %s", strings.Join(codes, ","))
+	}
+}
+
+func TestRetriedProducerReplacesEarlierAttemptArtifacts(t *testing.T) {
+	backend := scriptBackend{scripts: map[string]func(string, int) (int, error){
+		"build": func(root string, attempt int) (int, error) {
+			if attempt == 1 {
+				writeFile(t, root, "failure.txt", "attempt 1")
+				return 1, nil
+			}
+			return 0, nil
+		},
+		"inspect": func(root string, _ int) (int, error) {
+			if _, err := os.Stat(filepath.Join(root, "failure.txt")); err == nil {
+				return 1, errors.New("consumer received artifacts of a superseded attempt")
+			}
+			return 0, nil
+		},
+	}}
+	runner := newTransferEngine(t, backend, newFakeWorkspaces(t), nil)
+	result := runTransfer(t, runner, newWorkflow(t,
+		workflow.Job{ID: "build", Action: workflow.Command{Path: "build"},
+			Retries:   1,
+			Artifacts: &workflow.ArtifactSpec{Paths: []string{"failure.txt"}, When: artifact.OnFailure}},
+		workflow.Job{ID: "inspect", Action: workflow.Command{Path: "inspect"},
+			Dependencies: []workflow.Dependency{{JobID: "build", Condition: workflow.OnSuccess}},
+			Artifacts:    &workflow.ArtifactSpec{Producers: []string{"build"}}},
+	))
+	if result.Outcome != OutcomeSuccess {
+		t.Fatalf("outcome = %s: %#v", result.Outcome, result.Jobs)
+	}
+}
+
+// lostArtifacts fails every artifact restore, as a corrupted store would.
+type lostArtifacts struct{ *memoryFiles }
+
+func (lostArtifacts) RestoreArtifacts(context.Context, JobIdentity, string) error {
+	return errors.New("blob missing")
+}
+
+func TestArtifactRestoreFailureFailsConsumerAsRunnerSystemFailure(t *testing.T) {
+	executed := false
+	backend := scriptBackend{scripts: map[string]func(string, int) (int, error){
+		"build": func(root string, _ int) (int, error) { writeFile(t, root, "out/app", "binary"); return 0, nil },
+		"test":  func(string, int) (int, error) { executed = true; return 0, nil },
+	}}
+	runner, err := New(Options{
+		Backends:   map[string]Backend{"fake": backend},
+		Workspaces: newFakeWorkspaces(t), Files: lostArtifacts{newMemoryFiles()},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := runTransfer(t, runner, newWorkflow(t,
+		workflow.Job{ID: "build", Action: workflow.Command{Path: "build"}, Artifacts: &workflow.ArtifactSpec{Paths: []string{"out/"}}},
+		workflow.Job{ID: "test", Action: workflow.Command{Path: "test"},
+			Dependencies: []workflow.Dependency{{JobID: "build", Condition: workflow.OnSuccess}},
+			Artifacts:    &workflow.ArtifactSpec{Producers: []string{"build"}}},
+	))
+	if executed {
+		t.Fatal("consumer ran without its artifacts")
+	}
+	job := result.Jobs[slices.IndexFunc(result.Jobs, func(job JobRunResult) bool { return job.JobID == "test" })]
+	if result.Outcome != OutcomeFailed || job.Status != StatusFailed || finalFailureKind(&job) != workflow.FailureRunnerSystem {
+		t.Fatalf("outcome = %s, test = %#v", result.Outcome, job)
+	}
+}
+
+// busyBackend reports that its container could not be confirmed stopped.
+type busyBackend struct{ scriptBackend }
+
+func (busyBackend) Execute(context.Context, JobInvocation, JobOutput) (JobResult, error) {
+	return JobResult{}, fmt.Errorf("%w: remove container: daemon down", ErrWorkspaceBusy)
+}
+
+func TestBusyWorkspaceIsLeftForPruning(t *testing.T) {
+	workspaces := newFakeWorkspaces(t)
+	runner := newTransferEngine(t, busyBackend{}, workspaces, nil)
+	result, err := runner.Run(context.Background(), plan(t, runner, newWorkflow(t, workflow.Job{ID: "build", Action: workflow.Command{Path: "build"}})), RunOptions{})
+	if err == nil {
+		t.Fatalf("busy workspace was not an infrastructure error: %#v", result)
+	}
+	if len(workspaces.prepared) != 1 || len(workspaces.released) != 0 {
+		t.Fatalf("prepared %v released %v", workspaces.prepared, workspaces.released)
+	}
+	if _, err := os.Stat(workspaces.prepared[0]); err != nil {
+		t.Fatalf("busy workspace removed: %v", err)
+	}
+	if !slices.ContainsFunc(result.Diagnostics, func(item workflow.Diagnostic) bool {
+		return item.Code == "run.warning" && strings.Contains(item.Message, "left workspace")
+	}) {
+		t.Fatalf("diagnostics = %#v", result.Diagnostics)
+	}
+}

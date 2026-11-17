@@ -80,7 +80,7 @@ func configValues(document *yaml.Node, project bool) (map[string]string, error) 
 			valueNode = valueNode.Content[1]
 		}
 		switch key {
-		case "secret_provider", "secret_env", "secret_grants":
+		case "secret_provider", "secret_env", "secret_grants", "scratch_root":
 			if project {
 				return nil, invalidf("project configuration cannot set %s", key)
 			}
@@ -102,9 +102,10 @@ func configValues(document *yaml.Node, project bool) (map[string]string, error) 
 		switch key {
 		case "version", "concurrency":
 			tag = "!!int"
-		case "offline", "quiet", "no_color", "non_interactive":
+		case "offline", "quiet", "no_color", "non_interactive", "keep_failed_workspaces":
 			tag = "!!bool"
-		case "workspace", "frontend", "file", "backend", "format", "storage.root", "grace_period", "secret_provider":
+		case "workspace", "frontend", "file", "backend", "format", "storage.root", "grace_period", "secret_provider",
+			"isolation", "workspace_seed", "scratch_root":
 		default:
 			return nil, invalidf("unknown setting %q", key)
 		}
@@ -156,6 +157,8 @@ func Set(userConfig, key, value, dir string) (err error) {
 		if err := validateStorage(value); err != nil {
 			return err
 		}
+	case "scratch_root":
+		value = setting.ScratchRoot
 	}
 	path, err := userConfigPath(userConfig, dir)
 	if err != nil {
@@ -326,7 +329,7 @@ func scalar(key, value string) *yaml.Node {
 		tag = "!!int"
 		n, _ := strconv.Atoi(value)
 		value = strconv.Itoa(n)
-	case "offline", "quiet", "no_color", "non_interactive":
+	case "offline", "quiet", "no_color", "non_interactive", "keep_failed_workspaces":
 		tag = "!!bool"
 		b, _ := strconv.ParseBool(value)
 		value = strconv.FormatBool(b)

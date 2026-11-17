@@ -31,20 +31,22 @@ type document struct {
 }
 
 type job struct {
-	ID           string            `json:"id"`
-	Description  string            `json:"description"`
-	Command      command           `json:"command"`
-	Dependencies []dependency      `json:"dependencies"`
-	AllowFailure bool              `json:"allow_failure"`
-	AllowFailureExitCodes []int    `json:"allow_failure_exit_codes"`
-	Manual       bool              `json:"manual"`
-	Retries      int               `json:"retries"`
-	RetryPolicy  *workflow.RetryPolicy `json:"retry_policy"`
-	Delay        string            `json:"delay"`
-	ManualConfirmation string      `json:"manual_confirmation"`
-	ResourceGroup string           `json:"resource_group"`
-	Interruptible bool             `json:"interruptible"`
-	Secrets      map[string]string `json:"secrets"`
+	ID                    string                 `json:"id"`
+	Description           string                 `json:"description"`
+	Command               command                `json:"command"`
+	Dependencies          []dependency           `json:"dependencies"`
+	AllowFailure          bool                   `json:"allow_failure"`
+	AllowFailureExitCodes []int                  `json:"allow_failure_exit_codes"`
+	Manual                bool                   `json:"manual"`
+	Retries               int                    `json:"retries"`
+	RetryPolicy           *workflow.RetryPolicy  `json:"retry_policy"`
+	Delay                 string                 `json:"delay"`
+	ManualConfirmation    string                 `json:"manual_confirmation"`
+	ResourceGroup         string                 `json:"resource_group"`
+	Interruptible         bool                   `json:"interruptible"`
+	Secrets               map[string]string      `json:"secrets"`
+	Artifacts             *workflow.ArtifactSpec `json:"artifacts"`
+	Caches                []workflow.CacheSpec   `json:"caches"`
 }
 
 type variableDefinition struct {
@@ -152,7 +154,7 @@ func (Frontend) Load(ctx context.Context, request engine.LoadRequest) (engine.Lo
 			Dependencies: deps, AllowFailure: item.AllowFailure, AllowFailureExitCodes: item.AllowFailureExitCodes,
 			Manual: item.Manual, Retries: item.Retries, RetryPolicy: item.RetryPolicy, Delay: delay,
 			ManualConfirmation: item.ManualConfirmation, ResourceGroup: item.ResourceGroup, Interruptible: item.Interruptible,
-			Secrets: item.Secrets,
+			Secrets: item.Secrets, Artifacts: item.Artifacts, Caches: item.Caches,
 		})
 	}
 	variableNames := make([]string, 0, len(doc.Variables))
@@ -249,6 +251,10 @@ func validateMembers(data []byte) error {
 					child = "auto_cancel"
 				case "retry_policy":
 					child = "retry_policy"
+				case "artifacts":
+					child = "artifacts"
+				case "caches":
+					child = "cache"
 				case "when":
 					if kind == "retry_policy" {
 						child = "failure_kinds"
@@ -290,7 +296,14 @@ func knownMember(kind, key string) bool {
 		switch key {
 		case "id", "description", "command", "dependencies", "allow_failure", "allow_failure_exit_codes",
 			"manual", "manual_confirmation", "retries", "retry_policy", "delay", "resource_group",
-			"interruptible", "secrets":
+			"interruptible", "secrets", "artifacts", "caches":
+			return true
+		}
+	case "artifacts":
+		return key == "paths" || key == "exclude" || key == "when" || key == "producers"
+	case "cache":
+		switch key {
+		case "key", "fallback_keys", "paths", "policy", "when":
 			return true
 		}
 	case "policies":

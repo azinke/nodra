@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/azinke/nodra/pkg/engine"
+	"github.com/azinke/nodra/pkg/pathglob"
 	"github.com/azinke/nodra/pkg/workflow"
 )
 
@@ -52,7 +53,15 @@ func (frontend Frontend) Load(ctx context.Context, request engine.LoadRequest) (
 	if resolvedRoot, resolveErr := filepath.EvalSymlinks(root); resolveErr == nil {
 		root = resolvedRoot
 	}
+	// Load-time expansion (include, spec:inputs) sees the real root; jobs see
+	// the placeholder so backends can bind each attempt's isolated workspace.
+	jobVariables := variables
 	if _, exists := variables["CI_PROJECT_DIR"]; !exists {
+		jobVariables = make(map[string]string, len(variables)+1)
+		for key, value := range variables {
+			jobVariables[key] = value
+		}
+		jobVariables["CI_PROJECT_DIR"] = workflow.WorkspacePlaceholder
 		variables["CI_PROJECT_DIR"] = root
 	}
 	rootFS, err := os.OpenRoot(root)
@@ -64,7 +73,7 @@ func (frontend Frontend) Load(ctx context.Context, request engine.LoadRequest) (
 	loader := sourceLoader{
 		ctx: ctx, root: root, rootFS: rootFS, variables: variables, invocation: request.Context,
 		stack: make(map[string]bool), sources: make(map[string]engine.Source), origins: make(map[string]sourceMark),
-		globChecks: globCheckBudget{limit: minGlobChecks},
+		globChecks: pathglob.Budget{},
 	}
 	config, err := loader.load(path, request.Inputs)
 	if err != nil {
@@ -94,11 +103,13 @@ func (frontend Frontend) Load(ctx context.Context, request engine.LoadRequest) (
 		return invalid("gitlab.shell.invalid", "shell executable must be non-empty and contain no NUL bytes", ""), nil
 	}
 	var metadata lowerMetadata
-	jobs, diagnostics := lower(config, root, variables, request.Context, loader.repositoryIndex, &loader.globChecks, shell, &metadata)
+	jobs, diagnostics := lower(config, root, rootFS.FS(), jobVariables, request.Context, loader.repositoryIndex, &loader.globChecks, shell, &metadata)
 	if len(diagnostics) > 0 {
 		attachSourceMarks(diagnostics, loader.origins, path)
 		return engine.LoadResult{Diagnostics: diagnostics}, nil
 	}
+	warnings := metadata.warnings
+	attachSourceMarks(warnings, loader.origins, path)
 	if len(jobs) == 0 {
 		return invalid("gitlab.jobs.empty", "configuration does not define any runnable jobs", ""), nil
 	}
@@ -108,7 +119,7 @@ func (frontend Frontend) Load(ctx context.Context, request engine.LoadRequest) (
 		if errors.As(err, &validation) {
 			diagnostics := validation.Diagnostics()
 			attachSourceMarks(diagnostics, loader.origins, path)
-			return engine.LoadResult{Diagnostics: diagnostics}, nil
+			return engine.LoadResult{Diagnostics: append(warnings, diagnostics...)}, nil
 		}
 		return engine.LoadResult{}, err
 	}
@@ -117,7 +128,7 @@ func (frontend Frontend) Load(ctx context.Context, request engine.LoadRequest) (
 		sources = append(sources, source)
 	}
 	sort.Slice(sources, func(i, j int) bool { return sources[i].Identity < sources[j].Identity })
-	return engine.LoadResult{Workflow: graph, Sources: sources}, nil
+	return engine.LoadResult{Workflow: graph, Diagnostics: warnings, Sources: sources}, nil
 }
 
 func attachSourceMarks(diagnostics []workflow.Diagnostic, origins map[string]sourceMark, root string) {
@@ -219,4 +230,8 @@ func invalid(code, message, jobID string) engine.LoadResult {
 
 func diagnostic(code, message, jobID string) workflow.Diagnostic {
 	return workflow.Diagnostic{Severity: workflow.SeverityError, Code: code, Message: message, JobID: jobID}
+}
+
+func warning(code, message, jobID string) workflow.Diagnostic {
+	return workflow.Diagnostic{Severity: workflow.SeverityWarning, Code: code, Message: message, JobID: jobID}
 }

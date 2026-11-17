@@ -139,24 +139,31 @@ func CopyWorkspaceFile(ctx context.Context, workspace, name string, destination 
 
 // CopyFile streams from the pinned root. limit is the remaining byte budget,
 // capped at MaxFileBytes. Discard destination on any error.
-func (workspace *Workspace) CopyFile(ctx context.Context, name string, destination io.Writer, limit int64) (size int64, digest [32]byte, resultErr error) {
+func (workspace *Workspace) CopyFile(ctx context.Context, name string, destination io.Writer, limit int64) (int64, [32]byte, error) {
+	size, digest, _, err := workspace.capture(ctx, name, destination, limit)
+	return size, digest, err
+}
+
+// capture is CopyFile that reports executable status. Windows has no execute
+// permission bit, so captured files are never marked executable.
+func (workspace *Workspace) capture(ctx context.Context, name string, destination io.Writer, limit int64) (size int64, digest [32]byte, executable bool, resultErr error) {
 	if ctx == nil || destination == nil || workspace == nil || workspace.state == nil {
-		return 0, digest, errors.New("artifact copy requires context, workspace, and destination")
+		return 0, digest, false, errors.New("artifact copy requires context, workspace, and destination")
 	}
 	if limit < 0 || limit > MaxFileBytes {
-		return 0, digest, errors.New("invalid artifact byte limit")
+		return 0, digest, false, errors.New("invalid artifact byte limit")
 	}
 	if err := ctx.Err(); err != nil {
-		return 0, digest, err
+		return 0, digest, false, err
 	}
 	if err := validatePath(name); err != nil {
-		return 0, digest, err
+		return 0, digest, false, err
 	}
 	state := workspace.state
 	state.mu.RLock()
 	defer state.mu.RUnlock()
 	if state.closed || len(state.handles) == 0 {
-		return 0, digest, errors.New("artifact workspace is closed")
+		return 0, digest, false, errors.New("artifact workspace is closed")
 	}
 	current := state.handles[len(state.handles)-1]
 	var handles []windows.Handle
@@ -168,35 +175,35 @@ func (workspace *Workspace) CopyFile(ctx context.Context, name string, destinati
 	parts := strings.Split(name, "/")
 	for i, part := range parts {
 		if err := ctx.Err(); err != nil {
-			return 0, digest, err
+			return 0, digest, false, err
 		}
 		directory := i != len(parts)-1
 		next, err := openWindowsComponent(current, part, directory)
 		if err != nil {
-			return 0, digest, fmt.Errorf("open artifact component %q: %w", part, err)
+			return 0, digest, false, fmt.Errorf("open artifact component %q: %w", part, err)
 		}
 		handles = append(handles, next)
 		info, err := windowsFileInfo(next, directory)
 		if err != nil {
-			return 0, digest, fmt.Errorf("validate artifact component %q: %w", part, err)
+			return 0, digest, false, fmt.Errorf("validate artifact component %q: %w", part, err)
 		}
 		if info.VolumeSerialNumber != state.volume {
-			return 0, digest, errors.New("artifact workspace crosses a volume boundary")
+			return 0, digest, false, errors.New("artifact workspace crosses a volume boundary")
 		}
 		current = next
 	}
 
 	before, err := windowsFileInfo(current, false)
 	if err != nil {
-		return 0, digest, err
+		return 0, digest, false, err
 	}
 	beforeBasic, err := windowsBasicFileInfo(current)
 	if err != nil {
-		return 0, digest, err
+		return 0, digest, false, err
 	}
 	fileSize := uint64(before.FileSizeHigh)<<32 | uint64(before.FileSizeLow)
 	if fileSize > uint64(limit) {
-		return 0, digest, fmt.Errorf("artifact size limit exceeded at %q", name)
+		return 0, digest, false, fmt.Errorf("artifact size limit exceeded at %q", name)
 	}
 	// Transfer ownership of the leaf handle to os.File; its Read uses the
 	// synchronous handle opened above.
@@ -206,28 +213,28 @@ func (workspace *Workspace) CopyFile(ctx context.Context, name string, destinati
 	hash := sha256.New()
 	count, err := copyBounded(ctx, io.MultiWriter(destination, hash), source, limit)
 	if err != nil {
-		return 0, digest, err
+		return 0, digest, false, err
 	}
 	after, err := windowsFileInfo(current, false)
 	if err != nil {
-		return 0, digest, err
+		return 0, digest, false, err
 	}
 	afterBasic, err := windowsBasicFileInfo(current)
 	if err != nil {
-		return 0, digest, err
+		return 0, digest, false, err
 	}
 	if uint64(count) != fileSize || before.FileSizeHigh != after.FileSizeHigh ||
 		before.FileSizeLow != after.FileSizeLow || before.LastWriteTime != after.LastWriteTime ||
 		before.CreationTime != after.CreationTime || before.FileIndexHigh != after.FileIndexHigh ||
 		before.FileIndexLow != after.FileIndexLow || before.VolumeSerialNumber != after.VolumeSerialNumber ||
 		beforeBasic.ChangeTime != afterBasic.ChangeTime {
-		return 0, digest, fmt.Errorf("artifact %q changed while being captured", name)
+		return 0, digest, false, fmt.Errorf("artifact %q changed while being captured", name)
 	}
 	if err := ctx.Err(); err != nil {
-		return 0, digest, err
+		return 0, digest, false, err
 	}
 	copy(digest[:], hash.Sum(nil))
-	return count, digest, nil
+	return count, digest, false, nil
 }
 
 func checkWindowsVolume(root windows.Handle) error {

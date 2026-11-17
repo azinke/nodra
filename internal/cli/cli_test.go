@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -173,6 +174,10 @@ func TestCLIProcessHelper(t *testing.T) {
 		fmt.Fprintln(os.Stderr, "stream")
 	case "sleep":
 		time.Sleep(30 * time.Second)
+	case "touch":
+		if err := os.WriteFile("touched", nil, 0o600); err != nil {
+			os.Exit(3)
+		}
 	default:
 		return
 	}
@@ -482,5 +487,46 @@ func TestCLIFrontendBindingIsPerInvocation(t *testing.T) {
 	code, out, _ := invocation(t, "", "run", "--frontend", "custom", "--format", "json")
 	if code != 2 {
 		t.Fatalf("frontend binding leaked between CLI instances: code=%d output=%s", code, out)
+	}
+}
+
+func TestIsolatedRunLeavesWorkspaceUntouchedAndSharedRunDoesNot(t *testing.T) {
+	for _, test := range []struct {
+		isolation string
+		touched   bool
+	}{{"isolated", false}, {"shared", true}} {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "nod.workflow.json"), []byte(testSource(t, "touch")), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var stdout bytes.Buffer
+		code := Execute(context.Background(), []string{
+			"run", "--storage-root", filepath.Join(dir, "state"), "--isolation", test.isolation, "--format", "json",
+		}, Options{
+			Dir: dir, UserConfig: filepath.Join(dir, "user.yaml"), Stdout: &stdout, Stderr: io.Discard,
+			LookupEnv: func(string) (string, bool) { return "", false },
+		})
+		document(t, stdout.String(), code)
+		if code != 0 {
+			t.Fatalf("%s: code=%d output=%s", test.isolation, code, stdout.String())
+		}
+		if _, err := os.Stat(filepath.Join(dir, "touched")); (err == nil) != test.touched {
+			t.Fatalf("%s: workspace touched = %v, want %v", test.isolation, err == nil, test.touched)
+		}
+		entries, err := os.ReadDir(filepath.Join(dir, "state", "workspaces"))
+		// Only the scratch root marker may remain.
+		entries = slices.DeleteFunc(entries, func(entry os.DirEntry) bool { return entry.Name() == ".nod-workspaces" })
+		if err != nil && !errors.Is(err, os.ErrNotExist) || len(entries) != 0 {
+			t.Fatalf("%s: scratch workspaces left behind: %v, %v", test.isolation, entries, err)
+		}
+	}
+}
+
+func TestWorkspacePruneReportsRemovedRuns(t *testing.T) {
+	code, out, _ := invocation(t, "", "workspace", "prune", "--format", "json")
+	doc := document(t, out, code)
+	data, ok := doc["data"].(map[string]any)
+	if code != 0 || !ok || data["removed_runs"] == nil && data["kept_workspaces"] == nil {
+		t.Fatalf("prune = %d %v", code, doc)
 	}
 }

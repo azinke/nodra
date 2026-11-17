@@ -538,3 +538,33 @@ func assertProcessDead(t *testing.T, pidText string) {
 		t.Fatalf("process %d still running after Execute returned: %s", pid, detail)
 	}
 }
+
+func TestExecuteRunsInAttemptWorkspaceAndBindsPlaceholder(t *testing.T) {
+	source, attempt := t.TempDir(), t.TempDir()
+	backend, err := New(Options{Workspace: source})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stdout bytes.Buffer
+	job := workflow.Job{ID: "pwd", Action: workflow.Command{
+		Path: "/bin/sh", Args: []string{"-c", `pwd; echo "$ROOT"`},
+		Env: map[string]string{"ROOT": workflow.WorkspacePlaceholder},
+	}}
+	invocation := engine.JobInvocation{Job: job, Workspace: attempt}
+	if _, err := backend.Execute(context.Background(), invocation, engine.JobOutput{Stdout: &stdout}); err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := filepath.EvalSymlinks(attempt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Fields(stdout.String())
+	if len(lines) != 2 || (lines[0] != attempt && lines[0] != resolved) || lines[1] != attempt {
+		t.Fatalf("output = %q, want attempt workspace %s", stdout.String(), attempt)
+	}
+
+	invocation.Job.Action.Dir = ".."
+	if _, err := backend.Execute(context.Background(), invocation, engine.JobOutput{Stdout: &stdout}); err == nil {
+		t.Fatal("command directory outside the attempt workspace was accepted")
+	}
+}

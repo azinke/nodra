@@ -46,6 +46,12 @@ func TestCoreDoesNotDependOnAdaptersOrGlobalOutput(t *testing.T) {
 						t.Errorf("%s imports adapter/UI dependency %s", path, name)
 					}
 				}
+				// The engine reaches artifacts and caches only through FileStore.
+				for _, forbidden := range []string{"storage", "cache", "pathglob", "transfer"} {
+					if dir == "." && strings.HasPrefix(name, "github.com/azinke/nodra/pkg/"+forbidden) {
+						t.Errorf("%s imports file transfer adapter %s", path, name)
+					}
+				}
 				alias := filepath.Base(name)
 				if spec.Name != nil {
 					alias = spec.Name.Name

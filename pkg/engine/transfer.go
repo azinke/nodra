@@ -1,0 +1,211 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/azinke/nodra/pkg/artifact"
+	"github.com/azinke/nodra/pkg/workflow"
+)
+
+// fileTransfer owns the per-attempt workspace lifecycle: it prepares the
+// workspace, restores caches and producer artifacts into it, then publishes
+// artifacts, saves caches and releases it after the backend has run. It
+// decides ordering, conditions and failure classification; the FileStore
+// only moves files.
+type fileTransfer struct {
+	workspaces WorkspaceProvider
+	files      FileStore
+}
+
+func transfersFiles(job workflow.Job) bool {
+	return len(job.Caches) > 0 || job.Artifacts != nil && (len(job.Artifacts.Paths) > 0 || len(job.Artifacts.Producers) > 0)
+}
+
+// check rejects jobs whose artifacts or caches cannot be honored.
+func (transfer *fileTransfer) check(job workflow.Job) (workflow.Diagnostic, bool) {
+	if transfer.workspaces != nil && transfer.files == nil && transfersFiles(job) {
+		return errorDiagnostic("run.files.store", "artifacts and caches require a file store", job.ID), true
+	}
+	return workflow.Diagnostic{}, false
+}
+
+// sharedWarning explains that a shared workspace makes transfers implicit.
+func (transfer *fileTransfer) sharedWarning(jobs []workflow.Job) (workflow.Diagnostic, bool) {
+	if transfer.workspaces != nil {
+		return workflow.Diagnostic{}, false
+	}
+	for _, job := range jobs {
+		if transfersFiles(job) {
+			return workflow.Diagnostic{
+				Severity: workflow.SeverityWarning,
+				Code:     "plan.files.shared",
+				Message:  "jobs share one workspace, so artifacts and caches are not transferred and jobs see each other's files",
+			}, true
+		}
+	}
+	return workflow.Diagnostic{}, false
+}
+
+// producers lists the attempts whose artifacts a job consumes, in declared
+// order. Producers that did not publish (skipped, manual, failed) are omitted.
+func (transfer *fileTransfer) producers(job workflow.Job, runID string, published map[string]int) []JobIdentity {
+	if transfer.workspaces == nil || job.Artifacts == nil {
+		return nil
+	}
+	var identities []JobIdentity
+	for _, producer := range job.Artifacts.Producers {
+		if attempt, ok := published[producer]; ok {
+			identities = append(identities, JobIdentity{RunID: runID, JobID: producer, Attempt: attempt})
+		}
+	}
+	return identities
+}
+
+// attemptRun is the outcome of one attempt, including its workspace stages.
+type attemptRun struct {
+	result    JobResult
+	err       error
+	published bool
+	warnings  []string
+}
+
+func (run *attemptRun) warn(format string, args ...any) {
+	run.warnings = append(run.warnings, fmt.Sprintf(format, args...))
+}
+
+// run executes an attempt in its own workspace. Workspace preparation errors
+// are infrastructure errors. Artifact transfer errors fail only the attempt,
+// as runner system failures. Cache and cleanup errors are warnings.
+func (transfer *fileTransfer) run(ctx context.Context, backend Backend, invocation JobInvocation, output JobOutput, producers []JobIdentity) attemptRun {
+	if transfer.workspaces == nil {
+		result, err := backend.Execute(ctx, invocation, output)
+		return attemptRun{result: result, err: err}
+	}
+	var run attemptRun
+	workspace, err := transfer.workspaces.Prepare(ctx, invocation.Identity)
+	if err != nil {
+		run.err = fmt.Errorf("prepare workspace: %w", err)
+		return run
+	}
+	root := workspace.Path()
+	invocation.Workspace = root
+	job := invocation.Job
+
+	transfer.restoreCaches(ctx, job, root, &run)
+	if err := transfer.materialize(ctx, producers, root); err != nil {
+		run.warn("%v", err)
+		run.result = JobResult{FailureKind: workflow.FailureRunnerSystem}
+	} else {
+		run.result, run.err = backend.Execute(ctx, invocation, output)
+	}
+
+	condition := attemptCondition(run.result, run.err, ctx.Err() != nil)
+	if condition != "" {
+		published, err := transfer.publish(ctx, invocation.Identity, job, root, condition)
+		run.published = published
+		if err != nil {
+			run.warn("%v", err)
+			if condition == artifact.OnSuccess {
+				run.result.FailureKind = workflow.FailureRunnerSystem
+				condition = artifact.OnFailure
+			}
+		}
+		transfer.saveCaches(ctx, job, root, condition, &run)
+	}
+
+	if errors.Is(run.err, ErrWorkspaceBusy) {
+		run.warn("left workspace %s for pruning: %v", root, run.err)
+		return run
+	}
+	failed := run.err != nil || run.result.ExitCode != 0 || run.result.FailureKind != "" || ctx.Err() != nil
+	kept, err := workspace.Release(context.WithoutCancel(ctx), failed)
+	if err != nil {
+		run.warn("release workspace %s: %v", root, err)
+	} else if kept {
+		run.warn("kept failed workspace %s", root)
+	}
+	return run
+}
+
+// attemptCondition classifies a finished attempt for artifact and cache
+// conditions. Timeouts, cancellations and infrastructure errors match none.
+func attemptCondition(result JobResult, err error, canceled bool) artifact.When {
+	switch {
+	case err != nil || canceled:
+		return ""
+	case result.ExitCode == 0 && result.FailureKind == "":
+		return artifact.OnSuccess
+	case result.FailureKind == "" || result.FailureKind == workflow.FailureScript:
+		return artifact.OnFailure
+	default:
+		return ""
+	}
+}
+
+func conditionMatches(when artifact.When, condition artifact.When) bool {
+	if when == "" {
+		when = artifact.OnSuccess
+	}
+	return when == artifact.Always || when == condition
+}
+
+func (transfer *fileTransfer) materialize(ctx context.Context, producers []JobIdentity, root string) error {
+	for _, producer := range producers {
+		if err := transfer.files.RestoreArtifacts(ctx, producer, root); err != nil {
+			return fmt.Errorf("restore artifacts of %q: %w", producer.JobID, err)
+		}
+	}
+	return nil
+}
+
+func (transfer *fileTransfer) publish(ctx context.Context, identity JobIdentity, job workflow.Job, root string, condition artifact.When) (bool, error) {
+	spec := job.Artifacts
+	if spec == nil || len(spec.Paths) == 0 || !conditionMatches(spec.When, condition) {
+		return false, nil
+	}
+	published, err := transfer.files.PublishArtifacts(ctx, identity, *spec, root)
+	if err != nil {
+		return false, fmt.Errorf("publish artifacts: %w", err)
+	}
+	return published, nil
+}
+
+// restoreCaches restores each pulled cache from its key, or else from the
+// first of its fallback keys that exists.
+func (transfer *fileTransfer) restoreCaches(ctx context.Context, job workflow.Job, root string, run *attemptRun) {
+	for _, spec := range job.Caches {
+		if !spec.Pulls() {
+			continue
+		}
+		for _, key := range append([]string{spec.Key}, spec.FallbackKeys...) {
+			found, err := transfer.files.RestoreCache(ctx, key, root)
+			if err != nil {
+				run.warn("restore cache %q: %v", key, err)
+				break
+			}
+			if found {
+				break
+			}
+		}
+	}
+}
+
+func (transfer *fileTransfer) saveCaches(ctx context.Context, job workflow.Job, root string, condition artifact.When, run *attemptRun) {
+	for _, spec := range job.Caches {
+		if !spec.Pushes() || !conditionMatches(spec.When, condition) {
+			continue
+		}
+		if err := transfer.files.SaveCache(ctx, spec, root); err != nil {
+			run.warn("save cache %q: %v", spec.Key, err)
+		}
+	}
+}
+
+func (transfer *fileTransfer) finish(ctx context.Context, runID string) error {
+	if transfer.workspaces == nil {
+		return nil
+	}
+	return transfer.workspaces.Finish(context.WithoutCancel(ctx), runID)
+}

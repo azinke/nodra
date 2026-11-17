@@ -33,6 +33,12 @@ type JobOutput struct {
 type JobInvocation struct {
 	Job     workflow.Job
 	Attempt int
+	// Identity names the attempt within its run.
+	Identity JobIdentity
+	// Workspace is the attempt-owned workspace root. It is empty when the
+	// engine has no WorkspaceProvider, and backends then use their own
+	// configured workspace.
+	Workspace string
 	// Secrets contains only approved environment bindings for this attempt.
 	Secrets map[string]secret.Value
 }
@@ -78,6 +84,9 @@ const (
 	EventJobAttemptFinished EventType = "job_attempt_finished"
 	EventJobFinished        EventType = "job_finished"
 	EventRunFinished        EventType = "run_finished"
+	// EventWarning reports a non-fatal problem, such as a cache or workspace
+	// cleanup failure, in Message.
+	EventWarning EventType = "warning"
 )
 
 type Event struct {
@@ -93,6 +102,7 @@ type Event struct {
 	FailureKind        workflow.FailureKind
 	AllowedFailure     bool
 	ManualConfirmation string
+	Message            string
 }
 
 type AttemptResult struct {
@@ -132,6 +142,9 @@ type executionResult struct {
 	slot      *slotReservation
 	lease     *ResourceLease
 	canceled  bool
+	// published reports that the attempt stored its artifacts.
+	published bool
+	warnings  []string
 }
 
 type resourceGrant struct {

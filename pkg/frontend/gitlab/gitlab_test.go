@@ -443,7 +443,7 @@ func TestRejectsUnsupportedFeaturesAndMalformedYAMLAsDiagnostics(t *testing.T) {
 	for name, content := range map[string]string{
 		"unknown": `job:
   script: echo x
-  cache: {}
+  services: []
 `,
 		"duplicate": `job:
   script: echo x
@@ -522,7 +522,6 @@ func TestClassifiesGitLabKeywordsByConfigLevel(t *testing.T) {
 
 func TestTopLevelReservedKeywordsAndSpecialPagesJob(t *testing.T) {
 	for name, content := range map[string]string{
-		"cache global":      "cache: {}\njob:\n  script: echo x\n",
 		"services global":   "services: []\njob:\n  script: echo x\n",
 		"pages special job": "pages:\n  script: echo x\n",
 	} {

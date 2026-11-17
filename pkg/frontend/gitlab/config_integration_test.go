@@ -3,6 +3,8 @@ package gitlab_test
 import (
 	"strings"
 	"testing"
+
+	"github.com/azinke/nodra/pkg/workflow"
 )
 
 func TestWorkflowNameAndDescription(t *testing.T) {
@@ -112,7 +114,7 @@ func TestPredefinedVariablesAreAvailableDuringJobExpansion(t *testing.T) {
 	}
 	job, _ := result.Workflow.Job("job")
 	if job.Action.Image != "alpine:job" || job.Action.Env["JOB_COPY"] != "job" ||
-		job.Action.Env["STAGE_COPY"] != "test" || job.Action.Env["DIRECTORY"] != "/workspace" {
+		job.Action.Env["STAGE_COPY"] != "test" || job.Action.Env["DIRECTORY"] != workflow.WorkspacePlaceholder {
 		t.Fatalf("predefined variable expansion = %#v", job.Action)
 	}
 }

@@ -71,3 +71,29 @@ func TestCacheExpiredRecordReplacedWithoutPrune(t *testing.T) {
 		t.Fatalf("replacement = %q, %v", result.String(), err)
 	}
 }
+
+func TestCacheExpiryReportsLiveRecord(t *testing.T) {
+	cache, store, root := newCache(t)
+	ctx := context.Background()
+	if _, err := cache.Expiry(ctx, "project", "key"); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("missing expiry: %v", err)
+	}
+	expiry := time.Now().Add(time.Hour).UTC().Truncate(time.Second)
+	if err := cache.Publish(ctx, "project", "key", expiry, strings.NewReader("one")); err != nil {
+		t.Fatal(err)
+	}
+	got, err := cache.Expiry(ctx, "project", "key")
+	if err != nil || !got.Equal(expiry) {
+		t.Fatalf("expiry = %v, %v; want %v", got, err, expiry)
+	}
+	if err := cache.Publish(ctx, "project", "key", got, strings.NewReader("two")); err != nil {
+		t.Fatalf("republish with reported expiry: %v", err)
+	}
+	if _, err := cache.Expiry(ctx, "other", "key"); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("cross-scope expiry: %v", err)
+	}
+	expireCacheRecord(t, store, root)
+	if _, err := cache.Expiry(ctx, "project", "key"); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("expired expiry: %v", err)
+	}
+}

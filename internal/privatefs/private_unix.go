@@ -1,6 +1,6 @@
 //go:build darwin || dragonfly || freebsd || linux || netbsd || openbsd
 
-package local
+package privatefs
 
 import (
 	"fmt"
@@ -8,7 +8,9 @@ import (
 	"syscall"
 )
 
-func privateFile(file *os.File, directory bool) error {
+// Check verifies that file is owned by the current user, is not accessible to
+// others, and is a directory or a single-link regular file as requested.
+func Check(file *os.File, directory bool) error {
 	info, err := file.Stat()
 	if err != nil {
 		return err
