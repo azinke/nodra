@@ -1,0 +1,89 @@
+package ui
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/azinke/nodra/pkg/engine"
+	"github.com/azinke/nodra/pkg/workflow"
+)
+
+type InspectContent struct {
+	ID      string               `json:"id"`
+	RunID   string               `json:"run_id"`
+	Job     engine.JobSnapshot   `json:"job"`
+	Status  engine.JobStatus     `json:"status"`
+	Attempt engine.AttemptResult `json:"attempt"`
+}
+
+func (reporter *Reporter) writeInspect(content InspectContent) error {
+	var output strings.Builder
+	field := func(label string, value any) {
+		fmt.Fprintf(&output, "%s: %s\n", label, safeInline(fmt.Sprint(value)))
+	}
+	field("Job", content.Job.ID)
+	field("ID", content.ID)
+	field("Run", content.RunID)
+	field("Status", strings.ToLower(string(content.Status)))
+	field("Attempt", content.Attempt.Number)
+	field("Exit code", content.Attempt.ExitCode)
+	if content.Attempt.Duration > 0 {
+		field("Duration", fmt.Sprintf("%.1fs", content.Attempt.Duration.Seconds()))
+	}
+	if content.Attempt.FailureKind != "" {
+		field("Failure kind", content.Attempt.FailureKind)
+	}
+	field("Backend", content.Job.Backend)
+	if content.Job.Group != nil {
+		field("Group", content.Job.Group.Name)
+	}
+	if content.Job.Description != "" {
+		field("Description", content.Job.Description)
+	}
+	field("Allow failure", content.Job.AllowFailure)
+	if len(content.Job.AllowFailureExitCodes) > 0 {
+		field("Allowed failure exit codes", content.Job.AllowFailureExitCodes)
+	}
+	field("Retries", content.Job.Retries)
+	if policy := content.Job.RetryPolicy; policy != nil {
+		if len(policy.When) > 0 {
+			field("Retry on", policy.When)
+		}
+		if len(policy.ExitCodes) > 0 {
+			field("Retry exit codes", policy.ExitCodes)
+		}
+	}
+	if content.Job.Manual {
+		field("Manual", true)
+	}
+	if content.Job.ManualConfirmation != "" {
+		field("Confirmation", content.Job.ManualConfirmation)
+	}
+	if content.Job.Delay > 0 {
+		field("Delay", content.Job.Delay)
+	}
+	if content.Job.Interruptible {
+		field("Interruptible", true)
+	}
+	if len(content.Job.Dependencies) == 0 {
+		field("Needs", "none")
+	} else {
+		output.WriteString("Needs:\n")
+		for _, dependency := range content.Job.Dependencies {
+			condition := dependency.Condition
+			if condition == "" {
+				condition = workflow.OnSuccess
+			}
+			label := safeInline(dependency.JobID) + " (on " + safeInline(string(condition))
+			if dependency.Optional {
+				label += ", optional"
+			}
+			if dependency.AnyOf {
+				label += ", any of"
+			}
+			fmt.Fprintf(&output, "  - %s)\n", label)
+		}
+	}
+	field("Log", "nod log show "+content.ID)
+	return writeFull(reporter.options.Stdout, []byte(output.String()))
+}

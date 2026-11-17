@@ -46,22 +46,32 @@ func (app *application) storedGraph(cmd *cobra.Command, id string) error {
 	if err != nil {
 		return app.failure(err, false)
 	}
-	record, lookupErr := store.Lookup("runs", id, time.Now())
-	if lookupErr != nil {
-		invalid := errors.Is(lookupErr, storage.ErrNotFound) || errors.Is(lookupErr, storage.ErrAmbiguous) || errors.Is(lookupErr, storage.ErrInvalidID)
-		return app.failure(errors.Join(lookupErr, store.Close()), invalid)
-	}
-	var content bytes.Buffer
-	if err := errors.Join(store.Read(record, &content), store.Close()); err != nil {
-		return app.failure(err, false)
-	}
-	var snapshot engine.RunSnapshot
-	if err := json.Unmarshal(content.Bytes(), &snapshot); err != nil {
-		return app.failure(fmt.Errorf("decode stored graph: %w", err), false)
-	}
-	if snapshot.Version != 1 || snapshot.ID != record.ID {
-		return app.failure(fmt.Errorf("invalid stored graph version or run ID"), false)
+	snapshot, readErr := readRunSnapshot(store, id)
+	err = errors.Join(readErr, store.Close())
+	if err != nil {
+		invalid := errors.Is(readErr, storage.ErrNotFound) || errors.Is(readErr, storage.ErrAmbiguous) || errors.Is(readErr, storage.ErrInvalidID)
+		return app.failure(err, invalid)
 	}
 	app.outcome.Data = ui.GraphContent(snapshot)
 	return nil
+}
+
+func readRunSnapshot(store storage.Store, id string) (engine.RunSnapshot, error) {
+	record, err := store.Lookup("runs", id, time.Now())
+	if err != nil {
+		return engine.RunSnapshot{}, err
+	}
+	var snapshot engine.RunSnapshot
+	var content bytes.Buffer
+	if err := store.Read(record, &content); err != nil {
+		return snapshot, err
+	}
+	if err := json.Unmarshal(content.Bytes(), &snapshot); err != nil {
+		return snapshot, fmt.Errorf("decode stored graph: %w", err)
+	}
+	if snapshot.Version != 1 || snapshot.ID != record.ID ||
+		snapshot.Result != nil && snapshot.Result.ID != record.ID {
+		return snapshot, fmt.Errorf("invalid stored graph version or run ID")
+	}
+	return snapshot, nil
 }

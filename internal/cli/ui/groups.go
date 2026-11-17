@@ -263,7 +263,7 @@ func (graph *runGraph) groupedLines(reporter *Reporter, final, output bool) []st
 		if job.description != "" {
 			line += " · " + safeInline(job.description)
 		}
-		if len(job.dependencies) > 0 {
+		if !output && len(job.dependencies) > 0 {
 			var needs []string
 			for _, dependency := range job.dependencies {
 				label := safeInline(dependency.JobID)

@@ -128,6 +128,12 @@ func TestStageGroupsPreserveNamesOrderAndActualDependencies(t *testing.T) {
 	if got != want {
 		t.Fatalf("grouped graph:\n%s\nwant:\n%s", got, want)
 	}
+	for _, final := range []bool{false, true} {
+		summary := strings.Join(graph.runLines(&Reporter{options: Options{WindowLines: 12}}, final), "\n")
+		if strings.Contains(summary, "needs ") || !strings.Contains(summary, "test") {
+			t.Fatalf("run summary (final=%v): %s", final, summary)
+		}
+	}
 }
 
 func TestStageGroupsBoundVisibleJobsAndRetainAllStatusCounts(t *testing.T) {

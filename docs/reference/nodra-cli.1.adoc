@@ -16,6 +16,7 @@ nod plan [JOB...] [OPTIONS]
 nod run [JOB...] [OPTIONS]
 nod graph [RUN-ID] [OPTIONS]
 nod runs [OPTIONS]
+nod inspect JOB-ID [OPTIONS]
 nod log show JOB-ID [OPTIONS]
 nod log prune [OPTIONS]
 nod workspace prune [OPTIONS]
@@ -55,6 +56,12 @@ stored run graph when given a `RUN-ID`.
 
 `runs`::
 Lists retained runs.
+
+`inspect JOB-ID`::
+Displays a retained job attempt's status, exit code, duration (when the run
+result is available), backend, policies, and full dependency list.
+Accepts the same attempt ID or unambiguous hexadecimal prefix as `log show`.
+Requires the retained run snapshot and does not read the original workflow file.
 
 `log show JOB-ID`::
 Displays a job-attempt log.
@@ -259,6 +266,7 @@ nod run --frontend gitlab --file .gitlab-ci.yml --verbose
 nod graph
 nod graph 8cff
 nod runs
+nod inspect 1a2b3c4d
 nod log show 1a2b3c4d
 nod log show 1a --interactive
 nod log prune
@@ -292,6 +300,8 @@ Stage groups show membership, not execution barriers:
 explicit `needs` still controls eligibility independently of stage grouping.
 Grouped live views show status rows rather than inline log tails; use F2 for
 full output. Final summaries retain failed-job output and log commands.
+Run status rows omit dependency lists; use `nod inspect JOB-ID` for job details
+or `nod graph RUN-ID` for the dependency graph.
 Text terminals use a bounded live job/output window with the spinner
 `⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏`. Ungrouped running jobs show up to five recent log
 lines. Each successful job's output window clears automatically, leaving its
@@ -302,7 +312,9 @@ or log commands. Elapsed time sums execution time
 across retries, excluding queue time; retry counts appear only after a retry.
 Each attempt has a distinct ID; retries do not reuse IDs. Job status rows include
 the latest attempt's eight-character ID, including on success. Use it with
-`nod log show ID` to retrieve that attempt's output.
+`nod log show ID` to retrieve that attempt's output, or `nod inspect ID` for
+its details and dependencies. Inspection reports the selected attempt, even
+when the job subsequently retried.
 
 [source,text]
 ----
