@@ -569,7 +569,7 @@ func TestHookAndStepOutputSecretsAreRedactedBeforeCoverage(t *testing.T) {
 	var order []string
 	var output bytes.Buffer
 	backend := extensionBackend{execute: func(_ context.Context, invocation JobInvocation, out JobOutput) (JobResult, error) {
-		if invocation.Job.Action.Image != "base" {
+		if invocation.Job.Action.Image != "base" || !reflect.DeepEqual(invocation.Job.Action.ImageEntrypoint, []string{""}) {
 			t.Errorf("hook/step did not inherit image: %#v", invocation.Job.Action)
 		}
 		raw := invocation.Secrets["TOKEN"].Reveal()
@@ -589,7 +589,7 @@ func TestHookAndStepOutputSecretsAreRedactedBeforeCoverage(t *testing.T) {
 		Sources: sourcePreparerFunc(func(context.Context, JobInvocation, JobOutput) error { return nil }),
 		Output:  func(context.Context, JobIdentity) (JobOutput, error) { return JobOutput{Stdout: &output}, nil },
 	})
-	graph := newWorkflow(t, workflow.Job{ID: "private", Action: workflow.Command{Image: "base"}, Steps: []workflow.Step{{Command: workflow.Command{Path: "step"}}},
+	graph := newWorkflow(t, workflow.Job{ID: "private", Action: workflow.Command{Image: "base", ImageEntrypoint: []string{""}}, Steps: []workflow.Step{{Command: workflow.Command{Path: "step"}}},
 		Secrets: map[string]string{"binding": "TOKEN"}, Hooks: &workflow.Hooks{PreGetSources: []workflow.Command{{Path: "hook"}}}, Coverage: `credential-[0-9]+`})
 	planned, err := runner.Plan(context.Background(), PlanRequest{Workflow: graph, Backend: "fake", SecretGrants: []SecretGrant{{JobID: "private", Binding: "binding", Ref: secret.Ref{Scope: "default", Name: "token"}}}})
 	if err != nil || planned.Plan == nil {

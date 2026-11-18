@@ -98,6 +98,9 @@ func (backend *Backend) check(ctx context.Context, job workflow.Job, workspace s
 	if job.Action.Timeout < 0 {
 		addDiagnostic("local.command.timeout", "command timeout must not be negative")
 	}
+	if len(job.Action.ImageEntrypoint) > 0 {
+		addDiagnostic("local.image.entrypoint", "image entrypoint requires an OCI container backend")
+	}
 	if strings.TrimSpace(job.Action.Path) == "" || strings.IndexByte(job.Action.Path, 0) >= 0 {
 		addDiagnostic("local.command.path", "command path must be non-empty and contain no NUL bytes")
 	}

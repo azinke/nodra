@@ -7,11 +7,12 @@ import (
 
 func TestNewDefensivelyCopiesJobs(t *testing.T) {
 	args := []string{"-c", "echo hello"}
+	entrypoint := []string{WorkspacePlaceholder + "/entrypoint", "-c"}
 	env := map[string]string{"MODE": "original"}
 	dependencies := []Dependency{{JobID: "build", Condition: OnSuccess}}
 	group := &Group{Name: "Build", Order: 2}
 	jobs := []Job{
-		{ID: "build", Action: Command{Path: "sh", Args: args, Env: env}, Group: group},
+		{ID: "build", Action: Command{Path: "sh", Args: args, Env: env, ImageEntrypoint: entrypoint}, Group: group},
 		{ID: "test", Action: Command{Path: "go"}, Dependencies: dependencies},
 	}
 
@@ -20,6 +21,7 @@ func TestNewDefensivelyCopiesJobs(t *testing.T) {
 		t.Fatal(err)
 	}
 	args[1] = "changed"
+	entrypoint[0] = "changed"
 	env["MODE"] = "changed"
 	dependencies[0].JobID = "changed"
 	jobs[0].Action.Path = "changed"
@@ -30,6 +32,7 @@ func TestNewDefensivelyCopiesJobs(t *testing.T) {
 		t.Fatal("expected build job")
 	}
 	returned.Action.Args[0] = "changed"
+	returned.Action.ImageEntrypoint[1] = "changed"
 	returned.Action.Env["MODE"] = "returned"
 	returned.Group.Name = "returned"
 	returnedDependencies, ok := workflow.Job("test")
@@ -41,8 +44,12 @@ func TestNewDefensivelyCopiesJobs(t *testing.T) {
 	original, _ := workflow.Job("build")
 	testJob, _ := workflow.Job("test")
 	if original.Action.Path != "sh" || original.Action.Args[1] != "echo hello" || original.Action.Env["MODE"] != "original" ||
+		original.Action.ImageEntrypoint[0] != WorkspacePlaceholder+"/entrypoint" || original.Action.ImageEntrypoint[1] != "-c" ||
 		original.Group == nil || *original.Group != (Group{Name: "Build", Order: 2}) {
 		t.Fatalf("workflow retained caller-owned command data: %#v", original.Action)
+	}
+	if got := BindWorkspace(original.Action, "/workspace").ImageEntrypoint[0]; got != "/workspace/entrypoint" {
+		t.Fatalf("bound entrypoint = %q", got)
 	}
 	if testJob.Dependencies[0].JobID != "build" {
 		t.Fatalf("workflow retained caller-owned dependency data: %#v", testJob.Dependencies)

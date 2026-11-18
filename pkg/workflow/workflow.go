@@ -70,12 +70,13 @@ type Dependency struct {
 }
 
 type Command struct {
-	Path    string            `json:"path"`
-	Args    []string          `json:"args,omitempty"`
-	Dir     string            `json:"dir,omitempty"`
-	Env     map[string]string `json:"env,omitempty"`
-	Timeout time.Duration     `json:"timeout_ns,omitempty"`
-	Image   string            `json:"image,omitempty"`
+	Path            string            `json:"path"`
+	Args            []string          `json:"args,omitempty"`
+	Dir             string            `json:"dir,omitempty"`
+	Env             map[string]string `json:"env,omitempty"`
+	Timeout         time.Duration     `json:"timeout_ns,omitempty"`
+	Image           string            `json:"image,omitempty"`
+	ImageEntrypoint []string          `json:"image_entrypoint,omitempty"`
 }
 
 type Group struct {
@@ -130,6 +131,10 @@ func BindWorkspace(command Command, root string) Command {
 	command.Args = append([]string(nil), command.Args...)
 	for index, arg := range command.Args {
 		command.Args[index] = bind(arg)
+	}
+	command.ImageEntrypoint = append([]string(nil), command.ImageEntrypoint...)
+	for index, arg := range command.ImageEntrypoint {
+		command.ImageEntrypoint[index] = bind(arg)
 	}
 	if command.Env != nil {
 		env := make(map[string]string, len(command.Env))
@@ -642,14 +647,7 @@ func cloneJobGraph(job Job, seen map[*Workflow]*Workflow) Job {
 		}
 		job.Secrets = bindings
 	}
-	job.Action.Args = append([]string(nil), job.Action.Args...)
-	if job.Action.Env != nil {
-		env := make(map[string]string, len(job.Action.Env))
-		for key, value := range job.Action.Env {
-			env[key] = value
-		}
-		job.Action.Env = env
-	}
+	job.Action = BindWorkspace(job.Action, WorkspacePlaceholder)
 	job.Dependencies = append([]Dependency(nil), job.Dependencies...)
 	job.AllowFailureExitCodes = append([]int(nil), job.AllowFailureExitCodes...)
 	if job.RetryPolicy != nil {
@@ -707,7 +705,7 @@ func validateExtensions(job Job) []Diagnostic {
 		}
 		if len(job.Tags) > 0 || len(job.Secrets) > 0 || job.Artifacts != nil || len(job.Caches) > 0 ||
 			job.Hooks != nil || job.Environment != nil || job.ResourceGroup != "" || job.Coverage != "" ||
-			len(job.Action.Args) > 0 || len(job.Action.Env) > 0 || job.Action.Image != "" || job.Action.Dir != "" {
+			len(job.Action.Args) > 0 || len(job.Action.Env) > 0 || job.Action.Image != "" || len(job.Action.ImageEntrypoint) > 0 || job.Action.Dir != "" {
 			invalid("trigger jobs cannot own runner tags, secrets, artifacts, caches, hooks, environments, resource groups, coverage, or command arguments/environment/image/directory; declare these on child jobs")
 		}
 		switch job.Trigger.Strategy {

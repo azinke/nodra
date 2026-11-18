@@ -1,11 +1,57 @@
 package gitlab_test
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/azinke/nodra/pkg/workflow"
 )
+
+func TestImageEntrypointDefaultsAndOverrides(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, ".gitlab-ci.yml", `image:
+  name: alpine:3.20
+  entrypoint: [""]
+image-info:
+  script:
+    - cat /etc/os-release
+    - echo "running inside the configured image"
+steps:
+  run:
+    - name: first
+      script: echo first
+custom:
+  image:
+    name: alpine:3.20
+    entrypoint: ["/bin/sh", "-c"]
+  script: echo custom
+plain:
+  image: alpine:3.20
+  script: echo plain
+`)
+	result := load(t, root, ".gitlab-ci.yml")
+	if len(result.Diagnostics) != 0 {
+		t.Fatal(result.Diagnostics)
+	}
+	for _, test := range []struct {
+		id         string
+		entrypoint []string
+	}{
+		{"image-info", []string{""}},
+		{"steps", []string{""}},
+		{"custom", []string{"/bin/sh", "-c"}},
+		{"plain", nil},
+	} {
+		job, ok := result.Workflow.Job(test.id)
+		if !ok || job.Action.Image != "alpine:3.20" || !reflect.DeepEqual(job.Action.ImageEntrypoint, test.entrypoint) {
+			t.Errorf("%s: job = %#v", test.id, job)
+		}
+		if test.id == "steps" && (len(job.Steps) != 1 || !reflect.DeepEqual(job.Steps[0].Command.ImageEntrypoint, test.entrypoint)) {
+			t.Errorf("step entrypoint = %#v", job.Steps)
+		}
+	}
+}
 
 func TestWorkflowNameAndDescription(t *testing.T) {
 	for _, test := range []struct {

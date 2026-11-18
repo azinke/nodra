@@ -46,12 +46,12 @@ func lowerCommand(job map[string]any, environment map[string]string, shell strin
 			"; status=$?; " + shellCommand + " -e -c " + shellQuote(strings.Join(after, "\n")) +
 			" || :; exit \"$status\""}
 	}
-	image, err := imageName(job["image"], environment)
+	image, entrypoint, err := imageValue(job["image"], environment)
 	if err != nil {
 		return workflow.Command{}, err
 	}
 	return workflow.Command{
-		Path: shell, Args: args, Env: environment, Image: image,
+		Path: shell, Args: args, Env: environment, Image: image, ImageEntrypoint: entrypoint,
 	}, nil
 }
 
@@ -113,37 +113,65 @@ func shellQuote(value string) string {
 	return "'" + strings.ReplaceAll(value, "'", "'\"'\"'") + "'"
 }
 
-func imageName(value any, environment map[string]string) (string, error) {
+func imageValue(value any, environment map[string]string) (string, []string, error) {
 	if value == nil {
-		return "", nil
+		return "", nil, nil
 	}
 	var name string
+	var entrypoint []string
 	switch image := value.(type) {
 	case string:
 		name = image
 	case map[string]any:
-		if len(image) != 1 {
-			return "", errors.New("image mappings support only the name field in this milestone")
+		for key := range image {
+			if key != "name" && key != "entrypoint" {
+				return "", nil, fmt.Errorf("image keyword %q is not supported", key)
+			}
 		}
 		var ok bool
 		name, ok = image["name"].(string)
 		if !ok {
-			return "", errors.New("image mapping requires a non-empty name")
+			return "", nil, errors.New("image mapping requires a non-empty name")
+		}
+		if value, exists := image["entrypoint"]; exists {
+			switch list := value.(type) {
+			case []any:
+				entrypoint = make([]string, len(list))
+				for i, item := range list {
+					text, ok := item.(string)
+					if !ok {
+						return "", nil, errors.New("image:entrypoint entries must be strings")
+					}
+					entrypoint[i] = text
+				}
+			case []string:
+				entrypoint = append([]string(nil), list...)
+			default:
+				return "", nil, errors.New("image:entrypoint must be a non-empty array of strings")
+			}
+			if len(entrypoint) == 0 || entrypoint[0] == "" && len(entrypoint) != 1 {
+				return "", nil, errors.New("image:entrypoint must be non-empty, or [\"\"] to reset the entrypoint")
+			}
+			for _, arg := range entrypoint {
+				if strings.ContainsRune(arg, 0) {
+					return "", nil, errors.New("image:entrypoint entries must not contain NUL bytes")
+				}
+			}
 		}
 	default:
-		return "", errors.New("image must be a string or {name: IMAGE}")
+		return "", nil, errors.New("image must be a string or a mapping with a name")
 	}
 	if strings.TrimSpace(name) == "" {
-		return "", errors.New("image name must not be empty")
+		return "", nil, errors.New("image name must not be empty")
 	}
 	name, err := expandStringBounded(name, environment)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if strings.TrimSpace(name) == "" {
-		return "", errors.New("expanded image name must not be empty")
+		return "", nil, errors.New("expanded image name must not be empty")
 	}
-	return name, nil
+	return name, entrypoint, nil
 }
 
 func retryPolicy(value any) (int, *workflow.RetryPolicy, error) {

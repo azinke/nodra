@@ -113,7 +113,7 @@ Defaults and variables::
 `default` keys `image`, `before++_++script`, `after++_++script`, `retry`, `timeout`, `interruptible`, `cache`, and `artifacts` (root `cache` is accepted as the legacy global default); `inherit:default` and `inherit:variables` independently accept booleans or lists to select inherited defaults and top-level variables. Explicit job keywords and supplied pipeline variables are preserved. Root variables support `value`, `description`, `options`, and `expand`; job variables support `value` and `expand`. Scalar YAML values are converted to strings. `--env NAME=VALUE` supplies higher-precedence pipeline variables. `default:variables`, scalar `inherit` selectors, and rule variable `+{value: ...}+` mappings are Nodra extensions.
 
 Pipeline and jobs::
-`stages`, `workflow:name`, `workflow:rules`, `workflow:auto++_++cancel`, job `description`, `stage`, `script`, `before++_++script`, `after++_++script`, `image`/`image:name`, `extends`, `variables`, `parallel`/`parallel:matrix`, `resource++_++group`, and `interruptible`. Script and stage arrays can be nested up to 10 levels (including the outer array), with at most 100,000 values. `extends` supports up to 11 inheritance links. The default stages are `.pre`, `build`, `test`, `deploy`, `.post`.
+`stages`, `workflow:name`, `workflow:rules`, `workflow:auto++_++cancel`, job `description`, `stage`, `script`, `before++_++script`, `after++_++script`, `image`/`image:name`/`image:entrypoint`, `extends`, `variables`, `parallel`/`parallel:matrix`, `resource++_++group`, and `interruptible`. Script and stage arrays can be nested up to 10 levels (including the outer array), with at most 100,000 values. `extends` supports up to 11 inheritance links. The default stages are `.pre`, `build`, `test`, `deploy`, `.post`.
 
 Parallel jobs use GitLab-style names: `job 1/3` for numbered jobs and
 `+job: [value1, value2]+` for matrix jobs, with values separated by comma-space.
@@ -145,6 +145,14 @@ Local coordination::
 
 Image execution::
 `image` names run as OCI containers using the first available `podman` or `docker` on the explicitly configured `PATH`. Each container is named, labeled `nod.run=++<++run ID++>++`, and force-removed after the attempt. The job's workspace (the attempt copy when isolated) is mounted read-write at `/workspace`; `--offline` disables image pulls.
+
+`image:entrypoint` accepts an array of strings; `+[""]+` resets the image
+entrypoint. Other overrides receive the job command and its arguments; wrappers
+must run that command. Recognized shell entrypoints accept no arguments or
+`-c` and receive the command as a quoted `-c` expression instead. Unlike GitLab Runner, Nodra does not stream the job
+script to the entrypoint's stdin. Entrypoint values are not variable-expanded.
+Without an override, Nodra retains its existing behavior of starting the shell
+directly rather than using the image's default entrypoint.
 
 GitLab scripts default to `sh`. Use `--shell bash` (or an executable path) with
 `validate`, `plan`, or `run` to select another POSIX-style shell; the executable

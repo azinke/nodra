@@ -92,7 +92,7 @@ func TestLowerCommandFlattensAllScriptSections(t *testing.T) {
 
 func TestImageNameBoundsVariableExpansion(t *testing.T) {
 	image := strings.Repeat("x", MaxSourceBytes+1)
-	if _, err := imageName("$IMAGE", map[string]string{"IMAGE": image}); err == nil {
+	if _, _, err := imageValue("$IMAGE", map[string]string{"IMAGE": image}); err == nil {
 		t.Fatal("image variable expansion exceeded the configured size bound")
 	}
 }
@@ -100,16 +100,46 @@ func TestImageNameBoundsVariableExpansion(t *testing.T) {
 func TestImageNameRejectsEmptyExpansion(t *testing.T) {
 	for _, value := range []any{"$IMAGE", map[string]any{"name": "$IMAGE"}} {
 		for _, replacement := range []string{"", "  "} {
-			if _, err := imageName(value, map[string]string{"IMAGE": replacement}); err == nil {
+			if _, _, err := imageValue(value, map[string]string{"IMAGE": replacement}); err == nil {
 				t.Fatal("an empty expanded image must not select local execution")
 			}
-			if _, err := imageName("$MISSING", nil); err == nil {
+			if _, _, err := imageValue("$MISSING", nil); err == nil {
 				t.Fatal("an unresolved image must not select local execution")
 			}
-			if got, err := imageName("registry/$MISSING:tag", nil); err != nil || got != "registry/:tag" {
+			if got, _, err := imageValue("registry/$MISSING:tag", nil); err != nil || got != "registry/:tag" {
 				t.Fatalf("image with undefined variable = %q, %v", got, err)
 			}
 		}
+	}
+}
+
+func TestImageEntrypointParsing(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		value      any
+		entrypoint []string
+		wantErr    bool
+	}{
+		{name: "string image", value: "alpine"},
+		{name: "reset", value: map[string]any{"name": "alpine", "entrypoint": []any{""}}, entrypoint: []string{""}},
+		{name: "command and arguments", value: map[string]any{"name": "alpine", "entrypoint": []any{"/bin/sh", "-c", "$LITERAL"}}, entrypoint: []string{"/bin/sh", "-c", "$LITERAL"}},
+		{name: "empty", value: map[string]any{"name": "alpine", "entrypoint": []any{}}, wantErr: true},
+		{name: "null", value: map[string]any{"name": "alpine", "entrypoint": nil}, wantErr: true},
+		{name: "scalar", value: map[string]any{"name": "alpine", "entrypoint": "sh"}, wantErr: true},
+		{name: "non-string", value: map[string]any{"name": "alpine", "entrypoint": []any{"sh", 1}}, wantErr: true},
+		{name: "reset with argument", value: map[string]any{"name": "alpine", "entrypoint": []any{"", "arg"}}, wantErr: true},
+		{name: "NUL", value: map[string]any{"name": "alpine", "entrypoint": []any{"sh\x00"}}, wantErr: true},
+		{name: "unknown option", value: map[string]any{"name": "alpine", "entrypoint": []any{""}, "docker": "x"}, wantErr: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			name, entrypoint, err := imageValue(test.value, map[string]string{"LITERAL": "expanded"})
+			if (err != nil) != test.wantErr {
+				t.Fatalf("error = %v, wantErr %t", err, test.wantErr)
+			}
+			if !test.wantErr && (name != "alpine" || !reflect.DeepEqual(entrypoint, test.entrypoint)) {
+				t.Fatalf("image = %q, entrypoint = %#v", name, entrypoint)
+			}
+		})
 	}
 }
 

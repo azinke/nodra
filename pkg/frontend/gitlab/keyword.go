@@ -119,7 +119,7 @@ func lowerKeywords(name string, raw map[string]any, env map[string]string, shell
 			unavailable("run:step", "a predefined or remote step runner")
 		}
 		job.Action.Env = env
-		job.Action.Image, err = imageName(raw["image"], env)
+		job.Action.Image, job.Action.ImageEntrypoint, err = imageValue(raw["image"], env)
 	} else if value, exists := raw["trigger"]; exists {
 		if _, err := parseTrigger(value); err != nil {
 			return job, warnings, err
@@ -130,7 +130,7 @@ func lowerKeywords(name string, raw map[string]any, env map[string]string, shell
 		job.Trigger, err = metadata.trigger(name, value, env, forwarding.YAML, forwarding.Pipeline)
 		job.Action.Env = env
 		if err == nil {
-			job.Action.Image, err = imageName(raw["image"], env)
+			job.Action.Image, job.Action.ImageEntrypoint, err = imageValue(raw["image"], env)
 		}
 	} else {
 		job.Action, err = lowerCommand(raw, env, shell)

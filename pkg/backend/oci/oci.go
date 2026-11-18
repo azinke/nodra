@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -95,6 +96,22 @@ func (backend *Backend) check(ctx context.Context, job workflow.Job, workspace s
 		if strings.IndexByte(arg, 0) >= 0 {
 			add("oci.command.argument", "container arguments must not contain NUL bytes")
 			break
+		}
+	}
+	if len(job.Action.ImageEntrypoint) > 0 {
+		if job.Action.ImageEntrypoint[0] == "" && len(job.Action.ImageEntrypoint) != 1 {
+			add("oci.image.entrypoint", "an empty container entrypoint must be the only entry")
+		}
+		if shellEntrypoint(job.Action.ImageEntrypoint[0]) &&
+			len(job.Action.ImageEntrypoint) > 1 &&
+			(len(job.Action.ImageEntrypoint) != 2 || job.Action.ImageEntrypoint[1] != "-c") {
+			add("oci.image.entrypoint", "shell entrypoints support only an optional -c argument")
+		}
+		for _, arg := range job.Action.ImageEntrypoint {
+			if strings.ContainsRune(arg, 0) {
+				add("oci.image.entrypoint", "container entrypoint entries must not contain NUL bytes")
+				break
+			}
 		}
 	}
 	jobEnvironment := cloneEnvironment(backend.environment)
@@ -239,6 +256,7 @@ type container struct {
 
 func containerArguments(job workflow.Job, target container, variables []string, offline bool) []string {
 	args := []string{"run", "--rm", "--init"}
+	entrypoint := job.Action.ImageEntrypoint
 	if target.name != "" {
 		args = append(args, "--name", target.name)
 	}
@@ -255,8 +273,38 @@ func containerArguments(job workflow.Job, target container, variables []string, 
 	for _, name := range variables {
 		args = append(args, "--env", name)
 	}
+	if len(entrypoint) > 0 {
+		args = append(args, "--entrypoint", entrypoint[0], job.Action.Image)
+		args = append(args, entrypoint[1:]...)
+		if shellEntrypoint(entrypoint[0]) {
+			if len(entrypoint) == 1 || entrypoint[len(entrypoint)-1] != "-c" {
+				args = append(args, "-c")
+			}
+			return append(args, shellCommand(job.Action))
+		}
+		args = append(args, job.Action.Path)
+		return append(args, job.Action.Args...)
+	}
 	args = append(args, "--entrypoint", job.Action.Path, job.Action.Image)
 	return append(args, job.Action.Args...)
+}
+
+func shellEntrypoint(name string) bool {
+	switch path.Base(name) {
+	case "sh", "bash", "dash", "ash", "ksh", "zsh":
+		return true
+	default:
+		return false
+	}
+}
+
+// Shell entrypoints interpret the command as one shell expression, not argv.
+func shellCommand(command workflow.Command) string {
+	args := append([]string{command.Path}, command.Args...)
+	for i, arg := range args {
+		args[i] = "'" + strings.ReplaceAll(arg, "'", "'\"'\"'") + "'"
+	}
+	return "exec " + strings.Join(args, " ")
 }
 
 func (backend *Backend) runtimePath() (string, error) {

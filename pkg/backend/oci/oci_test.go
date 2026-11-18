@@ -1,6 +1,7 @@
 package oci
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -73,6 +74,25 @@ func TestImageCheckRequiresRuntimeAndWorkspaceBoundedWorkdir(t *testing.T) {
 	}
 }
 
+func TestImageCheckRejectsInvalidEntrypoint(t *testing.T) {
+	workspace := t.TempDir()
+	fakeRuntime := filepath.Join(workspace, "runtime")
+	if err := os.WriteFile(fakeRuntime, []byte(""), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	backend, err := New(&localBackend{}, Options{Workspace: workspace, Runtime: fakeRuntime})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entrypoint := range [][]string{{"", "arg"}, {"/wrapper", "bad\x00arg"}, {"sh", "-c", "ignored"}, {"sh", "-lc"}} {
+		job := workflow.Job{ID: "image", Action: workflow.Command{Path: "sh", Image: "alpine", ImageEntrypoint: entrypoint}}
+		diagnostics, err := backend.Check(context.Background(), job)
+		if err != nil || len(diagnostics) != 1 || diagnostics[0].Code != "oci.image.entrypoint" {
+			t.Fatalf("entrypoint %#v: diagnostics = %#v, error = %v", entrypoint, diagnostics, err)
+		}
+	}
+}
+
 func TestNewRequiresLocalBackend(t *testing.T) {
 	if _, err := New(nil, Options{}); err == nil || errors.Is(err, context.Canceled) {
 		t.Fatalf("New(nil) error = %v", err)
@@ -100,6 +120,72 @@ func TestContainerArgumentsPreserveOfflineAndSecretRedactionBoundary(t *testing.
 
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("container arguments = %#v, want %#v", got, want)
+	}
+}
+
+func TestContainerEntrypointOverrides(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		entrypoint []string
+		want       []string
+	}{
+		{"reset", []string{""}, []string{"run", "--rm", "--init", "--mount", "type=bind,source=/work,target=/workspace", "--workdir", "/workspace", "--entrypoint", "", "alpine", "sh", "-e", "-c", "echo ok"}},
+		{"custom", []string{"/bin/sh", "-c"}, []string{"run", "--rm", "--init", "--mount", "type=bind,source=/work,target=/workspace", "--workdir", "/workspace", "--entrypoint", "/bin/sh", "alpine", "-c", "exec 'sh' '-e' '-c' 'echo ok'"}},
+		{"shell", []string{"/bin/sh"}, []string{"run", "--rm", "--init", "--mount", "type=bind,source=/work,target=/workspace", "--workdir", "/workspace", "--entrypoint", "/bin/sh", "alpine", "-c", "exec 'sh' '-e' '-c' 'echo ok'"}},
+		{"wrapper", []string{"/wrapper", "--flag"}, []string{"run", "--rm", "--init", "--mount", "type=bind,source=/work,target=/workspace", "--workdir", "/workspace", "--entrypoint", "/wrapper", "alpine", "--flag", "sh", "-e", "-c", "echo ok"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			job := workflow.Job{Action: workflow.Command{Image: "alpine", ImageEntrypoint: test.entrypoint, Path: "sh", Args: []string{"-e", "-c", "echo ok"}}}
+			got := containerArguments(job, container{workspace: "/work", directory: "/workspace"}, nil, false)
+			if !reflect.DeepEqual(got, test.want) {
+				t.Fatalf("arguments = %#v, want %#v", got, test.want)
+			}
+		})
+	}
+}
+
+func TestImageExecutionRunsEntrypointCommand(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake OCI runtime uses a POSIX executable")
+	}
+	fakeRuntime := filepath.Join(t.TempDir(), "fake-runtime")
+	script := `#!/bin/sh
+[ "$1" = run ] || exit 0
+while [ "$1" != "--entrypoint" ]; do shift; done
+shift
+case "$1" in
+  /bin/sh) shift 2; exec /bin/sh "$@" ;;
+  /usr/bin/env) shift 2; exec /usr/bin/env "$@" ;;
+  *) exit 90 ;;
+esac
+`
+	if err := os.WriteFile(fakeRuntime, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	backend, err := New(&localBackend{}, Options{Workspace: t.TempDir(), Runtime: fakeRuntime, Environment: map[string]string{"PATH": ""}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		entrypoint []string
+		path       string
+		args       []string
+		output     string
+		exitCode   int
+	}{
+		{[]string{"/bin/sh", "-c"}, "/bin/sh", []string{"-e", "-c", "printf '%s\\n' \"it's working\"; exit 7"}, "it's working\n", 7},
+		{[]string{"/bin/sh"}, "/bin/sh", []string{"-e", "-c", "printf '%s\\n' \"it's working\"; exit 7"}, "it's working\n", 7},
+		{[]string{"/usr/bin/env"}, "/bin/echo", []string{"hello", "world"}, "hello world\n", 0},
+		{[]string{"/bin/sh", "-c"}, "/bin/echo", []string{"hello", "world"}, "hello world\n", 0},
+	} {
+		job := workflow.Job{ID: "image", Action: workflow.Command{
+			Image: "alpine", ImageEntrypoint: test.entrypoint, Path: test.path, Args: test.args,
+		}}
+		var output bytes.Buffer
+		result, err := backend.Execute(context.Background(), engine.JobInvocation{Job: job}, engine.JobOutput{Stdout: &output})
+		if err != nil || result.ExitCode != test.exitCode || output.String() != test.output {
+			t.Fatalf("entrypoint %#v: result = %#v, output = %q, error = %v", test.entrypoint, result, output.String(), err)
+		}
 	}
 }
 

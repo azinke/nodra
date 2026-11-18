@@ -179,6 +179,9 @@ func inheritedCommand(defaults, command workflow.Command) workflow.Command {
 	command.Env = env
 	if command.Image == "" {
 		command.Image = defaults.Image
+		if command.ImageEntrypoint == nil {
+			command.ImageEntrypoint = append([]string(nil), defaults.ImageEntrypoint...)
+		}
 	}
 	if command.Dir == "" {
 		command.Dir = defaults.Dir
