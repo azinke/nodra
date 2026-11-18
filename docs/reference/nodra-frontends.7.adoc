@@ -110,7 +110,7 @@ Inputs::
 A separated `spec:inputs` header supports `string`, `number`, `boolean`, and `array` types, required/default values, options, regex, and descriptions (up to 20 inputs per file). `include:inputs` is scoped to that include occurrence. `$++[[++ inputs.name ++]]++` preserves a whole value's type and splices array inputs in lists; embedded interpolation produces strings. The supported functions are `expand++_++vars` and `truncate(offset, length)`. Input rules and component contexts remain unsupported. Job-level `inputs` is rejected: although the pinned editor schema has a job-keyword shape for it, the supported runtime input scopes here are only `spec:inputs` and `include:inputs`. This does not imply support for `trigger:inputs` or `run`-step inputs.
 
 Defaults and variables::
-`default` keys `image`, `before++_++script`, `after++_++script`, `retry`, `timeout`, `interruptible`, `cache`, and `artifacts` (root `cache` is accepted as the legacy global default); `inherit:default` and `inherit:variables` independently accept booleans or lists to select inherited defaults and top-level variables. Explicit job keywords and supplied pipeline variables are preserved. Root variables support `value`, `description`, `options`, and `expand`; job variables support `value` and `expand`. Scalar YAML values are converted to strings. `--env NAME=VALUE` supplies higher-precedence pipeline variables. `default:variables`, scalar `inherit` selectors, and rule variable `+{value: ...}+` mappings are Nodra extensions.
+`default` keys `image`, `services`, `before++_++script`, `after++_++script`, `retry`, `timeout`, `interruptible`, `cache`, and `artifacts` (root `cache` and `services` are accepted as legacy global defaults); `inherit:default` and `inherit:variables` independently accept booleans or lists to select inherited defaults and top-level variables. Explicit job keywords and supplied pipeline variables are preserved. Root variables support `value`, `description`, `options`, and `expand`; job variables support `value` and `expand`. Scalar YAML values are converted to strings. `--env NAME=VALUE` supplies higher-precedence pipeline variables. `default:variables`, scalar `inherit` selectors, and rule variable `+{value: ...}+` mappings are Nodra extensions.
 
 Pipeline and jobs::
 `stages`, `workflow:name`, `workflow:rules`, `workflow:auto++_++cancel`, job `description`, `stage`, `script`, `before++_++script`, `after++_++script`, `image`/`image:name`/`image:entrypoint`, `extends`, `variables`, `parallel`/`parallel:matrix`, `resource++_++group`, and `interruptible`. Script and stage arrays can be nested up to 10 levels (including the outer array), with at most 100,000 values. `extends` supports up to 11 inheritance links. The default stages are `.pre`, `build`, `test`, `deploy`, `.post`.
@@ -154,13 +154,63 @@ script to the entrypoint's stdin. Entrypoint values are not variable-expanded.
 Without an override, Nodra retains its existing behavior of starting the shell
 directly rather than using the image's default entrypoint.
 
+Service containers::
+`services` accepts up to 100 image strings or mappings with `name`, optional
+`alias`, and optional `variables`, at the job, `default`, or deprecated root
+scope. A job's list replaces its inherited list; `services: ++[]++` disables it.
+`inherit:default` selects whether defaults apply. A null service list removes an
+extended list and then permits default inheritance; null list entries are skipped.
+If root and `default` both specify services, Nodra uses `default` (GitLab normally
+rejects this combination).
+
+Image names are at most 512 bytes and support registry paths with numeric ports,
+tags, and SHA-256 digests;
+IPv6 registry addresses and other digest algorithms are not supported. Service
+values use Runner-style expansion of eligible job variables; variables with
+`expand: false` remain literal. Unresolved references that remain in an image
+name are rejected. Following GitLab Runner's
+https://docs.gitlab.com/ci/services/#accessing-the-services[image-derived aliases],
+the registry port, tag, and digest are removed, then slashes become `__` and `-`
+for the primary and secondary aliases. `alias` is a string of names separated by
+commas or whitespace, with at most 100 explicit names. Nodra also expands job
+variables in aliases, an extension beyond GitLab's documented alias syntax.
+Aliases must be ASCII hostnames (underscores permitted), at most 253 bytes with
+labels of at most 63 bytes; `build` is reserved for the job container. Invalid or
+reserved image-derived aliases are skipped with a warning; specify a valid
+explicit alias if none remains. Duplicate aliases on one service are collapsed
+case-insensitively. When services compete for an alias, the first wins with a
+warning; a service with no remaining alias is skipped.
+
+Service `variables` are scalar values, converted to strings, and apply only to
+that service. Values are expanded once against the Runner-expanded job variables
+plus the raw variables of that service, with service values taking precedence.
+Unknown references become empty, `$$` produces a literal `$`, and expansion is
+not recursive. Values are retained in the workflow and plan JSON, not stored as
+secret bindings. `entrypoint`, `command`, `pull++_++policy`, `docker`,
+`kubernetes`, `ports`, and other service options are explicitly rejected.
+
+OCI service jobs require a job image and cannot combine services with `run`
+steps or pre-source hooks; the local backend does not run services. The job and
+services share a network and the `/workspace` mount, and services can reach the
+job as `build`. The runtime passes the job's non-secret environment plus each
+service's overrides; secret-provider bindings are not forwarded, and references
+to those bindings in service values are rejected. Service-specific variables
+and secret-binding destinations on service jobs cannot use OCI-client control
+names (case-insensitive): `PATH`, `HOME`, `TMPDIR`, `HTTP++_++PROXY`,
+`HTTPS++_++PROXY`, `ALL++_++PROXY`, `NO++_++PROXY`,
+`REGISTRY++_++AUTH++_++FILE`, `STORAGE++_++DRIVER`,
+`STORAGE++_++OPTS`, or names beginning `DOCKER++_++`, `CONTAINER++_++`,
+`CONTAINERS++_++`, `PODMAN++_++`, or `XDG++_++`. Service readiness is the
+script's responsibility: the runtime does not wait for a service health check
+before running `before++_++script` or `script`.
+
 GitLab scripts default to `sh`. Use `--shell bash` (or an executable path) with
 `validate`, `plan`, or `run` to select another POSIX-style shell; the executable
 must be available locally or in the job image. The Go frontend API also accepts
 `gitlab.Frontend++{++Shell: "bash"}`.
 
-Root and job keywords have distinct scopes: `services` is a
-reserved global keyword and unsupported, root `cache` is the legacy global cache default, while `environment` and `description`
+Root and job keywords have distinct scopes: root `services` and `cache` are
+legacy global defaults, while `environment` and `description`
 remain available for ordinary jobs. `$schema` is accepted as a string metadata
 field and has no execution effect. The legacy job named `pages` is recognized,
 but actual Pages publication remains capability-gated. YAML
@@ -176,7 +226,7 @@ as jobs; executable jobs must still use supported keywords after inheritance.
 |Partial |The forms in the feature table above; the frontend deliberately supports only a strict subset of each schema keyword's GitLab behavior.
 |Local capabilities |Routing, selection, inline steps, child runs, hooks, secrets and coverage below.
 |Service-gated |Release/Pages publication, identity issuance/federation, DAST and external secrets.
-|Unsupported |Service containers, job `inputs`, other custom YAML tags and hosted retry categories.
+|Unsupported |Job `inputs`, other custom YAML tags and hosted retry categories.
 |===
 
 The root `retry` and `timeout` keywords, `default:variables`, and rule
@@ -260,8 +310,8 @@ jobs. `before++_++script` and `script` share a shell;
 `after++_++script` runs in a fresh shell and does not change the job exit status.
 
 The frontend rejects unsupported include rule keys and input forms.
-Service containers, hosted interactive manual gates, and GitLab-hosted
-execution services are not implemented. Local
+Hosted interactive manual gates and GitLab-hosted execution services are not
+implemented. Local
 delayed jobs wait without holding an execution slot and become eligible after
 their dependencies/stage are ready; their `start++_++in` timer is cancellable with
 the run. Delays must be from 1 second to 1 week and must be paired with

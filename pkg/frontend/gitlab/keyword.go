@@ -17,7 +17,7 @@ var stepNamePattern = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
 
 // lowerKeywords keeps unavailable hosted capabilities in the workflow so that
 // planning cannot accidentally turn a deployment or publication into a script.
-func lowerKeywords(name string, raw map[string]any, env map[string]string, shell string, metadata *lowerMetadata, forwarding triggerVariables) (workflow.Job, []workflow.Diagnostic, error) {
+func lowerKeywords(name string, raw map[string]any, env map[string]string, definitions map[string]variable, shell string, metadata *lowerMetadata, forwarding triggerVariables) (workflow.Job, []workflow.Diagnostic, error) {
 	job := workflow.Job{}
 	if env == nil {
 		env = make(map[string]string)
@@ -28,7 +28,7 @@ func lowerKeywords(name string, raw map[string]any, env map[string]string, shell
 			return job, warnings, errors.New("trigger dependencies require unsupported cross-pipeline artifact transfer")
 		}
 		for _, key := range []string{
-			"script", "before_script", "after_script", "image", "tags", "retry", "timeout", "resource_group",
+			"script", "before_script", "after_script", "image", "services", "tags", "retry", "timeout", "resource_group",
 			"artifacts", "cache", "hooks", "secrets", "environment", "coverage",
 			"release", "pages", "publish", "id_tokens", "identity", "dast_configuration",
 		} {
@@ -134,6 +134,19 @@ func lowerKeywords(name string, raw map[string]any, env map[string]string, shell
 		}
 	} else {
 		job.Action, err = lowerCommand(raw, env, shell)
+	}
+	if err != nil {
+		return job, warnings, err
+	}
+	if job.Action.Image != "" {
+		env["CI_JOB_IMAGE"] = job.Action.Image
+	}
+	if value, exists := raw["services"]; exists {
+		var messages []string
+		job.Services, messages, err = serviceValues(value, env, definitions, job.Secrets)
+		for _, message := range messages {
+			warnings = append(warnings, warning("gitlab.services.alias", message, name))
+		}
 	}
 	return job, warnings, err
 }

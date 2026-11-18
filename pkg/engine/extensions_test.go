@@ -217,6 +217,95 @@ func TestOrderedStepsRetryWholeJobAndInheritDefaults(t *testing.T) {
 	}
 }
 
+func TestServicesRejectStepsAndPreSourceHooks(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		steps []workflow.Step
+		hooks *workflow.Hooks
+	}{
+		{name: "steps", steps: []workflow.Step{{Command: workflow.Command{Path: "sh"}}}},
+		{name: "pre-source hooks", hooks: &workflow.Hooks{PreGetSources: []workflow.Command{{Path: "sh"}}}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			runner := extensionEngine(t, &fakeBackend{}, Options{})
+			graph := newWorkflow(t, workflow.Job{
+				ID: "job", Action: workflow.Command{Path: "sh", Image: "client"},
+				Services: []workflow.Service{{Image: "postgres"}}, Steps: test.steps, Hooks: test.hooks,
+			})
+			result, err := runner.Plan(context.Background(), PlanRequest{Workflow: graph, Backend: "fake"})
+			if err != nil || result.Plan != nil {
+				t.Fatalf("plan = %#v, %v", result, err)
+			}
+			for _, diagnostic := range result.Diagnostics {
+				if diagnostic.Code == "plan.services.unsupported" {
+					return
+				}
+			}
+			t.Fatalf("missing service lifecycle diagnostic: %#v", result.Diagnostics)
+		})
+	}
+}
+
+func TestServiceTimeoutPreservesCleanupFailure(t *testing.T) {
+	var calls atomic.Int32
+	backend := extensionBackend{execute: func(ctx context.Context, _ JobInvocation, _ JobOutput) (JobResult, error) {
+		calls.Add(1)
+		<-ctx.Done()
+		return JobResult{}, fmt.Errorf("%w: service removal failed", ErrWorkspaceBusy)
+	}}
+	runner := extensionEngine(t, backend, Options{})
+	graph := newWorkflow(t, workflow.Job{
+		ID: "job", Action: workflow.Command{Path: "sh", Image: "client", Timeout: 50 * time.Millisecond},
+		Services: []workflow.Service{{Image: "postgres"}}, Retries: 1,
+		RetryPolicy: &workflow.RetryPolicy{When: []workflow.FailureKind{workflow.FailureJobTimeout}},
+	})
+	result, err := runner.Run(context.Background(), plan(t, runner, graph), RunOptions{})
+	if !errors.Is(err, ErrWorkspaceBusy) || len(result.Jobs[0].Attempts) != 1 ||
+		finalFailureKind(&result.Jobs[0]) != workflow.FailureInfrastructure || calls.Load() != 1 {
+		t.Fatalf("cleanup failure = %#v, %v, calls=%d", result, err, calls.Load())
+	}
+}
+
+func TestChildServiceTimeoutPreservesCleanupFailure(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		cleanupFail bool
+		wantErr     error
+		wantFailure workflow.FailureKind
+		wantCalls   int32
+	}{
+		{name: "cleanup failure", cleanupFail: true, wantErr: ErrWorkspaceBusy, wantFailure: workflow.FailureInfrastructure, wantCalls: 1},
+		{name: "ordinary timeout", wantFailure: workflow.FailureJobTimeout, wantCalls: 2},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var calls atomic.Int32
+			backend := extensionBackend{execute: func(ctx context.Context, _ JobInvocation, _ JobOutput) (JobResult, error) {
+				calls.Add(1)
+				<-ctx.Done()
+				if test.cleanupFail {
+					return JobResult{}, fmt.Errorf("%w: service removal failed", ErrWorkspaceBusy)
+				}
+				return JobResult{}, ctx.Err()
+			}}
+			runner := extensionEngine(t, backend, Options{})
+			child := newWorkflow(t, workflow.Job{
+				ID: "job", Action: workflow.Command{Path: "sh", Image: "client"},
+				Services: []workflow.Service{{Image: "postgres"}},
+			})
+			parent := newWorkflow(t, workflow.Job{
+				ID: "trigger", Action: workflow.Command{Timeout: 50 * time.Millisecond},
+				Trigger: &workflow.Trigger{Workflow: &child, Strategy: "mirror"}, Retries: 1,
+				RetryPolicy: &workflow.RetryPolicy{When: []workflow.FailureKind{workflow.FailureJobTimeout}},
+			})
+			result, err := runner.Run(context.Background(), plan(t, runner, parent), RunOptions{})
+			if !errors.Is(err, test.wantErr) || len(result.Jobs[0].Attempts) != int(test.wantCalls) ||
+				finalFailureKind(&result.Jobs[0]) != test.wantFailure || calls.Load() != test.wantCalls {
+				t.Fatalf("child timeout = %#v, %v, calls=%d", result, err, calls.Load())
+			}
+		})
+	}
+}
+
 func TestStepsShareTimeoutAndStopAfterFailure(t *testing.T) {
 	var calls atomic.Int32
 	backend := extensionBackend{execute: func(ctx context.Context, _ JobInvocation, _ JobOutput) (JobResult, error) {

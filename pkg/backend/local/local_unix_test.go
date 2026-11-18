@@ -76,6 +76,7 @@ func TestCheckValidatesWithoutExecutionAndExecuteReturnsExitStatus(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	invalid := workflow.Job{ID: "missing", Action: workflow.Command{Path: "no-such-local-backend-command"}}
 	diagnostics, err := backend.Check(context.Background(), invalid)
 	if err != nil {
@@ -136,6 +137,24 @@ func TestCheckValidatesWithoutExecutionAndExecuteReturnsExitStatus(t *testing.T)
 	_, err = backend.Execute(context.Background(), engine.JobInvocation{Job: invalidExecutable}, engine.JobOutput{})
 	if !errors.Is(err, syscall.ENOEXEC) {
 		t.Fatalf("Execute launch error = %v, want exec format error", err)
+	}
+}
+
+func TestServiceContainersRequireOCIBackend(t *testing.T) {
+	backend, err := New(Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	job := workflow.Job{
+		ID: "job", Action: workflow.Command{Path: "/bin/true"},
+		Services: []workflow.Service{{Image: "postgres"}},
+	}
+	diagnostics, err := backend.Check(context.Background(), job)
+	if err != nil || len(diagnostics) != 1 || diagnostics[0].Code != "local.services.unsupported" {
+		t.Fatalf("diagnostics = %#v, error = %v", diagnostics, err)
+	}
+	if _, err := backend.Execute(context.Background(), engine.JobInvocation{Job: job}, engine.JobOutput{}); err == nil {
+		t.Fatal("local backend executed a job with services")
 	}
 }
 

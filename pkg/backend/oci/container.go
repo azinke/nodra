@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os/exec"
 	"strings"
@@ -33,45 +34,76 @@ func containerName(runID string) (string, error) {
 	return "nod-" + prefix + "-" + hex.EncodeToString(suffix[:]), nil
 }
 
-// cleanup force-removes a job container, whose runtime client may exit (or
-// be killed on cancellation) before the container stops. Only once removal is
-// confirmed, so nothing writes to it anymore, files the container created in
-// an attempt workspace are given back to the user so it can be removed. An
-// attempt workspace whose container may still run is reported busy.
-func (backend *Backend) cleanup(runtimePath, name, image, workspace string, isolated bool) error {
+// cleanup removes all containers before restoring ownership of their shared
+// workspace. An attempt workspace whose containers may still run is busy.
+func (backend *Backend) cleanup(runtimePath, name, image, workspace string, isolated bool, environment []string, resources serviceResources) error {
 	ctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
 	defer cancel()
-	if err := removeContainers(ctx, runtimePath, name); err != nil {
-		if !isolated {
-			return nil
+	containerErr := removeContainers(ctx, runtimePath, environment, name)
+	for index := len(resources.containers) - 1; index >= 0; index-- {
+		containerErr = errors.Join(containerErr, removeContainers(ctx, runtimePath, environment, resources.containers[index]))
+	}
+	var networkErr error
+	if resources.network != "" {
+		networkErr = removeNetwork(ctx, runtimePath, environment, resources.network)
+	}
+	if containerErr != nil {
+		if isolated {
+			return errors.Join(fmt.Errorf("%w: %v", engine.ErrWorkspaceBusy, containerErr), networkErr)
 		}
-		return fmt.Errorf("%w: %v", engine.ErrWorkspaceBusy, err)
+		if resources.network != "" {
+			return errors.Join(containerErr, networkErr)
+		}
+		// Preserve the existing shared-workspace behavior for jobs without services.
+		return nil
 	}
 	if !isolated || !foreignOwned(workspace) {
-		return nil
+		return networkErr
 	}
 	// Restoring the owner of the mount point itself is correct for rootful
 	// runtimes (the host user) and rootless ones (container root is the user).
-	_ = exec.CommandContext(ctx, runtimePath, "run", "--rm", "--pull=never", "--user", "0",
+	command := exec.CommandContext(ctx, runtimePath, "run", "--rm", "--pull=never", "--user", "0",
 		"--mount", "type=bind,source="+workspace+",target="+containerWorkspace,
 		"--entrypoint", "sh", image, "-c", `chown -R "$(stat -c %u:%g "$1")" "$1"`, "sh", containerWorkspace,
-	).Run()
-	return nil
+	)
+	command.Env = environment
+	command.WaitDelay = cleanupGracePeriod
+	if err := command.Run(); err != nil {
+		return errors.Join(networkErr, fmt.Errorf("restore OCI workspace ownership: %w", err))
+	}
+	return networkErr
+}
+
+func removeNetwork(ctx context.Context, runtimePath string, environment []string, network string) error {
+	command := exec.CommandContext(ctx, runtimePath, "network", "rm", network)
+	command.Env = environment
+	command.WaitDelay = cleanupGracePeriod
+	output, err := command.CombinedOutput()
+	message := strings.ToLower(string(output))
+	name := strings.ToLower(network)
+	if err == nil || strings.Contains(message, "no such network: "+name) ||
+		strings.Contains(message, "network "+name+" not found") ||
+		strings.Contains(message, "unable to find network with name or id "+name+": network not found") {
+		return nil
+	}
+	return fmt.Errorf("remove service network %s: %v: %s", network, err, strings.TrimSpace(string(output)))
 }
 
 // removeContainers force-removes containers by name or ID. Containers that
 // no longer exist, such as those already removed by --rm, count as removed.
-func removeContainers(ctx context.Context, runtimePath string, containers ...string) error {
-	output, err := exec.CommandContext(ctx, runtimePath, append([]string{"rm", "--force"}, containers...)...).CombinedOutput()
+func removeContainers(ctx context.Context, runtimePath string, environment []string, containers ...string) error {
+	command := exec.CommandContext(ctx, runtimePath, append([]string{"rm", "--force"}, containers...)...)
+	command.Env = environment
+	command.WaitDelay = cleanupGracePeriod
+	output, err := command.CombinedOutput()
 	if err == nil || strings.Contains(strings.ToLower(string(output)), "no such container") && len(containers) == 1 {
 		return nil
 	}
 	return fmt.Errorf("remove container %s: %v: %s", strings.Join(containers, " "), err, strings.TrimSpace(string(output)))
 }
 
-// RemoveRunContainers force-removes containers labeled with any of runIDs.
-// It fails when the runtime is unavailable, since containers cannot then be
-// confirmed absent.
+// RemoveRunContainers force-removes containers and service networks labeled
+// with any of runIDs. It fails when their removal cannot be confirmed.
 func (backend *Backend) RemoveRunContainers(ctx context.Context, runIDs []string) error {
 	if len(runIDs) == 0 {
 		return nil
@@ -80,17 +112,32 @@ func (backend *Backend) RemoveRunContainers(ctx context.Context, runIDs []string
 	if err != nil {
 		return err
 	}
+	environment := environmentList(backend.environment)
 	for _, runID := range runIDs {
-		listed, err := exec.CommandContext(ctx, runtimePath, "ps", "--all", "--quiet", "--filter", "label="+runLabel+"="+runID).Output()
+		command := exec.CommandContext(ctx, runtimePath, "ps", "--all", "--quiet", "--filter", "label="+runLabel+"="+runID)
+		command.Env = environment
+		command.WaitDelay = cleanupGracePeriod
+		listed, err := command.Output()
 		if err != nil {
 			return fmt.Errorf("list containers of run %s: %w", runID, err)
 		}
 		ids := strings.Fields(string(listed))
-		if len(ids) == 0 {
-			continue
+		if len(ids) > 0 {
+			if err := removeContainers(ctx, runtimePath, environment, ids...); err != nil {
+				return fmt.Errorf("run %s: %w", runID, err)
+			}
 		}
-		if err := removeContainers(ctx, runtimePath, ids...); err != nil {
-			return fmt.Errorf("run %s: %w", runID, err)
+		command = exec.CommandContext(ctx, runtimePath, "network", "ls", "--quiet", "--filter", "label="+runLabel+"="+runID)
+		command.Env = environment
+		command.WaitDelay = cleanupGracePeriod
+		listed, err = command.Output()
+		if err != nil {
+			return fmt.Errorf("list service networks of run %s: %w", runID, err)
+		}
+		for _, network := range strings.Fields(string(listed)) {
+			if err := removeNetwork(ctx, runtimePath, environment, network); err != nil {
+				return fmt.Errorf("run %s: %w", runID, err)
+			}
 		}
 	}
 	return nil

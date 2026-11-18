@@ -19,12 +19,12 @@ var (
 	variableNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 	topLevelKeywords    = set(
 		"$schema", "stages", "variables", "default", "include", "workflow",
-		"image", "before_script", "after_script", "cache",
+		"image", "before_script", "after_script", "cache", "services",
 	)
 	topLevelExtensions               = set("retry", "timeout")
-	defaultKeywords                  = set("image", "before_script", "after_script", "retry", "timeout", "variables", "interruptible", "cache", "artifacts", "tags", "hooks", "id_tokens")
+	defaultKeywords                  = set("image", "before_script", "after_script", "retry", "timeout", "variables", "interruptible", "cache", "artifacts", "tags", "hooks", "id_tokens", "services")
 	needKeywords                     = set("job", "optional", "artifacts")
-	knownUnsupportedTopLevelKeywords = set("services", "spec")
+	knownUnsupportedTopLevelKeywords = set("spec")
 	topLevelSpecialJobs              = set()
 	jobKeywords                      = set(
 		"script", "stage", "extends", "variables", "before_script", "after_script",
@@ -33,10 +33,10 @@ var (
 		"artifacts", "dependencies", "cache",
 		"only", "except", "environment", "tags", "trigger", "release",
 		"coverage", "dast_configuration", "secrets", "id_tokens", "identity",
-		"hooks", "pages", "run", "publish",
+		"hooks", "pages", "run", "publish", "services",
 	)
 	knownUnsupportedJobKeywords = set(
-		"services", "inputs",
+		"inputs",
 	)
 )
 
@@ -122,9 +122,15 @@ func lower(
 	if defaults == nil {
 		defaults = make(map[string]any)
 	}
-	for _, key := range []string{"image", "before_script", "after_script", "retry", "timeout", "interruptible", "cache"} {
+	if _, err := parseServices(config["services"]); err != nil {
+		return nil, []workflow.Diagnostic{diagnostic("gitlab.services.invalid", err.Error(), "")}
+	}
+	if _, err := parseServices(defaults["services"]); err != nil {
+		return nil, []workflow.Diagnostic{diagnostic("gitlab.default.invalid", err.Error(), "")}
+	}
+	for _, key := range []string{"image", "before_script", "after_script", "retry", "timeout", "interruptible", "cache", "services"} {
 		if value, ok := config[key]; ok && isTopLevelKeyword(config, key) {
-			if _, exists := defaults[key]; !exists {
+			if existing, exists := defaults[key]; !exists || key == "services" && existing == nil {
 				defaults[key] = value
 			}
 		}
@@ -197,6 +203,9 @@ func lower(
 			if knownUnsupportedJobKeywords[key] {
 				return nil, []workflow.Diagnostic{diagnostic("gitlab.keyword.unsupported", fmt.Sprintf("job keyword %q is not supported in this milestone", key), name)}
 			}
+		}
+		if _, err := parseServices(job.config["services"]); err != nil {
+			return nil, []workflow.Diagnostic{diagnostic("gitlab.job.invalid", err.Error(), name)}
 		}
 		resolved[name] = job.config
 	}
@@ -459,7 +468,7 @@ func lower(
 					return nil, []workflow.Diagnostic{diagnostic("gitlab.variables.invalid", err.Error(), jobID)}
 				}
 			}
-			extras, keywordWarnings, err := lowerKeywords(jobID, resolvedJob, env, shell, metadata, forwarding)
+			extras, keywordWarnings, err := lowerKeywords(jobID, resolvedJob, env, jobDefinitions, shell, metadata, forwarding)
 			metadata.warnings = append(metadata.warnings, keywordWarnings...)
 			if err != nil {
 				return nil, []workflow.Diagnostic{diagnostic("gitlab.job.invalid", err.Error(), jobID)}

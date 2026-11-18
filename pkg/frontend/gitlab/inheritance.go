@@ -139,7 +139,7 @@ func applyDefaults(job, defaults map[string]any, inheritValue any) {
 		if restricted && !allowed[key] {
 			continue
 		}
-		if _, exists := job[key]; !exists {
+		if existing, exists := job[key]; !exists || key == "services" && existing == nil {
 			job[key] = value
 		}
 	}

@@ -7,12 +7,12 @@
   },
   "root": {
     "supported": ["$schema"],
-    "partial": ["after_script", "before_script", "cache", "default", "image", "include", "stages", "variables", "workflow"],
-    "unsupported": ["services", "spec"],
+    "partial": ["after_script", "before_script", "cache", "default", "image", "include", "services", "stages", "variables", "workflow"],
+    "unsupported": ["spec"],
     "yaml_tags": ["!reference"]
   },
   "job": {
-    "partial": ["after_script", "allow_failure", "artifacts", "before_script", "cache", "coverage", "dast_configuration", "dependencies", "description", "environment", "except", "extends", "hooks", "id_tokens", "identity", "image", "inherit", "interruptible", "manual_confirmation", "needs", "only", "pages", "parallel", "publish", "release", "resource_group", "retry", "rules", "run", "script", "secrets", "stage", "start_in", "tags", "timeout", "trigger", "variables", "when"],
-    "unsupported": ["inputs", "services"]
+    "partial": ["after_script", "allow_failure", "artifacts", "before_script", "cache", "coverage", "dast_configuration", "dependencies", "description", "environment", "except", "extends", "hooks", "id_tokens", "identity", "image", "inherit", "interruptible", "manual_confirmation", "needs", "only", "pages", "parallel", "publish", "release", "resource_group", "retry", "rules", "run", "script", "secrets", "services", "stage", "start_in", "tags", "timeout", "trigger", "variables", "when"],
+    "unsupported": ["inputs"]
   }
 }

@@ -36,11 +36,14 @@ func (e *engine) executeExtended(ctx context.Context, planned PlannedJob, invoca
 		case OutcomeFailed:
 			run.result = JobResult{ExitCode: 1, FailureKind: workflow.FailureScript}
 		case OutcomeCanceled:
-			run.err = context.Canceled
+			if run.err == nil {
+				run.err = context.Canceled
+			}
 		case OutcomeIncomplete:
 			run.result.childOutcome = OutcomeIncomplete
 		}
-		if errors.Is(childCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+		if errors.Is(childCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil &&
+			(run.err == nil || errors.Is(run.err, context.DeadlineExceeded) || errors.Is(run.err, context.Canceled)) {
 			run.err = nil
 			run.result = JobResult{FailureKind: workflow.FailureJobTimeout}
 		}
@@ -79,7 +82,8 @@ func (e *engine) executeExtended(ctx context.Context, planned PlannedJob, invoca
 	}
 	run := e.files.run(attemptCtx, stepsBackend{e.backends[backendName]}, invocation, output, producers)
 	run.runner = runnerName
-	if errors.Is(attemptCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+	if errors.Is(attemptCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil &&
+		(run.err == nil || errors.Is(run.err, context.DeadlineExceeded) || errors.Is(run.err, context.Canceled)) {
 		run.result = JobResult{FailureKind: workflow.FailureJobTimeout}
 		run.err = nil
 	}

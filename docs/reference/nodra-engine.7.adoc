@@ -167,12 +167,13 @@ through the `engine.FileStore` port (restore/publish artifacts, restore/save a c
 `ExpiringStore` scope, so the engine imports no storage package. Workflows refer to the attempt
 directory through the `++{{++nod.workspace}}` placeholder, which backends bind (`/workspace` in
 containers). In isolated mode, command directories must stay inside the workspace. The OCI
-backend names and labels containers with their run ID, force-removes them after each attempt,
-and only then gives foreign-owned files back to the owner of the mount, which also holds for
-rootless runtimes. When removal cannot be confirmed it wraps `engine.ErrWorkspaceBusy`, and the
+backend names and labels job and service containers and per-attempt service networks with their
+run ID. It removes the containers and network after each attempt, and only then gives
+foreign-owned files back to the owner of the mount, which also holds for rootless runtimes.
+When container removal cannot be confirmed it wraps `engine.ErrWorkspaceBusy`, and the
 engine leaves that workspace unreleased. Runs that may use containers record so in their lease
-file; `nod workspace prune` removes their containers before their directory and keeps the run
-when that cannot be confirmed. Without a provider (shared mode), jobs run in
+file; `nod workspace prune` removes their containers and networks before their directory and keeps
+the run when that cannot be confirmed. Without a provider (shared mode), jobs run in
 the configured workspace, nothing is transferred, and planning warns when a job declares
 artifacts or caches. With a provider, running jobs that transfer files requires an injected
 `FileStore`; a missing one is reported before any job starts.
@@ -388,6 +389,16 @@ values in workflows or non-secret settings. Local process execution
 supports Linux, macOS, and Windows 10/Server 2016 or later. Windows resolves native
 `.exe` commands through the explicit PATH; batch files are not executed implicitly.
 
+OCI service containers share the attempt's read-write `/workspace` mount (subject to
+filesystem permissions) and a private per-attempt network with the job. Declared job
+environment variables are passed to services, with service-specific variables taking
+precedence; approved secret bindings
+are passed only to the job container. Service-specific overrides and secret bindings on
+service jobs cannot set OCI-client control variables (such as `PATH`, `HOME`, `DOCKER_*`,
+`CONTAINER_*`, or `XDG_*`); set non-secret runtime controls at job level instead. Services
+require a job image and cannot be combined with inline steps or pre-source hooks. The job
+must wait for service readiness itself.
+
 `--workspace` defaults to the invocation directory. Relative command directories
 resolve against the job's workspace; in isolated mode, command directories must stay
 inside it; relative workflow file paths follow their
@@ -450,8 +461,8 @@ executable bit are preserved.
 failed attempt and reports its path as a warning. Run directories are removed when
 the run finishes; leftovers from interrupted runs and kept workspaces older than
 7 days are removed by `nod workspace prune`. Before deleting a run that used
-containers, prune force-removes containers labeled with its run ID, and keeps the
-run when that fails or no container runtime is available. If a job's container
+containers, prune force-removes containers and service networks labeled with its run ID,
+and keeps the run when that fails or no container runtime is available. If a job or service container
 cannot be confirmed removed, its workspace is left in place with a warning for a
 later prune. Files a rootful container left in an interrupted run may need to be
 removed by hand (for example with `sudo`) if prune cannot delete them.

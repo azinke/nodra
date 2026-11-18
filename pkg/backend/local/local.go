@@ -101,6 +101,9 @@ func (backend *Backend) check(ctx context.Context, job workflow.Job, workspace s
 	if len(job.Action.ImageEntrypoint) > 0 {
 		addDiagnostic("local.image.entrypoint", "image entrypoint requires an OCI container backend")
 	}
+	if len(job.Services) > 0 {
+		addDiagnostic("local.services.unsupported", "service containers require an OCI container backend")
+	}
 	if strings.TrimSpace(job.Action.Path) == "" || strings.IndexByte(job.Action.Path, 0) >= 0 {
 		addDiagnostic("local.command.path", "command path must be non-empty and contain no NUL bytes")
 	}

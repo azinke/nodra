@@ -176,6 +176,10 @@ func within(root, path string) bool {
 }
 
 func deepMerge(destination, source map[string]any) {
+	deepMergeAt(destination, source, "")
+}
+
+func deepMergeAt(destination, source map[string]any, parent string) {
 	for key, value := range source {
 		sourceMap, sourceIsMap := value.(map[string]any)
 		if sourceIsMap {
@@ -184,10 +188,15 @@ func deepMerge(destination, source map[string]any) {
 				target = make(map[string]any)
 				destination[key] = target
 			}
-			deepMerge(target, sourceMap)
+			deepMergeAt(target, sourceMap, key)
 			continue
 		}
 		if value == nil {
+			// A null service list removes an extended list before defaults apply.
+			if key == "services" && parent != "variables" {
+				destination[key] = nil
+				continue
+			}
 			delete(destination, key)
 			continue
 		}

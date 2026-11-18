@@ -208,6 +208,9 @@ func (e *engine) checkJob(ctx context.Context, backend Backend, job workflow.Job
 	if job.Hooks != nil && len(job.Hooks.PreGetSources) > 0 && (e.sources == nil || e.files.workspaces == nil) {
 		diagnostics = append(diagnostics, errorDiagnostic("plan.sources.required", "pre-source hooks require an isolated workspace and SourcePreparer", job.ID))
 	}
+	if len(job.Services) > 0 && (len(job.Steps) > 0 || job.Hooks != nil && len(job.Hooks.PreGetSources) > 0) {
+		diagnostics = append(diagnostics, errorDiagnostic("plan.services.unsupported", "service containers cannot be combined with steps or pre-source hooks", job.ID))
+	}
 	if env := job.Environment; env != nil {
 		if env.OnStop != "" || env.AutoStopIn != 0 {
 			diagnostics = append(diagnostics, errorDiagnostic("plan.environment.unsupported", "on-stop jobs and auto-stop timers are unavailable", job.ID))
@@ -217,8 +220,8 @@ func (e *engine) checkJob(ctx context.Context, backend Backend, job workflow.Job
 		}
 	}
 	if job.Trigger != nil {
-		if job.ResourceGroup != "" || job.Environment != nil || (job.Hooks != nil && len(job.Hooks.PreGetSources) > 0) || transfersFiles(job) {
-			diagnostics = append(diagnostics, errorDiagnostic("plan.trigger.operation", "trigger jobs cannot own resource groups, environments, source hooks, caches or artifacts; declare these on child jobs", job.ID))
+		if job.ResourceGroup != "" || job.Environment != nil || (job.Hooks != nil && len(job.Hooks.PreGetSources) > 0) || len(job.Services) > 0 || transfersFiles(job) {
+			diagnostics = append(diagnostics, errorDiagnostic("plan.trigger.operation", "trigger jobs cannot own resource groups, environments, source hooks, services, caches or artifacts; declare these on child jobs", job.ID))
 		}
 		return diagnostics, nil
 	}

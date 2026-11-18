@@ -89,7 +89,7 @@ Removes expired records and unreferenced content from the private store.
 Store access also prunes automatically; pruning is not limited to logs.
 
 `workspace prune`::
-Removes workspaces and containers from finished or abandoned runs.
+Removes workspaces, containers, and service networks from finished or abandoned runs.
 
 `config show`::
 Displays effective settings. Use `--show-origin` to include their origins.

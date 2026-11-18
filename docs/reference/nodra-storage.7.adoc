@@ -55,7 +55,7 @@ artifact that cannot be loaded or extracted fails the consumer attempt as a
 The GitLab loader lowers `artifacts:paths/exclude/when`, `dependencies`, `needs:artifacts`, and
 job, `default:`, and legacy top-level `cache`. Same-stage downloads require `needs`; a
 `dependencies` entry must be an earlier-stage job or listed in `needs`. Reports, dotenv
-propagation, `untracked`, services, archives, and configured artifact expiry remain unsupported.
+propagation, `untracked`, archives, and configured artifact expiry remain unsupported.
 
 === Local storage, lifecycle, and isolation
 

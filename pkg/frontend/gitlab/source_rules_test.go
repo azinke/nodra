@@ -273,16 +273,16 @@ job:
 			code: "gitlab.keyword.unknown", message: `unknown keyword "setup"`,
 		},
 		{
-			name: "unsupported inherited keyword",
+			name: "unsupported inherited service option",
 			config: `.base:
-  services: [redis]
+  services: [{name: redis, command: [redis-server]}]
 .template:
   extends: .base
 job:
   extends: .template
   script: echo ok
 `,
-			code: "gitlab.keyword.unsupported", message: `job keyword "services"`,
+			code: "gitlab.job.invalid", message: `services:command`,
 		},
 		{
 			name: "non-mapping parent",

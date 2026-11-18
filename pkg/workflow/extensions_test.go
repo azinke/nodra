@@ -54,6 +54,7 @@ func TestTriggerRejectsIgnoredOperationalFields(t *testing.T) {
 	for _, modify := range []func(*Job){
 		func(job *Job) { job.Artifacts = &ArtifactSpec{} },
 		func(job *Job) { job.Caches = []CacheSpec{{Key: "key", Paths: []string{"path"}}} },
+		func(job *Job) { job.Services = []Service{{Image: "redis"}} },
 		func(job *Job) { job.Hooks = &Hooks{} },
 		func(job *Job) { job.Environment = &Environment{Name: "review"} },
 		func(job *Job) { job.Secrets = map[string]string{"binding": "TOKEN"} },

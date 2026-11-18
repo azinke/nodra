@@ -100,8 +100,8 @@ func (app *application) workspaceCommand() *cobra.Command {
 	command := &cobra.Command{Use: "workspace", Short: "Manage isolated job workspaces"}
 	command.AddCommand(&cobra.Command{
 		Use:   "prune",
-		Short: "Remove workspaces and containers of finished or abandoned runs",
-		Long: fmt.Sprintf("Removes job workspaces left by interrupted runs, and failed workspaces kept for inspection after %s. "+
+		Short: "Remove workspaces and container resources of finished or abandoned runs",
+		Long: fmt.Sprintf("Removes job workspaces and container resources left by interrupted runs, and failed workspaces kept for inspection after %s. "+
 			"Workspaces of running invocations are never removed.", keptWorkspaceRetention),
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -120,8 +120,8 @@ func (app *application) workspaceCommand() *cobra.Command {
 	return command
 }
 
-// pruneWorkspaces removes stale run workspaces. Containers of each run are
-// removed first, so none can still write into a workspace being deleted.
+// pruneWorkspaces removes stale run workspaces. Containers and service networks
+// of each run are removed first, so none can still write into a workspace being deleted.
 func (app *application) pruneWorkspaces(cmd *cobra.Command, s settings.Settings) (workspace.PruneResult, error) {
 	s.Frontend = "gitlab" // selects the OCI backend
 	backend, err := app.executionBackend(s, nil)

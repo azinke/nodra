@@ -140,6 +140,8 @@ func attachSourceMarks(diagnostics []workflow.Diagnostic, origins map[string]sou
 				key = "variables"
 			case strings.HasPrefix(diagnostic.Code, "gitlab.default"):
 				key = "default"
+			case strings.HasPrefix(diagnostic.Code, "gitlab.services"):
+				key = "services"
 			case strings.HasPrefix(diagnostic.Code, "gitlab.schema"):
 				key = "$schema"
 			}

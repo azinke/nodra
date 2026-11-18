@@ -278,7 +278,7 @@ func TestKeywordTriggerNormalizationAndCallback(t *testing.T) {
 		called = name == "bridge" && env["VAR"] == "expanded"
 		return &workflow.Trigger{Strategy: "mirror"}, nil
 	}}
-	job, _, err := lowerKeywords("bridge", map[string]any{"trigger": raw}, map[string]string{"VAR": "expanded"}, "/bin/sh", metadata, triggerVariables{})
+	job, _, err := lowerKeywords("bridge", map[string]any{"trigger": raw}, map[string]string{"VAR": "expanded"}, nil, "/bin/sh", metadata, triggerVariables{})
 	if err != nil || !called || job.Trigger == nil || job.Action.Path != "" {
 		t.Fatalf("trigger callback failed: %v %#v", err, job)
 	}
@@ -376,8 +376,8 @@ ordinary:
 		!strings.Contains(strings.Join(ordinary.Action.Args, " "), "global-after") {
 		t.Fatalf("ordinary job lost defaults: %#v", ordinary)
 	}
-	for _, key := range []string{"script", "before_script", "after_script"} {
-		_, _, err := lowerKeywords("bridge", map[string]any{"trigger": map[string]any{"include": "child.yml"}, key: []any{"echo explicit"}}, nil, "/bin/sh", metadata, triggerVariables{})
+	for _, key := range []string{"script", "before_script", "after_script", "services"} {
+		_, _, err := lowerKeywords("bridge", map[string]any{"trigger": map[string]any{"include": "child.yml"}, key: []any{"echo explicit"}}, nil, nil, "/bin/sh", metadata, triggerVariables{})
 		if err == nil || !strings.Contains(err.Error(), key) {
 			t.Errorf("explicit trigger %s error = %v", key, err)
 		}
@@ -511,7 +511,7 @@ bridge:
 func TestKeywordTriggerRejectsExplicitOperationalAndArtifactTransfers(t *testing.T) {
 	for _, keyword := range []string{"artifacts", "cache", "hooks", "secrets", "environment", "image", "tags", "retry", "timeout", "resource_group", "dependencies"} {
 		raw := map[string]any{"trigger": map[string]any{"include": "child.yml"}, keyword: nil}
-		_, _, err := lowerKeywords("bridge", raw, nil, "/bin/sh", &lowerMetadata{}, triggerVariables{})
+		_, _, err := lowerKeywords("bridge", raw, nil, nil, "/bin/sh", &lowerMetadata{}, triggerVariables{})
 		if err == nil || !strings.Contains(err.Error(), keyword) {
 			t.Errorf("trigger silently accepted operational %s: %v", keyword, err)
 		}

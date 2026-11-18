@@ -69,6 +69,15 @@ func New(local engine.Backend, options Options) (*Backend, error) {
 // Check validates a job against the configured workspace.
 func (backend *Backend) Check(ctx context.Context, job workflow.Job) ([]workflow.Diagnostic, error) {
 	if job.Action.Image == "" {
+		if len(job.Services) > 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			return []workflow.Diagnostic{{
+				Severity: workflow.SeverityError, Code: "oci.services.image",
+				Message: "service containers require a job image", JobID: job.ID,
+			}}, nil
+		}
 		return backend.local.Check(ctx, job)
 	}
 	return backend.check(ctx, job, backend.workspace)
@@ -88,6 +97,27 @@ func (backend *Backend) check(ctx context.Context, job workflow.Job, workspace s
 	}
 	if strings.ContainsAny(job.Action.Image, "\x00\r\n") || strings.TrimSpace(job.Action.Image) == "" {
 		add("oci.image.invalid", "container image name must be non-empty and contain no control characters")
+	}
+	for index, service := range job.Services {
+		if strings.TrimSpace(service.Image) == "" || strings.HasPrefix(service.Image, "-") ||
+			strings.ContainsAny(service.Image, "\x00\r\n\t ") {
+			add("oci.services.image", fmt.Sprintf("service %d must have a valid, non-empty image name", index+1))
+		}
+		for _, alias := range service.Aliases {
+			if alias == "" || strings.HasPrefix(alias, "-") || strings.ContainsAny(alias, "\x00\r\n\t ,/") {
+				add("oci.services.alias", fmt.Sprintf("service %d has an invalid network alias", index+1))
+				break
+			}
+		}
+		if err := validateEnvironment(service.Variables); err != nil {
+			add("oci.services.environment", fmt.Sprintf("service %d: %s", index+1, err))
+		}
+		for name := range service.Variables {
+			if runtimeControlVariable(name) {
+				add("oci.services.environment", fmt.Sprintf("service %d cannot override OCI runtime variable %q; set it at job level", index+1, name))
+				break
+			}
+		}
 	}
 	if strings.TrimSpace(job.Action.Path) == "" || strings.IndexByte(job.Action.Path, 0) >= 0 {
 		add("oci.command.path", "container entrypoint must be non-empty and contain no NUL bytes")
@@ -144,6 +174,12 @@ func (backend *Backend) check(ctx context.Context, job workflow.Job, workspace s
 func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvocation, output engine.JobOutput) (_ engine.JobResult, resultErr error) {
 	job := invocation.Job
 	if job.Action.Image == "" {
+		if len(job.Services) > 0 {
+			if err := ctx.Err(); err != nil {
+				return engine.JobResult{}, fmt.Errorf("run OCI job: %w", err)
+			}
+			return engine.JobResult{}, errors.New("service containers require a job image")
+		}
 		return backend.local.Execute(ctx, invocation, output)
 	}
 	workspace := backend.workspace
@@ -171,11 +207,6 @@ func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvoca
 	if err != nil {
 		return engine.JobResult{}, err
 	}
-	defer func() {
-		if err := backend.cleanup(runtimePath, name, job.Action.Image, workspace, invocation.Workspace != ""); err != nil {
-			resultErr = errors.Join(resultErr, err)
-		}
-	}()
 
 	environment := cloneEnvironment(backend.environment)
 	forwarded := make(map[string]bool, len(backend.environment)+len(job.Action.Env)+len(invocation.Secrets))
@@ -189,21 +220,21 @@ func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvoca
 		forwarded[key] = true
 	}
 	for key, value := range invocation.Secrets {
+		if len(job.Services) > 0 && runtimeControlVariable(key) {
+			return engine.JobResult{}, fmt.Errorf("service jobs cannot bind a secret to OCI runtime variable %q", key)
+		}
 		setEnvironment(environment, key, string(value.Reveal()))
 		forwarded[key] = true
 	}
 	if err := validateEnvironment(environment); err != nil {
 		return engine.JobResult{}, fmt.Errorf("invalid OCI job environment: %w", err)
 	}
+	runtimeEnvironment := environmentList(environment)
 	variables := make([]string, 0, len(forwarded))
 	for name := range forwarded {
 		variables = append(variables, name)
 	}
 	sort.Strings(variables)
-
-	args := containerArguments(job, container{
-		name: name, runID: invocation.Identity.RunID, workspace: workspace, directory: containerDirectory,
-	}, variables, backend.offline)
 
 	runContext := ctx
 	cancel := func() {}
@@ -211,15 +242,37 @@ func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvoca
 		runContext, cancel = context.WithTimeout(ctx, job.Action.Timeout)
 	}
 	defer cancel()
-	command := exec.CommandContext(runContext, runtimePath, args...)
-	command.Cancel = func() error {
-		if runtime.GOOS == "windows" {
-			return command.Process.Kill()
+	var resources serviceResources
+	defer func() {
+		if err := backend.cleanup(runtimePath, name, job.Action.Image, workspace, invocation.Workspace != "", runtimeEnvironment, resources); err != nil {
+			if errors.Is(resultErr, context.Canceled) || errors.Is(resultErr, context.DeadlineExceeded) {
+				resultErr = fmt.Errorf("OCI job interrupted (%v); cleanup: %w", resultErr, err)
+			} else {
+				resultErr = errors.Join(resultErr, err)
+			}
 		}
-		return command.Process.Signal(os.Interrupt)
+	}()
+	if len(job.Services) > 0 {
+		if err := backend.startServices(runContext, runtimePath, job, invocation.Identity.RunID, name, workspace, output, &resources); err != nil {
+			if runContext.Err() != nil {
+				if ctx.Err() != nil {
+					return engine.JobResult{}, fmt.Errorf("start OCI services: %w", ctx.Err())
+				}
+				if errors.Is(runContext.Err(), context.DeadlineExceeded) {
+					return engine.JobResult{ExitCode: timeoutExitCode, FailureKind: workflow.FailureJobTimeout}, nil
+				}
+			}
+			return engine.JobResult{}, err
+		}
 	}
-	command.WaitDelay = cleanupGracePeriod
-	command.Env = environmentList(environment)
+
+	args := containerArguments(job, container{
+		name: name, runID: invocation.Identity.RunID, workspace: workspace, directory: containerDirectory, network: resources.network,
+	}, variables, backend.offline)
+
+	command := exec.CommandContext(runContext, runtimePath, args...)
+	configureRunCommand(command)
+	command.Env = runtimeEnvironment
 	command.Stdout = output.Stdout
 	command.Stderr = output.Stderr
 	if err := command.Run(); err != nil {
@@ -244,6 +297,16 @@ func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvoca
 	return engine.JobResult{}, nil
 }
 
+func configureRunCommand(command *exec.Cmd) {
+	command.Cancel = func() error {
+		if runtime.GOOS == "windows" {
+			return command.Process.Kill()
+		}
+		return command.Process.Signal(os.Interrupt)
+	}
+	command.WaitDelay = cleanupGracePeriod
+}
+
 const containerWorkspace = "/workspace"
 
 // container describes one job container and its workspace mount.
@@ -252,6 +315,7 @@ type container struct {
 	runID     string
 	workspace string
 	directory string
+	network   string
 }
 
 func containerArguments(job workflow.Job, target container, variables []string, offline bool) []string {
@@ -262,6 +326,9 @@ func containerArguments(job workflow.Job, target container, variables []string, 
 	}
 	if target.runID != "" {
 		args = append(args, "--label", runLabel+"="+target.runID)
+	}
+	if target.network != "" {
+		args = append(args, "--network", target.network, "--network-alias", "build")
 	}
 	args = append(args,
 		"--mount", "type=bind,source="+target.workspace+",target="+containerWorkspace,

@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/azinke/nodra/pkg/artifact"
 	"github.com/azinke/nodra/pkg/pathglob"
@@ -77,6 +78,14 @@ type Command struct {
 	Timeout         time.Duration     `json:"timeout_ns,omitempty"`
 	Image           string            `json:"image,omitempty"`
 	ImageEntrypoint []string          `json:"image_entrypoint,omitempty"`
+}
+
+// Service describes an auxiliary container. Aliases are its effective
+// hostnames; Variables override the job environment for this service only.
+type Service struct {
+	Image     string            `json:"image"`
+	Aliases   []string          `json:"aliases,omitempty"`
+	Variables map[string]string `json:"variables,omitempty"`
 }
 
 type Group struct {
@@ -172,6 +181,7 @@ type Job struct {
 	Secrets   map[string]string `json:"secrets,omitempty"`
 	Artifacts *ArtifactSpec     `json:"artifacts,omitempty"`
 	Caches    []CacheSpec       `json:"caches,omitempty"`
+	Services  []Service         `json:"services,omitempty"`
 }
 
 type Step struct {
@@ -345,6 +355,7 @@ func validateJobs(jobs []Job) []Diagnostic {
 			}
 		}
 		diagnostics = append(diagnostics, validateCaches(job)...)
+		diagnostics = append(diagnostics, validateServices(job)...)
 		if job.Action.Timeout < 0 {
 			diagnostics = append(diagnostics, diagnostic("workflow.timeout.negative", "command timeout must not be negative", job.ID))
 		}
@@ -566,6 +577,56 @@ func validateCaches(job Job) []Diagnostic {
 	return diagnostics
 }
 
+// ValidServiceAlias reports whether alias can be used as a service hostname.
+// Underscores are allowed for providers that generate them in host aliases.
+func ValidServiceAlias(alias string) bool {
+	if alias == "" || len(alias) > 253 {
+		return false
+	}
+	for _, label := range strings.Split(alias, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, character := range label {
+			if character != '-' && character != '_' &&
+				(character < 'a' || character > 'z') &&
+				(character < 'A' || character > 'Z') &&
+				(character < '0' || character > '9') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func validateServices(job Job) []Diagnostic {
+	var diagnostics []Diagnostic
+	invalid := func(message string) {
+		diagnostics = append(diagnostics, diagnostic("workflow.service.invalid", message, job.ID))
+	}
+	aliases := make(map[string]bool)
+	for _, service := range job.Services {
+		if service.Image == "" || strings.IndexFunc(service.Image, func(r rune) bool {
+			return unicode.IsSpace(r) || unicode.IsControl(r)
+		}) >= 0 {
+			invalid("service image must be nonempty and contain no whitespace or control characters")
+		}
+		for _, alias := range service.Aliases {
+			key := strings.ToLower(alias)
+			if !ValidServiceAlias(alias) || aliases[key] {
+				invalid(fmt.Sprintf("service alias %q must be a valid, unique hostname", alias))
+			}
+			aliases[key] = true
+		}
+		for name, value := range service.Variables {
+			if name == "" || strings.ContainsAny(name, "=\x00") || strings.ContainsRune(value, 0) {
+				invalid("service variables require nonempty names without '=' or NUL and NUL-free values")
+			}
+		}
+	}
+	return diagnostics
+}
+
 func cloneJobs(jobs []Job) []Job {
 	return cloneJobsGraph(jobs, make(map[*Workflow]*Workflow))
 }
@@ -636,6 +697,21 @@ func cloneJobGraph(job Job, seen map[*Workflow]*Workflow) Job {
 		}
 		job.Caches = caches
 	}
+	if job.Services != nil {
+		services := make([]Service, len(job.Services))
+		for index, service := range job.Services {
+			service.Aliases = append([]string(nil), service.Aliases...)
+			if service.Variables != nil {
+				variables := make(map[string]string, len(service.Variables))
+				for name, value := range service.Variables {
+					variables[name] = value
+				}
+				service.Variables = variables
+			}
+			services[index] = service
+		}
+		job.Services = services
+	}
 	if job.Group != nil {
 		group := *job.Group
 		job.Group = &group
@@ -703,10 +779,10 @@ func validateExtensions(job Job) []Diagnostic {
 		if len(job.Steps) != 0 || job.Action.Path != "" {
 			invalid("trigger cannot also execute a command or steps")
 		}
-		if len(job.Tags) > 0 || len(job.Secrets) > 0 || job.Artifacts != nil || len(job.Caches) > 0 ||
+		if len(job.Tags) > 0 || len(job.Secrets) > 0 || job.Artifacts != nil || len(job.Caches) > 0 || len(job.Services) > 0 ||
 			job.Hooks != nil || job.Environment != nil || job.ResourceGroup != "" || job.Coverage != "" ||
 			len(job.Action.Args) > 0 || len(job.Action.Env) > 0 || job.Action.Image != "" || len(job.Action.ImageEntrypoint) > 0 || job.Action.Dir != "" {
-			invalid("trigger jobs cannot own runner tags, secrets, artifacts, caches, hooks, environments, resource groups, coverage, or command arguments/environment/image/directory; declare these on child jobs")
+			invalid("trigger jobs cannot own runner tags, secrets, artifacts, caches, services, hooks, environments, resource groups, coverage, or command arguments/environment/image/directory; declare these on child jobs")
 		}
 		switch job.Trigger.Strategy {
 		case "", "mirror", "depend":

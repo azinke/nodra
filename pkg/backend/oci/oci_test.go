@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/azinke/nodra/pkg/engine"
+	"github.com/azinke/nodra/pkg/secret"
 	"github.com/azinke/nodra/pkg/workflow"
 )
 
@@ -287,5 +289,395 @@ func TestUnconfirmedContainerRemovalReportsBusyWorkspace(t *testing.T) {
 		if errors.Is(err, engine.ErrWorkspaceBusy) != test.busy || !test.busy && err != nil {
 			t.Fatalf("%s: execute error = %v, want busy %v", name, err, test.busy)
 		}
+	}
+}
+
+func serviceTestBackend(t *testing.T, mode string) (*Backend, string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("fake OCI runtime uses a POSIX executable")
+	}
+	dir := t.TempDir()
+	trace := filepath.Join(dir, "trace")
+	fakeRuntime := filepath.Join(dir, "runtime")
+	script := fmt.Sprintf(`#!/bin/sh
+	trace=%q
+	mode=%q
+	printf 'call' >> "$trace"
+	for arg do printf ' <%%s>' "$arg" >> "$trace"; done
+	printf '\n' >> "$trace"
+	if [ "$mode" = require-env ] && [ "${CONTEXT_MARKER-unset}" != from-job ]; then exit 8; fi
+	if [ "$1" = network ] && [ "$2" = create ] && [ "$mode" = network-fail ]; then
+	  exit 3
+	fi
+	if [ "$1" = run ] && [ "$2" = --detach ]; then
+	  printf '%%s\n' "$4" > "$trace.service"
+	  printf 'service-env:%%s|%%s|%%s\n' "${POSTGRES_PASSWORD-unset}" "${DB_ROLE-unset}" "${PRIVATE_TOKEN-unset}" >> "$trace"
+	  case "$mode" in
+	    start-fail) exit 4 ;;
+	    second-fail)
+	      if [ -f "$trace.first" ]; then exit 6; fi
+	      printf 'started\n' > "$trace.first" ;;
+	    timeout|timeout-remove-fail) exec /bin/sleep 10 ;;
+	  esac
+	fi
+	if [ "$1" = run ] && [ "$2" = --rm ]; then
+	  printf 'job-env:%%s\n' "${PRIVATE_TOKEN-unset}" >> "$trace"
+	fi
+	if [ "$1" = rm ] && { [ "$mode" = remove-fail ] || [ "$mode" = timeout-remove-fail ]; } && [ -f "$trace.service" ]; then
+	  IFS= read -r service < "$trace.service"
+	  [ "$3" = "$service" ] && exit 5
+	fi
+	exit 0
+	`, trace, mode)
+	if err := os.WriteFile(fakeRuntime, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	backend, err := New(&localBackend{}, Options{
+		Workspace: t.TempDir(), Runtime: fakeRuntime, Environment: map[string]string{"PATH": "/usr/bin:/bin"}, Offline: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return backend, trace
+}
+
+func serviceCalls(t *testing.T, trace string) ([][]string, string) {
+	t.Helper()
+	data, err := os.ReadFile(trace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls [][]string
+	for _, line := range strings.Split(string(data), "\n") {
+		if !strings.HasPrefix(line, "call <") {
+			continue
+		}
+		parts := strings.Split(strings.TrimPrefix(line, "call <"), "> <")
+		parts[len(parts)-1] = strings.TrimSuffix(parts[len(parts)-1], ">")
+		calls = append(calls, parts)
+	}
+	return calls, string(data)
+}
+
+func optionValue(args []string, name string) string {
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == name {
+			return args[i+1]
+		}
+	}
+	return ""
+}
+
+func TestServiceExecutionSharesNetworkAndCleansUp(t *testing.T) {
+	backend, trace := serviceTestBackend(t, "")
+	token, err := secret.NewValue([]byte("only-for-job"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	workspace := t.TempDir()
+	job := workflow.Job{
+		ID: "job",
+		Action: workflow.Command{Image: "client", Path: "sh", Env: map[string]string{
+			"POSTGRES_PASSWORD": "from-job", "DB_ROLE": "job",
+		}},
+		Services: []workflow.Service{{
+			Image: "postgres:16-alpine", Aliases: []string{"postgres", "database"},
+			Variables: map[string]string{"DB_ROLE": "service"},
+		}},
+	}
+	result, err := backend.Execute(context.Background(), engine.JobInvocation{
+		Job: job, Workspace: workspace, Identity: engine.JobIdentity{RunID: "run-1"},
+		Secrets: map[string]secret.Value{"PRIVATE_TOKEN": token},
+	}, engine.JobOutput{})
+	if err != nil || result.ExitCode != 0 {
+		t.Fatalf("execute = %+v, %v", result, err)
+	}
+	calls, traceText := serviceCalls(t, trace)
+	if len(calls) != 6 {
+		t.Fatalf("runtime calls = %#v", calls)
+	}
+	networkCreate, serviceRun, jobRun := calls[0], calls[1], calls[2]
+	if !reflect.DeepEqual(networkCreate[:2], []string{"network", "create"}) {
+		t.Fatalf("network creation = %#v", networkCreate)
+	}
+	network := networkCreate[len(networkCreate)-1]
+	if optionValue(networkCreate, "--label") != "nod.run=run-1" ||
+		optionValue(serviceRun, "--network") != network || optionValue(jobRun, "--network") != network ||
+		optionValue(jobRun, "--network-alias") != "build" {
+		t.Fatalf("network configuration: %#v", calls)
+	}
+	serviceName, jobName := optionValue(serviceRun, "--name"), optionValue(jobRun, "--name")
+	if serviceName == "" || jobName == "" || serviceName == jobName ||
+		optionValue(serviceRun, "--network-alias") != "postgres" ||
+		!strings.Contains(strings.Join(serviceRun, " "), "--network-alias database") ||
+		optionValue(serviceRun, "--mount") != "type=bind,source="+workspace+",target=/workspace" ||
+		!strings.Contains(strings.Join(serviceRun, " "), "--pull=never") {
+		t.Fatalf("service arguments = %#v", serviceRun)
+	}
+	if !reflect.DeepEqual(calls[3], []string{"rm", "--force", jobName}) ||
+		!reflect.DeepEqual(calls[4], []string{"rm", "--force", serviceName}) ||
+		!reflect.DeepEqual(calls[5], []string{"network", "rm", network}) {
+		t.Fatalf("cleanup calls = %#v", calls[3:])
+	}
+	if !strings.Contains(traceText, "service-env:from-job|service|unset\n") ||
+		!strings.Contains(traceText, "job-env:only-for-job\n") ||
+		strings.Contains(strings.Join(serviceRun, " "), "PRIVATE_TOKEN") {
+		t.Fatalf("service/job environment boundary: %s", traceText)
+	}
+}
+
+func TestMultipleServicesUseTheSameAttemptNetwork(t *testing.T) {
+	backend, trace := serviceTestBackend(t, "")
+	job := workflow.Job{
+		ID: "job", Action: workflow.Command{Image: "client", Path: "sh"},
+		Services: []workflow.Service{
+			{Image: "postgres", Aliases: []string{"database"}},
+			{Image: "redis", Aliases: []string{"cache"}},
+		},
+	}
+	_, err := backend.Execute(context.Background(), engine.JobInvocation{
+		Job: job, Workspace: t.TempDir(), Identity: engine.JobIdentity{RunID: "run-1"},
+	}, engine.JobOutput{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls, _ := serviceCalls(t, trace)
+	if len(calls) != 8 {
+		t.Fatalf("runtime calls = %#v", calls)
+	}
+	network := calls[0][len(calls[0])-1]
+	first, second := optionValue(calls[1], "--name"), optionValue(calls[2], "--name")
+	if optionValue(calls[1], "--network") != network || optionValue(calls[2], "--network") != network ||
+		optionValue(calls[3], "--network") != network ||
+		optionValue(calls[1], "--network-alias") != "database" ||
+		optionValue(calls[2], "--network-alias") != "cache" ||
+		!reflect.DeepEqual(calls[5], []string{"rm", "--force", second}) ||
+		!reflect.DeepEqual(calls[6], []string{"rm", "--force", first}) {
+		t.Fatalf("service networking/cleanup = %#v", calls)
+	}
+}
+
+func TestServiceOverridesDoNotReceiveJobSecrets(t *testing.T) {
+	backend, trace := serviceTestBackend(t, "")
+	token, err := secret.NewValue([]byte("job-secret"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	job := workflow.Job{
+		ID: "job", Action: workflow.Command{Image: "client", Path: "sh", Env: map[string]string{"PRIVATE_TOKEN": "job-default"}},
+		Services: []workflow.Service{{Image: "service", Variables: map[string]string{"PRIVATE_TOKEN": "service-only"}}},
+	}
+	_, err = backend.Execute(context.Background(), engine.JobInvocation{
+		Job: job, Workspace: t.TempDir(), Secrets: map[string]secret.Value{"PRIVATE_TOKEN": token},
+	}, engine.JobOutput{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, traceText := serviceCalls(t, trace)
+	if !strings.Contains(traceText, "service-env:unset|unset|service-only\n") ||
+		!strings.Contains(traceText, "job-env:job-secret\n") {
+		t.Fatalf("secret boundary = %s", traceText)
+	}
+}
+
+func TestServiceCleanupUsesJobRuntimeEnvironment(t *testing.T) {
+	backend, _ := serviceTestBackend(t, "require-env")
+	job := workflow.Job{
+		ID: "job", Action: workflow.Command{Image: "client", Path: "sh", Env: map[string]string{"CONTEXT_MARKER": "from-job"}},
+		Services: []workflow.Service{{Image: "service"}},
+	}
+	if _, err := backend.Execute(context.Background(), engine.JobInvocation{
+		Job: job, Workspace: t.TempDir(), Identity: engine.JobIdentity{RunID: "run-1"},
+	}, engine.JobOutput{}); err != nil {
+		t.Fatalf("runtime environment changed during cleanup: %v", err)
+	}
+}
+
+func TestFailedSecondServiceRemovesEarlierServices(t *testing.T) {
+	backend, trace := serviceTestBackend(t, "second-fail")
+	job := workflow.Job{
+		ID: "job", Action: workflow.Command{Image: "client", Path: "sh"},
+		Services: []workflow.Service{{Image: "postgres"}, {Image: "redis"}},
+	}
+	_, err := backend.Execute(context.Background(), engine.JobInvocation{
+		Job: job, Workspace: t.TempDir(), Identity: engine.JobIdentity{RunID: "run-1"},
+	}, engine.JobOutput{})
+	if err == nil {
+		t.Fatal("second service startup unexpectedly succeeded")
+	}
+	calls, _ := serviceCalls(t, trace)
+	if len(calls) != 7 {
+		t.Fatalf("runtime calls = %#v", calls)
+	}
+	first, second := optionValue(calls[1], "--name"), optionValue(calls[2], "--name")
+	if !reflect.DeepEqual(calls[4], []string{"rm", "--force", second}) ||
+		!reflect.DeepEqual(calls[5], []string{"rm", "--force", first}) ||
+		!reflect.DeepEqual(calls[6][:2], []string{"network", "rm"}) {
+		t.Fatalf("partial startup cleanup = %#v", calls)
+	}
+}
+
+func TestServiceStartupAndCleanupFailures(t *testing.T) {
+	for _, mode := range []string{"network-fail", "start-fail", "timeout", "canceled", "remove-fail", "timeout-remove-fail"} {
+		t.Run(mode, func(t *testing.T) {
+			runtimeMode := mode
+			if mode == "canceled" {
+				runtimeMode = "timeout"
+			}
+			backend, trace := serviceTestBackend(t, runtimeMode)
+			job := workflow.Job{
+				ID: "job", Action: workflow.Command{Image: "client", Path: "sh"},
+				Services: []workflow.Service{{Image: "postgres", Aliases: []string{"database"}}},
+			}
+			if mode == "timeout" {
+				job.Action.Timeout = 100 * time.Millisecond
+			}
+			ctx := context.Background()
+			if mode == "canceled" || mode == "timeout-remove-fail" {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, 100*time.Millisecond)
+				defer cancel()
+			}
+			result, err := backend.Execute(ctx, engine.JobInvocation{
+				Job: job, Workspace: t.TempDir(), Identity: engine.JobIdentity{RunID: "run-1"},
+			}, engine.JobOutput{})
+			switch mode {
+			case "timeout-remove-fail":
+				if !errors.Is(err, engine.ErrWorkspaceBusy) || errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("cleanup after timeout = %v, want workspace busy without cancellation identity", err)
+				}
+			case "canceled":
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("cancellation error = %v", err)
+				}
+			case "timeout":
+				if err != nil || result.ExitCode != timeoutExitCode || result.FailureKind != workflow.FailureJobTimeout {
+					t.Fatalf("timeout = %+v, %v", result, err)
+				}
+			case "remove-fail":
+				if !errors.Is(err, engine.ErrWorkspaceBusy) {
+					t.Fatalf("cleanup error = %v, want workspace busy", err)
+				}
+			default:
+				if err == nil {
+					t.Fatalf("%s unexpectedly succeeded", mode)
+				}
+			}
+			calls, _ := serviceCalls(t, trace)
+			last := calls[len(calls)-1]
+			if len(last) != 3 || last[0] != "network" || last[1] != "rm" {
+				t.Fatalf("network was not cleaned up: %#v", calls)
+			}
+			if mode != "remove-fail" {
+				for _, call := range calls {
+					if len(call) >= 2 && call[0] == "run" && call[1] == "--rm" {
+						t.Fatalf("job started after %s: %#v", mode, calls)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestServicesRequireImageAndValidConfiguration(t *testing.T) {
+	backend, _ := serviceTestBackend(t, "")
+	job := workflow.Job{ID: "job", Action: workflow.Command{Path: "sh"}, Services: []workflow.Service{{Image: "postgres"}}}
+	diagnostics, err := backend.Check(context.Background(), job)
+	if err != nil || len(diagnostics) != 1 || diagnostics[0].Code != "oci.services.image" {
+		t.Fatalf("no image: %#v, %v", diagnostics, err)
+	}
+	if _, err := backend.Execute(context.Background(), engine.JobInvocation{Job: job}, engine.JobOutput{}); err == nil {
+		t.Fatal("executed services without a job image")
+	}
+	job.Action.Image = "client"
+	job.Services[0] = workflow.Service{Image: "bad image", Aliases: []string{"bad alias"}, Variables: map[string]string{"BAD=NAME": "x"}}
+	diagnostics, err = backend.Check(context.Background(), job)
+	if err != nil || len(diagnostics) != 3 {
+		t.Fatalf("invalid service: %#v, %v", diagnostics, err)
+	}
+	job.Services[0] = workflow.Service{Image: "postgres", Variables: map[string]string{"DOCKER_HOST": "tcp://other-host"}}
+	diagnostics, err = backend.Check(context.Background(), job)
+	if err != nil || len(diagnostics) != 1 || diagnostics[0].Code != "oci.services.environment" {
+		t.Fatalf("runtime control override: %#v, %v", diagnostics, err)
+	}
+	job.Services[0].Variables = nil
+	token, err := secret.NewValue([]byte("other-host"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := backend.Execute(context.Background(), engine.JobInvocation{
+		Job: job, Secrets: map[string]secret.Value{"DOCKER_HOST": token},
+	}, engine.JobOutput{}); err == nil || !strings.Contains(err.Error(), "OCI runtime variable") {
+		t.Fatalf("runtime control secret error = %v", err)
+	}
+}
+
+func TestPruneRemovesRunServiceNetworks(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake OCI runtime uses a POSIX executable")
+	}
+	for _, fail := range []bool{false, true} {
+		t.Run(fmt.Sprint("network-removal-fails=", fail), func(t *testing.T) {
+			dir := t.TempDir()
+			trace := filepath.Join(dir, "trace")
+			fakeRuntime := filepath.Join(dir, "runtime")
+			script := fmt.Sprintf(`#!/bin/sh
+	printf '%%s\n' "$*" >> %q
+	if [ "$1" = ps ]; then printf 'job-id\nservice-id\n'; fi
+	if [ "$1" = network ] && [ "$2" = ls ]; then printf 'network-id\n'; fi
+	if [ "$1" = network ] && [ "$2" = rm ] && [ %q = true ]; then exit 7; fi
+	exit 0
+	`, trace, fmt.Sprint(fail))
+			if err := os.WriteFile(fakeRuntime, []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			backend, err := New(&localBackend{}, Options{Workspace: t.TempDir(), Runtime: fakeRuntime})
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = backend.RemoveRunContainers(context.Background(), []string{"run-1"})
+			if (err != nil) != fail {
+				t.Fatalf("prune error = %v, want failure %v", err, fail)
+			}
+			data, err := os.ReadFile(trace)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := "ps --all --quiet --filter label=nod.run=run-1\n" +
+				"rm --force job-id service-id\n" +
+				"network ls --quiet --filter label=nod.run=run-1\n" +
+				"network rm network-id\n"
+			if string(data) != want {
+				t.Fatalf("prune calls = %q, want %q", data, want)
+			}
+		})
+	}
+}
+
+func TestMissingServiceNetworkIsAlreadyRemoved(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake OCI runtime uses a POSIX executable")
+	}
+	for _, test := range []struct {
+		message string
+		missing bool
+	}{
+		{"Error response from daemon: network missing not found", true},
+		{"Error: unable to find network with name or ID missing: network not found", true},
+		{"Error: No such network: missing", true},
+		{"network driver error: network not found", false},
+	} {
+		t.Run(test.message, func(t *testing.T) {
+			fakeRuntime := filepath.Join(t.TempDir(), "runtime")
+			script := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' %q >&2\nexit 1\n", test.message)
+			if err := os.WriteFile(fakeRuntime, []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			err := removeNetwork(context.Background(), fakeRuntime, nil, "missing")
+			if (err == nil) != test.missing {
+				t.Fatalf("remove error = %v, want already removed %v", err, test.missing)
+			}
+		})
 	}
 }

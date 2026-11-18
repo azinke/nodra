@@ -443,7 +443,7 @@ func TestRejectsUnsupportedFeaturesAndMalformedYAMLAsDiagnostics(t *testing.T) {
 	for name, content := range map[string]string{
 		"unknown": `job:
   script: echo x
-  services: []
+  unsupported_keyword: true
 `,
 		"duplicate": `job:
   script: echo x
@@ -538,24 +538,11 @@ func TestClassifiesGitLabKeywordsByConfigLevel(t *testing.T) {
 	}
 }
 
-func TestTopLevelReservedKeywordsAndSpecialPagesJob(t *testing.T) {
-	for name, content := range map[string]string{
-		"services global":   "services: []\njob:\n  script: echo x\n",
-		"pages special job": "pages:\n  script: echo x\n",
-	} {
-		t.Run(name, func(t *testing.T) {
-			root := t.TempDir()
-			write(t, root, ".gitlab-ci.yml", content)
-			result := load(t, root, ".gitlab-ci.yml")
-			if name == "pages special job" {
-				assertUnavailableKeywordCannotPlan(t, result, "pages", "pages")
-				return
-			}
-			if len(result.Diagnostics) != 1 || result.Diagnostics[0].Code != "gitlab.keyword.unsupported" {
-				t.Fatalf("diagnostics = %#v, want one unsupported-keyword diagnostic", result.Diagnostics)
-			}
-		})
-	}
+func TestTopLevelSpecialPagesJob(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, ".gitlab-ci.yml", "pages:\n  script: echo x\n")
+	result := load(t, root, ".gitlab-ci.yml")
+	assertUnavailableKeywordCannotPlan(t, result, "pages", "pages")
 }
 
 type keywordCapabilityBackend struct {
