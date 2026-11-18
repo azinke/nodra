@@ -61,7 +61,10 @@ Lists retained runs.
 
 `inspect ATTEMPT-ID`::
 Displays a retained job attempt's status, exit code, duration (when the run
-result is available), backend, policies, and full dependency list.
+result is available), backend, configured job image reference (when present),
+policies, and full dependency list. The image is the resolved reference, not an
+image digest; it appears as `data.job.image` in JSON. Runs recorded before image
+references were retained do not have this field.
 Lists the original workspace-relative paths and sizes recorded for that exact
 attempt when its artifact manifest is retained; artifact files are stored in
 the private content store, not at those paths on disk. Missing or expired

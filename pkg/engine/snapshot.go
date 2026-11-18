@@ -39,4 +39,5 @@ type JobSnapshot struct {
 	Delay                 time.Duration         `json:"delay_ns,omitempty"`
 	Interruptible         bool                  `json:"interruptible,omitempty"`
 	Backend               string                `json:"backend"`
+	Image                 string                `json:"image,omitempty"`
 }

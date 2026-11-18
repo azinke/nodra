@@ -32,7 +32,7 @@ func (app *application) currentGraph(plan *engine.Plan) error {
 			AllowFailure: job.AllowFailure, AllowFailureExitCodes: job.AllowFailureExitCodes,
 			Manual: job.Manual, ManualConfirmation: job.ManualConfirmation, Retries: job.Retries,
 			RetryPolicy: job.RetryPolicy, Delay: job.Delay, Interruptible: job.Interruptible,
-			Backend: planned.Backend(),
+			Backend: planned.Backend(), Image: job.Action.Image,
 		})
 	}
 	app.outcome.Data = ui.GraphContent(snapshot)

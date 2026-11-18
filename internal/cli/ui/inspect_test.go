@@ -19,7 +19,7 @@ func TestInspectRendersDependencyPoliciesAndSanitizesText(t *testing.T) {
 	content := InspectContent{
 		ID: "abcd", RunID: "1234", Status: engine.StatusSuccess,
 		Job: engine.JobSnapshot{
-			ID: "test\x1b[31m", Backend: "local", ManualConfirmation: "Confirm\nnow",
+			ID: "test\x1b[31m", Backend: "local", Image: "alpine:3.20\x1b[31m", ManualConfirmation: "Confirm\nnow",
 			Dependencies: []workflow.Dependency{
 				{JobID: "build\x1b[31m"},
 				{JobID: "cleanup", Condition: workflow.Always, Optional: true},
@@ -34,7 +34,7 @@ func TestInspectRendersDependencyPoliciesAndSanitizesText(t *testing.T) {
 	}
 	got := stdout.String()
 	for _, want := range []string{
-		"Job: test\n", "Confirmation: Confirm now\n",
+		"Job: test\n", "Image: alpine:3.20\n", "Confirmation: Confirm now\n",
 		"  - build (on success)\n", "  - cleanup (on always, optional)\n", "  - recovery (on failure, any of)\n",
 		"Artifacts:\n  - out/result.txt (12 bytes)\n",
 		"Extract: nod artifact extract abcd --output DIR\n",

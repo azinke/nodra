@@ -86,7 +86,7 @@ func (recorder *Recorder) SetPlan(plan *engine.Plan) {
 			AllowFailure: job.AllowFailure, AllowFailureExitCodes: job.AllowFailureExitCodes,
 			Manual: job.Manual, ManualConfirmation: job.ManualConfirmation, Retries: job.Retries,
 			RetryPolicy: job.RetryPolicy, Delay: job.Delay, Interruptible: job.Interruptible,
-			Backend: planned.Backend(),
+			Backend: planned.Backend(), Image: job.Action.Image,
 		})
 	}
 	recorder.plan = &snapshot

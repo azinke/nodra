@@ -1,10 +1,13 @@
 package cli
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -64,7 +67,7 @@ func TestInspectRetainedJobAndFullDependencies(t *testing.T) {
 	}
 	for _, id := range []string{selected.ID[:8], selected.ID} {
 		code, stdout, stderr = logInvocation(t, dir, "inspect", id)
-		if code != 0 || stderr != "" {
+		if code != 0 || stderr != "" || strings.Contains(stdout, "\nImage:") {
 			t.Fatalf("inspect: %d %q %q", code, stdout, stderr)
 		}
 		for _, want := range []string{
@@ -96,13 +99,107 @@ func TestInspectRetainedJobAndFullDependencies(t *testing.T) {
 	if result.Data.ID != selected.ID || result.Data.RunID != snapshot.ID || result.Data.Attempt != selected ||
 		result.Data.Job.ID != "verify" || len(result.Data.Job.Dependencies) != 7 ||
 		result.Data.ArtifactManifestRetained || result.Data.Artifacts == nil ||
-		strings.Contains(stdout, "NODRA_CLI_HELPER") || strings.Contains(stdout, `"command":{`) {
+		strings.Contains(stdout, "NODRA_CLI_HELPER") || strings.Contains(stdout, `"command":{`) ||
+		strings.Contains(stdout, `"image":`) {
 		t.Fatalf("invalid or sensitive inspection: %s", stdout)
 	}
 	code, stdout, stderr = logInvocation(t, dir, "graph", snapshot.ID)
 	if code != 0 || !strings.Contains(stdout, "parallel 1/7") || !strings.Contains(stdout, "│") {
 		t.Fatalf("stored graph lost dependencies: %d %q %q", code, stdout, stderr)
 	}
+}
+
+func TestInspectRetainsConfiguredImage(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake OCI runtime uses a POSIX executable")
+	}
+	dir := t.TempDir()
+	runtimeDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(runtimeDir, "podman"), []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, ".gitlab-ci.yml")
+	source := `variables:
+  ALPINE_VERSION: "3.20"
+image:
+  name: "alpine:$ALPINE_VERSION"
+  entrypoint: [""]
+image-info:
+  script: echo example
+`
+	if err := os.WriteFile(path, []byte(source), 0600); err != nil {
+		t.Fatal(err)
+	}
+	invoke := func(args ...string) (int, string, string) {
+		var stdout, stderr bytes.Buffer
+		code := Execute(context.Background(), append([]string{"--storage-root", filepath.Join(dir, "state")}, args...), Options{
+			Dir: dir, UserConfig: filepath.Join(dir, "user.yaml"), Stdout: &stdout, Stderr: &stderr,
+			LookupEnv: func(name string) (string, bool) {
+				if name == "PATH" {
+					return runtimeDir, true
+				}
+				return "", false
+			},
+		})
+		return code, stdout.String(), stderr.String()
+	}
+	checkGraph := func(output string) {
+		t.Helper()
+		var graph struct {
+			Data engine.RunSnapshot `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(output), &graph); err != nil {
+			t.Fatal(err)
+		}
+		if len(graph.Data.Plan.Jobs) != 1 || graph.Data.Plan.Jobs[0].Image != "alpine:3.20" {
+			t.Fatalf("graph image = %s", output)
+		}
+	}
+	code, stdout, stderr := invoke("graph", "--frontend", "gitlab", "--file", path, "--format", "json")
+	if code != 0 || stderr != "" {
+		t.Fatalf("current graph: %d %q %q", code, stdout, stderr)
+	}
+	checkGraph(stdout)
+
+	code, stdout, stderr = invoke("run", "--frontend", "gitlab", "--file", path, "--format", "json")
+	if code != 0 || stderr != "" {
+		t.Fatalf("run: %d %q %q", code, stdout, stderr)
+	}
+	var result struct {
+		Data engine.RunResult `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &result); err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Data.Jobs) != 1 || len(result.Data.Jobs[0].Attempts) != 1 {
+		t.Fatalf("run attempts: %s", stdout)
+	}
+	attemptID := result.Data.Jobs[0].Attempts[0].ID
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	code, stdout, stderr = logInvocation(t, dir, "inspect", attemptID)
+	if code != 0 || stderr != "" || !strings.Contains(stdout, "\nImage: alpine:3.20\n") {
+		t.Fatalf("text inspect: %d %q %q", code, stdout, stderr)
+	}
+	code, stdout, stderr = logInvocation(t, dir, "inspect", attemptID, "--format", "json")
+	if code != 0 || stderr != "" {
+		t.Fatalf("JSON inspect: %d %q %q", code, stdout, stderr)
+	}
+	var inspected struct {
+		Data ui.InspectContent `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &inspected); err != nil {
+		t.Fatal(err)
+	}
+	if inspected.Data.Job.Image != "alpine:3.20" || !strings.Contains(stdout, `"image":"alpine:3.20"`) {
+		t.Fatalf("JSON inspect image: %s", stdout)
+	}
+	code, stdout, stderr = logInvocation(t, dir, "graph", result.Data.ID, "--format", "json")
+	if code != 0 || stderr != "" {
+		t.Fatalf("stored graph: %d %q %q", code, stdout, stderr)
+	}
+	checkGraph(stdout)
 }
 
 func TestInspectSelectsExactRetryAttempt(t *testing.T) {
@@ -276,8 +373,12 @@ func TestInspectAttemptBeforeRunFinishesAndAfterExpiry(t *testing.T) {
 	code, stdout, stderr := logInvocation(t, dir, "inspect", identity.AttemptID()[:2])
 	if code != 0 || stderr != "" || !strings.Contains(stdout, "Status: success") ||
 		!strings.Contains(stdout, "Needs: none") || !strings.Contains(stdout, "Artifact manifest: unavailable") ||
-		strings.Contains(stdout, "Duration:") {
+		strings.Contains(stdout, "Duration:") || strings.Contains(stdout, "\nImage:") {
 		t.Fatalf("inspect before run finishes: %d %q %q", code, stdout, stderr)
+	}
+	code, stdout, stderr = logInvocation(t, dir, "inspect", identity.AttemptID(), "--format", "json")
+	if code != 0 || stderr != "" || strings.Contains(stdout, `"image":`) {
+		t.Fatalf("inspect legacy snapshot: %d %q %q", code, stdout, stderr)
 	}
 	expireStoredRecord(t, filepath.Join(dir, "state"), record, time.Now().Add(-time.Hour))
 	code, stdout, stderr = logInvocation(t, dir, "inspect", identity.AttemptID(), "--format", "json")

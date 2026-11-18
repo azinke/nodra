@@ -181,7 +181,7 @@ func TestRunSnapshotPersistsInitialGraphAndTerminalResultsWithoutSecrets(t *test
 					if snapshot.ID != event.RunID || snapshot.Result != nil || len(snapshot.Plan.Jobs) != 2 ||
 						snapshot.Plan.Name != "Release" || len(snapshot.Plan.Variables) != 1 ||
 						snapshot.Plan.Variables[0].Name != "TARGET" || snapshot.Plan.Variables[0].Expand == nil ||
-						*snapshot.Plan.Variables[0].Expand {
+						*snapshot.Plan.Variables[0].Expand || snapshot.Plan.Jobs[0].Image != "alpine:3.20" {
 						t.Fatalf("initial plan missing before run: %+v", snapshot)
 					}
 					if group := snapshot.Plan.Jobs[1].Group; group == nil || *group != (workflow.Group{Name: "Deploy:Blue", Order: 3}) {
@@ -216,6 +216,7 @@ func TestRunSnapshotPersistsInitialGraphAndTerminalResultsWithoutSecrets(t *test
 					ID: "build", Description: "Compile the application", Action: workflow.Command{
 						Path: "sensitive-command", Args: []string{"sensitive-argument"},
 						Dir: "sensitive-directory", Env: map[string]string{"SENSITIVE_ENV": "sensitive-env-value"},
+						Image: "alpine:3.20",
 					},
 					Secrets: map[string]string{"sensitive-binding": "SENSITIVE_TOKEN"},
 				},
@@ -282,8 +283,8 @@ func TestRunSnapshotPersistsInitialGraphAndTerminalResultsWithoutSecrets(t *test
 				snapshot.Plan.Policies == nil || snapshot.Plan.Policies.AutoCancel.OnNewCommit != workflow.AutoCancelNone {
 				t.Fatalf("resolved display fields missing: %+v", deploy)
 			}
-			if snapshot.Plan.Jobs[0].Group != nil {
-				t.Fatalf("no-group snapshot unexpectedly has group metadata: %+v", snapshot.Plan.Jobs[0])
+			if snapshot.Plan.Jobs[0].Group != nil || snapshot.Plan.Jobs[0].Image != "alpine:3.20" || deploy.Image != "" {
+				t.Fatalf("unexpected group or image metadata: %+v, %+v", snapshot.Plan.Jobs[0], deploy)
 			}
 			for _, sensitive := range []string{"sensitive-", "SENSITIVE_", `"command"`, `"env"`, `"secrets"`, `"diagnostics"`} {
 				if strings.Contains(raw, sensitive) {

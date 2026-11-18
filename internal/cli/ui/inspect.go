@@ -41,6 +41,9 @@ func (reporter *Reporter) writeInspect(content InspectContent) error {
 		field("Failure kind", content.Attempt.FailureKind)
 	}
 	field("Backend", content.Job.Backend)
+	if content.Job.Image != "" {
+		field("Image", content.Job.Image)
+	}
 	if content.Job.Group != nil {
 		field("Group", content.Job.Group.Name)
 	}

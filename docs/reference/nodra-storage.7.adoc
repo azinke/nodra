@@ -191,10 +191,12 @@ successful run with silently missing logs. `validate` and `plan` do not create l
 
 Resolved run display plans and final results are stored in the same content-addressed
 store, indexed by run ID. Display plans retain only job IDs, dependency policies,
-backend names, and manual/allowed-failure flags, not commands, environment values,
-or secret bindings. An initial plan is published before execution and updated with
-the result afterward, including failed and canceled runs. This is a display
-snapshot, not an executable plan or a mechanism to resume execution.
+backend names, image references, and manual/allowed-failure flags, not commands,
+environment values, or secret bindings. Image references may contain expanded
+variables and must not contain secrets. An initial plan is published before
+execution and updated with the result afterward, including failed and canceled
+runs. This is a display snapshot, not an executable plan or a mechanism to resume
+execution.
 
 Logs expire *30 days after the attempt finishes*; run snapshots are retained
 for 30 days after run start. Expired records cannot be read;
