@@ -23,6 +23,9 @@ type LoadRequest struct {
 	// Context contains explicit repository and event data required by source
 	// frontends to evaluate repository-dependent conditions.
 	Context InvocationContext
+	// RunID is the identity the caller will pass in RunOptions.RunID, letting
+	// frontends expose it as a predefined variable. Empty means unknown.
+	RunID string
 }
 
 // InvocationContext is provider-neutral repository and event data for loading

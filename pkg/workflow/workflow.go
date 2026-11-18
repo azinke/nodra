@@ -192,6 +192,23 @@ type Step struct {
 type Trigger struct {
 	Workflow *Workflow `json:"workflow,omitempty"`
 	Strategy string    `json:"strategy,omitempty"`
+	// RunID pre-assigns the child run identity when a frontend exposes it to
+	// child jobs; empty lets the engine generate one. See ValidRunID.
+	RunID string `json:"run_id,omitempty"`
+}
+
+// ValidRunID reports whether id has the form of an engine run identity:
+// 32 lowercase hexadecimal characters.
+func ValidRunID(id string) bool {
+	if len(id) != 32 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		if c := id[i]; (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 type Environment struct {
@@ -788,6 +805,14 @@ func validateExtensions(job Job) []Diagnostic {
 		case "", "mirror", "depend":
 		default:
 			invalid("unknown trigger strategy")
+		}
+		if job.Trigger.RunID != "" {
+			if !ValidRunID(job.Trigger.RunID) {
+				invalid("trigger run ID must be 32 lowercase hexadecimal characters")
+			}
+			if job.Retries > 0 {
+				invalid("trigger with a pre-assigned run ID cannot be retried")
+			}
 		}
 	}
 	if job.Coverage != "" {

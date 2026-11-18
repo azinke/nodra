@@ -26,6 +26,11 @@ type pipelineCompiler struct {
 	children    int
 	diagnostics []workflow.Diagnostic
 	sourceErr   error
+	// pipelineIDs assigns each child its own run ID, exposed as CI_PIPELINE_ID
+	// unless an explicitly supplied value is forwarded. generatedIDs tells
+	// those generated values apart from supplied ones.
+	pipelineIDs  bool
+	generatedIDs map[string]bool
 }
 
 func (compiler *pipelineCompiler) compile(config map[string]any, variables map[string]string, invocation engine.InvocationContext, origin string) (workflow.Workflow, []workflow.Diagnostic, error) {
@@ -102,6 +107,17 @@ func (compiler *pipelineCompiler) loadChild(raw any, yamlVariables, pipelineVari
 	delete(forwarded, "CI_JOB_NAME")
 	delete(forwarded, "CI_JOB_STAGE")
 	forwarded["CI_PIPELINE_SOURCE"] = "parent_pipeline"
+	var runID string
+	if compiler.pipelineIDs {
+		runID, err = engine.NewRunID()
+		if err != nil {
+			return nil, fmt.Errorf("create child pipeline ID: %w", err)
+		}
+		compiler.generatedIDs[runID] = true
+		if current, exists := forwarded["CI_PIPELINE_ID"]; !exists || compiler.generatedIDs[current] {
+			forwarded["CI_PIPELINE_ID"] = runID
+		}
+	}
 	invocation.Event = "parent_pipeline"
 	childVariables := gitLabVariables(forwarded, invocation)
 	childVariables["CI_PROJECT_DIR"] = workflow.WorkspacePlaceholder
@@ -143,7 +159,7 @@ func (compiler *pipelineCompiler) loadChild(raw any, yamlVariables, pipelineVari
 	if hasDiagnosticErrors(diagnostics) {
 		return nil, errors.New("local child pipeline is invalid; see its source diagnostics")
 	}
-	return &workflow.Trigger{Workflow: &graph, Strategy: spec.Strategy}, nil
+	return &workflow.Trigger{Workflow: &graph, Strategy: spec.Strategy, RunID: runID}, nil
 }
 
 func hasDiagnosticErrors(diagnostics []workflow.Diagnostic) bool {

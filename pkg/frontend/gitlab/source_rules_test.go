@@ -12,6 +12,7 @@ import (
 
 	"github.com/azinke/nodra/pkg/engine"
 	frontend "github.com/azinke/nodra/pkg/frontend/gitlab"
+	"github.com/azinke/nodra/pkg/workflow"
 )
 
 func loadWithRequest(t *testing.T, root string, request engine.LoadRequest) engine.LoadResult {
@@ -790,6 +791,56 @@ func TestInvocationRefAndEventDriveGitLabRuleVariables(t *testing.T) {
 	missing := load(t, root, ".gitlab-ci.yml")
 	if len(missing.Diagnostics) != 1 || !strings.Contains(missing.Diagnostics[0].Message, "explicit invocation context") {
 		t.Fatalf("missing ref/event context diagnostics: %#v", missing.Diagnostics)
+	}
+}
+
+func TestRunIDBecomesPipelineID(t *testing.T) {
+	const runID = "0123456789abcdef0123456789abcdef"
+	root := t.TempDir()
+	write(t, root, ".gitlab-ci.yml", `job:
+  rules:
+    - if: '$CI_PIPELINE_ID == "`+runID+`"'
+  cache:
+    key: cache-$CI_PIPELINE_ID
+    paths: [out]
+  script: echo $CI_PIPELINE_ID
+bridge:
+  trigger:
+    include: child.yml
+    forward:
+      pipeline_variables: true
+`)
+	write(t, root, "child.yml", "child:\n  script: echo child\n")
+	result := loadWithRequest(t, root, engine.LoadRequest{RunID: runID})
+	if len(result.Diagnostics) != 0 {
+		t.Fatal(result.Diagnostics)
+	}
+	job, ok := result.Workflow.Job("job")
+	if !ok || job.Action.Env["CI_PIPELINE_ID"] != runID || len(job.Caches) != 1 || job.Caches[0].Key != "cache-"+runID {
+		t.Fatalf("pipeline ID not exposed at load time: %#v", job)
+	}
+	bridge, _ := result.Workflow.Job("bridge")
+	child, ok := bridge.Trigger.Workflow.Job("child")
+	if !ok || bridge.Trigger.RunID == runID || !workflow.ValidRunID(bridge.Trigger.RunID) ||
+		child.Action.Env["CI_PIPELINE_ID"] != bridge.Trigger.RunID {
+		t.Fatalf("child pipeline ID = %q, trigger run ID = %q", child.Action.Env["CI_PIPELINE_ID"], bridge.Trigger.RunID)
+	}
+
+	overridden := loadWithRequest(t, root, engine.LoadRequest{RunID: runID, Variables: map[string]string{"CI_PIPELINE_ID": runID}})
+	if job, ok := overridden.Workflow.Job("job"); !ok || job.Action.Env["CI_PIPELINE_ID"] != runID {
+		t.Fatalf("supplied CI_PIPELINE_ID was not preserved: %#v %#v", job, overridden.Diagnostics)
+	}
+	supplied := loadWithRequest(t, root, engine.LoadRequest{RunID: runID, Variables: map[string]string{"CI_PIPELINE_ID": "42"}})
+	if _, ok := supplied.Workflow.Job("job"); ok {
+		t.Fatal("--env CI_PIPELINE_ID did not take precedence over the run ID")
+	}
+	bridge, _ = supplied.Workflow.Job("bridge")
+	if child, _ := bridge.Trigger.Workflow.Job("child"); child.Action.Env["CI_PIPELINE_ID"] != "42" || !workflow.ValidRunID(bridge.Trigger.RunID) {
+		t.Fatalf("forwarded CI_PIPELINE_ID = %q, trigger run ID = %q", child.Action.Env["CI_PIPELINE_ID"], bridge.Trigger.RunID)
+	}
+	invalid := loadWithRequest(t, root, engine.LoadRequest{RunID: "not-hex"})
+	if len(invalid.Diagnostics) != 1 || invalid.Diagnostics[0].Code != "gitlab.context.invalid" {
+		t.Fatalf("invalid run ID diagnostics: %#v", invalid.Diagnostics)
 	}
 }
 

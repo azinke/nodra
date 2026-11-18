@@ -16,9 +16,24 @@ import (
 )
 
 func (e *engine) Run(ctx context.Context, plan *Plan, options RunOptions) (RunResult, error) {
+	if options.RunID != "" && !workflow.ValidRunID(options.RunID) {
+		return RunResult{}, fmt.Errorf("run ID %q must be 32 lowercase hexadecimal characters", options.RunID)
+	}
+	runID := options.RunID
+	if runID == "" {
+		var err error
+		if runID, err = NewRunID(); err != nil {
+			return RunResult{}, fmt.Errorf("create run ID: %w", err)
+		}
+	}
 	setup, err := prepareRun(plan, options)
 	if err != nil {
 		return RunResult{}, err
+	}
+	if options.root == nil {
+		if err := checkTriggerRunIDs(plan, map[string]bool{runID: true}); err != nil {
+			return RunResult{}, err
+		}
 	}
 	if hasErrors(setup.diagnostics) {
 		return RunResult{Outcome: OutcomeFailed, Diagnostics: setup.diagnostics}, nil
@@ -33,7 +48,7 @@ func (e *engine) Run(ctx context.Context, plan *Plan, options RunOptions) (RunRe
 			options.Coordinator = NewCoordinator()
 		}
 		if options.CoordinationScope == "" {
-			id, err := newRunID()
+			id, err := NewRunID()
 			if err != nil {
 				return RunResult{}, err
 			}
@@ -59,11 +74,26 @@ func (e *engine) Run(ctx context.Context, plan *Plan, options RunOptions) (RunRe
 		return RunResult{Outcome: OutcomeFailed, Diagnostics: setup.diagnostics}, nil
 	}
 
-	runID, err := newRunID()
-	if err != nil {
-		return RunResult{}, fmt.Errorf("create run ID: %w", err)
-	}
 	return e.executePlan(ctx, plan, setup, runID, options)
+}
+
+// checkTriggerRunIDs rejects pre-assigned child run IDs that repeat within a
+// run tree, because run, job, and attempt identities are derived from them.
+func checkTriggerRunIDs(plan *Plan, seen map[string]bool) error {
+	for _, planned := range plan.jobs {
+		if trigger := planned.job.Trigger; trigger != nil && trigger.RunID != "" {
+			if seen[trigger.RunID] {
+				return fmt.Errorf("job %q reuses run ID %s within the run tree", planned.job.ID, trigger.RunID)
+			}
+			seen[trigger.RunID] = true
+		}
+		if planned.child != nil {
+			if err := checkTriggerRunIDs(planned.child, seen); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 type runSetup struct {
@@ -831,7 +861,8 @@ func outcomeFor(jobs []JobRunResult, canceled, infrastructureFailure bool) RunOu
 	return OutcomeSuccess
 }
 
-func newRunID() (string, error) {
+// NewRunID returns a fresh random run identity for RunOptions.RunID.
+func NewRunID() (string, error) {
 	var raw [16]byte
 	if _, err := rand.Read(raw[:]); err != nil {
 		return "", err

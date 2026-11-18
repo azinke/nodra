@@ -74,6 +74,25 @@ func TestTriggerRejectsIgnoredOperationalFields(t *testing.T) {
 	}
 }
 
+func TestTriggerRunIDValidation(t *testing.T) {
+	child, err := New([]Job{{ID: "child", Action: Command{Path: "run"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const id = "0123456789abcdef0123456789abcdef"
+	if _, err := New([]Job{{ID: "ok", Trigger: &Trigger{Workflow: &child, RunID: id}}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, job := range []Job{
+		{ID: "format", Trigger: &Trigger{Workflow: &child, RunID: strings.ToUpper(id)}},
+		{ID: "retry", Trigger: &Trigger{Workflow: &child, RunID: id}, Retries: 1},
+	} {
+		if _, err := New([]Job{job}); err == nil {
+			t.Fatalf("accepted invalid trigger run ID: %#v", job)
+		}
+	}
+}
+
 func TestExtensionValidationRejectsInvalidAndCyclicGraphs(t *testing.T) {
 	for _, job := range []Job{
 		{ID: "step", Steps: []Step{{Command: Command{}}}},

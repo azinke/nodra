@@ -326,6 +326,43 @@ func TestStepsShareTimeoutAndStopAfterFailure(t *testing.T) {
 	}
 }
 
+func TestRunHonorsPreassignedRunIDs(t *testing.T) {
+	const rootID, childID = "0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210"
+	child := newWorkflow(t, workflow.Job{ID: "job", Action: workflow.Command{Path: "child"}})
+	parent := newWorkflow(t,
+		workflow.Job{ID: "assigned", Trigger: &workflow.Trigger{Workflow: &child, Strategy: "mirror", RunID: childID}},
+		workflow.Job{ID: "generated", Trigger: &workflow.Trigger{Workflow: &child, Strategy: "mirror"}},
+	)
+	runner := extensionEngine(t, &fakeBackend{}, Options{})
+	result, err := runner.Run(context.Background(), plan(t, runner, parent), RunOptions{RunID: rootID})
+	if err != nil || result.ID != rootID || len(result.Children) != 2 {
+		t.Fatalf("root run ID: %#v %v", result, err)
+	}
+	ids := map[string]string{}
+	for _, run := range result.Children {
+		ids[run.ParentJobID] = run.ID
+	}
+	if ids["assigned"] != childID || ids["generated"] == rootID || !workflow.ValidRunID(ids["generated"]) {
+		t.Fatalf("child run IDs: %v", ids)
+	}
+	if _, err := runner.Run(context.Background(), plan(t, runner, child), RunOptions{RunID: "ABC"}); err == nil {
+		t.Fatal("invalid run ID was accepted")
+	}
+	if _, err := runner.Run(context.Background(), plan(t, runner, parent), RunOptions{RunID: childID}); err == nil {
+		t.Fatal("child run ID equal to the root run ID was accepted")
+	}
+	if _, err := runner.Run(context.Background(), nil, RunOptions{RunID: rootID}); err == nil {
+		t.Fatal("nil plan was accepted")
+	}
+	duplicate := newWorkflow(t,
+		workflow.Job{ID: "a", Trigger: &workflow.Trigger{Workflow: &child, Strategy: "mirror", RunID: childID}},
+		workflow.Job{ID: "b", Trigger: &workflow.Trigger{Workflow: &child, Strategy: "mirror", RunID: childID}},
+	)
+	if _, err := runner.Run(context.Background(), plan(t, runner, duplicate), RunOptions{}); err == nil {
+		t.Fatal("duplicate child run IDs were accepted")
+	}
+}
+
 func TestChildPipelineUsesSameCapacityAndDoesNotInheritApprovals(t *testing.T) {
 	child := newWorkflow(t, workflow.Job{ID: "same", Action: workflow.Command{Path: "child"}}, workflow.Job{ID: "approval", Manual: true, Action: workflow.Command{Path: "manual"}})
 	parent := newWorkflow(t, workflow.Job{ID: "same", Manual: true, Trigger: &workflow.Trigger{Workflow: &child, Strategy: "mirror"}})

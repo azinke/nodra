@@ -55,7 +55,12 @@ type Engine interface {
 may include source identity and line/column marks when a frontend can preserve them.
 `LoadRequest` also carries explicit, provider-neutral invocation context and typed
 inputs; repository-dependent source frontends must distinguish unavailable context
-from an explicitly empty result. `PlanRequest`
+from an explicitly empty result. `LoadRequest.RunID` lets a frontend expose the run
+identity at load time; the caller must then pass the same value in `RunOptions.RunID`.
+A pre-assigned ID (from `engine.NewRunID`) must be 32 lowercase hexadecimal characters and
+unique per run. A frontend can likewise pre-assign `Trigger.RunID` for a child workflow;
+such triggers cannot be retried, and `Run` rejects IDs repeated within one run tree. A
+compiled plan with pre-assigned IDs is meant to be run once. Without one, child runs get a fresh ID. `PlanRequest`
 accepts that workflow or one built in Go; it does not require a frontend. `PlanResult`
 contains a plan and diagnostics. Error-severity diagnostics mean no executable workflow/plan
 is returned. Fatal source, transport, or infrastructure failures use `error`; command failure

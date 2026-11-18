@@ -34,7 +34,15 @@ func (frontend Frontend) Load(ctx context.Context, request engine.LoadRequest) (
 	if err := validateInvocationContext(request.Context); err != nil {
 		return invalid("gitlab.context.invalid", err.Error(), ""), nil
 	}
+	if request.RunID != "" && !workflow.ValidRunID(request.RunID) {
+		return invalid("gitlab.context.invalid", "run ID must be 32 lowercase hexadecimal characters", ""), nil
+	}
 	variables := gitLabVariables(request.Variables, request.Context)
+	generatedIDs := make(map[string]bool)
+	if _, exists := variables["CI_PIPELINE_ID"]; !exists && request.RunID != "" {
+		variables["CI_PIPELINE_ID"] = request.RunID
+		generatedIDs[request.RunID] = true
+	}
 	path := request.File
 	if !filepath.IsAbs(path) {
 		path = filepath.Join(request.Workspace, path)
@@ -105,7 +113,7 @@ func (frontend Frontend) Load(ctx context.Context, request engine.LoadRequest) (
 	}
 	compiler := pipelineCompiler{
 		loader: &loader, files: rootFS.FS(), shell: shell, root: root,
-		active: make(map[string]bool),
+		active: make(map[string]bool), pipelineIDs: request.RunID != "", generatedIDs: generatedIDs,
 	}
 	graph, diagnostics, err := compiler.compile(config, jobVariables, request.Context, path)
 	diagnostics = append(diagnostics, compiler.diagnostics...)

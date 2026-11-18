@@ -54,6 +54,10 @@ type RunOptions struct {
 	parentRunID        string
 	parentJobID        string
 	depth              int
+	// RunID pre-assigns the run identity, for example so that a frontend can
+	// expose it to jobs while loading. It must satisfy workflow.ValidRunID and
+	// be unique among runs; empty generates a fresh identity.
+	RunID              string
 	ApprovedManualJobs []string
 	Concurrency        int
 	Coordinator        *Coordinator

@@ -408,9 +408,13 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 	if err != nil {
 		return app.failure(err, true)
 	}
+	runID, err := engine.NewRunID()
+	if err != nil {
+		return app.failure(err, false)
+	}
 	loaded, err := frontend.Load(cmd.Context(), engine.LoadRequest{
 		File: s.File, Workspace: s.Workspace, Offline: s.Offline, Variables: environment,
-		Inputs: inputs, Context: invocationContext,
+		Inputs: inputs, Context: invocationContext, RunID: runID,
 	})
 	if err != nil {
 		return app.failure(err, false)
@@ -510,7 +514,7 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 		return app.failure(errors.Join(err, recorder.Close(), store.Close()), false)
 	}
 	approved, _ := cmd.Flags().GetStringArray("approve")
-	result, err := runner.Run(cmd.Context(), planned.Plan, engine.RunOptions{Concurrency: s.Concurrency, ApprovedManualJobs: approved})
+	result, err := runner.Run(cmd.Context(), planned.Plan, engine.RunOptions{RunID: runID, Concurrency: s.Concurrency, ApprovedManualJobs: approved})
 	var saveErr error
 	if result.ID != "" {
 		saveErr = recorder.SaveRun(result)

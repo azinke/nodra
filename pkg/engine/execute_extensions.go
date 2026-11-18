@@ -21,6 +21,7 @@ func (e *engine) executeExtended(ctx context.Context, planned PlannedJob, invoca
 		childOptions := options
 		childOptions.depth++
 		childOptions.parentRunID, childOptions.parentJobID = invocation.Identity.RunID, job.ID
+		childOptions.RunID = job.Trigger.RunID
 		childOptions.ApprovedManualJobs = nil
 		childOptions.Supersession = SupersessionContext{}
 		childCtx := ctx

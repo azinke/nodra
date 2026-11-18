@@ -96,6 +96,37 @@ test:
 	}
 }
 
+func TestGitLabRunExposesRunIDAsPipelineID(t *testing.T) {
+	dir := t.TempDir()
+	config := "job:\n  script: echo \"pipeline=$CI_PIPELINE_ID\"\n"
+	if err := os.WriteFile(filepath.Join(dir, ".gitlab-ci.yml"), []byte(config), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	code := Execute(context.Background(), []string{
+		"run", "--storage-root", filepath.Join(dir, "state"), "--frontend", "gitlab", "--shell", "sh", "--file", ".gitlab-ci.yml", "--format", "json",
+	}, Options{
+		Dir: dir, UserConfig: filepath.Join(dir, "user.yaml"), Stdout: &stdout, Stderr: &stderr,
+		LookupEnv: func(name string) (string, bool) {
+			if name == "PATH" {
+				return os.Getenv("PATH"), true
+			}
+			return "", false
+		},
+	})
+	var result struct {
+		Data struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &result); err != nil || code != 0 || result.Data.ID == "" {
+		t.Fatalf("code=%d err=%v stdout=%s stderr=%s", code, err, stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "pipeline="+result.Data.ID) {
+		t.Fatalf("CI_PIPELINE_ID differs from run ID %s: stderr=%s", result.Data.ID, stderr.String())
+	}
+}
+
 func TestGitLabContextFlagsReachRulesEvaluation(t *testing.T) {
 	dir := t.TempDir()
 	config := `job:

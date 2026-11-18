@@ -300,6 +300,12 @@ empty set is distinct from missing context (`--changed-path=` or
 `--compare-to-changes REF=` supplies an empty set). Nodra does not invoke Git
 or guess a diff. `--ref` and `--event` populate
 `CI++_++COMMIT++_++REF++_++NAME` and `CI++_++PIPELINE++_++SOURCE` unless overridden by `--env`.
+`nod` generates the run ID before loading and exposes it as `CI++_++PIPELINE++_++ID`
+(32 lowercase hexadecimal characters, not GitLab's numeric ID) unless overridden by
+`--env`, so it is available to `rules:if`, `cache:key`, and job scripts. Each local child
+pipeline gets its own run ID as `CI++_++PIPELINE++_++ID`, unless a supplied value is
+forwarded with `pipeline++_++variables: true`. Library callers opt in
+through `LoadRequest.RunID`, and must pass the same value in `RunOptions.RunID`.
 References to other `CI++_++COMMIT++_*++`, `CI++_++PIPELINE++_*++`, `CI++_++MERGE++_++REQUEST++_*++`, or
 `CI++_++PROJECT++_*++` variables in `rules:if` require explicit values via `--env`;
 missing contextual variables produce an error rather than being treated as an
