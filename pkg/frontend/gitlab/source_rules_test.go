@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -157,6 +158,302 @@ job:
 	if len(result.Diagnostics) != 1 || result.Diagnostics[0].Code != "gitlab.config.invalid" ||
 		!strings.Contains(result.Diagnostics[0].Message, `include rule keyword "unsupported"`) {
 		t.Fatalf("later include-rule validation diagnostics: %#v", result.Diagnostics)
+	}
+}
+
+func TestReferencesFromNestedIncludesExecute(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, ".gitlab-ci.yml", `include:
+  - local: includes/nested.yml
+job:
+  script:
+    - !reference [.shared-scripts, setup]
+    - echo "running the job"
+  variables:
+    MESSAGE: !reference [.shared-settings, variables, MESSAGE]
+  after_script:
+    - echo "$MESSAGE"
+`)
+	write(t, root, "includes/nested.yml", "include:\n  - local: includes/shared.yml\n")
+	write(t, root, "includes/shared.yml", `.shared-scripts:
+  setup:
+    - echo "setup from a nested include"
+.shared-settings:
+  variables:
+    MESSAGE: "cleanup from a nested include"
+`)
+
+	result := load(t, root, ".gitlab-ci.yml")
+	if len(result.Diagnostics) != 0 {
+		t.Fatalf("load diagnostics: %#v", result.Diagnostics)
+	}
+	job, ok := result.Workflow.Job("job")
+	if !ok {
+		t.Fatal("job missing")
+	}
+	if got := job.Action.Env["MESSAGE"]; got != "cleanup from a nested include" {
+		t.Fatalf("referenced variable = %q", got)
+	}
+	if job.Action.Path == "" {
+		t.Fatal("job shell missing")
+	}
+	if _, err := exec.LookPath(job.Action.Path); err != nil {
+		t.Skipf("job shell is unavailable: %v", err)
+	}
+	command := exec.CommandContext(context.Background(), job.Action.Path, job.Action.Args...)
+	command.Env = []string{"PATH=" + os.Getenv("PATH"), "MESSAGE=" + job.Action.Env["MESSAGE"]}
+	output, err := command.CombinedOutput()
+	if err != nil {
+		t.Fatalf("job failed: %v: %s", err, output)
+	}
+	want := "setup from a nested include\nrunning the job\ncleanup from a nested include\n"
+	if string(output) != want {
+		t.Fatalf("job output = %q, want %q", output, want)
+	}
+}
+
+func TestHiddenReferenceDataAndNestedScripts(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, ".gitlab-ci.yml", `.snippets:
+  extends: [not-a-parent]
+  services: [unused]
+  one:
+    - echo ONE
+  two:
+    - !reference [.snippets, one]
+    - echo TWO
+  three:
+    - !reference [.snippets, two]
+    - echo THREE
+.commands: [echo FOUR]
+.command: echo FIVE
+.selected-rules:
+  - if: '$FLAG == "yes"'
+  - when: never
+job:
+  script:
+    - !reference [.snippets, three]
+    - !reference [.commands]
+    - !reference [.command]
+  rules:
+    - !reference [.selected-rules]
+`)
+	result := loadWithVariables(t, root, ".gitlab-ci.yml", map[string]string{"FLAG": "yes"})
+	if len(result.Diagnostics) != 0 {
+		t.Fatalf("load diagnostics: %#v", result.Diagnostics)
+	}
+	job, ok := result.Workflow.Job("job")
+	if !ok {
+		t.Fatal("job missing")
+	}
+	if len(job.Action.Args) == 0 {
+		t.Fatal("job script missing")
+	}
+	want := "echo ONE\necho TWO\necho THREE\necho FOUR\necho FIVE"
+	if got := job.Action.Args[len(job.Action.Args)-1]; got != want {
+		t.Fatalf("referenced script = %q, want %q", got, want)
+	}
+}
+
+func TestHiddenTemplatesAreValidatedWhenExtended(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		config  string
+		code    string
+		message string
+	}{
+		{
+			name: "unknown inherited keyword",
+			config: `.template:
+  script: echo ok
+  setup: echo ignored
+job:
+  extends: .template
+`,
+			code: "gitlab.keyword.unknown", message: `unknown keyword "setup"`,
+		},
+		{
+			name: "unsupported inherited keyword",
+			config: `.base:
+  services: [redis]
+.template:
+  extends: .base
+job:
+  extends: .template
+  script: echo ok
+`,
+			code: "gitlab.keyword.unsupported", message: `job keyword "services"`,
+		},
+		{
+			name: "non-mapping parent",
+			config: `.commands: [echo ok]
+job:
+  extends: .commands
+  script: echo ok
+`,
+			code: "gitlab.extends.invalid", message: "must be a mapping",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			root := t.TempDir()
+			write(t, root, ".gitlab-ci.yml", test.config)
+			result := load(t, root, ".gitlab-ci.yml")
+			if len(result.Diagnostics) != 1 || result.Diagnostics[0].Code != test.code ||
+				result.Diagnostics[0].JobID != "job" || !strings.Contains(result.Diagnostics[0].Message, test.message) {
+				t.Fatalf("diagnostics = %#v, want %s containing %q for job", result.Diagnostics, test.code, test.message)
+			}
+		})
+	}
+}
+
+func TestExtendsDepthThroughHiddenAndVisibleJobs(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		parents    int
+		viaVisible bool
+		wantError  bool
+	}{
+		{name: "eleven links", parents: 11},
+		{name: "eleven links through visible parent", parents: 10, viaVisible: true},
+		{name: "twelve links", parents: 12, wantError: true},
+		{name: "twelve links through visible parent", parents: 11, viaVisible: true, wantError: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			root := t.TempDir()
+			var config strings.Builder
+			for i := 1; i <= test.parents; i++ {
+				fmt.Fprintf(&config, ".parent_%d:\n", i)
+				if i == test.parents {
+					config.WriteString("  script: echo ok\n")
+				} else {
+					fmt.Fprintf(&config, "  extends: .parent_%d\n", i+1)
+				}
+			}
+			if test.viaVisible {
+				config.WriteString("parent:\n  extends: .parent_1\njob:\n  extends: parent\n")
+			} else {
+				config.WriteString("job:\n  extends: .parent_1\n")
+			}
+			write(t, root, ".gitlab-ci.yml", config.String())
+
+			for i := 0; i < 20; i++ {
+				result := load(t, root, ".gitlab-ci.yml")
+				if !test.wantError {
+					if len(result.Diagnostics) != 0 {
+						t.Fatalf("load diagnostics: %#v", result.Diagnostics)
+					}
+					continue
+				}
+				if len(result.Diagnostics) != 1 || result.Diagnostics[0].Code != "gitlab.extends.invalid" ||
+					result.Diagnostics[0].JobID != "job" || !strings.Contains(result.Diagnostics[0].Message, "exceeds extends depth 11") {
+					t.Fatalf("depth diagnostics: %#v", result.Diagnostics)
+				}
+			}
+		})
+	}
+}
+
+func TestExtendsDepthWithSharedHiddenParents(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		chain     int
+		deepFirst bool
+		wantError bool
+	}{
+		{name: "eleven links shallow first", chain: 5},
+		{name: "eleven links deep first", chain: 5, deepFirst: true},
+		{name: "twelve links shallow first", chain: 6, wantError: true},
+		{name: "twelve links deep first", chain: 6, deepFirst: true, wantError: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			root := t.TempDir()
+			var config strings.Builder
+			config.WriteString(".base:\n  script: echo ok\n")
+			parent := ".base"
+			for i := 1; i <= 5; i++ {
+				name := fmt.Sprintf(".branch_%d", i)
+				fmt.Fprintf(&config, "%s:\n  extends: %s\n", name, parent)
+				parent = name
+			}
+			for i := 1; i <= test.chain; i++ {
+				name := fmt.Sprintf(".chain_%d", i)
+				fmt.Fprintf(&config, "%s:\n  extends: %s\n", name, parent)
+				parent = name
+			}
+			parents := []string{".branch_5", parent}
+			if test.deepFirst {
+				parents[0], parents[1] = parents[1], parents[0]
+			}
+			fmt.Fprintf(&config, "job:\n  extends: [%s]\n", strings.Join(parents, ", "))
+			write(t, root, ".gitlab-ci.yml", config.String())
+
+			result := load(t, root, ".gitlab-ci.yml")
+			if !test.wantError {
+				if len(result.Diagnostics) != 0 {
+					t.Fatalf("load diagnostics: %#v", result.Diagnostics)
+				}
+				return
+			}
+			if len(result.Diagnostics) != 1 || result.Diagnostics[0].Code != "gitlab.extends.invalid" ||
+				result.Diagnostics[0].JobID != "job" || !strings.Contains(result.Diagnostics[0].Message, "exceeds extends depth 11") {
+				t.Fatalf("depth diagnostics: %#v", result.Diagnostics)
+			}
+		})
+	}
+}
+
+func TestSharedExtendsDAGHasBoundedResolutionWork(t *testing.T) {
+	allocationsFor := func(levels int) float64 {
+		root := t.TempDir()
+		var config strings.Builder
+		config.WriteString(".base:\n  script: echo ok\n")
+		parents := []string{".base"}
+		for level := 0; level < levels; level++ {
+			var next []string
+			for node := 0; node < 5; node++ {
+				name := fmt.Sprintf(".level_%d_%d", level, node)
+				fmt.Fprintf(&config, "%s:\n  extends: [%s]\n  variables: {LEVEL_%d: '%d'}\n",
+					name, strings.Join(parents, ", "), level, node)
+				next = append(next, name)
+			}
+			parents = next
+		}
+		fmt.Fprintf(&config, "first:\n  extends: .level_%d_0\nsecond:\n  extends: .level_%d_1\n", levels-1, levels-1)
+		write(t, root, ".gitlab-ci.yml", config.String())
+
+		return testing.AllocsPerRun(1, func() {
+			result := load(t, root, ".gitlab-ci.yml")
+			if len(result.Diagnostics) != 0 {
+				t.Fatalf("load diagnostics: %#v", result.Diagnostics)
+			}
+			for name, want := range map[string]string{"first": "0", "second": "1"} {
+				job, ok := result.Workflow.Job(name)
+				if !ok || job.Action.Env["LEVEL_0"] != "4" || job.Action.Env[fmt.Sprintf("LEVEL_%d", levels-1)] != want {
+					t.Fatalf("inherited variables for %s: %#v", name, job.Action.Env)
+				}
+			}
+		})
+	}
+	small, large := allocationsFor(5), allocationsFor(6)
+	if large > small*3 {
+		t.Fatalf("shared extends graph allocations grew from %.0f to %.0f, want at most 3x", small, large)
+	}
+}
+
+func TestExtendsCycleThroughHiddenTemplates(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, ".gitlab-ci.yml", `.first:
+  extends: .second
+.second:
+  extends: .first
+job:
+  extends: .first
+  script: echo ok
+`)
+	result := load(t, root, ".gitlab-ci.yml")
+	if len(result.Diagnostics) != 1 || result.Diagnostics[0].Code != "gitlab.extends.invalid" ||
+		!strings.Contains(result.Diagnostics[0].Message, "cycle") {
+		t.Fatalf("cycle diagnostics: %#v", result.Diagnostics)
 	}
 }
 

@@ -90,6 +90,67 @@ func TestPruneShardedBlobs(t *testing.T) {
 	}
 }
 
+func TestOpenMigratesFlatBlobs(t *testing.T) {
+	root := t.TempDir()
+	store, err := Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var records []storage.Record
+	for _, payload := range []string{"legacy", "duplicate", "corrupt", "unrecoverable"} {
+		record, err := storage.Publish(store, testRecord(payload, time.Time{}), strings.NewReader(payload))
+		if err != nil {
+			t.Fatal(err)
+		}
+		records = append(records, record)
+		flat := filepath.Join(store.path, "blobs", record.Blob)
+		content := payload
+		if payload == "unrecoverable" {
+			content = "garbage"
+		}
+		if err := os.WriteFile(flat, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		switch payload {
+		case "legacy":
+			if err := os.Remove(filepath.Join(store.path, blobPath(record.Blob))); err != nil {
+				t.Fatal(err)
+			}
+		case "corrupt", "unrecoverable":
+			if err := os.WriteFile(filepath.Join(store.path, blobPath(record.Blob)), []byte("garbage"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err = Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	for _, record := range records {
+		if _, err := store.root.Lstat(filepath.Join("blobs", record.Blob)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("flat blob remains: %v", err)
+		}
+		var output bytes.Buffer
+		err := store.Read(record, &output)
+		if record.ID == testID("unrecoverable") {
+			if err == nil {
+				t.Fatal("unrecoverable blob was readable")
+			}
+			continue
+		}
+		if err != nil || output.String() == "garbage" {
+			t.Fatalf("migrated blob unreadable: %q, %v", output.String(), err)
+		}
+	}
+	if err := store.Prune(time.Now()); err != nil {
+		t.Fatalf("prune after migration: %v", err)
+	}
+}
+
 func TestUnsafeShardIsRejected(t *testing.T) {
 	for _, problem := range []string{"symlink", "permissions", "file", "corrupt blob"} {
 		t.Run(problem, func(t *testing.T) {

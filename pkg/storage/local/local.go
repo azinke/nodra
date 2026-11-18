@@ -62,7 +62,73 @@ func Open(root string) (*Store, error) {
 			return nil, errors.Join(err, directory.Close())
 		}
 	}
+	if err := store.locked(store.migrateFlatBlobs); err != nil {
+		return nil, errors.Join(fmt.Errorf("migrate blob layout: %w", err), directory.Close())
+	}
 	return store, nil
+}
+
+// migrateFlatBlobs moves blobs written by the earlier blobs/<digest> layout into
+// their blobs/<digest[:2]>/<digest[2:]> shard. Records address blobs by digest,
+// so they remain valid without rewriting.
+func (store *Store) migrateFlatBlobs() error {
+	entries, err := store.entries("blobs")
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		digest := entry.Name()
+		if len(digest) != sha256.Size*2 || !validHex(digest, sha256.Size*2) {
+			continue
+		}
+		flat := filepath.Join("blobs", digest)
+		file, err := store.open(flat, os.O_RDONLY, false)
+		if err != nil {
+			return err
+		}
+		if err := file.Close(); err != nil {
+			return err
+		}
+		name := blobPath(digest)
+		if err := store.directory(filepath.Dir(name)); err != nil {
+			return err
+		}
+		existing, err := store.openBlob(digest)
+		if err == nil {
+			actual, hashErr := hashFile(existing)
+			if err := errors.Join(hashErr, existing.Close()); err != nil {
+				return err
+			}
+			if actual == digest {
+				if err := store.root.Remove(flat); err != nil {
+					return err
+				}
+				continue
+			}
+			// Prefer a valid legacy copy over the corrupt sharded one.
+			legacy, err := store.open(flat, os.O_RDONLY, false)
+			if err != nil {
+				return err
+			}
+			actual, hashErr = hashFile(legacy)
+			if err := errors.Join(hashErr, legacy.Close()); err != nil {
+				return err
+			}
+			if actual != digest {
+				// Neither copy is recoverable; Read reports the corrupt shard.
+				if err := store.root.Remove(flat); err != nil {
+					return err
+				}
+				continue
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if err := store.publish(flat, name); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (store *Store) Close() error { return store.root.Close() }

@@ -200,9 +200,8 @@ func BenchmarkMatrixNameSuffix(b *testing.B) {
 	}
 
 	entries := config.Expand()
-	b.ResetTimer()
 
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		for _, entry := range entries {
 			_ = entry.NameSuffix(config)
 		}
@@ -235,9 +234,8 @@ func BenchmarkMatrixCINodeVariables(b *testing.B) {
 	}
 
 	entries := config.Expand()
-	b.ResetTimer()
 
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		for _, entry := range entries {
 			_ = entry.CINodeVariables(config)
 		}

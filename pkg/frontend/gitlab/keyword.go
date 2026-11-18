@@ -383,7 +383,7 @@ func runSteps(value any, env map[string]string, image any, shell string) ([]work
 
 func secretsValue(value any) (map[string]string, []string, error) {
 	mapping := configMap(value)
-	if mapping == nil || len(mapping) == 0 || len(mapping) > maxKeywordItems {
+	if len(mapping) == 0 || len(mapping) > maxKeywordItems {
 		return nil, nil, errors.New("secrets must contain from 1 to 100 destination mappings")
 	}
 	bindings := make(map[string]string)
@@ -462,7 +462,7 @@ func validateSecretProvider(provider string, value any) error {
 		"azure_key_vault":     {"name", "version"},
 		"aws_secrets_manager": {"secret_id", "version_id", "version_stage", "region", "role_arn", "role_session_name", "field"},
 	}
-	if mapping == nil || len(mapping) == 0 {
+	if len(mapping) == 0 {
 		return fmt.Errorf("secrets:%s must be a non-empty provider mapping", provider)
 	}
 	for key, value := range mapping {
@@ -475,7 +475,7 @@ func validateSecretProvider(provider string, value any) error {
 		}
 		if provider == "vault" && key == "engine" {
 			engine := configMap(value)
-			if engine == nil || len(engine) == 0 {
+			if len(engine) == 0 {
 				return errors.New("secrets:vault:engine must be a mapping")
 			}
 			for field, raw := range engine {
@@ -491,9 +491,10 @@ func validateSecretProvider(provider string, value any) error {
 		}
 	}
 	required := []string{"name"}
-	if provider == "vault" {
+	switch provider {
+	case "vault":
 		required = []string{"path", "field"}
-	} else if provider == "aws_secrets_manager" {
+	case "aws_secrets_manager":
 		required = []string{"secret_id"}
 	}
 	for _, key := range required {
@@ -526,7 +527,7 @@ func validateUnavailableKeyword(keyword string, value any) error {
 		}
 	}
 	mapping := configMap(value)
-	if mapping == nil || len(mapping) == 0 || len(mapping) > maxKeywordItems {
+	if len(mapping) == 0 || len(mapping) > maxKeywordItems {
 		return fmt.Errorf("%s must be a non-empty mapping of at most 100 entries", keyword)
 	}
 	if keyword == "id_tokens" {
@@ -705,9 +706,9 @@ func parseTrigger(value any) (triggerDefinition, error) {
 			if source != "project" {
 				return result, errors.New("trigger:include:file requires a project source")
 			}
-			switch file.(type) {
+			switch file := file.(type) {
 			case string:
-				if text := file.(string); text == "" || len(text) > 4096 {
+				if text := file; text == "" || len(text) > 4096 {
 					return result, errors.New("trigger:include:file requires a non-empty path")
 				}
 			default:

@@ -65,40 +65,56 @@ func inheritedNames(value any, key string) (map[string]bool, bool) {
 	}
 }
 
-func resolveJob(name string, jobs, cache map[string]map[string]any, visiting map[string]bool, depth int) (map[string]any, error) {
-	if value, ok := cache[name]; ok {
-		return cloneMap(value), nil
-	}
+type jobResolution struct {
+	config       map[string]any
+	extendsDepth int
+}
+
+func resolveJob(name string, jobs map[string]map[string]any, cache map[string]jobResolution, visiting map[string]bool, depth int) (jobResolution, error) {
 	if visiting[name] {
-		return nil, fmt.Errorf("job %q has an extends cycle", name)
+		return jobResolution{}, fmt.Errorf("job %q has an extends cycle", name)
 	}
-	if depth >= maxExtendsDepth {
-		return nil, fmt.Errorf("job %q exceeds extends depth %d", name, maxExtendsDepth)
+	if depth > maxExtendsDepth {
+		return jobResolution{}, fmt.Errorf("job %q exceeds extends depth %d", name, maxExtendsDepth)
+	}
+	if value, ok := cache[name]; ok {
+		// A cached job still consumes its full parent chain at this depth.
+		if depth+value.extendsDepth > maxExtendsDepth {
+			return jobResolution{}, fmt.Errorf("job %q exceeds extends depth %d", name, maxExtendsDepth)
+		}
+		value.config = cloneMap(value.config)
+		return value, nil
 	}
 	source, exists := jobs[name]
 	if !exists {
-		return nil, fmt.Errorf("extends refers to unknown job %q", name)
+		return jobResolution{}, fmt.Errorf("extends refers to unknown job %q", name)
+	}
+	if source == nil {
+		return jobResolution{}, fmt.Errorf("extends target %q must be a mapping", name)
 	}
 	visiting[name] = true
 	defer delete(visiting, name)
 	result := make(map[string]any)
+	extendsDepth := 0
 	if parentValue, ok := source["extends"]; ok {
 		parents, err := stringList(parentValue, "extends")
 		if err != nil {
-			return nil, err
+			return jobResolution{}, err
 		}
 		for _, parent := range parents {
 			inherited, err := resolveJob(parent, jobs, cache, visiting, depth+1)
 			if err != nil {
-				return nil, err
+				return jobResolution{}, err
 			}
-			deepMerge(result, inherited)
+			extendsDepth = max(extendsDepth, inherited.extendsDepth+1)
+			deepMerge(result, inherited.config)
 		}
 	}
 	child := cloneMap(source)
 	delete(child, "extends")
 	deepMerge(result, child)
-	return result, nil
+	cache[name] = jobResolution{config: cloneMap(result), extendsDepth: extendsDepth}
+	return jobResolution{config: result, extendsDepth: extendsDepth}, nil
 }
 
 func applyDefaults(job, defaults map[string]any, inheritValue any) {

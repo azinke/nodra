@@ -171,16 +171,8 @@ func lower(
 			continue
 		}
 		job := configMap(value)
-		if job == nil {
+		if job == nil && !strings.HasPrefix(name, ".") {
 			return nil, []workflow.Diagnostic{diagnostic("gitlab.job.invalid", fmt.Sprintf("job %q must be a mapping", name), name)}
-		}
-		for key := range job {
-			if !jobKeywords[key] && !knownUnsupportedJobKeywords[key] {
-				return nil, []workflow.Diagnostic{diagnostic("gitlab.keyword.unknown", fmt.Sprintf("unknown keyword %q in job %q", key, name), name)}
-			}
-			if knownUnsupportedJobKeywords[key] {
-				return nil, []workflow.Diagnostic{diagnostic("gitlab.keyword.unsupported", fmt.Sprintf("job keyword %q is not supported in this milestone", key), name)}
-			}
 		}
 		rawJobs[name] = job
 	}
@@ -189,12 +181,24 @@ func lower(
 	}
 
 	resolved := make(map[string]map[string]any, len(rawJobs))
+	resolutionCache := make(map[string]jobResolution, len(rawJobs))
 	for name := range rawJobs {
-		job, err := resolveJob(name, rawJobs, resolved, make(map[string]bool), 0)
+		if strings.HasPrefix(name, ".") {
+			continue
+		}
+		job, err := resolveJob(name, rawJobs, resolutionCache, make(map[string]bool), 0)
 		if err != nil {
 			return nil, []workflow.Diagnostic{diagnostic("gitlab.extends.invalid", err.Error(), name)}
 		}
-		resolved[name] = job
+		for key := range job.config {
+			if !jobKeywords[key] && !knownUnsupportedJobKeywords[key] {
+				return nil, []workflow.Diagnostic{diagnostic("gitlab.keyword.unknown", fmt.Sprintf("unknown keyword %q in job %q", key, name), name)}
+			}
+			if knownUnsupportedJobKeywords[key] {
+				return nil, []workflow.Diagnostic{diagnostic("gitlab.keyword.unsupported", fmt.Sprintf("job keyword %q is not supported in this milestone", key), name)}
+			}
+		}
+		resolved[name] = job.config
 	}
 	names := make([]string, 0, len(rawJobs))
 	for name := range rawJobs {

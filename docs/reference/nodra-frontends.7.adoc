@@ -113,7 +113,7 @@ Defaults and variables::
 `default` keys `image`, `before++_++script`, `after++_++script`, `retry`, `timeout`, `interruptible`, `cache`, and `artifacts` (root `cache` is accepted as the legacy global default); `inherit:default` and `inherit:variables` independently accept booleans or lists to select inherited defaults and top-level variables. Explicit job keywords and supplied pipeline variables are preserved. Root variables support `value`, `description`, `options`, and `expand`; job variables support `value` and `expand`. Scalar YAML values are converted to strings. `--env NAME=VALUE` supplies higher-precedence pipeline variables. `default:variables`, scalar `inherit` selectors, and rule variable `+{value: ...}+` mappings are Nodra extensions.
 
 Pipeline and jobs::
-`stages`, `workflow:name`, `workflow:rules`, `workflow:auto++_++cancel`, job `description`, `stage`, `script`, `before++_++script`, `after++_++script`, `image`/`image:name`, `extends`, `variables`, `parallel`/`parallel:matrix`, `resource++_++group`, and `interruptible`. Script and stage arrays can be nested up to 10 levels (including the outer array), with at most 100,000 values. The default stages are `.pre`, `build`, `test`, `deploy`, `.post`.
+`stages`, `workflow:name`, `workflow:rules`, `workflow:auto++_++cancel`, job `description`, `stage`, `script`, `before++_++script`, `after++_++script`, `image`/`image:name`, `extends`, `variables`, `parallel`/`parallel:matrix`, `resource++_++group`, and `interruptible`. Script and stage arrays can be nested up to 10 levels (including the outer array), with at most 100,000 values. `extends` supports up to 11 inheritance links. The default stages are `.pre`, `build`, `test`, `deploy`, `.post`.
 
 Parallel jobs use GitLab-style names: `job 1/3` for numbered jobs and
 `+job: [value1, value2]+` for matrix jobs, with values separated by comma-space.
@@ -157,7 +157,9 @@ remain available for ordinary jobs. `$schema` is accepted as a string metadata
 field and has no execution effect. The legacy job named `pages` is recognized,
 but actual Pages publication remains capability-gated. YAML
 `!reference` is supported as a source-composition tag, not as a general YAML
-custom-tag mechanism.
+custom-tag mechanism. Hidden dot-prefixed entries can hold reusable mappings,
+sequences, or non-null scalars, including custom keys. They are not validated
+as jobs; executable jobs must still use supported keywords after inheritance.
 
 [cols=",",options="header",]
 |===
