@@ -85,7 +85,7 @@ func TestRunPersistsDistinctAttemptIDsAndReplaysLogs(t *testing.T) {
 			t.Fatalf("JSON replay: %d %q %q", code, stdout, stderr)
 		}
 	}
-	blobs, err := os.ReadDir(filepath.Join(dir, "state", "store", "blobs"))
+	blobs, err := filepath.Glob(filepath.Join(dir, "state", "store", "blobs", "*", "*"))
 	if err != nil || len(blobs) != 2 {
 		t.Fatalf("expected one deduplicated log blob and one run snapshot: %v %v", blobs, err)
 	}
@@ -120,7 +120,7 @@ func TestLogShowReportsMissingInvalidAndExpiredLogs(t *testing.T) {
 	if code != 2 {
 		t.Fatalf("expired log available: %d %s", code, stdout)
 	}
-	blobs, err := os.ReadDir(filepath.Join(dir, "state", "store", "blobs"))
+	blobs, err := filepath.Glob(filepath.Join(dir, "state", "store", "blobs", "*", "*"))
 	if err != nil || len(blobs) != 0 {
 		t.Fatalf("automatic expiration did not reclaim content: %v %v", blobs, err)
 	}

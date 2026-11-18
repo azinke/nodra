@@ -9,11 +9,18 @@ import (
 )
 
 type InspectContent struct {
-	ID      string               `json:"id"`
-	RunID   string               `json:"run_id"`
-	Job     engine.JobSnapshot   `json:"job"`
-	Status  engine.JobStatus     `json:"status"`
-	Attempt engine.AttemptResult `json:"attempt"`
+	ID                       string               `json:"id"`
+	RunID                    string               `json:"run_id"`
+	Job                      engine.JobSnapshot   `json:"job"`
+	Status                   engine.JobStatus     `json:"status"`
+	Attempt                  engine.AttemptResult `json:"attempt"`
+	Artifacts                []ArtifactFile       `json:"artifacts"`
+	ArtifactManifestRetained bool                 `json:"artifact_manifest_retained"`
+}
+
+type ArtifactFile struct {
+	Path string `json:"path"`
+	Size int64  `json:"size"`
 }
 
 func (reporter *Reporter) writeInspect(content InspectContent) error {
@@ -85,5 +92,14 @@ func (reporter *Reporter) writeInspect(content InspectContent) error {
 		}
 	}
 	field("Log", "nod log show "+content.ID)
+	if !content.ArtifactManifestRetained {
+		field("Artifact manifest", "unavailable (not published or expired)")
+	} else {
+		output.WriteString("Artifacts:\n")
+		for _, file := range content.Artifacts {
+			fmt.Fprintf(&output, "  - %s (%d bytes)\n", safeInline(file.Path), file.Size)
+		}
+		field("Extract", "nod artifact extract "+content.ID+" --output DIR")
+	}
 	return writeFull(reporter.options.Stdout, []byte(output.String()))
 }

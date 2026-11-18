@@ -24,6 +24,15 @@ func ValidName(name string) bool {
 // existing non-directory entry at name is replaced. The new file is removed if
 // write fails, so partial content is never left under name.
 func WriteFile(root *os.Root, name string, mode fs.FileMode, write func(io.Writer) error) (resultErr error) {
+	return writeFile(root, name, mode, write, true)
+}
+
+// CreateFile is like WriteFile but fails if the destination already exists.
+func CreateFile(root *os.Root, name string, mode fs.FileMode, write func(io.Writer) error) error {
+	return writeFile(root, name, mode, write, false)
+}
+
+func writeFile(root *os.Root, name string, mode fs.FileMode, write func(io.Writer) error, replace bool) (resultErr error) {
 	if root == nil || write == nil {
 		return errors.New("write file requires a root and a writer")
 	}
@@ -38,6 +47,9 @@ func WriteFile(root *os.Root, name string, mode fs.FileMode, write func(io.Write
 	}
 	native := filepath.FromSlash(name)
 	if info, err := root.Lstat(native); err == nil {
+		if !replace {
+			return fmt.Errorf("destination %q already exists: %w", name, fs.ErrExist)
+		}
 		if info.IsDir() {
 			return fmt.Errorf("cannot replace directory %q with a file", name)
 		}

@@ -140,7 +140,10 @@ paths. Reject traversal, absolute paths, and symlink escapes during artifact imp
 perform filesystem operations relative to verified directory handles where supported.
 Do not follow untrusted links into or out of the managed directory. Export only to an
 explicit caller-selected destination with a documented overwrite policy: artifacts and caches
-are only written into the attempt's disposable workspace and overwrite existing files there.
+overwrite existing files inside an attempt's disposable workspace. The
+`artifact extract` command instead requires `--output DIR` and rejects existing
+files unless `--force` is supplied. Symlinked path components are rejected;
+files written before an extraction error may remain in the destination.
 
 Persisted logs and artifact retention are explicit policies; caches are disposable and may
 be evicted. Document defaults, size limits, retention, and cleanup commands before enabling
@@ -200,6 +203,21 @@ on Unix, and owner-restricted ACLs on Windows. Unsafe storage paths are rejected
 No automatic size quota is imposed within the retention window; ensure sufficient
 disk space. Artifact records have a 24-hour retention; job caches expire 7 days
 after the first save of their key. Neither adds a background cleanup service.
+`nod inspect JOB-ID` lists the original workspace-relative paths and sizes in
+the retained artifact manifest for that attempt. These are not filesystem
+paths: artifact bytes are stored as content-addressed blobs.
+
+Use `nod artifact extract JOB-ID --output ./artifacts` to restore files from the
+store into a directory you can browse. Paths beneath that directory match the
+paths listed by `inspect`; executable bits are preserved. No archive is created.
+The output reports the absolute destination path. `--format json` returns
+`data.id`, `data.output`, and `data.files`. The same job-attempt prefixes and
+`--storage-root` selection as `log show` apply. Missing, expired, or corrupt
+data never produces a successful extraction.
+
+New blob files use Git-style two-character sharding:
+`++<++storage.root++>++/store/blobs/++<++first-two-hex-characters++>++/++<++remaining-62-characters++>++`.
+Only this sharded blob layout is supported. Records live under `store/records`.
 
 For command exit statuses, see xref:nodra-cli.1.adoc[NODRA-CLI(1)].
 

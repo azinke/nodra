@@ -95,6 +95,7 @@ func TestInspectRetainedJobAndFullDependencies(t *testing.T) {
 	}
 	if result.Data.ID != selected.ID || result.Data.RunID != snapshot.ID || result.Data.Attempt != selected ||
 		result.Data.Job.ID != "verify" || len(result.Data.Job.Dependencies) != 7 ||
+		result.Data.ArtifactManifestRetained || result.Data.Artifacts == nil ||
 		strings.Contains(stdout, "NODRA_CLI_HELPER") || strings.Contains(stdout, `"command":{`) {
 		t.Fatalf("invalid or sensitive inspection: %s", stdout)
 	}
@@ -134,6 +135,43 @@ func TestInspectSelectsExactRetryAttempt(t *testing.T) {
 		if result.Data.Attempt != attempt || result.Data.Status != engine.StatusFailed || result.Data.Job.Retries != 1 {
 			t.Fatalf("wrong retry details: %s", stdout)
 		}
+	}
+}
+
+func TestInspectListsPublishedArtifacts(t *testing.T) {
+	dir := t.TempDir()
+	source := fmt.Sprintf(`{"version":1,"jobs":[{"id":"build","command":%s,"artifacts":{"paths":["touched"]}}]}`, testCommand(t, "touch"))
+	if err := os.WriteFile(filepath.Join(dir, "nod.workflow.json"), []byte(source), 0600); err != nil {
+		t.Fatal(err)
+	}
+	code, stdout, stderr := logInvocation(t, dir, "run", "--format", "json")
+	if code != 0 || stderr != "" {
+		t.Fatalf("run: %d %q %q", code, stdout, stderr)
+	}
+	var run struct {
+		Data engine.RunResult `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &run); err != nil {
+		t.Fatal(err)
+	}
+	attempt := run.Data.Jobs[0].Attempts[0]
+	code, stdout, stderr = logInvocation(t, dir, "inspect", attempt.ID, "--format", "json")
+	if code != 0 || stderr != "" {
+		t.Fatalf("inspect: %d %q %q", code, stdout, stderr)
+	}
+	var inspected struct {
+		Data ui.InspectContent `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &inspected); err != nil {
+		t.Fatal(err)
+	}
+	if !inspected.Data.ArtifactManifestRetained || len(inspected.Data.Artifacts) != 1 ||
+		inspected.Data.Artifacts[0] != (ui.ArtifactFile{Path: "touched", Size: 0}) {
+		t.Fatalf("artifact metadata missing or incorrect: %s", stdout)
+	}
+	code, stdout, stderr = logInvocation(t, dir, "inspect", attempt.ID, "--format", "text")
+	if code != 0 || stderr != "" || !strings.Contains(stdout, "Artifacts:\n  - touched (0 bytes)") {
+		t.Fatalf("text artifact inspection: %d %q %q", code, stdout, stderr)
 	}
 }
 
@@ -237,7 +275,8 @@ func TestInspectAttemptBeforeRunFinishesAndAfterExpiry(t *testing.T) {
 	}
 	code, stdout, stderr := logInvocation(t, dir, "inspect", identity.AttemptID()[:2])
 	if code != 0 || stderr != "" || !strings.Contains(stdout, "Status: success") ||
-		!strings.Contains(stdout, "Needs: none") || strings.Contains(stdout, "Duration:") {
+		!strings.Contains(stdout, "Needs: none") || !strings.Contains(stdout, "Artifact manifest: unavailable") ||
+		strings.Contains(stdout, "Duration:") {
 		t.Fatalf("inspect before run finishes: %d %q %q", code, stdout, stderr)
 	}
 	expireStoredRecord(t, filepath.Join(dir, "state"), record, time.Now().Add(-time.Hour))

@@ -474,6 +474,9 @@ func (reporter *Reporter) writeTextData(data any) error {
 	if inspection, ok := data.(InspectContent); ok {
 		return reporter.writeInspect(inspection)
 	}
+	if extraction, ok := data.(ArtifactExtraction); ok {
+		return reporter.writeArtifactExtraction(extraction)
+	}
 	if help, ok := data.(map[string]string); ok && len(help) == 1 {
 		if text, exists := help["help"]; exists {
 			return writeFull(reporter.options.Stdout, []byte(text))

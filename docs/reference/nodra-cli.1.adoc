@@ -17,6 +17,7 @@ nod run [JOB...] [OPTIONS]
 nod graph [RUN-ID] [OPTIONS]
 nod runs [OPTIONS]
 nod inspect JOB-ID [OPTIONS]
+nod artifact extract JOB-ID --output DIR [OPTIONS]
 nod log show JOB-ID [OPTIONS]
 nod log prune [OPTIONS]
 nod workspace prune [OPTIONS]
@@ -60,8 +61,21 @@ Lists retained runs.
 `inspect JOB-ID`::
 Displays a retained job attempt's status, exit code, duration (when the run
 result is available), backend, policies, and full dependency list.
+Lists the original workspace-relative paths and sizes recorded for that exact
+attempt when its artifact manifest is retained; artifact files are stored in
+the private content store, not at those paths on disk. Missing or expired
+artifacts are reported as unavailable.
 Accepts the same attempt ID or unambiguous hexadecimal prefix as `log show`.
 Requires the retained run snapshot and does not read the original workflow file.
+
+`artifact extract JOB-ID`::
+Extracts one attempt's stored artifact files into the required `--output DIR`,
+creating the directory when necessary. Accepts the same attempt ID or unique
+prefix as `inspect` and `log show`. Original relative paths and executable bits
+are preserved; no ZIP archive is involved. Existing files are rejected unless
+`--force` is supplied. Missing, expired, or corrupt artifacts fail explicitly.
+Attempt logs retain their artifact scope, so extraction works from another
+workspace without loading the original workflow, including child-pipeline jobs.
 
 `log show JOB-ID`::
 Displays a job-attempt log.
@@ -239,6 +253,15 @@ inspection; retained workspaces are eventually removed by pruning.
 
 === Other command options
 
+`--output`::
+With `artifact extract`, select the required destination directory. Relative
+paths resolve from the invocation directory, not `--workspace`.
+
+`--force`::
+With `artifact extract`, allow replacing existing files. Directories are never
+replaced with files. Extraction is not an all-files transaction: on failure,
+files extracted earlier may remain.
+
 `--interactive`::
 With `log show`, open a scrollable viewer for the full
 log; requires interactive terminal input/output and text format.
@@ -267,6 +290,7 @@ nod graph
 nod graph 8cff
 nod runs
 nod inspect 1a2b3c4d
+nod artifact extract 1a2b3c4d --output ./artifacts
 nod log show 1a2b3c4d
 nod log show 1a --interactive
 nod log prune

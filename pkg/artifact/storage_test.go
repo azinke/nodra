@@ -63,7 +63,7 @@ func TestLogsArtifactsAndCacheShareBlobLifecycle(t *testing.T) {
 			}
 		}
 	}
-	blobs, err := os.ReadDir(filepath.Join(root, "store", "blobs"))
+	blobs, err := filepath.Glob(filepath.Join(root, "store", "blobs", "*", "*"))
 	if err != nil || len(blobs) != 2 {
 		t.Fatalf("want one content blob and one manifest, got %d: %v", len(blobs), err)
 	}
@@ -89,7 +89,7 @@ func TestLogsArtifactsAndCacheShareBlobLifecycle(t *testing.T) {
 	if err := store.Prune(now.Add(49 * time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	blobs, err = os.ReadDir(filepath.Join(root, "store", "blobs"))
+	blobs, err = filepath.Glob(filepath.Join(root, "store", "blobs", "*", "*"))
 	if err != nil || len(blobs) != 0 {
 		t.Fatalf("unreferenced shared blobs were not pruned: %d, %v", len(blobs), err)
 	}
@@ -112,12 +112,19 @@ func TestStoredArtifactRejectsCorruptBlob(t *testing.T) {
 	if err != nil || len(files) == 0 {
 		t.Fatalf("artifact records: %v, %v", files, err)
 	}
-	if err := os.WriteFile(filepath.Join(root, "store", "blobs", files[0].Blob), []byte("evil"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(root, "store", "blobs", files[0].Blob[:2], files[0].Blob[2:]), []byte("evil"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	var data bytes.Buffer
 	if err := stored.Copy(context.Background(), "out/a", &data); err == nil || data.Len() != 0 {
 		t.Fatalf("corrupt bytes replayed: %q, %v", data.String(), err)
+	}
+	destination := t.TempDir()
+	if err := artifact.Extract(context.Background(), stored, destination, false); err == nil {
+		t.Fatal("extracted a corrupt artifact")
+	}
+	if _, err := os.Stat(filepath.Join(destination, "out", "a")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("corrupt extraction left a partial file: %v", err)
 	}
 }
 

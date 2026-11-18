@@ -222,6 +222,7 @@ func (app *application) commands() *cobra.Command {
 	})
 	root.AddCommand(app.secretCommand())
 	root.AddCommand(app.logCommand())
+	root.AddCommand(app.artifactCommand())
 	root.AddCommand(app.inspectCommand())
 	root.AddCommand(app.runsCommand())
 	root.AddCommand(app.workspaceCommand())
@@ -462,6 +463,7 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 	}
 	recorder := logs.New(store, app.reporter, app.reporter.Output, app.reporter.LogReady)
 	recorder.SetPlan(planned.Plan)
+	recorder.SetArtifactScope(storeScope(s))
 	files, err := transfer.New(store, storeScope(s))
 	if err != nil {
 		return app.failure(errors.Join(err, recorder.Close(), store.Close()), false)

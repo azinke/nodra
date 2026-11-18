@@ -178,6 +178,15 @@ func TestCLIProcessHelper(t *testing.T) {
 		if err := os.WriteFile("touched", nil, 0o600); err != nil {
 			os.Exit(3)
 		}
+	case "artifacts":
+		for name, mode := range map[string]os.FileMode{"bin/tool": 0o755, "out/nested/result.txt": 0o644} {
+			if err := os.MkdirAll(filepath.Dir(name), 0o755); err != nil {
+				os.Exit(3)
+			}
+			if err := os.WriteFile(name, []byte(name+"\n"), mode); err != nil {
+				os.Exit(3)
+			}
+		}
 	default:
 		return
 	}

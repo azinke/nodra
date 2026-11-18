@@ -121,6 +121,22 @@ func (store *Store) open(name string, flags int, directory bool) (*os.File, erro
 	return file, nil
 }
 
+func blobPath(digest string) string {
+	return filepath.Join("blobs", digest[:2], digest[2:])
+}
+
+func (store *Store) openBlob(digest string) (*os.File, error) {
+	name := blobPath(digest)
+	shard, err := store.open(filepath.Dir(name), os.O_RDONLY, true)
+	if err != nil {
+		return nil, err
+	}
+	if err := shard.Close(); err != nil {
+		return nil, err
+	}
+	return store.open(name, os.O_RDONLY, false)
+}
+
 func validHex(value string, minimum int) bool {
 	if len(value) < minimum || len(value) > sha256.Size*2 {
 		return false
@@ -334,8 +350,8 @@ func (writer *writer) commit(record storage.Record, mode recordWriteMode, expiry
 			return err
 		}
 		record.Blob = digest
-		blobPath := filepath.Join("blobs", digest)
-		existing, err := store.open(blobPath, os.O_RDONLY, false)
+		name := blobPath(digest)
+		existing, err := store.openBlob(digest)
 		if err == nil {
 			actual, hashErr := hashFile(existing)
 			closeErr := existing.Close()
@@ -349,11 +365,25 @@ func (writer *writer) commit(record storage.Record, mode recordWriteMode, expiry
 				return err
 			}
 		} else if errors.Is(err, os.ErrNotExist) {
+			if err := store.directory(filepath.Dir(name)); err != nil {
+				return err
+			}
+			// Persist the shard's directory entry before publishing into it.
+			directory, err := store.open("blobs", os.O_RDONLY, true)
+			if err != nil {
+				return err
+			}
+			if runtime.GOOS != "windows" {
+				err = directory.Sync()
+			}
+			if err := errors.Join(err, directory.Close()); err != nil {
+				return err
+			}
 			if err := writer.file.Close(); err != nil {
 				return err
 			}
 			// Publication and pruning share the lock; no reader can observe staging.
-			if err := store.publish(writer.name, blobPath); err != nil {
+			if err := store.publish(writer.name, name); err != nil {
 				writer.done = true
 				return errors.Join(err, store.root.Remove(writer.name))
 			}
@@ -559,7 +589,7 @@ func (store *Store) Read(record storage.Record, destination io.Writer) (err erro
 			!stored.Expires.IsZero() && !store.now().Before(stored.Expires) {
 			return storage.ErrNotFound
 		}
-		file, err = store.open(filepath.Join("blobs", stored.Blob), os.O_RDONLY, false)
+		file, err = store.openBlob(stored.Blob)
 		if err != nil {
 			return err
 		}
@@ -625,27 +655,33 @@ func (store *Store) Prune(now time.Time) error {
 				}
 			}
 		}
-		blobs, err := store.entries("blobs")
+		shards, err := store.entries("blobs")
 		if err != nil {
 			return err
 		}
-		for _, blob := range blobs {
-			if !validHex(blob.Name(), 64) {
-				return fmt.Errorf("unexpected blob name %q", blob.Name())
+		for _, shard := range shards {
+			if len(shard.Name()) != 2 || !validHex(shard.Name(), 2) {
+				return fmt.Errorf("unexpected blob shard %q", shard.Name())
 			}
-			if !retained[blob.Name()] {
-				file, err := store.open(filepath.Join("blobs", blob.Name()), os.O_RDWR, false)
-				if err != nil {
+			name := filepath.Join("blobs", shard.Name())
+			children, err := store.entries(name)
+			if err != nil {
+				return err
+			}
+			for _, child := range children {
+				if len(child.Name()) != 62 || !validHex(child.Name(), 62) {
+					return fmt.Errorf("unexpected blob name %q", child.Name())
+				}
+				if err := store.pruneBlob(filepath.Join(name, child.Name()), retained[shard.Name()+child.Name()]); err != nil {
 					return err
 				}
-				acquired, leaseErr := filelock.Try(file)
-				if err := errors.Join(leaseErr, file.Close()); err != nil {
-					return err
-				}
-				if !acquired {
-					continue
-				}
-				if err := store.root.Remove(filepath.Join("blobs", blob.Name())); err != nil {
+			}
+			children, err = store.entries(name)
+			if err != nil {
+				return err
+			}
+			if len(children) == 0 {
+				if err := store.root.Remove(name); err != nil {
 					return err
 				}
 			}
@@ -674,4 +710,22 @@ func (store *Store) Prune(now time.Time) error {
 		}
 		return nil
 	})
+}
+
+func (store *Store) pruneBlob(name string, retained bool) error {
+	if retained {
+		return nil
+	}
+	file, err := store.open(name, os.O_RDWR, false)
+	if err != nil {
+		return err
+	}
+	acquired, leaseErr := filelock.Try(file)
+	if err := errors.Join(leaseErr, file.Close()); err != nil {
+		return err
+	}
+	if !acquired {
+		return nil
+	}
+	return store.root.Remove(name)
 }

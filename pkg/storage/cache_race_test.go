@@ -37,7 +37,7 @@ func TestCachePruneRaceIsMissButMissingBlobIsFailure(t *testing.T) {
 	if err != nil || len(records) != 1 {
 		t.Fatalf("records = %v, %v", records, err)
 	}
-	if err := os.Remove(filepath.Join(root, "store", "blobs", records[0].Blob)); err != nil {
+	if err := os.Remove(filepath.Join(root, "store", "blobs", records[0].Blob[:2], records[0].Blob[2:])); err != nil {
 		t.Fatal(err)
 	}
 	if err := cache.Restore(ctx, "scope", "key", io.Discard); err == nil || errors.Is(err, storage.ErrNotFound) {

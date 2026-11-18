@@ -4,6 +4,7 @@ package artifact_test
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -17,6 +18,7 @@ func TestMaterializePreservesExecutableAndReplacesFiles(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(producer, "bin", "sub"), 0o700); err != nil {
 		t.Fatal(err)
 	}
+
 	for name, mode := range map[string]os.FileMode{"bin/tool": 0o700, "bin/sub/data": 0o600} {
 		if err := os.WriteFile(filepath.Join(producer, filepath.FromSlash(name)), []byte(name), mode); err != nil {
 			t.Fatal(err)
@@ -73,5 +75,56 @@ func TestMaterializePreservesExecutableAndReplacesFiles(t *testing.T) {
 	}
 	if entries, _ := os.ReadDir(escaped); len(entries) != 0 {
 		t.Fatalf("wrote outside the workspace: %v", entries)
+	}
+}
+
+func TestExtractPreflightsConflictsAndSupportsOverwrite(t *testing.T) {
+	store, err := local.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	stored, err := artifact.Publish(ctx, store, "scope", snapshot{
+		id:    artifact.Identity{RunID: "run", JobID: "build", Attempt: 1},
+		files: map[string]string{"out/a": "new a", "out/b": "new b"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	destination := t.TempDir()
+	if err := os.Mkdir(filepath.Join(destination, "out"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	existing := filepath.Join(destination, "out", "b")
+	if err := os.WriteFile(existing, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := artifact.Extract(ctx, stored, destination, false); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("existing destination was not rejected: %v", err)
+	}
+	if data, err := os.ReadFile(existing); err != nil || string(data) != "keep" {
+		t.Fatalf("changed existing file: %q, %v", data, err)
+	}
+	if _, err := os.Stat(filepath.Join(destination, "out", "a")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("wrote an earlier file before finding the conflict: %v", err)
+	}
+	if err := artifact.Extract(ctx, stored, destination, true); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"a", "b"} {
+		if data, err := os.ReadFile(filepath.Join(destination, "out", name)); err != nil || string(data) != "new "+name {
+			t.Fatalf("forced extraction %s: %q, %v", name, data, err)
+		}
+	}
+	blocked, outside := t.TempDir(), t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(blocked, "out")); err != nil {
+		t.Fatal(err)
+	}
+	if err := artifact.Extract(ctx, stored, blocked, false); err == nil {
+		t.Fatal("extracted through a symlinked directory")
+	}
+	if entries, err := os.ReadDir(outside); err != nil || len(entries) != 0 {
+		t.Fatalf("wrote outside extraction destination: %v, %v", entries, err)
 	}
 }

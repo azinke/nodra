@@ -86,7 +86,7 @@ func TestCorruptionIsReportedBeforeReplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(store.path, "blobs", record.Blob), []byte("corrupt"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(store.path, blobPath(record.Blob)), []byte("corrupt"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	var output bytes.Buffer
@@ -309,7 +309,7 @@ func TestUpdateReplacesRunAtomicallyAndPreservesRetention(t *testing.T) {
 	if err := store.Read(record, &data); err != nil || data.String() != "terminal" {
 		t.Fatalf("updated snapshot not retained: %q, %v", data.String(), err)
 	}
-	if _, err := store.root.Lstat(filepath.Join("blobs", stale.Blob)); !errors.Is(err, os.ErrNotExist) {
+	if _, err := store.root.Lstat(blobPath(stale.Blob)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("old blob not collected: %v", err)
 	}
 	if _, err := storage.Publish(store, stale, strings.NewReader("duplicate")); err == nil {
@@ -408,7 +408,7 @@ func TestSlowReplayDoesNotBlockPublicationOrLoseLeasedBlob(t *testing.T) {
 	if err := store.Prune(now.Add(2 * time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.root.Lstat(filepath.Join("blobs", record.Blob)); err != nil {
+	if _, err := store.root.Lstat(blobPath(record.Blob)); err != nil {
 		t.Fatalf("pruning removed an active replay: %v", err)
 	}
 	release.Do(func() { close(output.release) })
@@ -448,7 +448,7 @@ func TestRunUpdatePreservesActiveReplayLease(t *testing.T) {
 	if err := store.Prune(time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.root.Lstat(filepath.Join("blobs", initial.Blob)); err != nil {
+	if _, err := store.root.Lstat(blobPath(initial.Blob)); err != nil {
 		t.Fatalf("update/prune lost a leased snapshot: %v", err)
 	}
 	release.Do(func() { close(output.release) })
@@ -458,7 +458,7 @@ func TestRunUpdatePreservesActiveReplayLease(t *testing.T) {
 	if err := store.Prune(time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.root.Lstat(filepath.Join("blobs", initial.Blob)); !errors.Is(err, os.ErrNotExist) {
+	if _, err := store.root.Lstat(blobPath(initial.Blob)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("released old snapshot was not collected: %v", err)
 	}
 }

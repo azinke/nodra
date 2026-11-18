@@ -136,7 +136,7 @@ func TestCacheBoundedAndCorruptReadsFail(t *testing.T) {
 	if err != nil || len(records) != 1 {
 		t.Fatalf("records = %v, %v", records, err)
 	}
-	if err := os.WriteFile(filepath.Join(root, "store", "blobs", records[0].Blob), []byte("corrupt"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(root, "store", "blobs", records[0].Blob[:2], records[0].Blob[2:]), []byte("corrupt"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	err = cache.Restore(ctx, "p", "k", io.Discard)
@@ -244,7 +244,7 @@ func TestCacheDeduplicatesAcrossKinds(t *testing.T) {
 	if err != nil || len(blobs) != 1 {
 		t.Fatalf("shared blobs = %v, %v", blobs, err)
 	}
-	data, err := os.ReadFile(filepath.Join(root, "store", "blobs", retained[0].Blob))
+	data, err := os.ReadFile(filepath.Join(root, "store", "blobs", retained[0].Blob[:2], retained[0].Blob[2:]))
 	if err != nil || string(data) != payload {
 		t.Fatalf("stored cache bytes = %q, %v", data, err)
 	}

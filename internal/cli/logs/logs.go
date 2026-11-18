@@ -20,33 +20,36 @@ import (
 const Retention = 30 * 24 * time.Hour
 
 type Metadata struct {
-	RunID       string               `json:"run_id"`
-	Job         string               `json:"job"`
-	Attempt     int                  `json:"attempt"`
-	Status      engine.JobStatus     `json:"status"`
-	ExitCode    int                  `json:"exit_code"`
-	FailureKind workflow.FailureKind `json:"failure_kind,omitempty"`
+	ArtifactScope string               `json:"artifact_scope,omitempty"`
+	RunID         string               `json:"run_id"`
+	Job           string               `json:"job"`
+	Attempt       int                  `json:"attempt"`
+	Status        engine.JobStatus     `json:"status"`
+	ExitCode      int                  `json:"exit_code"`
+	FailureKind   workflow.FailureKind `json:"failure_kind,omitempty"`
 }
 
 type Recorder struct {
-	store  storage.Store
-	events engine.EventSink
-	output func(context.Context, engine.JobIdentity) (engine.JobOutput, error)
-	mu     sync.Mutex
-	jobs   map[string]*attempt
-	ready  func(engine.JobIdentity)
-	plan   *engine.PlanSnapshot
-	run    *engine.RunSnapshot
-	record storage.Record
+	store         storage.Store
+	events        engine.EventSink
+	output        func(context.Context, engine.JobIdentity) (engine.JobOutput, error)
+	mu            sync.Mutex
+	jobs          map[string]*attempt
+	ready         func(engine.JobIdentity)
+	plan          *engine.PlanSnapshot
+	artifactScope string
+	run           *engine.RunSnapshot
+	record        storage.Record
 }
 
 type attempt struct {
-	mu       sync.Mutex
-	identity engine.JobIdentity
-	writer   storage.Writer
-	created  time.Time
-	started  bool
-	done     bool
+	artifactScope string
+	mu            sync.Mutex
+	identity      engine.JobIdentity
+	writer        storage.Writer
+	created       time.Time
+	started       bool
+	done          bool
 }
 
 type stream struct {
@@ -87,6 +90,13 @@ func (recorder *Recorder) SetPlan(plan *engine.Plan) {
 		})
 	}
 	recorder.plan = &snapshot
+}
+
+// SetArtifactScope records the namespace used to look up each attempt's artifacts.
+func (recorder *Recorder) SetArtifactScope(scope string) {
+	recorder.mu.Lock()
+	defer recorder.mu.Unlock()
+	recorder.artifactScope = scope
 }
 
 func (recorder *Recorder) startRun(id string) error {
@@ -169,6 +179,7 @@ func (recorder *Recorder) Output(ctx context.Context, identity engine.JobIdentit
 	}
 	job := &attempt{identity: identity, writer: writer, created: time.Now().UTC()}
 	recorder.mu.Lock()
+	job.artifactScope = recorder.artifactScope
 	recorder.jobs[identity.AttemptID()] = job
 	recorder.mu.Unlock()
 	return engine.JobOutput{
@@ -226,7 +237,8 @@ func (job *attempt) commit(status engine.JobStatus, exitCode int, failure workfl
 		return nil
 	}
 	metadata, err := json.Marshal(Metadata{
-		RunID: job.identity.RunID, Job: job.identity.JobID,
+		ArtifactScope: job.artifactScope,
+		RunID:         job.identity.RunID, Job: job.identity.JobID,
 		Attempt: job.identity.Attempt, Status: status, ExitCode: exitCode, FailureKind: failure,
 	})
 	if err != nil {

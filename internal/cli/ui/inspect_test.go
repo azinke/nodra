@@ -26,6 +26,8 @@ func TestInspectRendersDependencyPoliciesAndSanitizesText(t *testing.T) {
 				{JobID: "recovery", Condition: workflow.OnFailure, AnyOf: true},
 			},
 		},
+		ArtifactManifestRetained: true,
+		Artifacts:                []ArtifactFile{{Path: "out/result.txt", Size: 12}},
 	}
 	if err := reporter.Finish(Outcome{Version: 1, Command: "nod inspect", Data: content}); err != nil {
 		t.Fatal(err)
@@ -34,6 +36,8 @@ func TestInspectRendersDependencyPoliciesAndSanitizesText(t *testing.T) {
 	for _, want := range []string{
 		"Job: test\n", "Confirmation: Confirm now\n",
 		"  - build (on success)\n", "  - cleanup (on always, optional)\n", "  - recovery (on failure, any of)\n",
+		"Artifacts:\n  - out/result.txt (12 bytes)\n",
+		"Extract: nod artifact extract abcd --output DIR\n",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %q:\n%s", want, got)

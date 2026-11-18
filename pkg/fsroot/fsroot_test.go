@@ -16,6 +16,7 @@ func TestWriteFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	defer root.Close()
 	content := func(text string) func(io.Writer) error {
 		return func(w io.Writer) error { _, err := io.WriteString(w, text); return err }
@@ -46,5 +47,30 @@ func TestWriteFile(t *testing.T) {
 	}
 	if err := fsroot.WriteFile(root, "a/b/c/d", 0o644, content("x")); err == nil {
 		t.Fatal("created a directory over a file")
+	}
+}
+
+func TestCreateFileDoesNotReplaceExistingEntries(t *testing.T) {
+	dir := t.TempDir()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	write := func(w io.Writer) error {
+		_, err := io.WriteString(w, "original")
+		return err
+	}
+	if err := fsroot.CreateFile(root, "a/file", 0o644, write); err != nil {
+		t.Fatal(err)
+	}
+	if err := fsroot.CreateFile(root, "a/file", 0o644, func(io.Writer) error {
+		t.Fatal("writer called for an existing destination")
+		return nil
+	}); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("existing destination not rejected: %v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(dir, "a", "file")); err != nil || string(data) != "original" {
+		t.Fatalf("existing contents changed: %q, %v", data, err)
 	}
 }
