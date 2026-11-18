@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/azinke/nodra/internal/cli/ui"
@@ -12,6 +13,7 @@ import (
 	"github.com/azinke/nodra/pkg/storage"
 	"github.com/azinke/nodra/pkg/workflow"
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 )
 
 func (app *application) currentGraph(plan *engine.Plan) error {
@@ -38,6 +40,19 @@ func (app *application) currentGraph(plan *engine.Plan) error {
 }
 
 func (app *application) storedGraph(cmd *cobra.Command, id string) error {
+	var ignored []string
+	cmd.LocalNonPersistentFlags().VisitAll(func(flag *pflag.Flag) {
+		if flag.Changed && flag.Name != "help" {
+			ignored = append(ignored, "--"+flag.Name)
+		}
+	})
+	if len(ignored) > 0 {
+		app.outcome.Diagnostics = append(app.outcome.Diagnostics, workflow.Diagnostic{
+			Severity: workflow.SeverityWarning,
+			Code:     "cli.graph.stored_flags",
+			Message:  fmt.Sprintf("workflow options %s do not affect a stored graph", strings.Join(ignored, ", ")),
+		})
+	}
 	effective, err := app.configure(cmd)
 	if err != nil {
 		return err

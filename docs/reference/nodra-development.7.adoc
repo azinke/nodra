@@ -19,6 +19,15 @@ go build ./cmd/nod
 go run ./cmd/nod
 ----
 
+Release builds may embed a version used by `nod --version`:
+
+[source,sh]
+----
+go build -ldflags "-X github.com/azinke/nodra/internal/cli.buildVersion=v1.2.3" ./cmd/nod
+----
+
+Otherwise the CLI uses an available module version or reports `development`.
+
 === Status and roadmap caveat
 
 The proposal preserves both implementation claims and phase-plan statements;

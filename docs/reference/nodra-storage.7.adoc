@@ -62,9 +62,11 @@ propagation, `untracked`, services, archives, and configured artifact expiry rem
 The implemented storage slice provides `pkg/storage` blob/record contracts and
 `pkg/storage/local`, wired to a CLI log recorder after engine redaction. Attempt
 IDs are distinct from content digests; each retry has its own record. Log records
-expire 30 days after completion, with lazy cleanup on run/replay and explicit
-`nod log prune`. The terminal clears successful job windows and retains failed
-job tails, with full output in the F2 viewer or `nod log show ID`. Redacted display
+expire 30 days after completion, with automatic cleanup when the CLI opens the
+private store and explicit `nod log prune`. Pruning also removes other expired
+records and unreferenced content; it is not limited to logs. The terminal clears
+successful job windows and retains failed job tails, with full output in the F2
+viewer or `nod log show ID`. Redacted display
 plans and run results share the content-addressed store; `nod graph` resolves
 the current plan, and `nod graph RUN-ID` renders a stored execution separately
 from normal run output. Jobs run in isolated attempt workspaces by default, with artifact
@@ -161,7 +163,7 @@ unapproved. It is a final result, not an active run. Use an ID with
 `nod graph RUN-ID` to inspect its stored graph. JSON output contains an array of
 objects with `id`, `created`, and `status` fields.
 
-`nod log show JOB-ID` displays a complete attempt log without headers,
+`nod log show ATTEMPT-ID` displays a complete attempt log without headers,
 truncation, or job prefixes. Text output from `nod runs` and `nod log show`
 automatically uses `less -FX` when both stdin and stdout are terminals. This
 requires `less` on PATH; use `--non-interactive` to bypass the pager. Redirected
@@ -203,11 +205,11 @@ on Unix, and owner-restricted ACLs on Windows. Unsafe storage paths are rejected
 No automatic size quota is imposed within the retention window; ensure sufficient
 disk space. Artifact records have a 24-hour retention; job caches expire 7 days
 after the first save of their key. Neither adds a background cleanup service.
-`nod inspect JOB-ID` lists the original workspace-relative paths and sizes in
+`nod inspect ATTEMPT-ID` lists the original workspace-relative paths and sizes in
 the retained artifact manifest for that attempt. These are not filesystem
 paths: artifact bytes are stored as content-addressed blobs.
 
-Use `nod artifact extract JOB-ID --output ./artifacts` to restore files from the
+Use `nod artifact extract ATTEMPT-ID --output ./artifacts` to restore files from the
 store into a directory you can browse. Paths beneath that directory match the
 paths listed by `inspect`; executable bits are preserved. No archive is created.
 The output reports the absolute destination path. `--format json` returns

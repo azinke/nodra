@@ -77,6 +77,30 @@ storage:
 	}
 }
 
+func TestSetEffectiveConcurrentSnapshots(t *testing.T) {
+	opts := testOptions(t)
+	const count = 12
+	results := make(chan error, count)
+	for i := 0; i < count; i++ {
+		go func(i int) {
+			value := fmt.Sprint(i)
+			effective, err := SetEffective(opts, "concurrency", value)
+			if err == nil && effective.Settings.Concurrency != i {
+				err = fmt.Errorf("set %s returned concurrency %d", value, effective.Settings.Concurrency)
+			}
+			results <- err
+		}(i)
+	}
+	for i := 0; i < count; i++ {
+		if err := <-results; err != nil {
+			t.Error(err)
+		}
+	}
+	if _, err := Load(opts); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestSetEverySettingAndPathResolution(t *testing.T) {
 	values := map[string]string{
 		"workspace": "workspace", "frontend": "custom", "file": "custom.json", "backend": "remote",

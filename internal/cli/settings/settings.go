@@ -56,6 +56,58 @@ type Effective struct {
 	Sources  map[string]string `json:"sources"`
 }
 
+// UserSettingResult describes whether a user setting supplies the effective
+// field. Map settings are replaced as a whole, including for entry updates.
+// Map values are deliberately not returned: they can contain sensitive data.
+func (e Effective) UserSettingResult(key string) (bool, any, bool) {
+	key = canonicalKey(key)
+	if field, _, ok := mapEntryKey(key); ok {
+		key = field
+	}
+	isEffective := e.Sources[key] == "user"
+	s := e.Settings
+	var value any
+	switch key {
+	case "workspace":
+		value = s.Workspace
+	case "frontend":
+		value = s.Frontend
+	case "file":
+		value = s.File
+	case "backend":
+		value = s.Backend
+	case "concurrency":
+		value = s.Concurrency
+	case "offline":
+		value = s.Offline
+	case "format":
+		value = s.Format
+	case "quiet":
+		value = s.Quiet
+	case "no_color":
+		value = s.NoColor
+	case "non_interactive":
+		value = s.NonInteractive
+	case "storage.root":
+		value = s.StorageRoot
+	case "isolation":
+		value = s.Isolation
+	case "workspace_seed":
+		value = s.WorkspaceSeed
+	case "keep_failed_workspaces":
+		value = s.KeepFailedWorkspaces
+	case "scratch_root":
+		value = s.ScratchRoot
+	case "grace_period":
+		value = s.GracePeriod.String()
+	case "secret_provider":
+		value = s.SecretProvider
+	default:
+		return isEffective, nil, false
+	}
+	return isEffective, value, true
+}
+
 // Options controls discovery and explicitly supplied overrides. Override keys are
 // YAML field names; their CLI hyphenated spellings are also accepted.
 type Options struct {
@@ -181,6 +233,16 @@ func defaultStorage(lookup func(string) (string, bool)) (string, error) {
 // including a valid format override from the environment or flags. Fields from
 // malformed configuration documents are never applied.
 func Load(opts Options) (Effective, error) {
+	return load(opts, nil)
+}
+
+type candidateUserConfig struct {
+	values  map[string]string
+	project func() (map[string]string, error)
+}
+
+// load accepts a candidate user configuration for use before publishing it.
+func load(opts Options, candidate *candidateUserConfig) (Effective, error) {
 	dir, err := invocationDir(opts.Dir)
 	if err != nil {
 		return Effective{}, err
@@ -222,9 +284,14 @@ func Load(opts Options) (Effective, error) {
 	if err != nil {
 		return fail(err)
 	}
-	user, _, err := readConfig(userPath, false, false)
-	if err != nil {
-		return fail(err)
+	var user map[string]string
+	if candidate != nil {
+		user = candidate.values
+	} else {
+		user, _, err = readConfig(userPath, false, false)
+		if err != nil {
+			return fail(err)
+		}
 	}
 	if err := apply(&effective, user, filepath.Dir(userPath), "user"); err != nil {
 		return fail(err)
@@ -260,7 +327,22 @@ func Load(opts Options) (Effective, error) {
 	} else {
 		projectPath = resolvePath(projectPath, dir)
 	}
-	project, _, err := readConfig(projectPath, opts.ExplicitConfig, true)
+	var project map[string]string
+	var projectUsesCandidate bool
+	if candidate != nil {
+		projectUsesCandidate, err = projectUsesPublishedUserPath(projectPath, userPath)
+		if err != nil {
+			return fail(fmt.Errorf("resolve project configuration path: %w", err))
+		}
+	}
+	if projectUsesCandidate {
+		project, err = candidate.project()
+		if err != nil {
+			err = fmt.Errorf("configuration %s: %w", projectPath, err)
+		}
+	} else {
+		project, _, err = readConfig(projectPath, opts.ExplicitConfig, true)
+	}
 	if err != nil {
 		return fail(err)
 	}
@@ -283,6 +365,113 @@ func Load(opts Options) (Effective, error) {
 		return fail(err)
 	}
 	return effective, nil
+}
+
+// Atomic replacement changes the user path itself, not other hard links or a
+// symlink used as the user path. Resolve the parent and project path accordingly.
+func projectUsesPublishedUserPath(projectPath, userPath string) (bool, error) {
+	resolveParent := func(path string) (string, error) {
+		parent, err := filepath.EvalSymlinks(filepath.Dir(path))
+		if err != nil {
+			return "", err
+		}
+		return filepath.Join(parent, filepath.Base(path)), nil
+	}
+	target, err := resolveParent(userPath)
+	if err != nil {
+		return false, err
+	}
+	for range 255 {
+		projectPath, err = resolveParent(projectPath)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return false, nil
+			}
+			return false, err
+		}
+		if projectPath == target {
+			return true, nil
+		}
+		same, err := sameConfigEntry(projectPath, target)
+		if err != nil {
+			return false, err
+		}
+		if same {
+			return true, nil
+		}
+		info, err := os.Lstat(projectPath)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return false, nil
+			}
+			return false, err
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			return false, nil
+		}
+		link, err := os.Readlink(projectPath)
+		if err != nil {
+			return false, err
+		}
+		if filepath.IsAbs(link) {
+			projectPath = link
+		} else {
+			projectPath = filepath.Join(filepath.Dir(projectPath), link)
+		}
+	}
+	return false, fmt.Errorf("too many symbolic links")
+}
+
+// Case aliases identify the same directory entry, unlike distinct hard links.
+func sameConfigEntry(projectPath, userPath string) (bool, error) {
+	projectName, userName := filepath.Base(projectPath), filepath.Base(userPath)
+	projectDir, err := os.Stat(filepath.Dir(projectPath))
+	if err != nil {
+		return false, err
+	}
+	userDir, err := os.Stat(filepath.Dir(userPath))
+	if err != nil {
+		return false, err
+	}
+	if !os.SameFile(projectDir, userDir) {
+		return false, nil
+	}
+	if projectName == userName {
+		return true, nil
+	}
+	projectInfo, err := os.Lstat(projectPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	userInfo, err := os.Lstat(userPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	if !os.SameFile(projectInfo, userInfo) {
+		return false, nil
+	}
+	entries, err := os.ReadDir(filepath.Dir(userPath))
+	if err != nil {
+		return false, err
+	}
+	var projectExists, userExists bool
+	for _, entry := range entries {
+		projectExists = projectExists || entry.Name() == projectName
+		userExists = userExists || entry.Name() == userName
+	}
+	if projectExists && userExists {
+		return false, nil
+	}
+	if strings.EqualFold(projectName, userName) {
+		return true, nil
+	}
+	return false, fmt.Errorf("cannot safely distinguish project configuration %q from user configuration %q; use the exact path", projectPath, userPath)
 }
 
 func apply(effective *Effective, values map[string]string, dir, source string) error {

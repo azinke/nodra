@@ -62,14 +62,22 @@ Environment variables are `NOD++_++WORKSPACE`, `NOD++_++FRONTEND`, `NOD++_++FILE
 `NOD++_++ISOLATION`, `NOD++_++WORKSPACE++_++SEED`, `NOD++_++KEEP++_++FAILED++_++WORKSPACES`,
 `NOD++_++SCRATCH++_++ROOT`, and `NOD++_++SECRET++_++PROVIDER`.
 
-`config show` reports effective values plus field origins, without running a
-backend or accessing credentials. `config set KEY VALUE` atomically updates
+`config show` reports effective settings without field origins; use
+`config show --show-origin` to include origins. Neither runs a backend or
+accesses credentials. `config set KEY VALUE` atomically updates
 only the user configuration, with a cross-process lock protecting concurrent
 read-modify-write updates. Supported keys correspond to YAML fields, plus
 `storage.root`; paths supplied to `set` become absolute. It validates before
-publishing and uses restrictive permissions.
+publishing, including the resulting effective settings, and uses restrictive
+permissions. The result retains `key`, `value`, and `updated`, and reports
+`effective: false` if a higher-priority setting replaces the user field (even
+if both values match). For scalar fields it also reports `effective_value`;
+map values are omitted to avoid exposing unrelated potentially sensitive data.
+The result never includes origins. Effective values are a snapshot at the
+update; later changes to configuration or environment may change them.
 Map settings replace the previous map as a field; `config set environment.NAME VALUE`
-updates one entry in the user map. The same entry-update syntax supports
+updates one entry in the user map, but a higher-priority map still replaces the
+entire user map. The same entry-update syntax supports
 `secret++_++env.SCOPE/NAME` and `secret++_++grants.JOB/BINDING`.
 To replace a whole map, pass a JSON object, for example
 `nod config set environment '++{++"MODE":"development"}'`; `++{++}` clears the user map.

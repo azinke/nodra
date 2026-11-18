@@ -1,0 +1,31 @@
+package cli
+
+import (
+	"runtime/debug"
+
+	"github.com/spf13/cobra"
+)
+
+// buildVersion may be set with -ldflags for release builds.
+var buildVersion string
+
+func applicationVersion() string {
+	if buildVersion != "" {
+		return buildVersion
+	}
+	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
+		return info.Main.Version
+	}
+	return "development"
+}
+
+func (app *application) version(cmd *cobra.Command) error {
+	if _, err := app.configure(cmd); err != nil {
+		return err
+	}
+	app.outcome.Data = map[string]any{
+		"application_version": applicationVersion(),
+		"schema_version":      1,
+	}
+	return nil
+}

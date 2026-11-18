@@ -67,6 +67,23 @@ func TestGraphResolvesCurrentPlanWithoutRunningAndReplaysStoredRun(t *testing.T)
 		strings.Contains(stdout, `"command":{`) || strings.Contains(stdout, "NODRA_CLI_HELPER") {
 		t.Fatalf("invalid or sensitive stored graph: %s", stdout)
 	}
+	code, stdout, stderr = logInvocation(t, dir, "graph", result.Data.ID, "--file", "missing.json", "--env", "MODE=other")
+	if code != 0 || !strings.Contains(stdout, "Done") ||
+		!strings.Contains(stderr, "--env, --file do not affect a stored graph") {
+		t.Fatalf("stored graph flags: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	code, stdout, stderr = logInvocation(t, dir, "graph", result.Data.ID, "--file", "missing.json", "--format", "json")
+	doc := document(t, stdout, code)
+	diagnostics, ok := doc["diagnostics"].([]any)
+	if code != 0 || stderr != "" || !ok || len(diagnostics) != 1 ||
+		!strings.Contains(stdout, "--file do not affect a stored graph") {
+		t.Fatalf("stored graph JSON warning: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	code, stdout, stderr = logInvocation(t, dir, "graph", result.Data.ID, "--secret-provider", "invalid", "--format", "json")
+	doc = document(t, stdout, code)
+	if code != 2 || stderr != "" || doc["diagnostics"] == nil {
+		t.Fatalf("stored graph validates settings flags: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
 }
 
 func TestCurrentGraphSnapshotIncludesGitLabStageGroups(t *testing.T) {

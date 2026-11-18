@@ -87,7 +87,7 @@ func Execute(ctx context.Context, args []string, options Options) int {
 	app.root.SetErr(options.Stderr)
 	app.root.SetHelpFunc(func(cmd *cobra.Command, _ []string) {
 		app.outcome.Command = cmd.CommandPath()
-		app.outcome.Data = map[string]string{"help": cmd.UsageString()}
+		app.outcome.Data = map[string]string{"help": commandHelp(cmd)}
 	})
 	cmd, err := app.root.ExecuteContextC(ctx)
 	if cmd != nil {
@@ -143,9 +143,16 @@ func (app *application) commands() *cobra.Command {
 	flags.Bool("no-color", false, "Disable colors")
 	flags.Bool("non-interactive", false, "Forbid prompts (ordinary commands never prompt)")
 	flags.String("storage-root", "", "Private content-addressed storage root")
+	root.Flags().Bool("version", false, "Show application and result schema versions")
+	descriptions := map[string]string{
+		"validate": "Validate a workflow without running jobs",
+		"plan":     "Plan a workflow and its selected jobs",
+		"run":      "Run a workflow or selected jobs",
+		"graph":    "Display a current workflow or stored run graph",
+	}
 	for _, operation := range []string{"validate", "plan", "run", "graph"} {
 		operation := operation
-		use := operation + " [JOB...]"
+		use := operation + " [JOB-NAME...]"
 		args := cobra.ArbitraryArgs
 		if operation == "validate" {
 			use = operation
@@ -155,14 +162,20 @@ func (app *application) commands() *cobra.Command {
 			use, args = "graph [RUN-ID]", cobra.MaximumNArgs(1)
 		}
 		cmd := &cobra.Command{
-			Use: use, Short: operation + " a provider-neutral workflow", Args: args,
-			Example: "  nod " + operation + " --file nod.workflow.json --format json",
+			Use: use, Short: descriptions[operation], Args: args,
+			Annotations: map[string]string{"workflow-help": "true"},
+			Example:     "  nod " + operation + " --file nod.workflow.json --format json",
 			RunE: func(cmd *cobra.Command, jobs []string) error {
 				if operation == "graph" && len(jobs) > 0 {
 					return app.storedGraph(cmd, jobs[0])
 				}
 				return app.workflowCommand(cmd, operation, jobs)
 			},
+		}
+		if operation == "graph" {
+			cmd.Long = "Display the current workflow graph without running jobs. " +
+				"With a RUN-ID, display the stored run graph instead; workflow flags do not affect it."
+			cmd.Example += "\n  nod graph 8cff"
 		}
 		cmd.Flags().String("file", "", "Workflow input file (not settings)")
 		cmd.Flags().String("frontend", "", "Workflow frontend (json or gitlab)")
@@ -196,27 +209,43 @@ func (app *application) commands() *cobra.Command {
 		root.AddCommand(cmd)
 	}
 	config := &cobra.Command{Use: "config", Short: "Inspect or update non-secret settings"}
-	config.AddCommand(&cobra.Command{
-		Use: "show", Short: "Show effective settings and field origins", Args: cobra.NoArgs,
-		Example: "  nod config show --format json",
+	show := &cobra.Command{
+		Use: "show", Short: "Show effective settings", Args: cobra.NoArgs,
+		Example: "  nod config show --format json\n  nod config show --show-origin",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			effective, err := app.configure(cmd)
 			if err == nil {
-				app.outcome.Data = effective
+				showOrigin, err := cmd.Flags().GetBool("show-origin")
+				if err != nil {
+					return app.failure(err, true)
+				}
+				if showOrigin {
+					app.outcome.Data = effective
+				} else {
+					app.outcome.Data = map[string]any{"settings": effective.Settings}
+				}
 			}
 			return err
 		},
-	}, &cobra.Command{
+	}
+	show.Flags().Bool("show-origin", false, "Include field origins")
+	config.AddCommand(show, &cobra.Command{
 		Use: "set KEY VALUE", Short: "Atomically update user settings, never project settings", Args: cobra.ExactArgs(2),
 		Example: "  nod config set concurrency 4\n  nod config set storage.root /private/nod",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if _, err := app.configure(cmd); err != nil {
 				return err
 			}
-			if err := settings.Set(app.options.UserConfig, args[0], args[1], app.options.Dir); err != nil {
+			effective, err := settings.SetEffective(app.settingsOptions(cmd), args[0], args[1])
+			if err != nil {
 				return app.failure(err, settings.IsInvalid(err))
 			}
-			app.outcome.Data = map[string]string{"key": args[0], "value": args[1], "updated": "user"}
+			isEffective, value, safe := effective.UserSettingResult(args[0])
+			result := map[string]any{"key": args[0], "value": args[1], "updated": "user", "effective": isEffective}
+			if !isEffective && safe {
+				result["effective_value"] = value
+			}
+			app.outcome.Data = result
 			return nil
 		},
 	})
@@ -227,39 +256,26 @@ func (app *application) commands() *cobra.Command {
 	root.AddCommand(app.runsCommand())
 	root.AddCommand(app.workspaceCommand())
 	root.AddCommand(config, &cobra.Command{
-		Use: "version", Short: "Show the CLI result schema version", Args: cobra.NoArgs,
+		Use: "version", Short: "Show application and result schema versions", Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if _, err := app.configure(cmd); err != nil {
-				return err
-			}
-			app.outcome.Data = map[string]int{"schema_version": 1}
-			return nil
+			return app.version(cmd)
 		},
 	})
 	root.RunE = func(cmd *cobra.Command, _ []string) error {
+		version, err := cmd.Flags().GetBool("version")
+		if err != nil {
+			return app.failure(err, true)
+		}
+		if version {
+			return app.version(cmd)
+		}
 		return cmd.Help()
 	}
 	return root
 }
 
 func (app *application) configure(cmd *cobra.Command) (settings.Effective, error) {
-	overrides := make(map[string]string)
-	cmd.Flags().Visit(func(flag *pflag.Flag) {
-		switch flag.Name {
-		case "workspace", "file", "frontend", "backend", "concurrency", "offline", "format", "quiet", "no-color", "non-interactive", "storage-root", "grace-period", "secret-provider",
-			"isolation", "workspace-seed", "keep-failed-workspaces":
-			key := strings.ReplaceAll(flag.Name, "-", "_")
-			if flag.Name == "storage-root" {
-				key = "storage.root"
-			}
-			overrides[key] = flag.Value.String()
-		}
-	})
-	configPath, _ := cmd.Flags().GetString("config")
-	effective, err := settings.Load(settings.Options{
-		Dir: app.options.Dir, UserConfig: app.options.UserConfig, ProjectConfig: configPath,
-		ExplicitConfig: cmd.Flags().Changed("config"), LookupEnv: app.options.LookupEnv, Overrides: overrides,
-	})
+	effective, err := settings.Load(app.settingsOptions(cmd))
 	if err != nil {
 		format := effective.Settings.Format
 		if app.forcedFormat {
@@ -298,6 +314,26 @@ func (app *application) configure(cmd *cobra.Command) (settings.Effective, error
 		return effective, app.failure(err, false)
 	}
 	return effective, nil
+}
+
+func (app *application) settingsOptions(cmd *cobra.Command) settings.Options {
+	overrides := make(map[string]string)
+	cmd.Flags().Visit(func(flag *pflag.Flag) {
+		switch flag.Name {
+		case "workspace", "file", "frontend", "backend", "concurrency", "offline", "format", "quiet", "no-color", "non-interactive", "storage-root", "grace-period", "secret-provider",
+			"isolation", "workspace-seed", "keep-failed-workspaces":
+			key := strings.ReplaceAll(flag.Name, "-", "_")
+			if flag.Name == "storage-root" {
+				key = "storage.root"
+			}
+			overrides[key] = flag.Value.String()
+		}
+	})
+	configPath, _ := cmd.Flags().GetString("config")
+	return settings.Options{
+		Dir: app.options.Dir, UserConfig: app.options.UserConfig, ProjectConfig: configPath,
+		ExplicitConfig: cmd.Flags().Changed("config"), LookupEnv: app.options.LookupEnv, Overrides: overrides,
+	}
 }
 
 func (app *application) failure(err error, invalid bool) error {

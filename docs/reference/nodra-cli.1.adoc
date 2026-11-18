@@ -12,13 +12,13 @@ nodra-cli - validate, plan, run, and inspect local workflows.
 [source,text]
 ----
 nod validate [OPTIONS]
-nod plan [JOB...] [OPTIONS]
-nod run [JOB...] [OPTIONS]
+nod plan [JOB-NAME...] [OPTIONS]
+nod run [JOB-NAME...] [OPTIONS]
 nod graph [RUN-ID] [OPTIONS]
 nod runs [OPTIONS]
-nod inspect JOB-ID [OPTIONS]
-nod artifact extract JOB-ID --output DIR [OPTIONS]
-nod log show JOB-ID [OPTIONS]
+nod inspect ATTEMPT-ID [OPTIONS]
+nod artifact extract ATTEMPT-ID --output DIR [OPTIONS]
+nod log show ATTEMPT-ID [OPTIONS]
 nod log prune [OPTIONS]
 nod workspace prune [OPTIONS]
 nod config show [OPTIONS]
@@ -27,6 +27,7 @@ nod secret set NAME [OPTIONS]
 nod secret list [OPTIONS]
 nod secret remove NAME [OPTIONS]
 nod version [OPTIONS]
+nod --version
 nod help [COMMAND...]
 ----
 
@@ -58,7 +59,7 @@ stored run graph when given a `RUN-ID`.
 `runs`::
 Lists retained runs.
 
-`inspect JOB-ID`::
+`inspect ATTEMPT-ID`::
 Displays a retained job attempt's status, exit code, duration (when the run
 result is available), backend, policies, and full dependency list.
 Lists the original workspace-relative paths and sizes recorded for that exact
@@ -68,7 +69,7 @@ artifacts are reported as unavailable.
 Accepts the same attempt ID or unambiguous hexadecimal prefix as `log show`.
 Requires the retained run snapshot and does not read the original workflow file.
 
-`artifact extract JOB-ID`::
+`artifact extract ATTEMPT-ID`::
 Extracts one attempt's stored artifact files into the required `--output DIR`,
 creating the directory when necessary. Accepts the same attempt ID or unique
 prefix as `inspect` and `log show`. Original relative paths and executable bits
@@ -77,32 +78,37 @@ are preserved; no ZIP archive is involved. Existing files are rejected unless
 Attempt logs retain their artifact scope, so extraction works from another
 workspace without loading the original workflow, including child-pipeline jobs.
 
-`log show JOB-ID`::
+`log show ATTEMPT-ID`::
 Displays a job-attempt log.
 
 `log prune`::
-Removes expired logs and unreferenced content.
+Removes expired records and unreferenced content from the private store.
+Store access also prunes automatically; pruning is not limited to logs.
 
 `workspace prune`::
 Removes workspaces and containers from finished or abandoned runs.
 
 `config show`::
-Displays effective settings and their origins.
+Displays effective settings. Use `--show-origin` to include their origins.
 
 `config set KEY VALUE`::
 Updates a user setting.
+Project settings, environment variables, and flags can override the updated value;
+use `nod config show --show-origin` to inspect the effective settings and their origins.
 
 `secret set NAME`::
 Stores a secret in the OS keyring.
 
 `secret list`::
-Lists secrets managed through the OS keyring.
+Lists locally inventoried secret identifiers without reading the OS keyring.
+The inventory may not reflect the keyring's current contents.
 
 `secret remove NAME`, `secret rm NAME`::
 Removes a secret from the OS keyring. `rm` is an alias for `remove`.
 
-`version`::
-Displays the result schema version.
+`version`, `--version`::
+Display the application version and result schema version. Builds without a
+release version report `development`.
 
 `+help [COMMAND...]+`::
 Displays help for the CLI or a command.
@@ -140,6 +146,9 @@ and related content.
 
 `--help, -h`::
 Show help for the selected command.
+
+`--version`::
+Show version information when used with `nod` instead of a subcommand.
 
 === Workflow options
 
@@ -253,6 +262,9 @@ inspection; retained workspaces are eventually removed by pruning.
 
 === Other command options
 
+`--show-origin`::
+With `config show`, include the origin of each effective setting.
+
 `--output`::
 With `artifact extract`, select the required destination directory. Relative
 paths resolve from the invocation directory, not `--workspace`.
@@ -296,7 +308,7 @@ nod log show 1a --interactive
 nod log prune
 nod workspace prune
 nod run --file examples/workflow.json --quiet --format json >result.json
-nod config show --format json
+nod config show --show-origin --format json
 nod config set concurrency 4
 nod config set storage.root /private/nod
 nod run --help
@@ -324,7 +336,7 @@ Stage groups show membership, not execution barriers:
 explicit `needs` still controls eligibility independently of stage grouping.
 Grouped live views show status rows rather than inline log tails; use F2 for
 full output. Final summaries retain failed-job output and log commands.
-Run status rows omit dependency lists; use `nod inspect JOB-ID` for job details
+Run status rows omit dependency lists; use `nod inspect ATTEMPT-ID` for job details
 or `nod graph RUN-ID` for the dependency graph.
 Text terminals use a bounded live job/output window with the spinner
 `⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏`. Ungrouped running jobs show up to five recent log
@@ -398,9 +410,11 @@ Source manifests record absolute identities and SHA-256 digests.
 secrets. It supports the workflow input flags, including `--file`, `--frontend`,
 `--env`, and `--backend`, and displays what would run with waiting states.
 `nod graph RUN-ID` instead loads the stored resolved graph with completed execution
-statuses, timings, and the latest attempt's eight-character job ID, without
+statuses, timings, and the latest attempt's eight-character attempt ID, without
 needing the original workflow file or executables. Jobs that have not been
 attempted have no execution ID.
+Workflow-specific flags do not affect a stored graph; a warning identifies any
+such flags supplied explicitly. Settings flags can still be validated.
 Both support `--format json`; graph JSON contains a versioned display plan and,
 for an executed run, its result.
 

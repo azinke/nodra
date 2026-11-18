@@ -26,7 +26,7 @@ func (app *application) openLogStore(root string) (*storelocal.Store, error) {
 func (app *application) logCommand() *cobra.Command {
 	command := &cobra.Command{Use: "log", Short: "View persisted job-attempt logs (retained for 30 days)"}
 	show := &cobra.Command{
-		Use: "show JOB-ID", Short: "Show a complete log using its ID or an unambiguous prefix",
+		Use: "show ATTEMPT-ID", Short: "Show a complete log using its attempt ID or an unambiguous prefix",
 		Args:    cobra.ExactArgs(1),
 		Example: "  nod log show 1a2b3c4d\n  nod log show 1a2b3c4d --format json",
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -75,7 +75,9 @@ func (app *application) logCommand() *cobra.Command {
 	}
 	show.Flags().Bool("interactive", false, "Browse the full log with scrolling (q or Esc closes)")
 	command.AddCommand(show, &cobra.Command{
-		Use: "prune", Short: "Remove expired log records and unreferenced stored content",
+		Use: "prune", Short: "Remove expired records and unreferenced stored content",
+		Long: "Prune expired records and unreferenced content from the private store. " +
+			"Store access also prunes automatically; pruning is not limited to log records.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			effective, err := app.configure(cmd)

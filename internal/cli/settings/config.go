@@ -135,6 +135,31 @@ func configValues(document *yaml.Node, project bool) (map[string]string, error) 
 // Set atomically updates one non-secret setting in the user configuration,
 // holding a cross-process lock throughout the read-modify-write transaction.
 func Set(userConfig, key, value, dir string) (err error) {
+	return set(userConfig, key, value, dir, nil)
+}
+
+// SetEffective validates and resolves the candidate while holding the user
+// configuration lock, then publishes it. The returned snapshot corresponds to
+// this update, even if another writer updates the user configuration afterward.
+func SetEffective(opts Options, key, value string) (Effective, error) {
+	var effective Effective
+	err := set(opts.UserConfig, key, value, opts.Dir, func(document *yaml.Node) error {
+		values, err := configValues(document, false)
+		if err != nil {
+			return err
+		}
+		effective, err = load(opts, &candidateUserConfig{
+			values: values,
+			project: func() (map[string]string, error) {
+				return configValues(document, true)
+			},
+		})
+		return err
+	})
+	return effective, err
+}
+
+func set(userConfig, key, value, dir string, validate func(*yaml.Node) error) (err error) {
 	dir, err = invocationDir(dir)
 	if err != nil {
 		return err
@@ -238,6 +263,11 @@ func Set(userConfig, key, value, dir string) (err error) {
 		put(storage, "root", scalar(key, value))
 	} else {
 		put(mapping, key, scalar(key, value))
+	}
+	if validate != nil {
+		if err := validate(document); err != nil {
+			return err
+		}
 	}
 	var encoded bytes.Buffer
 	encoder := yaml.NewEncoder(&encoded)

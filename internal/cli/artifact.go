@@ -19,7 +19,7 @@ func (app *application) artifactCommand() *cobra.Command {
 	var output string
 	var force bool
 	extract := &cobra.Command{
-		Use: "extract JOB-ID", Short: "Extract artifacts using an attempt ID or an unambiguous prefix",
+		Use: "extract ATTEMPT-ID", Short: "Extract artifacts using an attempt ID or an unambiguous prefix",
 		Args:    cobra.ExactArgs(1),
 		Example: "  nod artifact extract 1a2b3c4d --output ./artifacts\n  nod artifact extract 1a2b3c4d --output ./artifacts --force",
 		RunE: func(cmd *cobra.Command, args []string) error {

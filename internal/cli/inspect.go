@@ -17,7 +17,7 @@ import (
 
 func (app *application) inspectCommand() *cobra.Command {
 	return &cobra.Command{
-		Use: "inspect JOB-ID", Short: "Show retained job-attempt details and dependencies",
+		Use: "inspect ATTEMPT-ID", Short: "Show retained job-attempt details and dependencies",
 		Args:    cobra.ExactArgs(1),
 		Example: "  nod inspect 1a2b3c4d\n  nod inspect 1a2b3c4d --format json",
 		RunE: func(cmd *cobra.Command, args []string) error {
