@@ -21,7 +21,8 @@ type fileTransfer struct {
 }
 
 func transfersFiles(job workflow.Job) bool {
-	return len(job.Caches) > 0 || job.Artifacts != nil && (len(job.Artifacts.Paths) > 0 || len(job.Artifacts.Producers) > 0)
+	return len(job.Caches) > 0 || job.Artifacts != nil &&
+		(len(job.Artifacts.Paths) > 0 || len(job.Artifacts.Producers) > 0 || len(job.Artifacts.Upstream) > 0)
 }
 
 // check rejects jobs whose artifacts or caches cannot be honored.
@@ -49,19 +50,24 @@ func (transfer *fileTransfer) sharedWarning(jobs []workflow.Job) (workflow.Diagn
 	return workflow.Diagnostic{}, false
 }
 
-// producers lists the attempts whose artifacts a job consumes, in declared
-// order. Producers that did not publish (skipped, manual, failed) are omitted.
-func (transfer *fileTransfer) producers(job workflow.Job, runID string, published map[string]int) []JobIdentity {
+// producers lists the attempts whose artifacts a job consumes: upstream
+// producers first, then local ones in declared order. Local producers that
+// did not publish (skipped, manual, failed) are omitted; upstream producers
+// must have succeeded and published (see upstreamRuns.resolve).
+func (transfer *fileTransfer) producers(job workflow.Job, runID string, published map[string]int, upstream upstreamRuns) ([]JobIdentity, error) {
 	if transfer.workspaces == nil || job.Artifacts == nil {
-		return nil
+		return nil, nil
 	}
-	var identities []JobIdentity
+	identities, err := upstream.resolve(job)
+	if err != nil {
+		return nil, err
+	}
 	for _, producer := range job.Artifacts.Producers {
 		if attempt, ok := published[producer]; ok {
 			identities = append(identities, JobIdentity{RunID: runID, JobID: producer, Attempt: attempt})
 		}
 	}
-	return identities
+	return identities, nil
 }
 
 // attemptRun is the outcome of one attempt, including its workspace stages.

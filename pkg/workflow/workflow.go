@@ -106,6 +106,20 @@ type ArtifactSpec struct {
 	Exclude   []string      `json:"exclude,omitempty"`
 	When      artifact.When `json:"when,omitempty"`
 	Producers []string      `json:"producers,omitempty"`
+	// Upstream lists producers in ancestor runs of the same run tree. They
+	// add no ordering: an ancestor's trigger job must start the consuming
+	// run only after the producer finished. Their artifacts are restored
+	// before those of Producers.
+	Upstream []UpstreamProducer `json:"upstream,omitempty"`
+}
+
+// UpstreamProducer names a job of an ancestor run whose artifacts a job
+// consumes. The producer must have succeeded; Optional tolerates a producer
+// that is absent from the ancestor run's plan.
+type UpstreamProducer struct {
+	RunID    string `json:"run_id"`
+	JobID    string `json:"job"`
+	Optional bool   `json:"optional,omitempty"`
 }
 
 type CachePolicy string
@@ -369,6 +383,9 @@ func validateJobs(jobs []Job) []Diagnostic {
 			}
 			if _, err := artifact.NewInput(spec.Producers); err != nil {
 				diagnostics = append(diagnostics, diagnostic("workflow.artifact.input", err.Error(), job.ID))
+			}
+			if err := validateUpstream(spec.Upstream, len(spec.Producers)); err != nil {
+				diagnostics = append(diagnostics, diagnostic("workflow.artifact.upstream", err.Error(), job.ID))
 			}
 		}
 		diagnostics = append(diagnostics, validateCaches(job)...)
@@ -702,6 +719,7 @@ func cloneJobGraph(job Job, seen map[*Workflow]*Workflow) Job {
 		spec.Paths = append([]string(nil), spec.Paths...)
 		spec.Exclude = append([]string(nil), spec.Exclude...)
 		spec.Producers = append([]string(nil), spec.Producers...)
+		spec.Upstream = append([]UpstreamProducer(nil), spec.Upstream...)
 		job.Artifacts = &spec
 	}
 
@@ -750,6 +768,29 @@ func cloneJobGraph(job Job, seen map[*Workflow]*Workflow) Job {
 		job.RetryPolicy = &policy
 	}
 	return job
+}
+
+// validateUpstream checks upstream producer identities. Together with local
+// producers they are bounded like any artifact input.
+func validateUpstream(upstream []UpstreamProducer, local int) error {
+	if local+len(upstream) > 50 {
+		return fmt.Errorf("artifact input must contain no more than 50 producers")
+	}
+	seen := make(map[UpstreamProducer]bool, len(upstream))
+	for _, producer := range upstream {
+		if !ValidRunID(producer.RunID) {
+			return fmt.Errorf("upstream producer %q needs a run ID of 32 lowercase hexadecimal characters", producer.JobID)
+		}
+		if _, err := artifact.NewInput([]string{producer.JobID}); err != nil {
+			return err
+		}
+		key := UpstreamProducer{RunID: producer.RunID, JobID: producer.JobID}
+		if seen[key] {
+			return fmt.Errorf("duplicate upstream producer %q of run %s", producer.JobID, producer.RunID)
+		}
+		seen[key] = true
+	}
+	return nil
 }
 
 func validateExtensions(job Job) []Diagnostic {

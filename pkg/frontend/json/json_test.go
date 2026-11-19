@@ -184,6 +184,7 @@ func TestLoadArtifactsAndCaches(t *testing.T) {
 		"unknown artifact member": `{"version":1,"jobs":[{"id":"a","command":{"path":"true"},"artifacts":{"name":"x"}}]}`,
 		"unknown cache member":    `{"version":1,"jobs":[{"id":"a","command":{"path":"true"},"caches":[{"key":"k","paths":["p"],"untracked":true}]}]}`,
 		"unordered producer":      `{"version":1,"jobs":[{"id":"a","command":{"path":"true"},"artifacts":{"paths":["p"]}},{"id":"b","command":{"path":"true"},"artifacts":{"producers":["a"]}}]}`,
+		"upstream producer":       `{"version":1,"jobs":[{"id":"a","command":{"path":"true"},"artifacts":{"upstream":[{"run_id":"0123456789abcdef0123456789abcdef","job":"b"}]}}]}`,
 	} {
 		if result := load(t, input); len(result.Diagnostics) == 0 {
 			t.Errorf("%s: accepted invalid workflow", name)

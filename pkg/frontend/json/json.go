@@ -187,6 +187,9 @@ func compileDocument(ctx context.Context, doc document, depth int) (workflow.Wor
 				return fail("frontend.delay", "delay must be a non-negative Go duration", item.ID)
 			}
 		}
+		if item.Artifacts != nil && len(item.Artifacts.Upstream) > 0 {
+			return fail("frontend.artifacts.upstream", "artifacts:upstream is not supported because JSON workflows cannot assign run IDs", item.ID)
+		}
 		deps := make([]workflow.Dependency, len(item.Dependencies))
 		for i, dep := range item.Dependencies {
 			condition := dep.Condition

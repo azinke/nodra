@@ -25,3 +25,26 @@ func TestArtifactSelectionRequiresExplicitOrderingAndCopies(t *testing.T) {
 		t.Fatal("artifact contract was not copied")
 	}
 }
+
+func TestUpstreamProducersAreValidatedAndCopied(t *testing.T) {
+	const runID = "0123456789abcdef0123456789abcdef"
+	for name, upstream := range map[string][]UpstreamProducer{
+		"run ID":    {{RunID: "parent", JobID: "build"}},
+		"job":       {{RunID: runID, JobID: ""}},
+		"duplicate": {{RunID: runID, JobID: "build"}, {RunID: runID, JobID: "build", Optional: true}},
+	} {
+		job := Job{ID: "test", Action: Command{Path: "test"}, Artifacts: &ArtifactSpec{Upstream: upstream}}
+		if _, err := New([]Job{job}); err == nil {
+			t.Errorf("%s: accepted invalid upstream producers", name)
+		}
+	}
+	job := Job{ID: "test", Action: Command{Path: "test"}, Artifacts: &ArtifactSpec{Upstream: []UpstreamProducer{{RunID: runID, JobID: "build"}}}}
+	model, err := New([]Job{job})
+	if err != nil {
+		t.Fatal(err)
+	}
+	job.Artifacts.Upstream[0].JobID = "changed"
+	if got, _ := model.Job("test"); got.Artifacts.Upstream[0].JobID != "build" {
+		t.Fatal("upstream producers were not copied")
+	}
+}

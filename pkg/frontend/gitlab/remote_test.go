@@ -217,7 +217,7 @@ func TestParallelChildPipelinePreservesRemoteOrigin(t *testing.T) {
 					"parallel": parallel,
 					"trigger":  map[string]any{"include": "child.yml", "strategy": "mirror"},
 				},
-			}, nil, engine.InvocationContext{}, "local-root")
+			}, nil, engine.InvocationContext{}, "local-root", &pipelineFrame{})
 			if err != nil || len(diagnostics) != 0 {
 				t.Fatalf("compile parallel triggers: %v, %#v", err, diagnostics)
 			}

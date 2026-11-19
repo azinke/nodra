@@ -456,3 +456,101 @@ func TestBusyWorkspaceIsLeftForPruning(t *testing.T) {
 		t.Fatalf("diagnostics = %#v", result.Diagnostics)
 	}
 }
+
+func TestChildRestoresArtifactsFromAncestorRuns(t *testing.T) {
+	const rootID = "0123456789abcdef0123456789abcdef"
+	for _, test := range []struct {
+		name     string
+		exitCode int
+		when     artifact.When
+		empty    bool
+		success  bool
+	}{
+		{"success", 0, "", false, true},
+		{"failed producer with always artifacts", 1, artifact.Always, false, false},
+		{"producer published nothing", 0, "", true, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			executed := false
+			backend := scriptBackend{scripts: map[string]func(string, int) (int, error){
+				"build": func(root string, _ int) (int, error) {
+					if test.empty {
+						return 0, nil
+					}
+					writeFile(t, root, "out/app", "binary")
+					writeFile(t, root, "out/root", "root")
+					return test.exitCode, nil
+				},
+				"prep": func(root string, _ int) (int, error) { writeFile(t, root, "out/app", "local"); return 0, nil },
+				"use": func(root string, _ int) (int, error) {
+					executed = true
+					// Local producers are restored after upstream ones and overwrite them.
+					for name, want := range map[string]string{"app": "local", "root": "root"} {
+						if data, err := os.ReadFile(filepath.Join(root, "out", name)); err != nil || string(data) != want {
+							return 1, fmt.Errorf("%s = %q, %v", name, data, err)
+						}
+					}
+					return 0, nil
+				},
+			}}
+			grandchild := newWorkflow(t, workflow.Job{ID: "prep", Action: workflow.Command{Path: "prep"},
+				Artifacts: &workflow.ArtifactSpec{Paths: []string{"out/"}}}, workflow.Job{ID: "use", Action: workflow.Command{Path: "use"},
+				Dependencies: []workflow.Dependency{{JobID: "prep", Condition: workflow.OnSuccess}},
+				Artifacts: &workflow.ArtifactSpec{Producers: []string{"prep"}, Upstream: []workflow.UpstreamProducer{
+					{RunID: rootID, JobID: "build"},
+					{RunID: rootID, JobID: "absent", Optional: true},
+				}}})
+			child := newWorkflow(t, workflow.Job{ID: "nested", Trigger: &workflow.Trigger{Workflow: &grandchild, Strategy: "depend"}})
+			parent := newWorkflow(t,
+				workflow.Job{ID: "build", Action: workflow.Command{Path: "build"},
+					Artifacts: &workflow.ArtifactSpec{Paths: []string{"out/"}, When: test.when}},
+				workflow.Job{ID: "child", Trigger: &workflow.Trigger{Workflow: &child, Strategy: "depend"},
+					Dependencies: []workflow.Dependency{{JobID: "build", Condition: workflow.Always}}},
+			)
+			runner := newTransferEngine(t, backend, newFakeWorkspaces(t), nil)
+			result, err := runner.Run(context.Background(), plan(t, runner, parent), RunOptions{Concurrency: 4, RunID: rootID})
+			if err != nil || len(result.Children) != 1 || len(result.Children[0].Children) != 1 {
+				t.Fatalf("run = %#v, %v", result, err)
+			}
+			use := result.Children[0].Children[0].Jobs[1]
+			if test.success != (use.Status == StatusSuccess) || executed != test.success {
+				t.Fatalf("use = %#v, executed = %v", use, executed)
+			}
+			if !test.success && finalFailureKind(&use) != workflow.FailureRunnerSystem {
+				t.Fatalf("failure kind = %s", finalFailureKind(&use))
+			}
+		})
+	}
+}
+
+func TestRunRejectsUpstreamProducersOutsideAncestorRuns(t *testing.T) {
+	child := newWorkflow(t, workflow.Job{ID: "use", Action: workflow.Command{Path: "use"},
+		Artifacts: &workflow.ArtifactSpec{Upstream: []workflow.UpstreamProducer{{RunID: "fedcba9876543210fedcba9876543210", JobID: "build"}}}})
+	parent := newWorkflow(t, workflow.Job{ID: "child", Trigger: &workflow.Trigger{Workflow: &child}})
+	runner := newTransferEngine(t, scriptBackend{}, newFakeWorkspaces(t), nil)
+	result := runTransfer(t, runner, parent)
+	if result.Outcome != OutcomeFailed || len(result.Diagnostics) == 0 || result.Diagnostics[0].Code != "run.artifacts.upstream" {
+		t.Fatalf("result = %#v", result)
+	}
+}
+
+func TestRunRejectsUpstreamProducersInSharedWorkspace(t *testing.T) {
+	const rootID = "0123456789abcdef0123456789abcdef"
+	child := newWorkflow(t, workflow.Job{ID: "use", Action: workflow.Command{Path: "use"},
+		Artifacts: &workflow.ArtifactSpec{Upstream: []workflow.UpstreamProducer{{RunID: rootID, JobID: "build"}}}})
+	parent := newWorkflow(t,
+		workflow.Job{ID: "build", Action: workflow.Command{Path: "build"}},
+		workflow.Job{ID: "child", Trigger: &workflow.Trigger{Workflow: &child, Strategy: "depend"},
+			Dependencies: []workflow.Dependency{{JobID: "build", Condition: workflow.OnSuccess}}},
+	)
+	executed := false
+	backend := scriptBackend{scripts: map[string]func(string, int) (int, error){
+		"build": func(string, int) (int, error) { executed = true; return 0, nil },
+	}}
+	runner := newTransferEngine(t, backend, nil, nil)
+	result, err := runner.Run(context.Background(), plan(t, runner, parent), RunOptions{RunID: rootID})
+	if err != nil || executed || result.Outcome != OutcomeFailed || len(result.Diagnostics) == 0 ||
+		result.Diagnostics[0].Code != "run.artifacts.upstream" || result.Diagnostics[0].JobID != "use" {
+		t.Fatalf("run = %#v, executed = %v, %v", result, executed, err)
+	}
+}

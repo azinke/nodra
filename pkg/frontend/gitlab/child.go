@@ -34,27 +34,36 @@ type pipelineCompiler struct {
 	// predefined holds caller-derived predefined variables shared by the
 	// parent and child pipelines.
 	predefined map[string]string
+	// frames is the ancestry of the pipeline being compiled, root first.
+	frames []*pipelineFrame
 }
 
-func (compiler *pipelineCompiler) compile(config map[string]any, variables map[string]string, invocation engine.InvocationContext, origin string) (workflow.Workflow, []workflow.Diagnostic, error) {
+func (compiler *pipelineCompiler) compile(config map[string]any, variables map[string]string, invocation engine.InvocationContext, origin string, frame *pipelineFrame) (workflow.Workflow, []workflow.Diagnostic, error) {
 	value, err := resolveReferences(config)
 	if err != nil {
 		return workflow.Workflow{}, invalid("gitlab.reference.invalid", err.Error(), "").Diagnostics, nil
 	}
 	config = value.(map[string]any)
+	compiler.frames = append(compiler.frames, frame)
+	defer func() { compiler.frames = compiler.frames[:len(compiler.frames)-1] }()
 	origins := compiler.loader.origins
 	var metadata lowerMetadata
+	locate := func(jobID string) sourceMark {
+		mark := origins[jobID]
+		if mark.file == "" {
+			mark = origins[metadata.baseIDs[jobID]]
+		}
+		if mark.file == "" {
+			mark = sourceMark{file: origin, line: 1}
+		}
+		return mark
+	}
 	metadata.predefined = compiler.predefined
 	metadata.trigger = func(name string, raw any, _ map[string]string, yamlVariables, pipelineVariables map[string]string) (*workflow.Trigger, error) {
-		mark := origins[name]
-		if mark.file == "" {
-			mark = origins[metadata.baseIDs[name]]
-		}
-		childOrigin := mark.file
-		if childOrigin == "" {
-			childOrigin = origin
-		}
-		return compiler.loadChild(raw, yamlVariables, pipelineVariables, invocation, childOrigin)
+		return compiler.loadChild(name, raw, yamlVariables, pipelineVariables, invocation, locate(name).file)
+	}
+	metadata.upstream = func(consumer string, reference need) (workflow.UpstreamProducer, error) {
+		return compiler.resolveUpstream(consumer, reference, locate(consumer))
 	}
 	jobs, diagnostics := lower(
 		config, compiler.root, compiler.files, variables, invocation,
@@ -62,6 +71,10 @@ func (compiler *pipelineCompiler) compile(config map[string]any, variables map[s
 	)
 	diagnostics = append(metadata.warnings, diagnostics...)
 	attachSourceMarks(diagnostics, origins, origin)
+	if !hasDiagnosticErrors(diagnostics) {
+		// Located at their consumers in descendant sources, not here.
+		diagnostics = append(diagnostics, frame.checkReferences(jobs, metadata.baseIDs)...)
+	}
 	if compiler.sourceErr != nil {
 		return workflow.Workflow{}, diagnostics, compiler.sourceErr
 	}
@@ -86,7 +99,7 @@ func (compiler *pipelineCompiler) compile(config map[string]any, variables map[s
 	return graph, diagnostics, nil
 }
 
-func (compiler *pipelineCompiler) loadChild(raw any, yamlVariables, pipelineVariables map[string]string, invocation engine.InvocationContext, origin string) (*workflow.Trigger, error) {
+func (compiler *pipelineCompiler) loadChild(trigger string, raw any, yamlVariables, pipelineVariables map[string]string, invocation engine.InvocationContext, origin string) (*workflow.Trigger, error) {
 	if err := compiler.loader.ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -155,22 +168,32 @@ func (compiler *pipelineCompiler) loadChild(raw any, yamlVariables, pipelineVari
 	compiler.depth++
 	compiler.children++
 	defer func() { compiler.depth-- }()
-	graph, diagnostics, err := compiler.compile(config, childVariables, invocation, origin)
+	frame := &pipelineFrame{runID: runID, pipelineID: forwarded["CI_PIPELINE_ID"], trigger: trigger}
+	graph, diagnostics, err := compiler.compile(config, childVariables, invocation, origin, frame)
 	compiler.diagnostics = append(compiler.diagnostics, diagnostics...)
 	if err != nil {
 		return nil, err
 	}
-	if hasDiagnosticErrors(diagnostics) {
-		return nil, errors.New("local child pipeline is invalid; see its source diagnostics")
+	if first, ok := firstDiagnosticError(diagnostics); ok {
+		subject := first.Message
+		if first.JobID != "" {
+			subject = first.JobID + ": " + subject
+		}
+		return nil, fmt.Errorf("local child pipeline is invalid: %s", subject)
 	}
 	return &workflow.Trigger{Workflow: &graph, Strategy: spec.Strategy, RunID: runID}, nil
 }
 
 func hasDiagnosticErrors(diagnostics []workflow.Diagnostic) bool {
+	_, found := firstDiagnosticError(diagnostics)
+	return found
+}
+
+func firstDiagnosticError(diagnostics []workflow.Diagnostic) (workflow.Diagnostic, bool) {
 	for _, item := range diagnostics {
 		if item.Severity == workflow.SeverityError {
-			return true
+			return item, true
 		}
 	}
-	return false
+	return workflow.Diagnostic{}, false
 }

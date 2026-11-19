@@ -50,10 +50,12 @@ type JobResult struct {
 }
 
 type RunOptions struct {
-	root               *rootExecution
-	parentRunID        string
-	parentJobID        string
-	depth              int
+	root        *rootExecution
+	parentRunID string
+	parentJobID string
+	depth       int
+	// upstream snapshots the ancestor runs' job states for artifact restore.
+	upstream upstreamRuns
 	// RunID pre-assigns the run identity, for example so that a frontend can
 	// expose it to jobs while loading. It must satisfy workflow.ValidRunID and
 	// be unique among runs; empty generates a fresh identity.

@@ -34,6 +34,7 @@ func (e *engine) Run(ctx context.Context, plan *Plan, options RunOptions) (RunRe
 		if err := checkTriggerRunIDs(plan, map[string]bool{runID: true}); err != nil {
 			return RunResult{}, err
 		}
+		setup.diagnostics = append(setup.diagnostics, checkUpstreamRuns(plan, nil, runID, e.files.workspaces == nil)...)
 	}
 	if hasErrors(setup.diagnostics) {
 		return RunResult{Outcome: OutcomeFailed, Diagnostics: setup.diagnostics}, nil
@@ -498,10 +499,23 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 		backend := e.backends[planned.backend]
 		identity := JobIdentity{RunID: runID, JobID: jobID, Attempt: attempt}
 		invocation := JobInvocation{Job: cloneWorkflowJob(planned.job), Attempt: attempt, Identity: identity, Secrets: secrets}
-		producers := e.files.producers(planned.job, runID, published)
+		producers, inputErr := e.files.producers(planned.job, runID, published, options.upstream)
+		jobOptions := options
+		if planned.job.Trigger != nil {
+			jobOptions.upstream = options.upstream.with(runID, statuses, published)
+		}
 		go func(jobID string, number int, backend Backend, invocation JobInvocation, output JobOutput, tracked runOutput, finalize func() error, jobCtx context.Context) {
 			started := time.Now()
-			attemptRun, children := e.executeExtended(jobCtx, planned, invocation, output, producers, options, plan.Name(), plan.identity)
+			var run attemptRun
+			var children []RunResult
+			if inputErr != nil {
+				// Unsatisfiable artifact inputs fail the attempt like a
+				// failed artifact restore, without executing the job.
+				run.result.FailureKind = workflow.FailureRunnerSystem
+				run.warn("%v", inputErr)
+			} else {
+				run, children = e.executeExtended(jobCtx, planned, invocation, output, producers, jobOptions, plan.Name(), plan.identity)
+			}
 			executionCanceled := jobCtx.Err() != nil
 			outputErr := errors.Join(finalize(), tracked.stdout.Error(), tracked.stderr.Error())
 			var coverageValue *float64
@@ -509,15 +523,15 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 				var err error
 				coverageValue, err = coverage.finish()
 				if err != nil {
-					attemptRun.warn("coverage extraction: %v", err)
+					run.warn("coverage extraction: %v", err)
 				}
 			}
 			executions <- executionResult{
-				runner:   attemptRun.runner,
+				runner:   run.runner,
 				coverage: coverageValue, children: children,
-				jobID: jobID, attempt: number, result: attemptRun.result, err: attemptRun.err, outputErr: outputErr,
+				jobID: jobID, attempt: number, result: run.result, err: run.err, outputErr: outputErr,
 				duration: time.Since(started), slot: slot, lease: lease, canceled: executionCanceled,
-				published: attemptRun.published, warnings: attemptRun.warnings,
+				published: run.published, warnings: run.warnings,
 			}
 		}(jobID, attempt, backend, invocation, wrappedOutput, tracked, finalizeOutput, jobCtx)
 	}

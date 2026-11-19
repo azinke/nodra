@@ -29,20 +29,22 @@ type PlanSnapshot struct {
 
 // JobSnapshot deliberately has no commands, environment, or secret bindings.
 type JobSnapshot struct {
-	ID                    string                `json:"id"`
-	Description           string                `json:"description,omitempty"`
-	Group                 *workflow.Group       `json:"group,omitempty"`
-	Dependencies          []workflow.Dependency `json:"dependencies,omitempty"`
-	AllowFailure          bool                  `json:"allow_failure,omitempty"`
-	AllowFailureExitCodes []int                 `json:"allow_failure_exit_codes,omitempty"`
-	Manual                bool                  `json:"manual,omitempty"`
-	ManualConfirmation    string                `json:"manual_confirmation,omitempty"`
-	Retries               int                   `json:"retries,omitempty"`
-	RetryPolicy           *workflow.RetryPolicy `json:"retry_policy,omitempty"`
-	Delay                 time.Duration         `json:"delay_ns,omitempty"`
-	Interruptible         bool                  `json:"interruptible,omitempty"`
-	Backend               string                `json:"backend"`
-	Image                 string                `json:"image,omitempty"`
+	ID           string                `json:"id"`
+	Description  string                `json:"description,omitempty"`
+	Group        *workflow.Group       `json:"group,omitempty"`
+	Dependencies []workflow.Dependency `json:"dependencies,omitempty"`
+	// Upstream lists the ancestor-run jobs whose artifacts the job consumes.
+	Upstream              []workflow.UpstreamProducer `json:"upstream,omitempty"`
+	AllowFailure          bool                        `json:"allow_failure,omitempty"`
+	AllowFailureExitCodes []int                       `json:"allow_failure_exit_codes,omitempty"`
+	Manual                bool                        `json:"manual,omitempty"`
+	ManualConfirmation    string                      `json:"manual_confirmation,omitempty"`
+	Retries               int                         `json:"retries,omitempty"`
+	RetryPolicy           *workflow.RetryPolicy       `json:"retry_policy,omitempty"`
+	Delay                 time.Duration               `json:"delay_ns,omitempty"`
+	Interruptible         bool                        `json:"interruptible,omitempty"`
+	Backend               string                      `json:"backend"`
+	Image                 string                      `json:"image,omitempty"`
 	// Child is the display-only plan of a trigger job's child workflow.
 	Child *PlanSnapshot `json:"child,omitempty"`
 }
@@ -67,6 +69,9 @@ func NewPlanSnapshot(plan *Plan) PlanSnapshot {
 			Manual: job.Manual, ManualConfirmation: job.ManualConfirmation, Retries: job.Retries,
 			RetryPolicy: job.RetryPolicy, Delay: job.Delay, Interruptible: job.Interruptible,
 			Backend: planned.Backend(), Image: job.Action.Image,
+		}
+		if job.Artifacts != nil {
+			item.Upstream = job.Artifacts.Upstream
 		}
 		if child := planned.Child(); child != nil {
 			childSnapshot := NewPlanSnapshot(child)

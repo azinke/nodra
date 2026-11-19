@@ -116,7 +116,8 @@ func (frontend Frontend) Load(ctx context.Context, request engine.LoadRequest) (
 		active: make(map[string]bool), pipelineIDs: request.RunID != "", generatedIDs: generatedIDs,
 		predefined: request.Predefined,
 	}
-	graph, diagnostics, err := compiler.compile(config, jobVariables, request.Context, path)
+	frame := &pipelineFrame{runID: request.RunID, pipelineID: variables["CI_PIPELINE_ID"]}
+	graph, diagnostics, err := compiler.compile(config, jobVariables, request.Context, path, frame)
 	diagnostics = append(diagnostics, compiler.diagnostics...)
 	if err != nil {
 		return engine.LoadResult{}, err

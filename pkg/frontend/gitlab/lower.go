@@ -23,7 +23,7 @@ var (
 	)
 	topLevelExtensions               = set("retry", "timeout")
 	defaultKeywords                  = set("image", "before_script", "after_script", "retry", "timeout", "variables", "interruptible", "cache", "artifacts", "tags", "hooks", "id_tokens", "services")
-	needKeywords                     = set("job", "optional", "artifacts")
+	needKeywords                     = set("job", "optional", "artifacts", "pipeline")
 	knownUnsupportedTopLevelKeywords = set("spec")
 	topLevelSpecialJobs              = set()
 	jobKeywords                      = set(
@@ -82,6 +82,9 @@ type lowerMetadata struct {
 	warnings   []workflow.Diagnostic
 	predefined map[string]string
 	trigger    func(name string, value any, environment, yamlVariables, pipelineVariables map[string]string) (*workflow.Trigger, error)
+	// upstream resolves a needs:pipeline:job reference of job consumer
+	// whose pipeline value is already expanded.
+	upstream func(consumer string, reference need) (workflow.UpstreamProducer, error)
 }
 
 func lower(
@@ -302,6 +305,7 @@ func lower(
 	jobRules := make(map[string]ruleResult)
 	matrixJobs := make(map[string]*MatrixConfig) // track which jobs have matrix, for needs expansion
 	matrixEntries := make(map[string]MatrixEntry)
+	environments := make(map[string]map[string]string)
 
 	for _, name := range names {
 		if strings.HasPrefix(name, ".") {
@@ -569,6 +573,7 @@ func lower(
 			extras.Interruptible, extras.Artifacts, extras.Caches = policy.interruptible, artifacts, caches
 			included = append(included, extras)
 			includedNames[jobID] = true
+			environments[jobID] = env
 			jobRules[jobID] = ruleResult{when: policy.when, needs: policy.needs, needsSet: policy.needsSet}
 		}
 	}
@@ -614,8 +619,13 @@ func lower(
 			return nil, []workflow.Diagnostic{diagnostic("gitlab.needs.invalid", err.Error(), job.ID)}
 		}
 		noArtifacts := make(map[string]bool)
+		var upstream []need
 		if present {
 			for _, need := range needs {
+				if need.pipeline != "" {
+					upstream = append(upstream, need)
+					continue
+				}
 				// Check if this need references a matrix job
 				selector := parseMatrixSelector(need.job)
 				exactJob := baseIDs[need.job]
@@ -730,6 +740,11 @@ func lower(
 				return nil, []workflow.Diagnostic{diagnostic("gitlab.dependencies.invalid", err.Error(), job.ID)}
 			}
 		}
+		if len(upstream) > 0 {
+			if item, failed := linkUpstreamArtifacts(job, raw, upstream, environments[job.ID], metadata); failed {
+				return nil, []workflow.Diagnostic{item}
+			}
+		}
 	}
 	metadata.policies = workflowPolicies
 	return included, nil
@@ -768,6 +783,9 @@ type need struct {
 	job       string
 	optional  bool
 	artifacts bool
+	// pipeline is the unexpanded needs:pipeline value of a reference to a
+	// job of another pipeline; empty for jobs of the current pipeline.
+	pipeline string
 }
 
 func needs(value any) ([]need, bool, error) {
@@ -798,6 +816,10 @@ func needs(value any) ([]need, bool, error) {
 					return nil, false, fmt.Errorf("needs keyword %q is not supported", key)
 				}
 			}
+			pipeline, err := needsPipeline(value)
+			if err != nil {
+				return nil, false, err
+			}
 			name, ok := value["job"].(string)
 			if !ok || name == "" {
 				return nil, false, errors.New("needs mapping requires a job name")
@@ -822,7 +844,10 @@ func needs(value any) ([]need, bool, error) {
 					return nil, false, errors.New("needs:artifacts must be a boolean")
 				}
 			}
-			result = append(result, need{job: name, optional: optional, artifacts: artifacts})
+			if pipeline != "" && !artifacts {
+				return nil, false, errors.New("needs:pipeline:job downloads artifacts; needs:artifacts: false is not supported with it")
+			}
+			result = append(result, need{job: name, optional: optional, artifacts: artifacts, pipeline: pipeline})
 		default:
 			return nil, false, errors.New("needs entries must be job names or mappings")
 		}
