@@ -10,18 +10,21 @@ import (
 	"github.com/azinke/nodra/pkg/workflow"
 )
 
-type GraphContent engine.RunSnapshot
+type GraphContent struct {
+	Version int                 `json:"version"`
+	ID      string              `json:"id"`
+	Plan    engine.PlanSnapshot `json:"plan"`
+	Result  *engine.RunResult   `json:"result,omitempty"`
+}
+
+func NewGraphContent(snapshot engine.RunSnapshot) GraphContent {
+	return GraphContent{
+		Version: snapshot.Version, ID: snapshot.ID, Plan: snapshot.Plan, Result: snapshot.Result,
+	}
+}
 
 func (reporter *Reporter) writeGraph(content GraphContent) error {
-	jobs := make([]workflow.Job, 0, len(content.Plan.Jobs))
-	for _, job := range content.Plan.Jobs {
-		jobs = append(jobs, workflow.Job{
-			ID: job.ID, Description: job.Description, Dependencies: job.Dependencies,
-			AllowFailure: job.AllowFailure, Manual: job.Manual, ManualConfirmation: job.ManualConfirmation, Group: job.Group,
-		})
-	}
-	graph := graphForJobs(jobs)
-	graph.name = content.Plan.Name
+	graph := graphForPlan(content.Plan)
 	if content.Result != nil {
 		graph.finish(*content.Result)
 	}
@@ -45,15 +48,26 @@ type graphJob struct {
 	duration           time.Duration
 	started            time.Time
 	timedAttempt       int
+	descendants        []nestedJob
+	// run is the graph owning this job; child is a trigger job's child pipeline.
+	run   *runGraph
+	child *runGraph
 }
 
 type graphRow struct {
 	prefix string
-	job    *graphJob
+	// continuation draws the lanes still open below this row.
+	continuation string
+	job          *graphJob
+	// nested marks a child-pipeline job row displayed under its trigger.
+	nested *nestedJob
 }
 
 type runGraph struct {
 	name     string
+	width    int
+	widthSet bool
+	runID    string
 	jobs     map[string]*graphJob
 	rows     []graphRow
 	compact  bool
@@ -87,13 +101,44 @@ func (reporter *Reporter) SetPlan(plan *engine.Plan) error {
 }
 
 func newRunGraph(plan *engine.Plan) *runGraph {
-	jobs := make([]workflow.Job, 0, len(plan.Jobs()))
-	for _, planned := range plan.Jobs() {
-		jobs = append(jobs, planned.Job())
+	return graphForPlan(engine.NewPlanSnapshot(plan))
+}
+
+func graphForPlan(plan engine.PlanSnapshot) *runGraph {
+	graph := graphForPlanTree(plan)
+	graph.cacheDescendants()
+	return graph
+}
+
+func graphForPlanTree(plan engine.PlanSnapshot) *runGraph {
+	jobs := make([]workflow.Job, 0, len(plan.Jobs))
+	for _, job := range plan.Jobs {
+		jobs = append(jobs, workflow.Job{
+			ID: job.ID, Description: job.Description, Dependencies: job.Dependencies,
+			AllowFailure: job.AllowFailure, Manual: job.Manual, ManualConfirmation: job.ManualConfirmation, Group: job.Group,
+		})
 	}
 	graph := graphForJobs(jobs)
-	graph.name = plan.Name()
+	graph.name = plan.Name
+	for _, job := range plan.Jobs {
+		if job.Child != nil && graph.jobs[job.ID] != nil {
+			graph.jobs[job.ID].child = graphForPlanTree(*job.Child)
+		}
+	}
 	return graph
+}
+
+func (graph *runGraph) cacheDescendants() {
+	for _, job := range graph.jobs {
+		if job.child != nil {
+			job.child.cacheDescendants()
+		}
+	}
+	for _, job := range graph.jobs {
+		job.descendants = collectDescendants(job)
+	}
+	graph.width = graph.calculateNameWidth()
+	graph.widthSet = true
 }
 
 func graphForJobs(jobs []workflow.Job) *runGraph {
@@ -104,7 +149,7 @@ func graphForJobs(jobs []workflow.Job) *runGraph {
 		view := &graphJob{
 			id: job.ID, description: job.Description, dependencies: job.Dependencies,
 			manualConfirmation: job.ManualConfirmation,
-			allowFailure:       job.AllowFailure, status: string(engine.StatusPending),
+			allowFailure:       job.AllowFailure, status: string(engine.StatusPending), run: graph,
 		}
 		graph.jobs[job.ID] = view
 		pending = append(pending, view)
@@ -173,7 +218,7 @@ func graphForJobs(jobs []workflow.Job) *runGraph {
 		for len(lanes) > 0 && lanes[len(lanes)-1] == "" {
 			lanes = lanes[:len(lanes)-1]
 		}
-		var prefix strings.Builder
+		var prefix, continuation strings.Builder
 		for column, id := range lanes {
 			switch {
 			case column == target:
@@ -183,8 +228,22 @@ func graphForJobs(jobs []workflow.Job) *runGraph {
 			default:
 				prefix.WriteString("   ")
 			}
+			if id != "" && (column != target || remaining[job.id] > 0) {
+				continuation.WriteString("│  ")
+			} else {
+				continuation.WriteString("   ")
+			}
 		}
-		graph.rows = append(graph.rows, graphRow{prefix: prefix.String(), job: job})
+		trail := continuation.String()
+		for strings.HasSuffix(trail, "   ") {
+			trail = strings.TrimSuffix(trail, "   ")
+		}
+		// Nested child rows are indented past every lane that stays open.
+		graph.rows = append(graph.rows, graphRow{
+			prefix:       prefix.String(),
+			continuation: trail,
+			job:          job,
+		})
 		if remaining[job.id] == 0 {
 			lanes[target] = ""
 		}
@@ -256,8 +315,14 @@ func graphConnector(lanes []string, incoming map[int]bool, remaining map[string]
 	return strings.TrimRight(line.String(), " ")
 }
 
+// update applies a run event. Child-run events are routed to the child graph
+// of their trigger job; a new child run (e.g. a retried trigger) resets it.
 func (graph *runGraph) update(event engine.Event) {
-	job := graph.jobs[event.JobID]
+	target := graph.route(event)
+	if target == nil {
+		return
+	}
+	job := target.jobs[event.JobID]
 	if job == nil {
 		return
 	}
@@ -284,7 +349,78 @@ func (graph *runGraph) update(event engine.Event) {
 	}
 }
 
+func (graph *runGraph) route(event engine.Event) *runGraph {
+	if event.ParentRunID == "" {
+		if graph.runID == "" {
+			graph.runID = event.RunID
+		}
+		if graph.runID == event.RunID {
+			return graph
+		}
+		return nil
+	}
+	parent := graph.find(event.ParentRunID)
+	if parent == nil {
+		return nil
+	}
+	trigger := parent.jobs[event.ParentJobID]
+	if trigger == nil || trigger.child == nil {
+		return nil
+	}
+	if trigger.child.runID != event.RunID {
+		trigger.child.reset(event.RunID)
+	}
+	return trigger.child
+}
+
+// find returns the graph bound to runID, searching child pipelines.
+func (graph *runGraph) find(runID string) *runGraph {
+	if graph.runID == runID {
+		return graph
+	}
+	for _, job := range graph.jobs {
+		if job.child == nil {
+			continue
+		}
+		if found := job.child.find(runID); found != nil {
+			return found
+		}
+	}
+	return nil
+}
+
+func (graph *runGraph) reset(runID string) {
+	graph.runID = runID
+	for _, job := range graph.jobs {
+		job.status = string(engine.StatusPending)
+		job.attemptID, job.attempt, job.exitCode = "", 0, 0
+		job.duration, job.started, job.timedAttempt = 0, time.Time{}, 0
+		if job.child != nil {
+			job.child.reset("")
+		}
+	}
+}
+
 func (graph *runGraph) finish(run engine.RunResult) {
+	graph.finishRun(run)
+	graph.cacheDescendants()
+}
+
+func (graph *runGraph) finishRun(run engine.RunResult) {
+	graph.runID = run.ID
+	for _, child := range run.Children {
+		trigger := graph.jobs[child.ParentJobID]
+		if trigger == nil {
+			continue
+		}
+		if trigger.child == nil {
+			trigger.child = graphForResult(child)
+		}
+		if trigger.child.runID != child.ID {
+			trigger.child.reset(child.ID)
+		}
+		trigger.child.finishRun(child)
+	}
 	for _, result := range run.Jobs {
 		job := graph.jobs[result.JobID]
 		if job == nil {
@@ -305,8 +441,101 @@ func (graph *runGraph) finish(run engine.RunResult) {
 	}
 }
 
-func (graph *runGraph) allowed(id string) bool {
-	return graph.jobs[id] != nil && graph.jobs[id].allowFailure
+// graphForResult supplies a flat display plan for child runs saved before their
+// display plans were retained.
+func graphForResult(result engine.RunResult) *runGraph {
+	jobs := make([]workflow.Job, 0, len(result.Jobs))
+	for _, job := range result.Jobs {
+		jobs = append(jobs, workflow.Job{ID: job.JobID})
+	}
+	return graphForJobs(jobs)
+}
+
+func (graph *runGraph) allowed(identity engine.JobIdentity) bool {
+	target := graph.find(identity.RunID)
+	if target == nil {
+		return false
+	}
+	job := target.jobs[identity.JobID]
+	return job != nil && job.allowFailure
+}
+
+// nestedJob is a child-pipeline job displayed beneath its trigger job.
+type nestedJob struct {
+	prefix string
+	job    *graphJob
+}
+
+// orderedJobs returns jobs in display order.
+func (graph *runGraph) orderedJobs() []*graphJob {
+	var jobs []*graphJob
+	if len(graph.groups) > 0 {
+		for _, group := range graph.groups {
+			jobs = append(jobs, group.jobs...)
+		}
+		return jobs
+	}
+	for _, row := range graph.rows {
+		if row.job != nil {
+			jobs = append(jobs, row.job)
+		}
+	}
+	return jobs
+}
+
+// descendants lists a trigger job's child pipeline jobs depth-first, with tree prefixes.
+func collectDescendants(job *graphJob) []nestedJob {
+	if job.child == nil {
+		return nil
+	}
+	var nested []nestedJob
+	jobs := job.child.orderedJobs()
+	for index, child := range jobs {
+		branch := "├─ "
+		if index == len(jobs)-1 {
+			branch = "╰─ "
+		}
+		nested = append(nested, nestedJob{prefix: branch, job: child})
+		continuation := "│  "
+		if index == len(jobs)-1 {
+			continuation = "   "
+		}
+		for _, descendant := range child.descendants {
+			descendant.prefix = continuation + descendant.prefix
+			nested = append(nested, descendant)
+		}
+	}
+	return nested
+}
+
+// nestedLine renders a child-pipeline job; dependencies are shown unless output is set.
+func (graph *runGraph) nestedLine(reporter *Reporter, nested nestedJob, final, output bool) string {
+	job := nested.job
+	line := reporter.dim(nested.prefix) + reporter.jobIcon(job.status, job.allowFailure) + " " +
+		fmt.Sprintf("%-*s  %s", job.run.nameWidth(), safeInline(job.id), job.run.jobState(job))
+	if job.description != "" {
+		line += " · " + safeInline(job.description)
+	}
+	if !output && len(job.dependencies) > 0 {
+		line += " · needs " + strings.Join(dependencyLabels(job.dependencies, final), ", ")
+	}
+	return line
+}
+
+func dependencyLabels(dependencies []workflow.Dependency, final bool) []string {
+	var needs []string
+	for _, dependency := range dependencies {
+		label := safeInline(dependency.JobID)
+		if dependency.Condition != "" && dependency.Condition != workflow.OnSuccess {
+			label += " on " + string(dependency.Condition)
+		}
+		needs = append(needs, label)
+		if !final && len(needs) == 4 && len(dependencies) > 4 {
+			needs = append(needs, fmt.Sprintf("+%d more", len(dependencies)-4))
+			break
+		}
+	}
+	return needs
 }
 
 func (graph *runGraph) progress() string {
@@ -326,7 +555,7 @@ func (graph *runGraph) lines(reporter *Reporter, final bool) []string {
 	if len(graph.groups) > 0 {
 		return graph.groupedLines(reporter, final, false)
 	}
-	rows := graph.rows
+	rows := graph.expandedRows()
 	hidden := 0
 	if !final {
 		limit := max(1, (reporter.windowLines()-3)/2)
@@ -346,6 +575,10 @@ func (graph *runGraph) lines(reporter *Reporter, final bool) []string {
 	width := graph.nameWidth()
 	lines := make([]string, 0, len(rows)+1)
 	for _, row := range rows {
+		if row.nested != nil {
+			lines = append(lines, reporter.dim(row.prefix)+graph.nestedLine(reporter, *row.nested, final, false))
+			continue
+		}
 		line := reporter.dim(row.prefix)
 		if row.job != nil {
 			job := row.job
@@ -384,6 +617,21 @@ func (graph *runGraph) lines(reporter *Reporter, final bool) []string {
 	return lines
 }
 
+// expandedRows inserts child-pipeline rows beneath their trigger job rows.
+func (graph *runGraph) expandedRows() []graphRow {
+	rows := make([]graphRow, 0, len(graph.rows))
+	for _, row := range graph.rows {
+		rows = append(rows, row)
+		if row.job == nil {
+			continue
+		}
+		for _, nested := range row.job.descendants {
+			rows = append(rows, graphRow{prefix: row.continuation, job: nested.job, nested: &nested})
+		}
+	}
+	return rows
+}
+
 func (reporter *Reporter) dim(text string) string {
 	if reporter.color {
 		return "\x1b[90m" + text + "\x1b[0m"
@@ -400,6 +648,13 @@ func (reporter *Reporter) graphPrefix(prefix string, job *graphJob) string {
 }
 
 func (graph *runGraph) nameWidth() int {
+	if graph.widthSet {
+		return graph.width
+	}
+	return graph.calculateNameWidth()
+}
+
+func (graph *runGraph) calculateNameWidth() int {
 	width := 0
 	for _, job := range graph.jobs {
 		width = max(width, len([]rune(safeInline(job.id))))
@@ -463,6 +718,9 @@ func (graph *runGraph) jobState(job *graphJob) string {
 	if job.attemptID != "" {
 		label += " · id " + safeInline(shortID(job.attemptID))
 	}
+	if job.child != nil && job.child.runID != "" {
+		label += " · child run " + safeInline(shortID(job.child.runID))
+	}
 	return label
 }
 
@@ -473,13 +731,20 @@ func (graph *runGraph) runLines(reporter *Reporter, final bool) []string {
 	width := graph.nameWidth()
 	var lines []string
 	active := -1
-	for _, row := range graph.rows {
+	for _, row := range graph.expandedRows() {
 		job := row.job
 		if job == nil {
 			continue
 		}
 		if !final && active < 0 && job.status == string(engine.StatusRunning) {
 			active = len(lines)
+		}
+		if row.nested != nil {
+			lines = append(lines, graph.nestedLine(reporter, *row.nested, final, true))
+			for _, text := range graph.jobOutput(reporter, job, final) {
+				lines = append(lines, strings.Repeat(" ", len([]rune(row.nested.prefix)))+text)
+			}
+			continue
 		}
 		line := reporter.jobIcon(job.status, job.allowFailure) + "  " +
 			fmt.Sprintf("%-*s  %s", width, safeInline(job.id), graph.jobState(job))
@@ -504,7 +769,8 @@ func (graph *runGraph) jobOutput(reporter *Reporter, job *graphJob, final bool) 
 	if !final || job.status == string(engine.StatusFailed) {
 		var tail *jobView
 		for _, view := range reporter.jobs {
-			if view.identity.JobID == job.id && (tail == nil || view.identity.Attempt > tail.identity.Attempt) {
+			if view.identity.RunID == job.run.runID && view.identity.JobID == job.id &&
+				(tail == nil || view.identity.Attempt > tail.identity.Attempt) {
 				tail = view
 			}
 		}
@@ -519,7 +785,7 @@ func (graph *runGraph) jobOutput(reporter *Reporter, job *graphJob, final bool) 
 		}
 	}
 	if final && job.status != string(engine.StatusSuccess) {
-		for _, id := range reporter.jobLogs[job.id] {
+		for _, id := range reporter.jobLogs[logKey(job.run.runID, job.id)] {
 			lines = append(lines, "   log: nod log show "+shortID(id))
 		}
 	}
@@ -565,4 +831,9 @@ func shortID(id string) string {
 		return id[:8]
 	}
 	return id
+}
+
+// logKey identifies a job within a run, since child pipelines may reuse job names.
+func logKey(runID, jobID string) string {
+	return runID + "\x00" + jobID
 }

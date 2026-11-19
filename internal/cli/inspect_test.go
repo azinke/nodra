@@ -235,6 +235,48 @@ func TestInspectSelectsExactRetryAttempt(t *testing.T) {
 	}
 }
 
+func TestInspectNestedChildPipelineAttempt(t *testing.T) {
+	dir := t.TempDir()
+	source := fmt.Sprintf(`{"version":1,"jobs":[{"id":"bridge","trigger":{"strategy":"mirror","workflow":{
+		"version":1,"jobs":[{"id":"child-bridge","trigger":{"strategy":"mirror","workflow":{
+			"version":1,"jobs":[{"id":"grandchild-job","command":%s}]
+		}}}]
+	}}}]}`, testCommand(t, "output"))
+	if err := os.WriteFile(filepath.Join(dir, "nod.workflow.json"), []byte(source), 0600); err != nil {
+		t.Fatal(err)
+	}
+	code, stdout, stderr := logInvocation(t, dir, "run", "--format", "json")
+	if code != 0 {
+		t.Fatalf("run: %d %q %q", code, stdout, stderr)
+	}
+	var result struct {
+		Data engine.RunResult `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &result); err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Data.Children) != 1 || len(result.Data.Children[0].Children) != 1 ||
+		len(result.Data.Children[0].Children[0].Jobs) != 1 {
+		t.Fatalf("nested child result missing: %s", stdout)
+	}
+	child := result.Data.Children[0].Children[0]
+	attempt := child.Jobs[0].Attempts[0]
+	code, stdout, stderr = logInvocation(t, dir, "inspect", attempt.ID, "--format", "json")
+	if code != 0 || stderr != "" {
+		t.Fatalf("inspect child attempt: %d %q %q", code, stdout, stderr)
+	}
+	var inspected struct {
+		Data ui.InspectContent `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &inspected); err != nil {
+		t.Fatal(err)
+	}
+	if inspected.Data.RunID != child.ID || inspected.Data.Job.ID != "grandchild-job" ||
+		inspected.Data.Attempt != attempt {
+		t.Fatalf("inspected wrong nested attempt: %s", stdout)
+	}
+}
+
 func TestInspectListsPublishedArtifacts(t *testing.T) {
 	dir := t.TempDir()
 	source := fmt.Sprintf(`{"version":1,"jobs":[{"id":"build","command":%s,"artifacts":{"paths":["touched"]}}]}`, testCommand(t, "touch"))
@@ -384,6 +426,108 @@ func TestInspectAttemptBeforeRunFinishesAndAfterExpiry(t *testing.T) {
 	code, stdout, stderr = logInvocation(t, dir, "inspect", identity.AttemptID(), "--format", "json")
 	if code != 2 || !strings.Contains(stdout, "not found or expired") {
 		t.Fatalf("inspect expired attempt: %d %q %q", code, stdout, stderr)
+	}
+}
+
+func TestInspectChildAttemptBeforeRootRunFinishes(t *testing.T) {
+	dir := t.TempDir()
+	const rootID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const childID = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	identity := engine.JobIdentity{RunID: childID, JobID: "child", Attempt: 1}
+	store, err := storelocal.Open(filepath.Join(dir, "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	childPlan := engine.PlanSnapshot{Jobs: []engine.JobSnapshot{{ID: "child", Backend: "local"}}}
+	snapshot, err := json.Marshal(engine.RunSnapshot{
+		Version: 1, ID: rootID,
+		Plan: engine.PlanSnapshot{Jobs: []engine.JobSnapshot{{ID: "bridge", Child: &childPlan}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := storage.Publish(store, storage.Record{
+		Version: 1, Kind: "runs", ID: rootID, Created: time.Now(),
+	}, strings.NewReader(string(snapshot))); err != nil {
+		t.Fatal(err)
+	}
+	metadata, err := json.Marshal(logs.Metadata{
+		RunID: childID, RootRunID: rootID, RunPath: []string{"bridge"},
+		Job: "child", Attempt: 1, Status: engine.StatusRunning,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := storage.Publish(store, storage.Record{
+		Version: 1, Kind: "logs", ID: identity.AttemptID(), Created: time.Now(), Metadata: metadata,
+	}, strings.NewReader("")); err != nil {
+		t.Fatal(err)
+	}
+	content, err := inspectJob(context.Background(), store, identity.AttemptID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if content.RunID != childID || content.Job.ID != "child" || content.Status != engine.StatusRunning {
+		t.Fatalf("inspected child attempt = %#v", content)
+	}
+}
+
+func TestInspectLegacyChildAttemptFindsRootRun(t *testing.T) {
+	dir := t.TempDir()
+	const rootID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const childID = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	const grandchildID = "cccccccccccccccccccccccccccccccc"
+	identity := engine.JobIdentity{RunID: grandchildID, JobID: "grandchild", Attempt: 1}
+	store, err := storelocal.Open(filepath.Join(dir, "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	attempt := engine.AttemptResult{ID: identity.AttemptID(), Number: 1, ExitCode: 0}
+	snapshot, err := json.Marshal(engine.RunSnapshot{
+		Version: 1, ID: rootID,
+		Plan: engine.PlanSnapshot{Jobs: []engine.JobSnapshot{{ID: "bridge"}}},
+		Result: &engine.RunResult{
+			ID: rootID,
+			Children: []engine.RunResult{{
+				ID: childID, ParentRunID: rootID, ParentJobID: "bridge",
+				Jobs: []engine.JobRunResult{{JobID: "child-bridge", Status: engine.StatusSuccess}},
+				Children: []engine.RunResult{{
+					ID: grandchildID, ParentRunID: childID, ParentJobID: "child-bridge",
+					Jobs: []engine.JobRunResult{{
+						JobID: "grandchild", Status: engine.StatusSuccess,
+						Attempts: []engine.AttemptResult{attempt},
+					}},
+				}},
+			}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := storage.Publish(store, storage.Record{
+		Version: 1, Kind: "runs", ID: rootID, Created: time.Now(),
+	}, strings.NewReader(string(snapshot))); err != nil {
+		t.Fatal(err)
+	}
+	metadata, err := json.Marshal(logs.Metadata{
+		RunID: grandchildID, Job: "grandchild", Attempt: 1, Status: engine.StatusSuccess,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := storage.Publish(store, storage.Record{
+		Version: 1, Kind: "logs", ID: identity.AttemptID(), Created: time.Now(), Metadata: metadata,
+	}, strings.NewReader("")); err != nil {
+		t.Fatal(err)
+	}
+	content, err := inspectJob(context.Background(), store, identity.AttemptID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if content.RunID != grandchildID || content.Job.ID != "grandchild" || content.Attempt != attempt {
+		t.Fatalf("inspected legacy child attempt = %#v", content)
 	}
 }
 

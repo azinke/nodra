@@ -184,7 +184,7 @@ func (reporter *Reporter) Emit(_ context.Context, event engine.Event) error {
 	if reporter.runID == "" && event.RunID != "" {
 		reporter.runID = event.RunID
 	}
-	if reporter.graph != nil && event.RunID == reporter.runID {
+	if reporter.graph != nil {
 		reporter.graph.update(event)
 	}
 	if event.Type == engine.EventWarning {
@@ -675,7 +675,7 @@ func (reporter *Reporter) displayLines() []string {
 	}
 	for _, item := range jobs {
 		job := item.job
-		allowed := reporter.graph != nil && reporter.graph.allowed(job.identity.JobID)
+		allowed := reporter.graph != nil && reporter.graph.allowed(job.identity)
 		lines = append(lines, reporter.jobIcon(job.status, allowed)+" "+safeInline(job.identity.JobID)+": "+shortID(job.identity.AttemptID()))
 		var tail []string
 		tail = append(tail, job.lines...)
@@ -694,7 +694,7 @@ func (reporter *Reporter) persistTail(job *jobView, exitCode int) {
 		return
 	}
 	reporter.clearWindow()
-	allowed := reporter.graph != nil && reporter.graph.allowed(job.identity.JobID)
+	allowed := reporter.graph != nil && reporter.graph.allowed(job.identity)
 	id := job.identity.AttemptID()
 	header := reporter.jobIcon(job.status, allowed) + " " + safeInline(job.identity.JobID) +
 		": " + shortID(id) + fmt.Sprintf("\n    %s (exit %d)", job.status, exitCode)
@@ -741,9 +741,8 @@ func (reporter *Reporter) LogReady(identity engine.JobIdentity) {
 	id := identity.AttemptID()
 	if !reporter.savedLogs[id] {
 		reporter.savedLogs[id] = true
-		if reporter.runID == "" || identity.RunID == reporter.runID {
-			reporter.jobLogs[identity.JobID] = append(reporter.jobLogs[identity.JobID], id)
-		}
+		key := logKey(identity.RunID, identity.JobID)
+		reporter.jobLogs[key] = append(reporter.jobLogs[key], id)
 	}
 }
 

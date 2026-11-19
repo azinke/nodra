@@ -515,6 +515,11 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 	recorder := logs.New(store, app.reporter, app.reporter.Output, app.reporter.LogReady)
 	recorder.SetPlan(planned.Plan)
 	recorder.SetArtifactScope(storeScope(s))
+	workflowName := ""
+	if s.File != "" {
+		workflowName = filepath.Base(s.File)
+	}
+	recorder.SetRunContext(s.Workspace, workflowName)
 	files, err := transfer.New(store, storeScope(s))
 	if err != nil {
 		return app.failure(errors.Join(err, recorder.Close(), releaseRun(), store.Close()), false)

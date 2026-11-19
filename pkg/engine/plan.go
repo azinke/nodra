@@ -37,6 +37,9 @@ type PlannedJob struct {
 
 func (job PlannedJob) Runner() string { return job.runner }
 
+// Child returns the planned child workflow of a trigger job, or nil.
+func (job PlannedJob) Child() *Plan { return job.child }
+
 func (job PlannedJob) Job() workflow.Job {
 	return cloneWorkflowJob(job.job)
 }

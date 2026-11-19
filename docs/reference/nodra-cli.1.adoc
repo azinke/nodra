@@ -63,7 +63,14 @@ Displays the current workflow graph when given workflow options, or loads a
 stored run graph when given a `RUN-ID`.
 
 `runs`::
-Lists retained runs.
+Lists retained runs for the current workspace, newest first. The list includes
+the workflow name (or workflow file name when unnamed) and project path. Use
+`--all` to list runs from every workspace, including older runs without project
+metadata. New run snapshots retain the absolute project path in private storage
+to support this listing. Paths that currently resolve to the same workspace
+through symbolic links are treated as the same project; an unavailable old
+path can only match by its original workspace path. Artifact and cache scopes
+continue to use the original workspace path.
 
 `inspect ATTEMPT-ID`::
 Displays a retained job attempt's status, exit code, duration (when the run
@@ -204,6 +211,9 @@ Disable interactive features and forbid prompts.
 Set the private storage root for persisted runs, logs,
 and related content.
 
+`runs --all`::
+List retained runs from all projects instead of only the current workspace.
+
 `--help, -h`::
 Show help for the selected command.
 
@@ -216,7 +226,8 @@ These options are accepted by `validate`, `plan`, `run`, and `graph`.
 
 `--file`::
 Read the workflow from this file; this is separate from the
-settings file.
+settings file. Relative paths are resolved from the invocation directory;
+`--workspace` affects only the default workflow path.
 
 `--frontend`::
 Select the workflow format: `json` or `gitlab`.
@@ -385,6 +396,7 @@ nod run --frontend gitlab --file .gitlab-ci.yml --verbose
 nod graph
 nod graph 8cff
 nod runs
+nod runs --all
 nod inspect 1a2b3c4d
 nod artifact extract 1a2b3c4d --output ./artifacts
 nod artifact prune --older-than 4w --dry-run
@@ -506,6 +518,16 @@ Workflow-specific flags do not affect a stored graph; a warning identifies any
 such flags supplied explicitly. Settings flags can still be validated.
 Both support `--format json`; graph JSON contains a versioned display plan and,
 for an executed run, its result.
+
+Child pipelines started by trigger jobs are nested beneath their trigger job in
+the live, final, and stored graphs. Once started, the trigger shows
+`child run` with the child run's eight-character ID, and each child job shows its
+own attempt ID, usable with `nod log show`. In JSON, a trigger job's `child` field
+holds the child display plan; the result's `children` hold child run results.
+Child attempt IDs also work with `nod inspect`. Older stored runs without child
+display plans still show child jobs from completed results, but cannot show
+their dependencies or stages. Inspection can locate the retained root run for
+older child attempts when that completed run is still stored.
 
 GitLab graphs show an expanded, vertical list grouped by stage. Stage names and
 job names are preserved without title-casing. Each job lists its actual `needs`;

@@ -10,10 +10,13 @@ import (
 // Result diagnostics are deliberately excluded by the recorder: diagnostic
 // messages may contain backend configuration or secret bindings.
 type RunSnapshot struct {
-	Version int          `json:"version"`
-	ID      string       `json:"id"`
-	Plan    PlanSnapshot `json:"plan"`
-	Result  *RunResult   `json:"result,omitempty"`
+	Version  int          `json:"version"`
+	ID       string       `json:"id"`
+	Project  string       `json:"project,omitempty"`
+	Scope    string       `json:"scope,omitempty"`
+	Workflow string       `json:"workflow,omitempty"`
+	Plan     PlanSnapshot `json:"plan"`
+	Result   *RunResult   `json:"result,omitempty"`
 }
 
 // PlanSnapshot is the display-only portion of a resolved engine plan.
@@ -40,4 +43,36 @@ type JobSnapshot struct {
 	Interruptible         bool                  `json:"interruptible,omitempty"`
 	Backend               string                `json:"backend"`
 	Image                 string                `json:"image,omitempty"`
+	// Child is the display-only plan of a trigger job's child workflow.
+	Child *PlanSnapshot `json:"child,omitempty"`
+}
+
+// NewPlanSnapshot captures the display-safe fields of plan, including the
+// plans of child workflows started by trigger jobs.
+func NewPlanSnapshot(plan *Plan) PlanSnapshot {
+	jobs := plan.Jobs()
+	policies := plan.Policies()
+	var policySnapshot *workflow.Policies
+	if policies != (workflow.Policies{}) {
+		policySnapshot = &policies
+	}
+	snapshot := PlanSnapshot{
+		Name: plan.Name(), Variables: plan.Variables(), Policies: policySnapshot, Jobs: make([]JobSnapshot, 0, len(jobs)),
+	}
+	for _, planned := range jobs {
+		job := planned.Job()
+		item := JobSnapshot{
+			ID: job.ID, Description: job.Description, Group: job.Group, Dependencies: job.Dependencies,
+			AllowFailure: job.AllowFailure, AllowFailureExitCodes: job.AllowFailureExitCodes,
+			Manual: job.Manual, ManualConfirmation: job.ManualConfirmation, Retries: job.Retries,
+			RetryPolicy: job.RetryPolicy, Delay: job.Delay, Interruptible: job.Interruptible,
+			Backend: planned.Backend(), Image: job.Action.Image,
+		}
+		if child := planned.Child(); child != nil {
+			childSnapshot := NewPlanSnapshot(child)
+			item.Child = &childSnapshot
+		}
+		snapshot.Jobs = append(snapshot.Jobs, item)
+	}
+	return snapshot
 }

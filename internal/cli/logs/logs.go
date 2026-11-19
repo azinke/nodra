@@ -22,11 +22,18 @@ const Retention = 30 * 24 * time.Hour
 type Metadata struct {
 	ArtifactScope string               `json:"artifact_scope,omitempty"`
 	RunID         string               `json:"run_id"`
+	RootRunID     string               `json:"root_run_id,omitempty"`
+	RunPath       []string             `json:"run_path,omitempty"`
 	Job           string               `json:"job"`
 	Attempt       int                  `json:"attempt"`
 	Status        engine.JobStatus     `json:"status"`
 	ExitCode      int                  `json:"exit_code"`
 	FailureKind   workflow.FailureKind `json:"failure_kind,omitempty"`
+}
+
+type RunRecordMetadata struct {
+	Project string `json:"project"`
+	Scope   string `json:"scope"`
 }
 
 type Recorder struct {
@@ -35,9 +42,12 @@ type Recorder struct {
 	output        func(context.Context, engine.JobIdentity) (engine.JobOutput, error)
 	mu            sync.Mutex
 	jobs          map[string]*attempt
+	runPaths      map[string][]string
 	ready         func(engine.JobIdentity)
 	plan          *engine.PlanSnapshot
 	artifactScope string
+	project       string
+	workflow      string
 	run           *engine.RunSnapshot
 	record        storage.Record
 }
@@ -48,6 +58,8 @@ type attempt struct {
 	identity      engine.JobIdentity
 	writer        storage.Writer
 	created       time.Time
+	rootRunID     string
+	runPath       []string
 	started       bool
 	done          bool
 }
@@ -59,7 +71,10 @@ type stream struct {
 }
 
 func New(store storage.Store, events engine.EventSink, output func(context.Context, engine.JobIdentity) (engine.JobOutput, error), ready func(engine.JobIdentity)) *Recorder {
-	return &Recorder{store: store, events: events, output: output, ready: ready, jobs: make(map[string]*attempt)}
+	return &Recorder{
+		store: store, events: events, output: output, ready: ready,
+		jobs: make(map[string]*attempt), runPaths: make(map[string][]string),
+	}
 }
 
 // SetPlan captures only display-safe fields. Call it before starting the run.
@@ -70,25 +85,7 @@ func (recorder *Recorder) SetPlan(plan *engine.Plan) {
 		recorder.plan = nil
 		return
 	}
-	jobs := plan.Jobs()
-	policies := plan.Policies()
-	var policySnapshot *workflow.Policies
-	if policies != (workflow.Policies{}) {
-		policySnapshot = &policies
-	}
-	snapshot := engine.PlanSnapshot{
-		Name: plan.Name(), Variables: plan.Variables(), Policies: policySnapshot, Jobs: make([]engine.JobSnapshot, 0, len(jobs)),
-	}
-	for _, planned := range jobs {
-		job := planned.Job()
-		snapshot.Jobs = append(snapshot.Jobs, engine.JobSnapshot{
-			ID: job.ID, Description: job.Description, Group: job.Group, Dependencies: job.Dependencies,
-			AllowFailure: job.AllowFailure, AllowFailureExitCodes: job.AllowFailureExitCodes,
-			Manual: job.Manual, ManualConfirmation: job.ManualConfirmation, Retries: job.Retries,
-			RetryPolicy: job.RetryPolicy, Delay: job.Delay, Interruptible: job.Interruptible,
-			Backend: planned.Backend(), Image: job.Action.Image,
-		})
-	}
+	snapshot := engine.NewPlanSnapshot(plan)
 	recorder.plan = &snapshot
 }
 
@@ -99,6 +96,13 @@ func (recorder *Recorder) SetArtifactScope(scope string) {
 	recorder.artifactScope = scope
 }
 
+// SetRunContext records the workspace and workflow marker for listing this run.
+func (recorder *Recorder) SetRunContext(project, workflow string) {
+	recorder.mu.Lock()
+	defer recorder.mu.Unlock()
+	recorder.project, recorder.workflow = project, workflow
+}
+
 func (recorder *Recorder) startRun(id string) error {
 	if recorder.plan == nil {
 		return nil
@@ -107,19 +111,27 @@ func (recorder *Recorder) startRun(id string) error {
 		// Nested runs have their own log identities but no independently supplied plan.
 		return nil
 	}
-	snapshot := engine.RunSnapshot{Version: 1, ID: id, Plan: *recorder.plan}
+	snapshot := engine.RunSnapshot{
+		Version: 1, ID: id, Project: recorder.project, Scope: recorder.artifactScope,
+		Workflow: recorder.workflow, Plan: *recorder.plan,
+	}
 	data, err := json.Marshal(snapshot)
+	if err != nil {
+		return err
+	}
+	metadata, err := json.Marshal(RunRecordMetadata{Project: recorder.project, Scope: recorder.artifactScope})
 	if err != nil {
 		return err
 	}
 	now := time.Now().UTC()
 	record, err := storage.Publish(recorder.store, storage.Record{
-		Version: 1, Kind: "runs", ID: id, Created: now, Expires: now.Add(Retention),
+		Version: 1, Kind: "runs", ID: id, Created: now, Expires: now.Add(Retention), Metadata: metadata,
 	}, bytes.NewReader(data))
 	if err != nil {
 		return fmt.Errorf("persist run plan: %w", err)
 	}
 	recorder.run, recorder.record = &snapshot, record
+	recorder.runPaths[id] = nil
 	return nil
 }
 
@@ -208,12 +220,22 @@ func (recorder *Recorder) Emit(ctx context.Context, event engine.Event) error {
 	identity := engine.JobIdentity{RunID: event.RunID, JobID: event.JobID, Attempt: event.Attempt}
 	recorder.mu.Lock()
 	if event.Type == engine.EventRunStarted {
-		if err := recorder.startRun(event.RunID); err != nil {
-			recorder.mu.Unlock()
-			return err
+		if event.ParentRunID == "" {
+			if err := recorder.startRun(event.RunID); err != nil {
+				recorder.mu.Unlock()
+				return err
+			}
+		} else if parentPath, ok := recorder.runPaths[event.ParentRunID]; ok {
+			path := append([]string(nil), parentPath...)
+			recorder.runPaths[event.RunID] = append(path, event.ParentJobID)
 		}
 	}
 	job := recorder.jobs[identity.AttemptID()]
+	rootRunID := ""
+	if recorder.run != nil {
+		rootRunID = recorder.run.ID
+	}
+	runPath := append([]string(nil), recorder.runPaths[identity.RunID]...)
 	recorder.mu.Unlock()
 	if job != nil {
 		job.mu.Lock()
@@ -221,7 +243,7 @@ func (recorder *Recorder) Emit(ctx context.Context, event engine.Event) error {
 		case engine.EventJobStarted:
 			job.started = true
 		case engine.EventJobAttemptFinished:
-			if err := job.commit(event.Status, event.ExitCode, event.FailureKind); err != nil {
+			if err := job.commit(event.Status, event.ExitCode, event.FailureKind, rootRunID, runPath); err != nil {
 				job.mu.Unlock()
 				return err
 			}
@@ -232,15 +254,22 @@ func (recorder *Recorder) Emit(ctx context.Context, event engine.Event) error {
 	return recorder.events.Emit(ctx, event)
 }
 
-func (job *attempt) commit(status engine.JobStatus, exitCode int, failure workflow.FailureKind) error {
+func (job *attempt) commit(status engine.JobStatus, exitCode int, failure workflow.FailureKind, rootRunID string, runPath []string) error {
 	if job.done {
 		return nil
 	}
-	metadata, err := json.Marshal(Metadata{
+	details := Metadata{
 		ArtifactScope: job.artifactScope,
 		RunID:         job.identity.RunID, Job: job.identity.JobID,
 		Attempt: job.identity.Attempt, Status: status, ExitCode: exitCode, FailureKind: failure,
-	})
+	}
+	if rootRunID != job.identity.RunID {
+		details.RootRunID = rootRunID
+	}
+	if len(runPath) > 0 {
+		details.RunPath = append([]string(nil), runPath...)
+	}
+	metadata, err := json.Marshal(details)
 	if err != nil {
 		return err
 	}
@@ -260,7 +289,12 @@ func (recorder *Recorder) Close() error {
 		job.mu.Lock()
 		if !job.done {
 			if job.started {
-				err := job.commit(engine.StatusCanceled, 0, workflow.FailureCanceled)
+				rootRunID := ""
+				if recorder.run != nil {
+					rootRunID = recorder.run.ID
+				}
+				err := job.commit(engine.StatusCanceled, 0, workflow.FailureCanceled,
+					rootRunID, recorder.runPaths[job.identity.RunID])
 				result = errors.Join(result, err)
 				if err == nil {
 					recorder.ready(job.identity)

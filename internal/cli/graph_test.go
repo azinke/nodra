@@ -27,6 +27,19 @@ func TestGraphResolvesCurrentPlanWithoutRunningAndReplaysStoredRun(t *testing.T)
 		!strings.Contains(stdout, "│") || strings.Contains(stdout, "tool-output") || strings.Contains(stdout, "Run ") {
 		t.Fatalf("current graph: code=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}
+	code, stdout, stderr = logInvocation(t, dir, "graph", "--format", "json")
+	if code != 0 || stderr != "" {
+		t.Fatalf("current JSON graph: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	var current struct {
+		Data map[string]json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &current); err != nil {
+		t.Fatal(err)
+	}
+	if string(current.Data["id"]) != `""` {
+		t.Fatalf("current graph ID missing or not empty: %s", stdout)
+	}
 	code, stdout, stderr = logInvocation(t, dir, "run", "--format", "json")
 	if code != 0 {
 		t.Fatalf("run: code=%d stdout=%q stderr=%q", code, stdout, stderr)
@@ -64,7 +77,8 @@ func TestGraphResolvesCurrentPlanWithoutRunningAndReplaysStoredRun(t *testing.T)
 		t.Fatal(err)
 	}
 	if snapshot.Data.ID != result.Data.ID || snapshot.Data.Result == nil || len(snapshot.Data.Plan.Jobs) != 2 ||
-		strings.Contains(stdout, `"command":{`) || strings.Contains(stdout, "NODRA_CLI_HELPER") {
+		strings.Contains(stdout, `"command":{`) || strings.Contains(stdout, "NODRA_CLI_HELPER") ||
+		strings.Contains(stdout, `"project":`) {
 		t.Fatalf("invalid or sensitive stored graph: %s", stdout)
 	}
 	code, stdout, stderr = logInvocation(t, dir, "graph", result.Data.ID, "--file", "missing.json", "--env", "MODE=other")
@@ -217,5 +231,43 @@ func TestGraphIDFailuresAndInteractiveLogRequireTerminal(t *testing.T) {
 		if code != 2 || stdout == "" && stderr == "" {
 			t.Fatalf("%v: code=%d stdout=%q stderr=%q", args, code, stdout, stderr)
 		}
+	}
+}
+
+func TestGraphShowsChildPipelineJobsAndIDs(t *testing.T) {
+	dir := t.TempDir()
+	source := fmt.Sprintf(`{"version":1,"jobs":[{"id":"bridge","trigger":{"strategy":"mirror","workflow":{
+		"version":1,"jobs":[{"id":"child-job","command":%s}]
+	}}}]}`, testCommand(t, "output"))
+	if err := os.WriteFile(filepath.Join(dir, "nod.workflow.json"), []byte(source), 0600); err != nil {
+		t.Fatal(err)
+	}
+	code, stdout, stderr := logInvocation(t, dir, "graph")
+	if code != 0 || stderr != "" || !strings.Contains(stdout, "bridge") || !strings.Contains(stdout, "╰─ ○ child-job  Waiting") {
+		t.Fatalf("current graph omits child pipeline: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	code, stdout, stderr = logInvocation(t, dir, "run", "--format", "json")
+	if code != 0 {
+		t.Fatalf("run: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	var result struct {
+		Data engine.RunResult `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &result); err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Data.Children) != 1 || len(result.Data.Children[0].Jobs) != 1 {
+		t.Fatalf("missing child result: %s", stdout)
+	}
+	child := result.Data.Children[0]
+	attempt := child.Jobs[0].Attempts[0].ID
+	code, stdout, stderr = logInvocation(t, dir, "graph", result.Data.ID)
+	if code != 0 || stderr != "" || !strings.Contains(stdout, "child run "+child.ID[:8]) ||
+		!strings.Contains(stdout, "╰─ ● child-job  Done") || !strings.Contains(stdout, " · id "+attempt[:8]) {
+		t.Fatalf("stored graph omits child pipeline IDs: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	code, stdout, stderr = logInvocation(t, dir, "log", "show", attempt[:8])
+	if code != 0 || !strings.Contains(stdout, "tool-output") {
+		t.Fatalf("child attempt ID from graph is not usable: code=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}
 }

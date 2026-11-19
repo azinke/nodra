@@ -88,7 +88,7 @@ func TestChildEventsDoNotMutateParentGraph(t *testing.T) {
 		t.Fatalf("child output lost: %s", output.String())
 	}
 	reporter.LogReady(identity)
-	if len(reporter.jobLogs["same"]) != 0 || !reporter.savedLogs[identity.AttemptID()] {
+	if len(reporter.jobLogs[logKey("parent", "same")]) != 0 || !reporter.savedLogs[identity.AttemptID()] {
 		t.Fatal("child log was attached to the parent graph")
 	}
 }
@@ -236,7 +236,7 @@ func TestStageGroupSummariesRetainTerminalStatesAndFailureOutput(t *testing.T) {
 	}
 	reporter := &Reporter{
 		jobs:    map[string]*jobView{"fail": {identity: engine.JobIdentity{JobID: "fail", Attempt: 1}, lines: []string{"failure details"}}},
-		jobLogs: map[string][]string{"fail": {"1234567890abcdef"}},
+		jobLogs: map[string][]string{logKey("", "fail"): {"1234567890abcdef"}},
 	}
 	got := strings.Join(graph.runLines(reporter, true), "\n")
 	for _, want := range []string{"1 failed", "1 skipped", "1 canceled", "1 manual", "failure details", "log: nod log show 12345678"} {
@@ -662,5 +662,131 @@ func TestVerboseStreamsAllOutputWithoutClearingOrTruncating(t *testing.T) {
 		!strings.Contains(stderr.String(), "[build · attempt 2] "+longLine+"\n") ||
 		strings.Count(stderr.String(), "[build · attempt 2]") != maxWindowLines+2 {
 		t.Fatalf("verbose output was cleared, truncated, or missing labels: %q", stderr.String())
+	}
+}
+
+func TestChildPipelineGraphRoutesEventsAndExposesIDs(t *testing.T) {
+	child, err := workflow.New([]workflow.Job{{ID: "same", Action: workflow.Command{Path: "child"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stage := &workflow.Group{Name: "test"}
+	model, err := workflow.New([]workflow.Job{
+		{ID: "same", Group: stage, Action: workflow.Command{Path: "parent"}},
+		{ID: "trigger", Group: stage, Trigger: &workflow.Trigger{Workflow: &child, Strategy: "depend"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner, err := engine.New(engine.Options{Backends: map[string]engine.Backend{"test": graphBackend{}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	planned, err := runner.Plan(context.Background(), engine.PlanRequest{Workflow: model, Backend: "test"})
+	if err != nil || planned.Plan == nil {
+		t.Fatalf("plan: %v %v", err, planned.Diagnostics)
+	}
+	reporter, err := New(Options{Stdout: io.Discard, Stderr: io.Discard})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reporter.Close()
+	if err := reporter.SetPlan(planned.Plan); err != nil {
+		t.Fatal(err)
+	}
+	const parentRun, childRun = "0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210"
+	for _, event := range []engine.Event{
+		{Type: engine.EventRunStarted, RunID: parentRun},
+		{Type: engine.EventJobStarted, RunID: parentRun, JobID: "trigger", Attempt: 1},
+		{Type: engine.EventRunStarted, RunID: childRun, ParentRunID: parentRun, ParentJobID: "trigger"},
+		{Type: engine.EventJobStarted, RunID: childRun, ParentRunID: parentRun, ParentJobID: "trigger", JobID: "same", Attempt: 1},
+		{Type: engine.EventJobFinished, RunID: childRun, ParentRunID: parentRun, ParentJobID: "trigger", JobID: "same", Attempt: 1, Status: engine.StatusFailed, ExitCode: 3},
+	} {
+		if err := reporter.Emit(context.Background(), event); err != nil {
+			t.Fatal(err)
+		}
+	}
+	nested := reporter.graph.jobs["trigger"].child.jobs["same"]
+	if reporter.graph.jobs["same"].status != string(engine.StatusPending) || nested.status != string(engine.StatusFailed) {
+		t.Fatalf("child event misrouted: parent=%#v child=%#v", reporter.graph.jobs["same"], nested)
+	}
+	identity := engine.JobIdentity{RunID: childRun, JobID: "same", Attempt: 1}
+	reporter.LogReady(identity)
+	got := strings.Join(reporter.graph.runLines(reporter, true), "\n")
+	for _, want := range []string{
+		"trigger  Running", " · child run fedcba98", "     ╰─ ● same  Failed · exit 3 · id " + shortID(identity.AttemptID()),
+		"log: nod log show " + shortID(identity.AttemptID()),
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in:\n%s", want, got)
+		}
+	}
+	retried := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	reporter.graph.finish(engine.RunResult{ID: parentRun, Jobs: []engine.JobRunResult{
+		{JobID: "same", Status: engine.StatusSuccess}, {JobID: "trigger", Status: engine.StatusSuccess},
+	}, Children: []engine.RunResult{{ID: retried, ParentRunID: parentRun, ParentJobID: "trigger", Jobs: []engine.JobRunResult{
+		{JobID: "same", Status: engine.StatusSuccess, Attempts: []engine.AttemptResult{{ID: "bbbbbbbb12345678", Number: 1}}},
+	}}}})
+	got = strings.Join(reporter.graph.lines(reporter, true), "\n")
+	if !strings.Contains(got, "child run aaaaaaaa") || !strings.Contains(got, "╰─ ● same  Done · id bbbbbbbb") {
+		t.Fatalf("final child result not applied:\n%s", got)
+	}
+}
+
+func TestLaneGraphNestsChildPastOpenLanes(t *testing.T) {
+	needs := func(id string) []workflow.Dependency {
+		return []workflow.Dependency{{JobID: id, Condition: workflow.OnSuccess}}
+	}
+	child := &engine.PlanSnapshot{Jobs: []engine.JobSnapshot{{ID: "c"}}}
+	graph := graphForPlan(engine.PlanSnapshot{Jobs: []engine.JobSnapshot{
+		{ID: "p"}, {ID: "q"},
+		{ID: "r", Dependencies: needs("p"), Child: child},
+		{ID: "s", Dependencies: needs("q")},
+		{ID: "t", Dependencies: needs("r"), Child: child},
+	}})
+	got := strings.Join(graph.lines(&Reporter{}, true), "\n")
+	want := "○  p  Waiting\n│  ○  q  Waiting\n│  │\n○  │  r  Waiting\n│  │  ╰─ ○ c  Waiting\n│  │\n│  ○  s  Waiting\n│\n○  t  Waiting\n╰─ ○ c  Waiting"
+	if got != want {
+		t.Fatalf("graph:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestStoredChildResultsRenderWithoutSavedChildPlan(t *testing.T) {
+	graph := graphForPlan(engine.PlanSnapshot{Jobs: []engine.JobSnapshot{{ID: "trigger"}}})
+	const rootID = "0123456789abcdef0123456789abcdef"
+	const childID = "fedcba9876543210fedcba9876543210"
+	const attemptID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	graph.finish(engine.RunResult{
+		ID: rootID,
+		Jobs: []engine.JobRunResult{
+			{JobID: "trigger", Status: engine.StatusSuccess},
+		},
+		Children: []engine.RunResult{{
+			ID: childID, ParentRunID: rootID, ParentJobID: "trigger",
+			Jobs: []engine.JobRunResult{{
+				JobID: "old-child", Status: engine.StatusSuccess,
+				Attempts: []engine.AttemptResult{{ID: attemptID, Number: 1}},
+			}},
+		}},
+	})
+	got := strings.Join(graph.lines(&Reporter{}, true), "\n")
+	if !strings.Contains(got, "child run fedcba98") ||
+		!strings.Contains(got, "╰─ ● old-child  Done · id aaaaaaaa") {
+		t.Fatalf("stored child result omitted without child plan:\n%s", got)
+	}
+}
+
+func TestNestedChildPlansKeepTheirTreePrefixes(t *testing.T) {
+	grandchild := engine.PlanSnapshot{Jobs: []engine.JobSnapshot{{ID: "grandchild"}}}
+	child := engine.PlanSnapshot{Jobs: []engine.JobSnapshot{{ID: "child", Child: &grandchild}}}
+	graph := graphForPlan(engine.PlanSnapshot{Jobs: []engine.JobSnapshot{{ID: "trigger", Child: &child}}})
+	got := strings.Join(graph.lines(&Reporter{}, true), "\n")
+	for _, want := range []string{
+		"╰─ ○ child  Waiting",
+		"   ╰─ ○ grandchild  Waiting",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing nested row %q in:\n%s", want, got)
+		}
 	}
 }

@@ -81,10 +81,40 @@ func (graph *runGraph) groupRowCount(interactive bool) int {
 			total++
 		}
 		if !interactive || !group.collapsed {
-			total += len(group.jobs)
+			total += group.size()
 		}
 	}
 	return total
+}
+
+// size counts the group's jobs including nested child-pipeline jobs.
+func (group *graphGroup) size() int {
+	total := len(group.jobs)
+	for _, job := range group.jobs {
+		total += countDescendants(job)
+	}
+	return total
+}
+
+func countDescendants(job *graphJob) int {
+	return len(job.descendants)
+}
+
+// entry resolves a row within the group to its root job index and, for a
+// child-pipeline row, the nested job.
+func (group *graphGroup) entry(index int) (int, *nestedJob) {
+	for root, job := range group.jobs {
+		if index == 0 {
+			return root, nil
+		}
+		index--
+		if count := countDescendants(job); index < count {
+			return root, &job.descendants[index]
+		} else {
+			index -= count
+		}
+	}
+	return -1, nil
 }
 
 // groupRow resolves a virtual row without formatting or allocating hidden job rows.
@@ -97,10 +127,11 @@ func (graph *runGraph) groupRow(index int, interactive bool) (*graphGroup, int) 
 			index--
 		}
 		if !interactive || !group.collapsed {
-			if index < len(group.jobs) {
+			size := group.size()
+			if index < size {
 				return group, index
 			}
-			index -= len(group.jobs)
+			index -= size
 		}
 	}
 	return nil, -1
@@ -167,17 +198,29 @@ func (graph *runGraph) groupedLines(reporter *Reporter, final, output bool) []st
 					continue
 				}
 				found := false
-				for index, job := range group.jobs {
+				position := offset
+				for _, job := range group.jobs {
 					if job.status == string(engine.StatusRunning) {
-						graph.cursor = offset + index
 						found = true
+						break
+					}
+					position++
+					for _, nested := range job.descendants {
+						if nested.job.status == string(engine.StatusRunning) {
+							found = true
+							break
+						}
+						position++
+					}
+					if found {
 						break
 					}
 				}
 				if found {
+					graph.cursor = position
 					break
 				}
-				offset += len(group.jobs)
+				offset += group.size()
 			}
 		}
 		graph.cursor = min(graph.cursor, total-1)
@@ -240,23 +283,45 @@ func (graph *runGraph) groupedLines(reporter *Reporter, final, output bool) []st
 			lines = append(lines, header(group))
 			continue
 		}
-		job := group.jobs[child]
+		root, nested := group.entry(child)
+		job := group.jobs[root]
 		prefix := ""
 		if group.label != nil {
 			branch := "├"
-			if child == len(group.jobs)-1 {
+			if root == len(group.jobs)-1 {
 				branch = "╰"
-			} else if child == 0 {
+			} else if root == 0 {
 				branch = "╭"
 			}
 			prefix = "  " + branch + "─ "
+		}
+		if nested != nil {
+			// Child pipeline rows hang below the trigger job's icon.
+			prefix = ""
+			if group.label != nil {
+				trunk := "│"
+				if root == len(group.jobs)-1 {
+					trunk = " "
+				}
+				prefix = "  " + trunk + "  "
+			}
 		}
 		if interactive && row == graph.cursor {
 			if prefix == "" {
 				prefix = "> "
 			} else {
-				prefix = "> " + prefix[2:]
+				prefix = "> " + string([]rune(prefix)[2:])
 			}
+		}
+		if nested != nil {
+			lines = append(lines, reporter.dim(prefix)+graph.nestedLine(reporter, *nested, final, output))
+			if final && output {
+				indent := strings.Repeat(" ", len([]rune(prefix))+len([]rune(nested.prefix)))
+				for _, text := range graph.jobOutput(reporter, nested.job, true) {
+					lines = append(lines, indent+text)
+				}
+			}
+			continue
 		}
 		line := prefix + reporter.jobIcon(job.status, job.allowFailure) + " " +
 			fmt.Sprintf("%-*s  %s", width, safeInline(job.id), graph.jobState(job))
@@ -264,19 +329,7 @@ func (graph *runGraph) groupedLines(reporter *Reporter, final, output bool) []st
 			line += " · " + safeInline(job.description)
 		}
 		if !output && len(job.dependencies) > 0 {
-			var needs []string
-			for _, dependency := range job.dependencies {
-				label := safeInline(dependency.JobID)
-				if dependency.Condition != "" && dependency.Condition != workflow.OnSuccess {
-					label += " on " + string(dependency.Condition)
-				}
-				needs = append(needs, label)
-				if !final && len(needs) == 4 && len(job.dependencies) > 4 {
-					needs = append(needs, fmt.Sprintf("+%d more", len(job.dependencies)-4))
-					break
-				}
-			}
-			line += " · needs " + strings.Join(needs, ", ")
+			line += " · needs " + strings.Join(dependencyLabels(job.dependencies, final), ", ")
 		}
 		lines = append(lines, line)
 		if final && output {
@@ -298,9 +351,9 @@ func (graph *runGraph) groupedLines(reporter *Reporter, final, output bool) []st
 			if interactive && group.collapsed {
 				continue
 			}
-			visible := max(0, min(end, offset+len(group.jobs))-max(start, offset))
-			hiddenJobs += len(group.jobs) - visible
-			offset += len(group.jobs)
+			visible := max(0, min(end, offset+group.size())-max(start, offset))
+			hiddenJobs += group.size() - visible
+			offset += group.size()
 		}
 		label := fmt.Sprintf("%d more jobs", hiddenJobs)
 		if hiddenJobs == 0 {
