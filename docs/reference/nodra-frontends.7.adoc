@@ -297,8 +297,8 @@ path associated with a `compare++_++to` ref. Include and rule glob comparisons u
 a per-load budget of at least one million, scaled to 100 comparisons per
 repository-index or explicit diff path, and capped at 10 million. A supplied
 empty set is distinct from missing context (`--changed-path=` or
-`--compare-to-changes REF=` supplies an empty set). Nodra does not invoke Git
-or guess a diff. `--ref` and `--event` populate
+`--compare-to-changes REF=` supplies an empty set). Nodra does not guess a
+diff. `--ref` and `--event` populate
 `CI++_++COMMIT++_++REF++_++NAME` and `CI++_++PIPELINE++_++SOURCE` unless overridden by `--env`.
 `nod` generates the run ID before loading and exposes it as `CI++_++PIPELINE++_++ID`
 (32 lowercase hexadecimal characters, not GitLab's numeric ID) unless overridden by
@@ -306,14 +306,49 @@ or guess a diff. `--ref` and `--event` populate
 pipeline gets its own run ID as `CI++_++PIPELINE++_++ID`, unless a supplied value is
 forwarded with `pipeline++_++variables: true`. Library callers opt in
 through `LoadRequest.RunID`, and must pass the same value in `RunOptions.RunID`.
-References to other `CI++_++COMMIT++_*++`, `CI++_++PIPELINE++_*++`, `CI++_++MERGE++_++REQUEST++_*++`, or
-`CI++_++PROJECT++_*++` variables in `rules:if` require explicit values via `--env`;
-missing contextual variables produce an error rather than being treated as an
-empty value. `CI++_++PROJECT++_++DIR` resolves to each job attempt's isolated workspace
+References in `rules:if` to `CI++_++COMMIT++_*++`, `CI++_++PIPELINE++_*++`, `CI++_++MERGE++_++REQUEST++_*++`, or
+`CI++_++PROJECT++_*++` variables that are neither supplied with `--env` nor derived (see
+below) produce an error rather than being treated as an empty value. `CI++_++PROJECT++_++DIR` resolves to each job attempt's isolated workspace
 (`/workspace` for image jobs) unless supplied with `--env`; load-time features such
-as `rules:exists` and `include:local` read the real project directory. `CI++_++JOB++_++NAME` and `CI++_++JOB++_++STAGE` are provided for lowered
-jobs. `before++_++script` and `script` share a shell;
-`after++_++script` runs in a fresh shell and does not change the job exit status.
+as `rules:exists` and `include:local` read the real project directory. `CI` and
+`GITLAB++_++CI` are `true`. `CI++_++COMMIT++_++REF++_++SLUG` is derived from a known
+`CI++_++COMMIT++_++REF++_++NAME` with GitLab's slug rules, and `CI++_++PIPELINE++_++NAME` is set
+from a non-empty `workflow:name`; otherwise both stay unset so `rules:if` still requires
+explicit context. `CI++_++JOB++_++NAME`, `CI++_++JOB++_++NAME++_++SLUG`, `CI++_++JOB++_++GROUP++_++NAME`
+(the job name without its parallel or matrix suffix), and `CI++_++JOB++_++STAGE` are provided for lowered
+jobs, and non-parallel jobs get `CI++_++NODE++_++TOTAL=1`. Like GitLab predefined variables,
+these derived values have the lowest precedence: YAML `variables` and `--env` override
+them, and they are not forwarded as pipeline variables; each child pipeline derives
+them again. `before++_++script` and `script` share a shell;
+`after++_++script` runs in a fresh shell with `CI++_++JOB++_++STATUS` set to `success` or
+`failed`, and does not change the job exit status.
+
+When the project directory is inside a Git repository, `nod` also derives commit
+context from local Git metadata, with the same lowest precedence, unless disabled
+with `--no-git-context` or the `no++_++git++_++context` setting. Without an explicit
+ref, `HEAD` supplies the commit, and its checked-out branch, or the single tag pointing
+at a detached `HEAD`, supplies `CI++_++COMMIT++_++REF++_++NAME`. The ref is explicit when given
+by `--ref`, or by `CI++_++COMMIT++_++REF++_++NAME`, `CI++_++COMMIT++_++TAG`, or `CI++_++COMMIT++_++BRANCH`
+from `--env`. An explicit ref is never replaced. Its commit is read from the exactly
+matching local branch or tag. A supplied `CI++_++COMMIT++_++TAG` or `CI++_++COMMIT++_++BRANCH`
+restricts that lookup to tags or branches. Commit variables stay unset when the ref is
+missing, is a revision expression rather than a ref name, or names both a branch and a tag.
+A `CI++_++COMMIT++_++SHA` supplied with `--env` selects the commit that the other commit
+variables describe; `HEAD` then supplies a ref only when it is that commit, and an
+unresolvable SHA yields no commit variables. The derived variables are
+`CI++_++COMMIT++_++REF++_++NAME`, `CI++_++COMMIT++_++SHA`, `CI++_++COMMIT++_++SHORT++_++SHA`,
+`CI++_++COMMIT++_++BEFORE++_++SHA` (all zeros), `CI++_++COMMIT++_++BRANCH`, or `CI++_++COMMIT++_++TAG` with
+`CI++_++COMMIT++_++TAG++_++MESSAGE`, `CI++_++COMMIT++_++MESSAGE`, `CI++_++COMMIT++_++MESSAGE++_++IS++_++TRUNCATED`,
+`CI++_++COMMIT++_++TITLE`, `CI++_++COMMIT++_++DESCRIPTION`, `CI++_++COMMIT++_++AUTHOR`,
+`CI++_++COMMIT++_++TIMESTAMP` (with the committer's UTC offset), and `CI++_++DEFAULT++_++BRANCH` when
+`refs/remotes/origin/HEAD` exists. A detached `HEAD` without exactly one tag gets
+only the commit variables. As in GitLab, `merge++_++request++_++event` pipelines get neither
+`CI++_++COMMIT++_++BRANCH` nor `CI++_++COMMIT++_++TAG`. Because these values satisfy `rules:if`
+references and legacy `only`/`except` refs, the same configuration can select different
+jobs depending on the checkout. `--ref` fixes the ref but still reads its local commit;
+pass the needed variables with `--env`, or disable derivation with `--no-git-context`,
+for selection that does not depend on the checkout.
+Merge-request, project, runner, server, and token variables still require `--env`.
 
 The frontend rejects unsupported include rule keys and input forms.
 Hosted interactive manual gates and GitLab-hosted execution services are not

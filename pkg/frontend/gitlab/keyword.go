@@ -63,6 +63,9 @@ func lowerKeywords(name string, raw map[string]any, env map[string]string, defin
 			env["CI_ENVIRONMENT_NAME"] = job.Environment.Name
 			env["CI_ENVIRONMENT_URL"] = job.Environment.URL
 			env["CI_ENVIRONMENT_ACTION"] = job.Environment.Action
+			if _, exists := env["CI_ENVIRONMENT_SLUG"]; !exists {
+				env["CI_ENVIRONMENT_SLUG"] = environmentSlug(job.Environment.Name)
+			}
 			if job.Environment.OnStop != "" {
 				unavailable("environment:on_stop", "a hosted environment stop-job scheduler")
 			}
@@ -256,7 +259,7 @@ func environmentValue(value any, env map[string]string) (*workflow.Environment, 
 		text, err := substituteVariables(text, func(name string) (string, bool, error) {
 			value, provided := expansionEnv[name]
 			if name == "CI_ENVIRONMENT_SLUG" && !provided {
-				return "", false, errors.New("CI_ENVIRONMENT_SLUG requires an explicit supplied value; GitLab-generated random/truncated slugs are not supported locally")
+				return "", false, errors.New("CI_ENVIRONMENT_SLUG cannot be used in environment:name because it is derived from the name")
 			}
 			return value, true, nil
 		}, false, true)
@@ -273,6 +276,9 @@ func environmentValue(value any, env map[string]string) (*workflow.Environment, 
 			}
 			result.Name = text
 			expansionEnv["CI_ENVIRONMENT_NAME"] = text
+			if _, exists := expansionEnv["CI_ENVIRONMENT_SLUG"]; !exists {
+				expansionEnv["CI_ENVIRONMENT_SLUG"] = environmentSlug(text)
+			}
 		case "url":
 			result.URL = text
 		case "action":

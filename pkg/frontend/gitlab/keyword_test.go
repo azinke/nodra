@@ -411,7 +411,8 @@ ordinary:
 func TestKeywordEnvironmentProvidesDeterministicScriptBindings(t *testing.T) {
 	jobs, _, diagnostics := lowerKeywordFixture(t, `
 job:
-  variables: {TARGET: staging}
+  variables: {TARGET: staging, SLUG_COPY: "slug-$CI_ENVIRONMENT_SLUG"}
+  resource_group: "$CI_ENVIRONMENT_SLUG"
   environment:
     name: review/$TARGET
     url: https://example.test/$CI_ENVIRONMENT_NAME
@@ -420,6 +421,7 @@ job:
     - test "$CI_ENVIRONMENT_NAME" = review/staging
     - test "$CI_ENVIRONMENT_URL" = https://example.test/review/staging
     - test "$CI_ENVIRONMENT_ACTION" = verify
+    - test "$CI_ENVIRONMENT_SLUG" = review-staging-idvs3i
 `, nil, engine.InvocationContext{})
 	if len(diagnostics) != 0 || len(jobs) != 1 {
 		t.Fatalf("jobs=%v diagnostics=%v", jobs, diagnostics)
@@ -430,8 +432,8 @@ job:
 		job.Action.Env["CI_ENVIRONMENT_ACTION"] != job.Environment.Action {
 		t.Fatalf("environment bindings differ from metadata: %#v", job)
 	}
-	if _, exists := job.Action.Env["CI_ENVIRONMENT_SLUG"]; exists {
-		t.Fatal("frontend must not synthesize a slug with semantics different from GitLab")
+	if job.Action.Env["SLUG_COPY"] != "slug-review-staging-idvs3i" || job.ResourceGroup != "review-staging-idvs3i" {
+		t.Fatalf("environment variables unavailable during expansion: SLUG_COPY=%q resource_group=%q", job.Action.Env["SLUG_COPY"], job.ResourceGroup)
 	}
 	command := exec.CommandContext(context.Background(), job.Action.Path, job.Action.Args...)
 	for name, value := range job.Action.Env {
@@ -442,15 +444,32 @@ job:
 	}
 }
 
-func TestKeywordEnvironmentSlugRequiresExplicitValue(t *testing.T) {
-	config := "job:\n  script: echo ok\n  environment:\n    name: review\n    url: https://$CI_ENVIRONMENT_SLUG.example.test\n"
+func TestKeywordEnvironmentSlugFollowsGitLab(t *testing.T) {
+	config := "job:\n  script: echo ok\n  environment:\n    name: PRODUCTION\n    url: https://$CI_ENVIRONMENT_SLUG.example.test\n"
 	jobs, _, diagnostics := lowerKeywordFixture(t, config, nil, engine.InvocationContext{})
-	if len(jobs) != 0 || len(diagnostics) != 1 || !strings.Contains(diagnostics[0].Message, "CI_ENVIRONMENT_SLUG requires an explicit supplied value") {
-		t.Fatalf("missing slug context was silently expanded: jobs=%v diagnostics=%v", jobs, diagnostics)
+	if len(diagnostics) != 0 || len(jobs) != 1 || jobs[0].Environment.URL != "https://production-vl4voz.example.test" {
+		t.Fatalf("derived slug: jobs=%v diagnostics=%v", jobs, diagnostics)
 	}
 	jobs, _, diagnostics = lowerKeywordFixture(t, config, map[string]string{"CI_ENVIRONMENT_SLUG": "provided-slug"}, engine.InvocationContext{})
-	if len(diagnostics) != 0 || len(jobs) != 1 || jobs[0].Environment.URL != "https://provided-slug.example.test" {
+	if len(diagnostics) != 0 || len(jobs) != 1 || jobs[0].Environment.URL != "https://provided-slug.example.test" ||
+		jobs[0].Action.Env["CI_ENVIRONMENT_SLUG"] != "provided-slug" {
 		t.Fatalf("explicit slug context was not honored: jobs=%v diagnostics=%v", jobs, diagnostics)
+	}
+	config = "job:\n  script: echo ok\n  environment:\n    name: review-$CI_ENVIRONMENT_SLUG\n"
+	jobs, _, diagnostics = lowerKeywordFixture(t, config, nil, engine.InvocationContext{})
+	if len(jobs) != 0 || len(diagnostics) != 1 || !strings.Contains(diagnostics[0].Message, "derived from the name") {
+		t.Fatalf("self-referential slug was expanded: jobs=%v diagnostics=%v", jobs, diagnostics)
+	}
+}
+
+func TestKeywordEnvironmentBindingsAgreeWithSuppliedName(t *testing.T) {
+	config := "job:\n  script: echo ok\n  variables:\n    COPY: $CI_ENVIRONMENT_NAME\n  environment: production\n"
+	jobs, _, diagnostics := lowerKeywordFixture(t, config, map[string]string{"CI_ENVIRONMENT_NAME": "custom"}, engine.InvocationContext{})
+	if len(diagnostics) != 0 || len(jobs) != 1 {
+		t.Fatalf("jobs=%v diagnostics=%v", jobs, diagnostics)
+	}
+	if env := jobs[0].Action.Env; env["COPY"] != "production" || env["CI_ENVIRONMENT_NAME"] != "production" {
+		t.Fatalf("COPY=%q CI_ENVIRONMENT_NAME=%q, want both production", env["COPY"], env["CI_ENVIRONMENT_NAME"])
 	}
 }
 

@@ -42,6 +42,7 @@ grace_period: 2s
 isolation: isolated
 workspace_seed: copy
 keep_failed_workspaces: false
+no_git_context: false
 environment:
   TOOL_HOME: /opt/tools
 ----
@@ -60,7 +61,11 @@ Environment variables are `NOD++_++WORKSPACE`, `NOD++_++FRONTEND`, `NOD++_++FILE
 `NOD++_++BACKEND`, `NOD++_++CONCURRENCY`, `NOD++_++OFFLINE`, `NOD++_++FORMAT`, `NOD++_++QUIET`,
 `NOD++_++NO++_++COLOR`, `NOD++_++NON++_++INTERACTIVE`, `NOD++_++STORAGE++_++ROOT`, `NOD++_++GRACE++_++PERIOD`,
 `NOD++_++ISOLATION`, `NOD++_++WORKSPACE++_++SEED`, `NOD++_++KEEP++_++FAILED++_++WORKSPACES`,
-`NOD++_++SCRATCH++_++ROOT`, and `NOD++_++SECRET++_++PROVIDER`.
+`NOD++_++NO++_++GIT++_++CONTEXT`, `NOD++_++SCRATCH++_++ROOT`, and `NOD++_++SECRET++_++PROVIDER`.
+
+`no++_++git++_++context: true` (or `--no-git-context`) stops the GitLab frontend from
+deriving commit variables from local Git metadata, for reproducible rule
+evaluation independent of the checkout.
 
 `config show` reports effective settings without field origins; use
 `config show --show-origin` to include origins. Neither runs a backend or
@@ -87,7 +92,8 @@ Global flags are settings/output selection (`--config`, `--workspace`,
 Workflow operations (`validate`, `plan`, `run`, and `graph` without a `RUN-ID`)
 also accept `--file`, `--frontend`, `--shell`, `--backend`, `--runners`,
 `--offline`, `--gitlab-url`, `--source-host`, `--gitlab-token-env`,
-`--gitlab-template-ref`, `--secret-provider`, `--ref`, and `--event`. These
+`--gitlab-template-ref`, `--secret-provider`, `--ref`, `--event`, and
+`--no-git-context`. These
 workflow flags are repeatable: `--source-host`, `--env`, `--secret-env`,
 `--secret-grant`, `--child-secret-grant`, `--input`, `--changed-path`, and
 `--compare-to-changes`. Flag overrides take precedence over matching user

@@ -31,6 +31,9 @@ type pipelineCompiler struct {
 	// those generated values apart from supplied ones.
 	pipelineIDs  bool
 	generatedIDs map[string]bool
+	// predefined holds caller-derived predefined variables shared by the
+	// parent and child pipelines.
+	predefined map[string]string
 }
 
 func (compiler *pipelineCompiler) compile(config map[string]any, variables map[string]string, invocation engine.InvocationContext, origin string) (workflow.Workflow, []workflow.Diagnostic, error) {
@@ -41,6 +44,7 @@ func (compiler *pipelineCompiler) compile(config map[string]any, variables map[s
 	config = value.(map[string]any)
 	origins := compiler.loader.origins
 	var metadata lowerMetadata
+	metadata.predefined = compiler.predefined
 	metadata.trigger = func(name string, raw any, _ map[string]string, yamlVariables, pipelineVariables map[string]string) (*workflow.Trigger, error) {
 		mark := origins[name]
 		if mark.file == "" {
@@ -123,7 +127,7 @@ func (compiler *pipelineCompiler) loadChild(raw any, yamlVariables, pipelineVari
 	childVariables["CI_PROJECT_DIR"] = workflow.WorkspacePlaceholder
 	previousOrigins, previousVariables, previousInvocation := compiler.loader.origins, compiler.loader.variables, compiler.loader.invocation
 	compiler.loader.origins = make(map[string]sourceMark)
-	compiler.loader.variables = gitLabVariables(forwarded, invocation)
+	compiler.loader.variables = withPipelineDefaults(gitLabVariables(forwarded, invocation), compiler.predefined)
 	compiler.loader.variables["CI_PROJECT_DIR"] = compiler.root
 	compiler.loader.invocation = invocation
 	defer func() {

@@ -30,7 +30,7 @@ func workflowUsage(cmd *cobra.Command) string {
 		names []string
 	}{
 		{"Workflow flags", []string{"file", "frontend", "backend", "runners", "offline", "env"}},
-		{"GitLab flags", []string{"shell", "gitlab-url", "source-host", "gitlab-token-env", "gitlab-template-ref", "input", "ref", "event", "changed-path", "compare-to-changes"}},
+		{"GitLab flags", []string{"shell", "gitlab-url", "source-host", "gitlab-token-env", "gitlab-template-ref", "input", "ref", "event", "changed-path", "compare-to-changes", "no-git-context"}},
 		{"Secret flags", []string{"secret-provider", "secret-env", "secret-grant", "child-secret-grant"}},
 		{"Run flags", []string{"verbose", "concurrency", "approve", "grace-period", "isolation", "workspace-seed", "keep-failed-workspaces"}},
 	}

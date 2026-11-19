@@ -75,12 +75,13 @@ func isTopLevelKeyword(config map[string]any, key string) bool {
 }
 
 type lowerMetadata struct {
-	name      string
-	baseIDs   map[string]string
-	variables []workflow.VariableDefinition
-	policies  workflow.Policies
-	warnings  []workflow.Diagnostic
-	trigger   func(name string, value any, environment, yamlVariables, pipelineVariables map[string]string) (*workflow.Trigger, error)
+	name       string
+	baseIDs    map[string]string
+	variables  []workflow.VariableDefinition
+	policies   workflow.Policies
+	warnings   []workflow.Diagnostic
+	predefined map[string]string
+	trigger    func(name string, value any, environment, yamlVariables, pipelineVariables map[string]string) (*workflow.Trigger, error)
 }
 
 func lower(
@@ -229,6 +230,12 @@ func lower(
 	}
 	for key, value := range supplied {
 		workflowVariables[key] = value
+	}
+	predefinedPipeline := pipelineDefaults(suppliedVariables, metadata.predefined)
+	for key, value := range predefinedPipeline {
+		if _, exists := workflowVariables[key]; !exists {
+			workflowVariables[key] = variable{value: value, expand: false}
+		}
 	}
 	workflowEnv := rawVariables(workflowVariables)
 	if value := configMap(config["workflow"]); value != nil {
@@ -400,6 +407,22 @@ func lower(
 			if _, exists := jobDefinitions["CI_JOB_STAGE"]; !exists {
 				jobDefinitions["CI_JOB_STAGE"] = variable{value: stage, expand: false}
 			}
+			setDefault := func(key, value string) {
+				if _, exists := jobDefinitions[key]; !exists {
+					jobDefinitions[key] = variable{value: value, expand: false}
+				}
+			}
+			// Pipeline defaults are usually inherited already; this covers
+			// jobs that filter inherited variables.
+			for key, value := range predefinedPipeline {
+				setDefault(key, value)
+			}
+			setDefault("CI_JOB_NAME_SLUG", slugify(jobID))
+			setDefault("CI_JOB_GROUP_NAME", jobGroupName(jobID))
+			setDefault("CI_NODE_TOTAL", "1")
+			if metadata.name != "" {
+				setDefault("CI_PIPELINE_NAME", metadata.name)
+			}
 			env := rawVariables(jobDefinitions)
 			policy, err := jobPolicy(resolvedJob, env, workspace, invocation, repositoryIndex, globChecks)
 			if err != nil {
@@ -419,6 +442,26 @@ func lower(
 			}
 			if _, exists := jobDefinitions["CI_PROJECT_DIR"]; !exists || resolvedJob["image"] != nil {
 				jobDefinitions["CI_PROJECT_DIR"] = variable{value: workflow.WorkspacePlaceholder, expand: false}
+			}
+			// Resolve the environment first so job variables and keywords can
+			// reference CI_ENVIRONMENT_* like predefined variables in GitLab.
+			if raw := resolvedJob["environment"]; raw != nil {
+				preliminary, err := expandVariables(jobDefinitions)
+				if err != nil {
+					return nil, []workflow.Diagnostic{diagnostic("gitlab.variables.invalid", err.Error(), jobID)}
+				}
+				environment, err := environmentValue(raw, preliminary)
+				if err != nil {
+					return nil, []workflow.Diagnostic{diagnostic("gitlab.job.invalid", err.Error(), jobID)}
+				}
+				// The keyword is authoritative for these bindings, matching
+				// lowerKeywords; only the slug may be supplied explicitly.
+				jobDefinitions["CI_ENVIRONMENT_NAME"] = variable{value: environment.Name, expand: false}
+				jobDefinitions["CI_ENVIRONMENT_URL"] = variable{value: environment.URL, expand: false}
+				jobDefinitions["CI_ENVIRONMENT_ACTION"] = variable{value: environment.Action, expand: false}
+				if _, exists := jobDefinitions["CI_ENVIRONMENT_SLUG"]; !exists {
+					jobDefinitions["CI_ENVIRONMENT_SLUG"] = variable{value: environmentSlug(environment.Name), expand: false}
+				}
 			}
 			env, err = expandVariables(jobDefinitions)
 			if err != nil {

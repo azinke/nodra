@@ -2,6 +2,8 @@ package gitlab
 
 import (
 	"fmt"
+	"os"
+	"os/exec"
 	"reflect"
 	"strings"
 	"testing"
@@ -86,6 +88,25 @@ func TestLowerCommandFlattensAllScriptSections(t *testing.T) {
 	} {
 		if !strings.Contains(args, sequence) {
 			t.Errorf("shell arguments do not contain %q: %#v", sequence, command.Args)
+		}
+	}
+}
+
+func TestLowerCommandExposesJobStatusToAfterScript(t *testing.T) {
+	for script, want := range map[string]string{"true": "success", "false": "failed"} {
+		command, err := lowerCommand(map[string]any{
+			"script":       script,
+			"after_script": `printf %s "$CI_JOB_STATUS" > "$OUT"`,
+		}, nil, "sh")
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := t.TempDir() + "/status"
+		run := exec.Command(command.Path, command.Args...)
+		run.Env = append(os.Environ(), "OUT="+out)
+		_ = run.Run()
+		if got, err := os.ReadFile(out); err != nil || string(got) != want {
+			t.Errorf("script %q: CI_JOB_STATUS = %q, %v; want %q", script, got, err, want)
 		}
 	}
 }

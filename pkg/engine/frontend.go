@@ -18,6 +18,10 @@ type LoadRequest struct {
 	Offline   bool
 	// Variables supplies caller-provided pipeline variables to frontends.
 	Variables map[string]string
+	// Predefined supplies provider-style predefined variables derived by the
+	// caller, such as Git commit context. Frontends give them the lowest
+	// precedence and do not treat them as caller-supplied pipeline variables.
+	Predefined map[string]string
 	// Inputs supplies typed source inputs to frontends.
 	Inputs map[string]any
 	// Context contains explicit repository and event data required by source

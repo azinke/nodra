@@ -359,9 +359,12 @@ Local environment operations use `engine.DeploymentProvider`; they are not
 GitLab deployment records. Environment names, URLs and supported actions are
 retained in local run results. Automatic stop timers and `on++_++stop` job scheduling
 remain unavailable and prevent execution when requested.
-Scripts receive `CI++_++ENVIRONMENT++_++NAME`, `CI++_++ENVIRONMENT++_++URL`, and
-`CI++_++ENVIRONMENT++_++ACTION`. No GitLab slug is fabricated; metadata that references
-`CI++_++ENVIRONMENT++_++SLUG` requires an explicitly supplied value.
+Scripts receive `CI++_++ENVIRONMENT++_++NAME`, `CI++_++ENVIRONMENT++_++URL`,
+`CI++_++ENVIRONMENT++_++ACTION`, and `CI++_++ENVIRONMENT++_++SLUG`; job variables and keywords
+such as `resource++_++group` can reference them. The slug uses GitLab's
+deterministic algorithm (at most 24 characters, with a hash suffix when the name is
+changed) unless a value is supplied; `environment:name` can reference the slug only
+when it is supplied, because the derived slug depends on the name.
 
 `release`, `pages`/legacy `publish`, `id++_++tokens`, `identity`,
 `dast++_++configuration`, and external secret providers are recognized but require

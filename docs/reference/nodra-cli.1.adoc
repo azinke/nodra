@@ -218,7 +218,9 @@ Set a GitLab pipeline input as `NAME=YAML++_++VALUE`; may be
 repeated.
 
 `--ref`::
-Set the GitLab ref used to evaluate context-dependent rules.
+Set the GitLab ref used to evaluate context-dependent rules. Without it,
+the GitLab frontend uses the checked-out Git branch, or the single tag at a
+detached `HEAD`, when available, unless `--no-git-context` is set.
 
 `--event`::
 Set the GitLab event source used to evaluate context-dependent
@@ -231,6 +233,12 @@ Supply a changed repository path for GitLab
 `--compare-to-changes`::
 Supply a changed path for a GitLab `compare++_++to`
 ref as `REF=PATH`; may be repeated.
+
+`--no-git-context`::
+Do not derive GitLab commit variables, such as `CI++_++COMMIT++_++SHA` and
+`CI++_++COMMIT++_++BRANCH`, from local Git metadata. Context-dependent rules then
+rely only on `--ref`, `--event`, and `--env`. Equivalent to the
+`no++_++git++_++context` setting (`NOD++_++NO++_++GIT++_++CONTEXT`).
 
 === Run options
 

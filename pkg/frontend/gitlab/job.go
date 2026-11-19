@@ -43,7 +43,8 @@ func lowerCommand(job map[string]any, environment map[string]string, shell strin
 	} else {
 		shellCommand := shellQuote(shell)
 		args = []string{"-c", shellCommand + " -e -c " + shellQuote(body) +
-			"; status=$?; " + shellCommand + " -e -c " + shellQuote(strings.Join(after, "\n")) +
+			"; status=$?; if [ \"$status\" -eq 0 ]; then CI_JOB_STATUS=success; else CI_JOB_STATUS=failed; fi; export CI_JOB_STATUS; " +
+			shellCommand + " -e -c " + shellQuote(strings.Join(after, "\n")) +
 			" || :; exit \"$status\""}
 	}
 	image, entrypoint, err := imageValue(job["image"], environment)

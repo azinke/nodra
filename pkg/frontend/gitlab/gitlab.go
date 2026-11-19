@@ -84,7 +84,7 @@ func (frontend Frontend) Load(ctx context.Context, request engine.LoadRequest) (
 		resolver = sessions.NewSession()
 	}
 	loader := sourceLoader{
-		ctx: ctx, root: root, rootFS: rootFS, variables: variables, invocation: request.Context,
+		ctx: ctx, root: root, rootFS: rootFS, variables: withPipelineDefaults(variables, request.Predefined), invocation: request.Context,
 		stack: make(map[string]bool), sources: make(map[string]engine.Source), origins: make(map[string]sourceMark),
 		globChecks: pathglob.Budget{}, resolver: resolver, offline: request.Offline,
 		contexts: make(map[string]sourceContext),
@@ -114,6 +114,7 @@ func (frontend Frontend) Load(ctx context.Context, request engine.LoadRequest) (
 	compiler := pipelineCompiler{
 		loader: &loader, files: rootFS.FS(), shell: shell, root: root,
 		active: make(map[string]bool), pipelineIDs: request.RunID != "", generatedIDs: generatedIDs,
+		predefined: request.Predefined,
 	}
 	graph, diagnostics, err := compiler.compile(config, jobVariables, request.Context, path)
 	diagnostics = append(diagnostics, compiler.diagnostics...)

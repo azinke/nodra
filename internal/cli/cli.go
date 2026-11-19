@@ -197,6 +197,7 @@ func (app *application) commands() *cobra.Command {
 		cmd.Flags().String("event", "", "GitLab event source for context-dependent rules")
 		cmd.Flags().StringArray("changed-path", nil, "Changed repository path for rules:changes (repeatable)")
 		cmd.Flags().StringArray("compare-to-changes", nil, "Changed path for a compare_to ref: REF=PATH (repeatable)")
+		cmd.Flags().Bool("no-git-context", false, "Do not derive GitLab commit variables from local Git metadata")
 		if operation == "run" {
 			cmd.Flags().BoolP("verbose", "v", false, "Stream all job output permanently instead of animating a bounded tail")
 			cmd.Flags().Int("concurrency", 0, "Maximum parallel jobs; 0 uses GOMAXPROCS")
@@ -321,7 +322,7 @@ func (app *application) settingsOptions(cmd *cobra.Command) settings.Options {
 	cmd.Flags().Visit(func(flag *pflag.Flag) {
 		switch flag.Name {
 		case "workspace", "file", "frontend", "backend", "concurrency", "offline", "format", "quiet", "no-color", "non-interactive", "storage-root", "grace-period", "secret-provider",
-			"isolation", "workspace-seed", "keep-failed-workspaces":
+			"isolation", "workspace-seed", "keep-failed-workspaces", "no-git-context":
 			key := strings.ReplaceAll(flag.Name, "-", "_")
 			if flag.Name == "storage-root" {
 				key = "storage.root"
@@ -412,9 +413,17 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 	if err != nil {
 		return app.failure(err, false)
 	}
+	var predefined map[string]string
+	if s.Frontend == "gitlab" && !s.NoGitContext {
+		dir := s.Workspace
+		if dir == "" {
+			dir = filepath.Dir(s.File)
+		}
+		predefined = gitContextVariables(cmd.Context(), newGitContextRequest(dir, environment, invocationContext))
+	}
 	loaded, err := frontend.Load(cmd.Context(), engine.LoadRequest{
 		File: s.File, Workspace: s.Workspace, Offline: s.Offline, Variables: environment,
-		Inputs: inputs, Context: invocationContext, RunID: runID,
+		Predefined: predefined, Inputs: inputs, Context: invocationContext, RunID: runID,
 	})
 	if err != nil {
 		return app.failure(err, false)

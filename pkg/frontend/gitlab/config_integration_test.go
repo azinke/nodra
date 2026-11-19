@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/azinke/nodra/pkg/engine"
 	"github.com/azinke/nodra/pkg/workflow"
 )
 
@@ -162,6 +163,82 @@ func TestPredefinedVariablesAreAvailableDuringJobExpansion(t *testing.T) {
 	if job.Action.Image != "alpine:job" || job.Action.Env["JOB_COPY"] != "job" ||
 		job.Action.Env["STAGE_COPY"] != "test" || job.Action.Env["DIRECTORY"] != workflow.WorkspacePlaceholder {
 		t.Fatalf("predefined variable expansion = %#v", job.Action)
+	}
+}
+
+func TestDerivablePredefinedVariables(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, ".gitlab-ci.yml", `workflow:
+  name: "Pipeline for $CI_COMMIT_REF_SLUG"
+job:
+  variables:
+    COPY: "$CI_JOB_NAME_SLUG/$CI_JOB_GROUP_NAME/$CI_NODE_TOTAL/$CI_PIPELINE_NAME/$CI/$GITLAB_CI"
+  rules:
+    - if: '$CI == "true" && $CI_COMMIT_REF_SLUG == "feature-my-branch-v2"'
+  script: echo ok
+Build Job:
+  parallel: 2
+  script: echo ok
+`)
+	result := loadWithRequest(t, root, engine.LoadRequest{Context: engine.InvocationContext{Ref: "feature/My_Branch.v2"}})
+	if len(result.Diagnostics) != 0 {
+		t.Fatal(result.Diagnostics)
+	}
+	job, ok := result.Workflow.Job("job")
+	if want := "job/job/1/Pipeline for feature-my-branch-v2/true/true"; !ok || job.Action.Env["COPY"] != want {
+		t.Fatalf("COPY = %q, want %q", job.Action.Env["COPY"], want)
+	}
+	parallel, ok := result.Workflow.Job("Build Job 1/2")
+	if !ok || parallel.Action.Env["CI_JOB_NAME_SLUG"] != "build-job-1-2" ||
+		parallel.Action.Env["CI_JOB_GROUP_NAME"] != "Build Job" || parallel.Action.Env["CI_NODE_TOTAL"] != "2" {
+		t.Fatalf("parallel job env = %#v", parallel.Action.Env)
+	}
+
+	write(t, root, ".gitlab-ci.yml", `variables:
+  CI: "false"
+job:
+  variables:
+    CI_COMMIT_REF_SLUG: custom
+  rules:
+    - if: '$CI == "false" && $CI_COMMIT_REF_SLUG == "custom"'
+  script: echo ok
+`)
+	result = loadWithRequest(t, root, engine.LoadRequest{Context: engine.InvocationContext{Ref: "main"}})
+	if len(result.Diagnostics) != 0 {
+		t.Fatal(result.Diagnostics)
+	}
+	job, _ = result.Workflow.Job("job")
+	if job.Action.Env["CI"] != "false" || job.Action.Env["CI_COMMIT_REF_SLUG"] != "custom" || job.Action.Env["GITLAB_CI"] != "true" {
+		t.Fatalf("YAML must override derived predefined variables: %#v", job.Action.Env)
+	}
+
+	write(t, root, ".gitlab-ci.yml", `variables:
+  CI_COMMIT_SHA: from-yaml
+job:
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "topic" && $CI_COMMIT_REF_SLUG == "topic"'
+  script: echo ok
+`)
+	result = loadWithRequest(t, root, engine.LoadRequest{
+		Variables:  map[string]string{"CI_COMMIT_TITLE": "from-env"},
+		Predefined: map[string]string{"CI_COMMIT_REF_NAME": "topic", "CI_COMMIT_BRANCH": "topic", "CI_COMMIT_SHA": "from-git", "CI_COMMIT_TITLE": "from-git"},
+	})
+	if len(result.Diagnostics) != 0 {
+		t.Fatal(result.Diagnostics)
+	}
+	job, ok = result.Workflow.Job("job")
+	if !ok || job.Action.Env["CI_COMMIT_SHA"] != "from-yaml" || job.Action.Env["CI_COMMIT_TITLE"] != "from-env" ||
+		job.Action.Env["CI_COMMIT_BRANCH"] != "topic" || job.Action.Env["CI_COMMIT_REF_SLUG"] != "topic" {
+		t.Fatalf("Git-derived defaults must have the lowest precedence: %#v", job.Action.Env)
+	}
+
+	write(t, root, ".gitlab-ci.yml", "job:\n  script: echo ok\n")
+	result = load(t, root, ".gitlab-ci.yml")
+	job, _ = result.Workflow.Job("job")
+	for _, key := range []string{"CI_COMMIT_REF_SLUG", "CI_PIPELINE_NAME"} {
+		if value, exists := job.Action.Env[key]; exists {
+			t.Errorf("%s = %q without its source context", key, value)
+		}
 	}
 }
 
