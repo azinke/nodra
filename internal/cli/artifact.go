@@ -77,6 +77,6 @@ func (app *application) artifactCommand() *cobra.Command {
 	}
 	extract.Flags().StringVar(&output, "output", "", "Destination directory (required; relative to the invocation directory)")
 	extract.Flags().BoolVar(&force, "force", false, "Replace existing files in the destination")
-	command.AddCommand(extract)
+	command.AddCommand(extract, app.storagePruneCommand("prune", []string{"artifact"}))
 	return command
 }

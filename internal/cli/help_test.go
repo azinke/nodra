@@ -16,8 +16,13 @@ func TestCommandHelpDescriptionsAndWorkflowGroups(t *testing.T) {
 		{[]string{"log", "show", "--help"}, []string{"ATTEMPT-ID"}},
 		{[]string{"artifact", "extract", "--help"}, []string{"ATTEMPT-ID"}},
 		{[]string{"cache", "extract", "--help"}, []string{"KEY", "--output", "--force"}},
+		{[]string{"storage", "stats", "--help"}, []string{"Reports records", "migrate"}},
+		{[]string{"storage", "prune", "--help"}, []string{"Expired", "--older-than", "--dry-run", "--kind"}},
+		{[]string{"artifact", "prune", "--help"}, []string{"fixed kind", "--older-than", "--dry-run"}},
+		{[]string{"cache", "prune", "--help"}, []string{"fixed kind", "--older-than", "--dry-run"}},
+		{[]string{"cache", "remove", "--help"}, []string{"KEY", "--yes"}},
 		{[]string{"inspect", "--help"}, []string{"ATTEMPT-ID"}},
-		{[]string{"log", "prune", "--help"}, []string{"prunes automatically", "not limited to log records"}},
+		{[]string{"log", "prune", "--help"}, []string{"Expired", "--older-than", "--dry-run"}},
 	} {
 		t.Run(strings.Join(test.args, " "), func(t *testing.T) {
 			code, stdout, stderr := invocation(t, "", test.args...)

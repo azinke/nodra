@@ -692,106 +692,33 @@ func (store *Store) Read(record storage.Record, destination io.Writer) (err erro
 }
 
 func (store *Store) Prune(now time.Time) error {
-	return store.locked(func() error {
-		kinds, err := store.entries("records")
-		if err != nil {
-			return err
-		}
-		retained := make(map[string]bool)
-		for _, kind := range kinds {
-			if !validKind(kind.Name()) {
-				return fmt.Errorf("unexpected storage namespace %q", kind.Name())
-			}
-			records, err := store.entries(filepath.Join("records", kind.Name()))
-			if err != nil {
-				return err
-			}
-			for _, entry := range records {
-				id := strings.TrimSuffix(entry.Name(), ".json")
-				record, err := store.record(kind.Name(), id)
-				if err != nil {
-					return err
-				}
-				if !record.Expires.IsZero() && !now.Before(record.Expires) {
-					if err := store.root.Remove(filepath.Join("records", record.Kind, record.ID+".json")); err != nil {
-						return err
-					}
-				} else {
-					retained[record.Blob] = true
-				}
-			}
-		}
-		shards, err := store.entries("blobs")
-		if err != nil {
-			return err
-		}
-		for _, shard := range shards {
-			if len(shard.Name()) != 2 || !validHex(shard.Name(), 2) {
-				return fmt.Errorf("unexpected blob shard %q", shard.Name())
-			}
-			name := filepath.Join("blobs", shard.Name())
-			children, err := store.entries(name)
-			if err != nil {
-				return err
-			}
-			for _, child := range children {
-				if len(child.Name()) != 62 || !validHex(child.Name(), 62) {
-					return fmt.Errorf("unexpected blob name %q", child.Name())
-				}
-				if err := store.pruneBlob(filepath.Join(name, child.Name()), retained[shard.Name()+child.Name()]); err != nil {
-					return err
-				}
-			}
-			children, err = store.entries(name)
-			if err != nil {
-				return err
-			}
-			if len(children) == 0 {
-				if err := store.root.Remove(name); err != nil {
-					return err
-				}
-			}
-		}
-		staged, err := store.entries("tmp")
-		if err != nil {
-			return err
-		}
-		for _, entry := range staged {
-			name := filepath.Join("tmp", entry.Name())
-			file, err := store.open(name, os.O_RDWR, false)
-			if err != nil {
-				return err
-			}
-			info, statErr := file.Stat()
-			acquired, leaseErr := filelock.Try(file)
-			closeErr := file.Close()
-			if err := errors.Join(statErr, leaseErr, closeErr); err != nil {
-				return err
-			}
-			if acquired && !info.ModTime().Add(abandonedAfter).After(now) {
-				if err := store.root.Remove(name); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
-	})
+	_, err := store.PruneSelected(now, storage.PruneOptions{})
+	return err
 }
 
 func (store *Store) pruneBlob(name string, retained bool) error {
+	_, _, err := store.pruneBlobWithStats(name, retained)
+	return err
+}
+
+func (store *Store) pruneBlobWithStats(name string, retained bool) (bool, int64, error) {
 	if retained {
-		return nil
+		return false, 0, nil
 	}
 	file, err := store.open(name, os.O_RDWR, false)
 	if err != nil {
-		return err
+		return false, 0, err
 	}
+	info, statErr := file.Stat()
 	acquired, leaseErr := filelock.Try(file)
-	if err := errors.Join(leaseErr, file.Close()); err != nil {
-		return err
+	if err := errors.Join(statErr, leaseErr, file.Close()); err != nil {
+		return false, 0, err
 	}
 	if !acquired {
-		return nil
+		return false, 0, nil
 	}
-	return store.root.Remove(name)
+	if err := store.root.Remove(name); err != nil {
+		return false, 0, err
+	}
+	return true, info.Size(), nil
 }

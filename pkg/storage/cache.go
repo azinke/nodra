@@ -138,6 +138,26 @@ func (c *Cache) Expiry(ctx context.Context, scope, key string) (time.Time, error
 	return record.Expires, nil
 }
 
+// Remove deletes an exact scoped cache entry and collects unreferenced
+// content. A missing entry returns (false, nil).
+func (c *Cache) Remove(ctx context.Context, scope, key string) (bool, error) {
+	if c == nil || c.store == nil || ctx == nil {
+		return false, errors.New("cache removal requires context and store")
+	}
+	id, err := cacheID(scope, key)
+	if err != nil {
+		return false, err
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	deleter, ok := c.store.(RecordDeleter)
+	if !ok {
+		return false, errors.New("cache removal requires a store that supports record deletion")
+	}
+	return deleter.DeleteRecord(cacheKind, id)
+}
+
 // Restore streams a scoped cache hit. ErrNotFound indicates a miss; corruption,
 // conflicts, cancellation and storage errors are returned separately. Discard
 // bytes written to destination if an error is returned.

@@ -18,9 +18,14 @@ nod graph [RUN-ID] [OPTIONS]
 nod runs [OPTIONS]
 nod inspect ATTEMPT-ID [OPTIONS]
 nod artifact extract ATTEMPT-ID --output DIR [OPTIONS]
+nod artifact prune [OPTIONS]
 nod cache extract KEY --output DIR [OPTIONS]
+nod cache remove KEY [OPTIONS]
+nod cache prune [OPTIONS]
 nod log show ATTEMPT-ID [OPTIONS]
 nod log prune [OPTIONS]
+nod storage stats [OPTIONS]
+nod storage prune [OPTIONS]
 nod workspace prune [OPTIONS]
 nod config show [OPTIONS]
 nod config set KEY VALUE [OPTIONS]
@@ -82,6 +87,11 @@ are preserved; no ZIP archive is involved. Existing files are rejected unless
 Attempt logs retain their artifact scope, so extraction works from another
 workspace without loading the original workflow, including child-pipeline jobs.
 
+`artifact prune`::
+Alias for `storage prune --kind artifact`. Expired records of every kind are
+still removed; `--kind` limits only additional age-based removal. Artifact
+manifests and their file records are pruned together.
+
 `cache extract KEY`::
 Extracts the cache archive stored under the resolved cache `KEY` for the
 current `--workspace` into the required `--output DIR`, creating the directory
@@ -89,17 +99,51 @@ when necessary. Keys are resolved values (for example `default`, or
 `PREFIX-HASH` for GitLab `key:files`); fallback keys are not tried. Resolved
 keys are not retained with runs: `nod plan --format json` recomputes them from
 the current workflow, variables, and key files, so keys built from per-run
-values such as `CI_PIPELINE_ID` cannot be rediscovered this way. Caches are scoped per workspace path, so run the command with
-the same `--workspace` and `--storage-root` as the run that saved the cache.
+values such as `CI_PIPELINE_ID` cannot be rediscovered this way. Caches are
+scoped per workspace path, so run the command with the same `--workspace` and
+`--storage-root` as the run that saved the cache.
 Existing files are rejected unless `--force` is supplied. Missing, expired, or
 corrupt caches fail explicitly.
+
+`cache remove KEY`::
+Removes the cache entry for the current workspace and resolved key. Confirms
+before removal; use `--yes` to confirm in non-interactive mode. Removal is
+refused while a run is active for this storage root.
+
+`cache prune`::
+Alias for `storage prune --kind cache`. Expired records of every kind are
+still removed; `--kind` limits only additional age-based removal.
 
 `log show ATTEMPT-ID`::
 Displays a job-attempt log.
 
 `log prune`::
-Removes expired records and unreferenced content from the private store.
-Store access also prunes automatically; pruning is not limited to logs.
+Prunes expired records and unreferenced content from the private store, just
+like `storage prune`. It is not limited to logs. Use `--older-than` for
+additional age-based removal.
+
+`storage stats`::
+Shows record counts, age and expiry information, logical blob bytes, unique
+blob bytes, record-file bytes, temporary-file bytes, and total stored bytes.
+Expired records are included in the report and are not deleted by this command.
+Orphan blobs and records whose blob is missing are counted separately.
+Per-kind unique bytes can overlap because the same blob may be shared across
+kinds; total unique bytes count each stored blob once.
+
+`storage prune`::
+Removes expired records across all kinds and collects unreferenced content.
+Store access also performs expired-record cleanup. `--older-than DURATION`
+additionally removes live records older than the duration (for example `4w`,
+`30d`, or `72h`); this destructive operation requires confirmation, or `--yes`
+in non-interactive mode. Repeat `--kind log|run|artifact|cache` to limit only
+the age-based removal; expired cleanup remains global. `--dry-run` reports
+record counts, eligible abandoned temporary files, and estimated reclaimable
+blob bytes without pruning records or content. Opening the store may initialize
+directories or migrate a legacy blob layout. Age-based pruning is refused while
+a run is active. Logs and run
+snapshots are independent: pruning one may make `inspect`, `graph`, or
+`artifact extract` unavailable even if related records remain. Dry-run output
+also counts abandoned temporary files eligible for cleanup.
 
 `workspace prune`::
 Removes workspaces, containers, and service networks from finished or abandoned runs.
@@ -311,9 +355,25 @@ With `secret set`, read the secret value from standard input
 rather than prompting.
 
 `--yes`::
-With `secret set`, confirm storing or overwriting; with the
-remove command, confirm removal. Required for these operations when
-non-interactive.
+With `secret set`, confirm storing or overwriting; with `secret remove` or
+`cache remove`, confirm removal; with `storage prune --older-than`, confirm
+age-based deletion. Required for these operations when non-interactive.
+
+`--older-than`::
+With `storage prune` and its aliases, also remove live records older than the
+specified positive Go duration; `d` (24 hours) and `w` (7 days) suffixes are
+also accepted. Expired records are always pruned globally.
+
+`--kind`::
+With `storage prune` or `log prune`, limit age-based removal to one or more
+logical kinds: `log`, `run`, `artifact`, or `cache`. Expired-record cleanup is
+not limited by this option. `artifact prune` and `cache prune` have a fixed
+kind and do not accept `--kind`.
+
+`--dry-run`::
+With `storage prune` and its aliases, report removal candidates without
+changing the store. Reclaimable blob bytes are an estimate; active readers may
+delay actual collection.
 
 [source,sh]
 ----
@@ -327,10 +387,14 @@ nod graph 8cff
 nod runs
 nod inspect 1a2b3c4d
 nod artifact extract 1a2b3c4d --output ./artifacts
+nod artifact prune --older-than 4w --dry-run
 nod cache extract default --output ./cache
+nod cache remove default --yes
 nod log show 1a2b3c4d
 nod log show 1a --interactive
 nod log prune
+nod storage stats
+nod storage prune --older-than 4w --kind cache --dry-run
 nod workspace prune
 nod run --file examples/workflow.json --quiet --format json >result.json
 nod config show --show-origin --format json

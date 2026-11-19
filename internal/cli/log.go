@@ -23,6 +23,21 @@ func (app *application) openLogStore(root string) (*storelocal.Store, error) {
 	return store, nil
 }
 
+func (app *application) openRunStore(root string) (*storelocal.Store, func() error, error) {
+	store, err := storelocal.Open(root)
+	if err != nil {
+		return nil, nil, err
+	}
+	release, err := store.AcquireRunLease()
+	if err != nil {
+		return nil, nil, errors.Join(err, store.Close())
+	}
+	if err := store.Prune(time.Now()); err != nil {
+		return nil, nil, errors.Join(err, release(), store.Close())
+	}
+	return store, release, nil
+}
+
 func (app *application) logCommand() *cobra.Command {
 	command := &cobra.Command{Use: "log", Short: "View persisted job-attempt logs (retained for 30 days)"}
 	show := &cobra.Command{
@@ -74,26 +89,6 @@ func (app *application) logCommand() *cobra.Command {
 		},
 	}
 	show.Flags().Bool("interactive", false, "Browse the full log with scrolling (q or Esc closes)")
-	command.AddCommand(show, &cobra.Command{
-		Use: "prune", Short: "Remove expired records and unreferenced stored content",
-		Long: "Prune expired records and unreferenced content from the private store. " +
-			"Store access also prunes automatically; pruning is not limited to log records.",
-		Args: cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			effective, err := app.configure(cmd)
-			if err != nil {
-				return err
-			}
-			store, err := app.openLogStore(effective.Settings.StorageRoot)
-			if err != nil {
-				return app.failure(err, false)
-			}
-			if err := store.Close(); err != nil {
-				return app.failure(err, false)
-			}
-			app.outcome.Data = map[string]int{"retention_days": 30}
-			return nil
-		},
-	})
+	command.AddCommand(show, app.storagePruneCommand("prune", nil))
 	return command
 }

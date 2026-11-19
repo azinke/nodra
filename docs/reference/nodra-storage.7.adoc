@@ -63,7 +63,7 @@ The implemented storage slice provides `pkg/storage` blob/record contracts and
 `pkg/storage/local`, wired to a CLI log recorder after engine redaction. Attempt
 IDs are distinct from content digests; each retry has its own record. Log records
 expire 30 days after completion, with automatic cleanup when the CLI opens the
-private store and explicit `nod log prune`. Pruning also removes other expired
+private store and explicit `nod log prune` or `nod storage prune`. Pruning also removes other expired
 records and unreferenced content; it is not limited to logs. The terminal clears
 successful job windows and retains failed job tails, with full output in the F2
 viewer or `nod log show ID`. Redacted display
@@ -146,6 +146,49 @@ overwrite existing files inside an attempt's disposable workspace. The
 `artifact extract` and `cache extract` commands instead require `--output DIR` and reject existing
 files unless `--force` is supplied. Symlinked path components are rejected;
 files written before an extraction error may remain in the destination.
+
+=== Storage statistics and pruning
+
+`nod storage stats` reports stored records by logical kind (`log`, `run`,
+`artifact`, and `cache`), including expired records that have not yet been
+cleaned up. It reports record counts, oldest/newest creation times, next
+expiration, logical blob bytes (one contribution per record), unique blob bytes
+per kind, record metadata bytes, temporary-file bytes, and total stored bytes.
+Orphan blobs and records with missing content are reported separately rather
+than hiding all other statistics.
+Per-kind unique bytes can overlap when kinds share blob content; the store-wide
+unique blob total counts each present blob once. These are stored byte counts,
+not filesystem allocation estimates. `storage stats` does not run expiration
+cleanup, though opening a store can perform a legacy blob-layout migration.
+
+`nod storage prune` removes expired records of every kind and collects
+unreferenced blobs and abandoned temporary files. This is the same expiration
+cleanup already performed automatically when most CLI commands open the store;
+there is no background cleanup service. `nod log prune` remains a compatibility
+alias and has the same global expiration behavior.
+
+`--older-than 4w` additionally selects live records whose creation time is
+strictly older than the cutoff. Positive Go durations are accepted along with
+`d` (24 hours) and `w` (7 days). `--kind` can be repeated to restrict only this
+age-based selection to `log`, `run`, `artifact`, or `cache`; expiration cleanup
+is always global, even through `nod artifact prune` and `nod cache prune`.
+Artifact pruning selects both manifest and file records. Run and log records
+are independent: removing either can break `inspect`, `graph`, or
+`artifact extract` while related records remain. `cache remove KEY` removes a
+specific key only in the current workspace scope and refuses to run while an
+execution is active.
+
+Age-based pruning requires `--yes` in non-interactive mode when it finds live
+records to remove, and takes an exclusive storage activity lease before
+deleting them. `nod run` holds a shared lease through final run persistence,
+so age-based deletion refuses to proceed during a run. Expired cleanup remains
+allowed while a run is active. `--dry-run` lists selected
+counts, eligible abandoned temporary files, and estimates reclaimable blob
+bytes without pruning records or content. Opening the store may initialize its
+directories or migrate a legacy blob layout. Actual reclamation may be lower
+while a blob is leased by a reader. An extraction
+overlapping a destructive age prune can fail and reports that failure rather
+than claiming success.
 
 Persisted logs and artifact retention are explicit policies; caches are disposable and may
 be evicted. Document defaults, size limits, retention, and cleanup commands before enabling

@@ -39,6 +39,68 @@ type Record struct {
 	Metadata json.RawMessage `json:"metadata,omitempty"`
 }
 
+// KindStats summarizes records and retained blob bytes for one logical kind.
+// Blob bytes may be shared with other kinds and therefore do not add up to the
+// store-wide unique blob byte count.
+type KindStats struct {
+	Records            int       `json:"records"`
+	ExpiredRecords     int       `json:"expired_records"`
+	MissingBlobRecords int       `json:"missing_blob_records"`
+	OldestCreated      time.Time `json:"oldest_created,omitzero"`
+	NewestCreated      time.Time `json:"newest_created,omitzero"`
+	NextExpiry         time.Time `json:"next_expiry,omitzero"`
+	LogicalBlobBytes   int64     `json:"logical_blob_bytes"`
+	UniqueBlobBytes    int64     `json:"unique_blob_bytes"`
+	RecordBytes        int64     `json:"record_bytes"`
+}
+
+// Stats is a consistent snapshot of the local store. TotalBytes includes
+// currently present blobs, record files, and staged temporary files.
+type Stats struct {
+	GeneratedAt        time.Time            `json:"generated_at"`
+	Kinds              map[string]KindStats `json:"kinds"`
+	UniqueBlobBytes    int64                `json:"unique_blob_bytes"`
+	OrphanBlobs        int                  `json:"orphan_blobs"`
+	OrphanBlobBytes    int64                `json:"orphan_blob_bytes"`
+	MissingBlobRecords int                  `json:"missing_blob_records"`
+	RecordBytes        int64                `json:"record_bytes"`
+	TemporaryFiles     int                  `json:"temporary_files"`
+	TemporaryBytes     int64                `json:"temporary_bytes"`
+	TotalBytes         int64                `json:"total_bytes"`
+}
+
+// PruneOptions selects unexpired records older than Before. Expired records
+// are always selected, regardless of Kinds. An empty Kinds slice selects every
+// logical kind for age-based pruning.
+type PruneOptions struct {
+	Before time.Time
+	Kinds  []string
+	DryRun bool
+}
+
+// PruneResult reports selected records and content actually reclaimed.
+// EstimatedReclaimableBytes, TemporaryFiles, and TemporaryBytes are populated
+// for dry runs; an estimate may exceed actual reclamation when a blob is leased
+// by a reader and cannot be removed.
+type PruneResult struct {
+	DryRun                    bool           `json:"dry_run"`
+	ExpiredRecords            int            `json:"expired_records"`
+	OlderRecords              int            `json:"older_records"`
+	RecordsByKind             map[string]int `json:"records_by_kind"`
+	EstimatedReclaimableBytes int64          `json:"estimated_reclaimable_bytes"`
+	TemporaryFiles            int            `json:"temporary_files"`
+	TemporaryBytes            int64          `json:"temporary_bytes"`
+	ReclaimedBlobBytes        int64          `json:"reclaimed_blob_bytes"`
+	ReclaimedBlobs            int            `json:"reclaimed_blobs"`
+	RemovedTemporaryFiles     int            `json:"removed_temporary_files"`
+}
+
+// RecordDeleter removes an exact record identity and collects unreferenced
+// content. Implementations should coordinate deletion with readers.
+type RecordDeleter interface {
+	DeleteRecord(kind, id string) (bool, error)
+}
+
 // Store publishes a blob and its retaining record as one transaction.
 // Implementations verify content before replay and coordinate replay with pruning.
 // Publications reject elapsed nonzero expiry immediately before committing.

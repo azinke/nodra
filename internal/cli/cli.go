@@ -254,6 +254,7 @@ func (app *application) commands() *cobra.Command {
 	root.AddCommand(app.logCommand())
 	root.AddCommand(app.artifactCommand())
 	root.AddCommand(app.cacheCommand())
+	root.AddCommand(app.storageCommand())
 	root.AddCommand(app.inspectCommand())
 	root.AddCommand(app.runsCommand())
 	root.AddCommand(app.workspaceCommand())
@@ -507,7 +508,7 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 	if err := app.reporter.SetPlan(planned.Plan); err != nil {
 		return app.failure(err, false)
 	}
-	store, err := app.openLogStore(s.StorageRoot)
+	store, releaseRun, err := app.openRunStore(s.StorageRoot)
 	if err != nil {
 		return app.failure(err, false)
 	}
@@ -516,12 +517,12 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 	recorder.SetArtifactScope(storeScope(s))
 	files, err := transfer.New(store, storeScope(s))
 	if err != nil {
-		return app.failure(errors.Join(err, recorder.Close(), store.Close()), false)
+		return app.failure(errors.Join(err, recorder.Close(), releaseRun(), store.Close()), false)
 	}
 	runnerOptions.Events, runnerOptions.Output, runnerOptions.Files = recorder, recorder.Output, files
 	runner, err = engine.New(runnerOptions)
 	if err != nil {
-		return app.failure(errors.Join(err, recorder.Close(), store.Close()), false)
+		return app.failure(errors.Join(err, recorder.Close(), releaseRun(), store.Close()), false)
 	}
 	approved, _ := cmd.Flags().GetStringArray("approve")
 	result, err := runner.Run(cmd.Context(), planned.Plan, engine.RunOptions{RunID: runID, Concurrency: s.Concurrency, ApprovedManualJobs: approved})
@@ -529,7 +530,7 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 	if result.ID != "" {
 		saveErr = recorder.SaveRun(result)
 	}
-	err = errors.Join(err, saveErr, recorder.Close(), store.Close())
+	err = errors.Join(err, saveErr, recorder.Close(), releaseRun(), store.Close())
 	app.outcome.Data = result
 	app.outcome.Diagnostics = append(app.outcome.Diagnostics, result.Diagnostics...)
 	if err != nil {

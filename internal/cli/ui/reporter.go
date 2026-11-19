@@ -480,6 +480,12 @@ func (reporter *Reporter) writeTextData(data any) error {
 	if extraction, ok := data.(CacheExtraction); ok {
 		return reporter.writeCacheExtraction(extraction)
 	}
+	if stats, ok := data.(StorageStats); ok {
+		return reporter.writeStorageStats(stats)
+	}
+	if prune, ok := data.(StoragePrune); ok {
+		return reporter.writeStoragePrune(prune)
+	}
 	if help, ok := data.(map[string]string); ok && len(help) == 1 {
 		if text, exists := help["help"]; exists {
 			return writeFull(reporter.options.Stdout, []byte(text))

@@ -10,6 +10,7 @@ import (
 	"github.com/azinke/nodra/internal/cli/ui"
 	"github.com/azinke/nodra/pkg/cache"
 	"github.com/azinke/nodra/pkg/storage"
+	storelocal "github.com/azinke/nodra/pkg/storage/local"
 	"github.com/azinke/nodra/pkg/workflow"
 	"github.com/spf13/cobra"
 )
@@ -81,6 +82,55 @@ func (app *application) cacheCommand() *cobra.Command {
 	}
 	extract.Flags().StringVar(&output, "output", "", "Destination directory (required; relative to the invocation directory)")
 	extract.Flags().BoolVar(&force, "force", false, "Replace existing files in the destination")
-	command.AddCommand(extract)
+	remove := &cobra.Command{
+		Use: "remove KEY", Short: "Remove a cache stored under a resolved key",
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			effective, err := app.configure(cmd)
+			if err != nil {
+				return err
+			}
+			key := args[0]
+			if !workflow.ValidCacheKey(key) {
+				return app.failure(fmt.Errorf("invalid cache key %q", key), true)
+			}
+			yes, _ := cmd.Flags().GetBool("yes")
+			if !yes {
+				if effective.Settings.NonInteractive || !ui.IsTerminalInput(app.options.Stdin) {
+					return app.failure(fmt.Errorf("non-interactive cache remove requires --yes"), true)
+				}
+				confirmed, err := ui.Confirm(
+					fmt.Sprintf("Remove cache %s for the current workspace? [y/N] ", key),
+					app.options.Stdin, app.options.Stderr,
+				)
+				if err != nil {
+					return app.failure(err, false)
+				}
+				if !confirmed {
+					app.outcome.Data = map[string]any{"key": key, "removed": false}
+					return nil
+				}
+			}
+			store, err := storelocal.Open(effective.Settings.StorageRoot)
+			if err != nil {
+				return app.failure(err, false)
+			}
+			caches, err := storage.NewCache(store)
+			if err == nil {
+				var removed bool
+				removed, err = caches.Remove(cmd.Context(), storeScope(effective.Settings), key)
+				if err == nil {
+					app.outcome.Data = map[string]any{"key": key, "removed": removed}
+				}
+			}
+			err = errors.Join(err, store.Close())
+			if err != nil {
+				return app.failure(err, false)
+			}
+			return nil
+		},
+	}
+	remove.Flags().Bool("yes", false, "Confirm removing the cache entry")
+	command.AddCommand(extract, remove, app.storagePruneCommand("prune", []string{"cache"}))
 	return command
 }

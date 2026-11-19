@@ -95,6 +95,27 @@ func TestRestoreMiss(t *testing.T) {
 	}
 }
 
+func TestRemove(t *testing.T) {
+	c := newCache(t)
+	ctx := context.Background()
+	source := t.TempDir()
+	writeFile(t, source, "file.txt", "cached", 0o644)
+	if err := cache.Save(ctx, c, "project", "key", source, []string{"file.txt"}, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	removed, err := c.Remove(ctx, "project", "key")
+	if err != nil || !removed {
+		t.Fatalf("remove = %v, %v", removed, err)
+	}
+	removed, err = c.Remove(ctx, "project", "key")
+	if err != nil || removed {
+		t.Fatalf("repeat remove = %v, %v", removed, err)
+	}
+	if _, err := c.Expiry(ctx, "project", "key"); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("removed entry remains: %v", err)
+	}
+}
+
 func TestExtractRejectsExistingFilesUnlessOverwrite(t *testing.T) {
 	c := newCache(t)
 	ctx := context.Background()
