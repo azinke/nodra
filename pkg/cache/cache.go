@@ -156,79 +156,113 @@ func addFile(ctx context.Context, archive *tar.Writer, dir *os.Root, name string
 // The entry is downloaded and fully validated before root is modified; only
 // regular files with clean relative paths and mode 0644 or 0755 are accepted.
 func Restore(ctx context.Context, c *storage.Cache, scope, key, root string) (found bool, resultErr error) {
+	_, err := extract(ctx, c, scope, key, root, true)
+	if errors.Is(err, storage.ErrNotFound) {
+		return false, nil
+	}
+	return true, err
+}
+
+// Extract writes the entry stored under scope and key into root and returns
+// the extracted relative paths. A miss returns storage.ErrNotFound. Unless
+// overwrite is set, existing destination entries fail with fs.ErrExist before
+// anything is written. Validation matches Restore.
+func Extract(ctx context.Context, c *storage.Cache, scope, key, root string, overwrite bool) ([]string, error) {
+	return extract(ctx, c, scope, key, root, overwrite)
+}
+
+func extract(ctx context.Context, c *storage.Cache, scope, key, root string, overwrite bool) (files []string, resultErr error) {
 	if ctx == nil || c == nil || root == "" {
-		return false, errors.New("cache restore requires context, cache and root")
+		return nil, errors.New("cache restore requires context, cache and root")
 	}
 	temp, err := os.CreateTemp("", "nodra-cache-*.tar")
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	defer func() {
 		resultErr = errors.Join(resultErr, temp.Close(), os.Remove(temp.Name()))
 	}()
-	if err := c.Restore(ctx, scope, key, temp); errors.Is(err, storage.ErrNotFound) {
-		return false, nil
-	} else if err != nil {
-		return false, err
+	if err := c.Restore(ctx, scope, key, temp); err != nil {
+		return nil, err
 	}
-	if err := validateArchive(temp); err != nil {
-		return true, err
+	files, err = validateArchive(temp)
+	if err != nil {
+		return nil, err
 	}
 	dir, err := os.OpenRoot(root)
 	if err != nil {
-		return true, fmt.Errorf("open cache destination: %w", err)
+		return nil, fmt.Errorf("open cache destination: %w", err)
 	}
 	defer func() { resultErr = errors.Join(resultErr, dir.Close()) }()
-	return true, extractArchive(ctx, dir, temp)
+	if !overwrite {
+		for _, name := range files {
+			if _, err := dir.Lstat(filepath.FromSlash(name)); err == nil {
+				return nil, fmt.Errorf("cache file %q already exists: %w", name, fs.ErrExist)
+			} else if !errors.Is(err, fs.ErrNotExist) {
+				return nil, fmt.Errorf("inspect cache destination %q: %w", name, err)
+			}
+		}
+	}
+	if err := extractArchive(ctx, dir, temp, overwrite); err != nil {
+		return nil, err
+	}
+	return files, nil
 }
 
-func validateArchive(source io.ReadSeeker) error {
+// validateArchive returns the archived file names in archive order.
+func validateArchive(source io.ReadSeeker) ([]string, error) {
 	if _, err := source.Seek(0, io.SeekStart); err != nil {
-		return err
+		return nil, err
 	}
 	archive := tar.NewReader(source)
 	files := make(map[string]bool)
 	directories := make(map[string]bool)
+	var names []string
 	var total int64
 	for {
 		header, err := archive.Next()
 		if errors.Is(err, io.EOF) {
-			return nil
+			return names, nil
 		}
 		if err != nil {
-			return fmt.Errorf("invalid cache archive: %w", err)
+			return nil, fmt.Errorf("invalid cache archive: %w", err)
 		}
 		if len(files) >= MaxFiles {
-			return fmt.Errorf("cache archive exceeds %d files", MaxFiles)
+			return nil, fmt.Errorf("cache archive exceeds %d files", MaxFiles)
 		}
 		name := header.Name
 		if header.Typeflag != tar.TypeReg || !fsroot.ValidName(name) || header.Size < 0 ||
 			header.Mode != 0o644 && header.Mode != 0o755 || sparse(header) {
-			return fmt.Errorf("invalid cache archive entry %q", name)
+			return nil, fmt.Errorf("invalid cache archive entry %q", name)
 		}
 		if header.Size > storage.MaxCacheBytes-total {
-			return storage.ErrCacheTooLarge
+			return nil, storage.ErrCacheTooLarge
 		}
 		total += header.Size
 		if files[name] || directories[name] {
-			return fmt.Errorf("conflicting cache archive entry %q", name)
+			return nil, fmt.Errorf("conflicting cache archive entry %q", name)
 		}
 		files[name] = true
+		names = append(names, name)
 		for parent := path.Dir(name); parent != "."; parent = path.Dir(parent) {
 			if files[parent] {
-				return fmt.Errorf("conflicting cache archive entry %q", name)
+				return nil, fmt.Errorf("conflicting cache archive entry %q", name)
 			}
 			directories[parent] = true
 		}
 	}
 }
 
-func extractArchive(ctx context.Context, dir *os.Root, source io.ReadSeeker) error {
+func extractArchive(ctx context.Context, dir *os.Root, source io.ReadSeeker, overwrite bool) error {
 	if _, err := source.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
 	archive := tar.NewReader(source)
 	remaining := int64(storage.MaxCacheBytes)
+	writeFile := fsroot.CreateFile
+	if overwrite {
+		writeFile = fsroot.WriteFile
+	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -240,7 +274,7 @@ func extractArchive(ctx context.Context, dir *os.Root, source io.ReadSeeker) err
 		if err != nil {
 			return err
 		}
-		if err := fsroot.WriteFile(dir, header.Name, fs.FileMode(header.Mode), func(destination io.Writer) error {
+		if err := writeFile(dir, header.Name, fs.FileMode(header.Mode), func(destination io.Writer) error {
 			n, err := io.Copy(destination, io.LimitReader(contextReader{ctx, archive}, remaining+1))
 			if remaining -= n; err == nil && remaining < 0 {
 				err = storage.ErrCacheTooLarge

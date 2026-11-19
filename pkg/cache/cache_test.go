@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -91,6 +92,35 @@ func TestRestoreMiss(t *testing.T) {
 	found, err := cache.Restore(context.Background(), newCache(t), "project", "missing", t.TempDir())
 	if found || err != nil {
 		t.Fatalf("miss = %v, %v", found, err)
+	}
+}
+
+func TestExtractRejectsExistingFilesUnlessOverwrite(t *testing.T) {
+	c := newCache(t)
+	ctx := context.Background()
+	source := t.TempDir()
+	writeFile(t, source, "a.txt", "new-a", 0o644)
+	writeFile(t, source, "b/c.txt", "new-c", 0o644)
+	if err := cache.Save(ctx, c, "project", "key", source, []string{"a.txt", "b/c.txt"}, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	target := t.TempDir()
+	writeFile(t, target, "b/c.txt", "keep", 0o644)
+	if _, err := cache.Extract(ctx, c, "project", "key", target, false); !errors.Is(err, fs.ErrExist) {
+		t.Fatalf("conflict = %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(target, "a.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("conflicting extraction wrote files: %v", err)
+	}
+	files, err := cache.Extract(ctx, c, "project", "key", target, true)
+	if err != nil || len(files) != 2 {
+		t.Fatalf("overwrite = %v, %v", files, err)
+	}
+	if data, err := os.ReadFile(filepath.Join(target, "b", "c.txt")); err != nil || string(data) != "new-c" {
+		t.Fatalf("overwrite content = %q, %v", data, err)
+	}
+	if _, err := cache.Extract(ctx, c, "project", "missing", target, true); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("miss = %v", err)
 	}
 }
 

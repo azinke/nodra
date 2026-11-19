@@ -1,0 +1,86 @@
+package cli
+
+import (
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+
+	"github.com/azinke/nodra/internal/cli/ui"
+	"github.com/azinke/nodra/pkg/cache"
+	"github.com/azinke/nodra/pkg/storage"
+	"github.com/azinke/nodra/pkg/workflow"
+	"github.com/spf13/cobra"
+)
+
+func (app *application) cacheCommand() *cobra.Command {
+	command := &cobra.Command{Use: "cache", Short: "Extract persisted job caches"}
+	var output string
+	var force bool
+	extract := &cobra.Command{
+		Use: "extract KEY", Short: "Extract the current workspace's cache stored under a resolved key",
+		Args:    cobra.ExactArgs(1),
+		Example: "  nod cache extract default --output ./cache\n  nod cache extract deps-1a2b --output ./cache --force",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			effective, err := app.configure(cmd)
+			if err != nil {
+				return err
+			}
+			if output == "" {
+				return app.failure(fmt.Errorf("cache extraction requires --output DIR"), true)
+			}
+			key := args[0]
+			if !workflow.ValidCacheKey(key) {
+				return app.failure(fmt.Errorf("invalid cache key %q", key), true)
+			}
+			destination := output
+			if !filepath.IsAbs(destination) {
+				destination = filepath.Join(app.options.Dir, destination)
+			}
+			destination, err = filepath.Abs(destination)
+			if err != nil {
+				return app.failure(err, false)
+			}
+			store, err := app.openLogStore(effective.Settings.StorageRoot)
+			if err != nil {
+				return app.failure(err, false)
+			}
+			content, extractErr := func() (ui.CacheExtraction, error) {
+				caches, err := storage.NewCache(store)
+				if err != nil {
+					return ui.CacheExtraction{}, err
+				}
+				scope := storeScope(effective.Settings)
+				// Check for a hit first so a miss never creates the destination.
+				if _, err := caches.Expiry(cmd.Context(), scope, key); err != nil {
+					if errors.Is(err, storage.ErrNotFound) {
+						return ui.CacheExtraction{}, fmt.Errorf("cache %q: %w", key, err)
+					}
+					return ui.CacheExtraction{}, err
+				}
+				if err := os.MkdirAll(destination, 0o755); err != nil {
+					return ui.CacheExtraction{}, fmt.Errorf("create cache destination: %w", err)
+				}
+				files, err := cache.Extract(cmd.Context(), caches, scope, key, destination, force)
+				if errors.Is(err, storage.ErrNotFound) {
+					err = fmt.Errorf("cache %q: %w", key, err)
+				}
+				if err != nil {
+					return ui.CacheExtraction{}, err
+				}
+				return ui.CacheExtraction{Key: key, Output: destination, Files: files}, nil
+			}()
+			if err := errors.Join(extractErr, store.Close()); err != nil {
+				invalid := errors.Is(extractErr, storage.ErrNotFound) || errors.Is(extractErr, fs.ErrExist)
+				return app.failure(err, invalid)
+			}
+			app.outcome.Data = content
+			return nil
+		},
+	}
+	extract.Flags().StringVar(&output, "output", "", "Destination directory (required; relative to the invocation directory)")
+	extract.Flags().BoolVar(&force, "force", false, "Replace existing files in the destination")
+	command.AddCommand(extract)
+	return command
+}

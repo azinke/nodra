@@ -15,6 +15,7 @@ func TestCommandHelpDescriptionsAndWorkflowGroups(t *testing.T) {
 		{[]string{"run", "--help"}, []string{"[JOB-NAME...]", "Run flags:", "--concurrency", "Global Flags:"}},
 		{[]string{"log", "show", "--help"}, []string{"ATTEMPT-ID"}},
 		{[]string{"artifact", "extract", "--help"}, []string{"ATTEMPT-ID"}},
+		{[]string{"cache", "extract", "--help"}, []string{"KEY", "--output", "--force"}},
 		{[]string{"inspect", "--help"}, []string{"ATTEMPT-ID"}},
 		{[]string{"log", "prune", "--help"}, []string{"prunes automatically", "not limited to log records"}},
 	} {

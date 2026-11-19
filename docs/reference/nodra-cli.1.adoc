@@ -18,6 +18,7 @@ nod graph [RUN-ID] [OPTIONS]
 nod runs [OPTIONS]
 nod inspect ATTEMPT-ID [OPTIONS]
 nod artifact extract ATTEMPT-ID --output DIR [OPTIONS]
+nod cache extract KEY --output DIR [OPTIONS]
 nod log show ATTEMPT-ID [OPTIONS]
 nod log prune [OPTIONS]
 nod workspace prune [OPTIONS]
@@ -80,6 +81,18 @@ are preserved; no ZIP archive is involved. Existing files are rejected unless
 `--force` is supplied. Missing, expired, or corrupt artifacts fail explicitly.
 Attempt logs retain their artifact scope, so extraction works from another
 workspace without loading the original workflow, including child-pipeline jobs.
+
+`cache extract KEY`::
+Extracts the cache archive stored under the resolved cache `KEY` for the
+current `--workspace` into the required `--output DIR`, creating the directory
+when necessary. Keys are resolved values (for example `default`, or
+`PREFIX-HASH` for GitLab `key:files`); fallback keys are not tried. Resolved
+keys are not retained with runs: `nod plan --format json` recomputes them from
+the current workflow, variables, and key files, so keys built from per-run
+values such as `CI_PIPELINE_ID` cannot be rediscovered this way. Caches are scoped per workspace path, so run the command with
+the same `--workspace` and `--storage-root` as the run that saved the cache.
+Existing files are rejected unless `--force` is supplied. Missing, expired, or
+corrupt caches fail explicitly.
 
 `log show ATTEMPT-ID`::
 Displays a job-attempt log.
@@ -277,11 +290,11 @@ inspection; retained workspaces are eventually removed by pruning.
 With `config show`, include the origin of each effective setting.
 
 `--output`::
-With `artifact extract`, select the required destination directory. Relative
+With `artifact extract` or `cache extract`, select the required destination directory. Relative
 paths resolve from the invocation directory, not `--workspace`.
 
 `--force`::
-With `artifact extract`, allow replacing existing files. Directories are never
+With `artifact extract` or `cache extract`, allow replacing existing files. Directories are never
 replaced with files. Extraction is not an all-files transaction: on failure,
 files extracted earlier may remain.
 
@@ -314,6 +327,7 @@ nod graph 8cff
 nod runs
 nod inspect 1a2b3c4d
 nod artifact extract 1a2b3c4d --output ./artifacts
+nod cache extract default --output ./cache
 nod log show 1a2b3c4d
 nod log show 1a --interactive
 nod log prune

@@ -143,7 +143,7 @@ perform filesystem operations relative to verified directory handles where suppo
 Do not follow untrusted links into or out of the managed directory. Export only to an
 explicit caller-selected destination with a documented overwrite policy: artifacts and caches
 overwrite existing files inside an attempt's disposable workspace. The
-`artifact extract` command instead requires `--output DIR` and rejects existing
+`artifact extract` and `cache extract` commands instead require `--output DIR` and reject existing
 files unless `--force` is supplied. Symlinked path components are rejected;
 files written before an extraction error may remain in the destination.
 
@@ -218,6 +218,14 @@ The output reports the absolute destination path. `--format json` returns
 `data.id`, `data.output`, and `data.files`. The same job-attempt prefixes and
 `--storage-root` selection as `log show` apply. Missing, expired, or corrupt
 data never produces a successful extraction.
+
+Use `nod cache extract KEY --output ./cache` to inspect the files saved under a
+resolved cache key for the current workspace. The same overwrite policy applies
+(`--force` replaces existing files). `--format json` returns `data.key`,
+`data.output`, and `data.files`. Cache records store only a hash of the
+workspace scope and key, so caches cannot be listed. `nod plan --format json`
+recomputes keys from current inputs; it cannot recover keys built from per-run
+values such as `CI_PIPELINE_ID` or from changed variables or key files.
 
 New blob files use Git-style two-character sharding:
 `++<++storage.root++>++/store/blobs/++<++first-two-hex-characters++>++/++<++remaining-62-characters++>++`.

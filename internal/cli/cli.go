@@ -253,6 +253,7 @@ func (app *application) commands() *cobra.Command {
 	root.AddCommand(app.secretCommand())
 	root.AddCommand(app.logCommand())
 	root.AddCommand(app.artifactCommand())
+	root.AddCommand(app.cacheCommand())
 	root.AddCommand(app.inspectCommand())
 	root.AddCommand(app.runsCommand())
 	root.AddCommand(app.workspaceCommand())
