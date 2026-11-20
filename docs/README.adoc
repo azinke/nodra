@@ -9,6 +9,8 @@ repository root:
   to a static web host.
 * `make manpages` builds the section 1, 5, and 7 manpages in `build/man/`.
   For example, read the CLI reference with `man -l build/man/nodra-cli.1`.
+  Each top-level command has its own page, such as
+  `man -l build/man/nodra-run.1` or `man -l build/man/nodra-artifact.1`.
 
 Do not commit the generated files. Edit the `.adoc` sources and use
 `xref:nodra-config.5.adoc[NODRA-CONFIG(5)]` syntax for cross-references to
@@ -16,6 +18,14 @@ other manual pages. The searchable landing page in `docs/reference/index.html`
 and the generated reference pages share `docs/reference/manual.css` and the
 navigation in `docs/reference/docinfo-header.html`. When adding a topic, point
 its sidebar link and landing-page card to the same generated `.html` page.
+
+`nodra-cli.1.adoc` is the CLI overview and command index; it also documents
+`version` and `help`. Document every other top-level command in
+`nodra-COMMAND.1.adoc`, covering all of its subcommands and aliases. Each
+command page has its own synopsis, description, options, and examples. Keep shared option definitions
+in `docs/reference/partials/` and include them in the applicable pages rather
+than maintaining duplicate source text. Partial files are not standalone
+manual pages; changes to them rebuild the references that include them.
 
 The manual uses a square-edged, monochrome layout. The shared sidebar's
 Appearance selector offers System (the default), Light, and Dark modes.

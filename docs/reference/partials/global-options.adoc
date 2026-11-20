@@ -1,0 +1,29 @@
+Options are shown only with short aliases that the CLI accepts. These global
+options are available to every command.
+
+`--config` _FILE_::
+Use this YAML file for project settings instead of the default project settings
+file.
+
+`--workspace` _DIR_::
+Set the workspace root; defaults to the current directory.
+
+`--format` _FORMAT_::
+Select the result format: `text` or `json`.
+
+`--quiet`::
+Disable progress output while retaining errors and job output.
+
+`--no-color`::
+Disable color while preserving text and Unicode graph characters.
+
+`--non-interactive`::
+Disable interactive features and forbid prompts.
+
+`--storage-root` _DIR_::
+Set the private storage root for persisted runs, logs, and related content.
+
+`--help, -h`::
+Show help for the selected command.
+
+See xref:nodra-cli.1.adoc[NODRA-CLI(1)] for common output, JSON, and exit semantics.

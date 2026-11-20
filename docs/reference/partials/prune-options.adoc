@@ -1,0 +1,15 @@
+`--older-than` _DURATION_::
+Also remove live records older than the specified positive Go duration
+(for example `72h`); integer `d` (24 hours) and `w` (7 days) suffixes are also
+accepted, for example `30d` or `4w`. Expired records are always pruned globally.
+
+`--dry-run`::
+Report removal candidates without pruning records or content. Opening the
+store may initialize directories or migrate a legacy blob layout.
+Reclaimable blob bytes are an estimate; active readers may delay actual
+collection. Reports also count abandoned temporary files eligible for cleanup.
+
+`--yes`::
+Confirm age-based deletion of live records with `--older-than`.
+Required for such deletion in non-interactive mode. Expired cleanup does not
+require confirmation. Age-based pruning is refused while a run is active.

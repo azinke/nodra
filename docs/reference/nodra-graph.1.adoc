@@ -1,0 +1,123 @@
+= nodra-graph(1)
+:doctype: manpage
+:idprefix:
+:idseparator: -
+
+== NAME
+
+nodra-graph - display a current workflow or stored run dependency graph.
+
+== SYNOPSIS
+
+[source,text]
+----
+nod graph [RUN-ID] [OPTIONS]
+----
+
+== DESCRIPTION
+
+`nod graph` resolves the current workflow without executing it or resolving
+runtime secrets. It supports the workflow input flags, including `--file`,
+`--frontend`, `--env`, and `--backend`, and displays what would run with waiting
+states.
+
+`nod graph RUN-ID` instead loads the stored resolved graph with completed
+execution statuses, timings, and the latest attempt's eight-character attempt
+ID, without needing the original workflow file or executables. An unambiguous
+hexadecimal run ID prefix is accepted. Jobs that have not been attempted have
+no execution ID.
+Workflow-specific flags do not affect a stored graph; a warning identifies any
+such flags supplied explicitly. Settings flags can still be validated.
+Both support `--format json`; graph JSON contains a versioned display plan and,
+for an executed run, its result.
+
+=== Child pipelines
+
+Child pipelines started by trigger jobs are nested beneath their trigger job
+in the live, final, and stored graphs. Once started, the trigger shows
+`child run` with the child run's eight-character ID, and each child job shows
+its own attempt ID, usable with `nod log show`. In JSON, a trigger job's `child`
+field holds the child display plan; the result's `children` hold child run
+results. Child attempt IDs also work with `nod inspect`.
+Older stored runs without child display plans still show child jobs from
+completed results, but cannot show their dependencies or stages. Inspection
+can locate the retained root run for older child attempts when that completed
+run is still stored.
+
+=== Stage groups and dependency rails
+
+GitLab graphs show an expanded, vertical list grouped by stage. Stage names and
+job names are preserved without title-casing. Each job lists its actual `needs`;
+tree branches indicate group membership, not additional dependencies.
+Plain graph output and final run summaries include all jobs, without interactive
+controls or hidden-row placeholders. Stage metadata is retained in new stored
+runs; older snapshots without it continue to use dependency rails.
+
+[source,text]
+----
+○ build  0/2 passed · 2 waiting
+  ╭─ ○ build:linux    Waiting
+  ╰─ ○ build:windows  Waiting
+○ test  0/1 passed · 1 waiting
+  ╰─ ○ test           Waiting · needs build:linux
+----
+
+Workflows without stage metadata retain the dependency diagram:
+
+[source,text]
+----
+●  build  Done · 1.4s · id 5e6f7a8b
+│
+●  test   Done · 2.8s · id 1a2b3c4d
+----
+
+Rails are dim; rounded connectors mark forks and joins. Straight pipelines have
+no arrows, boxes, or graph header. The dotted crossing `┊` passes through an
+unrelated dependency lane without joining it. Graphs wider than twelve concurrent
+lanes collapse to explicit `needs` lists. Text status labels preserve meaning
+without color. `--no-color` preserves the Unicode graph, rather than switching
+to ASCII or terminal graphics.
+See xref:nodra-run.1.adoc[NODRA-RUN(1)] for live UI navigation, allowed-failure
+colors and summaries, and job output behavior.
+
+== OPTIONS
+
+=== Workflow options
+
+include::partials/workflow-options.adoc[]
+
+=== Global options
+
+include::partials/global-options.adoc[]
+
+== EXAMPLES
+
+Display the current workflow's waiting jobs without executing them:
+
+[source,sh]
+----
+nod graph
+----
+
+Load a retained run using an unambiguous ID prefix:
+
+[source,sh]
+----
+nod graph 8cff
+----
+
+Resolve a GitLab graph as structured output:
+
+[source,sh]
+----
+nod graph --frontend gitlab --file .gitlab-ci.yml --format json
+----
+
+== SEE ALSO
+
+xref:nodra-cli.1.adoc[NODRA-CLI(1)], xref:nodra-run.1.adoc[NODRA-RUN(1)],
+xref:nodra-plan.1.adoc[NODRA-PLAN(1)], xref:nodra-runs.1.adoc[NODRA-RUNS(1)],
+xref:nodra-inspect.1.adoc[NODRA-INSPECT(1)],
+xref:nodra-log.1.adoc[NODRA-LOG(1)].
+
+include::partials/manual-footer.adoc[]

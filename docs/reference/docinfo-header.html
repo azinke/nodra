@@ -7,6 +7,26 @@
     <a href="nodra-frontends.7.html">Frontends</a>
     <a href="nodra-engine.7.html">Engine</a>
     <a href="nodra-cli.1.html">CLI</a>
+    <details class="command-navigation">
+      <summary>Commands</summary>
+      <div>
+        <a href="nodra-validate.1.html">validate</a>
+        <a href="nodra-plan.1.html">plan</a>
+        <a href="nodra-run.1.html">run</a>
+        <a href="nodra-graph.1.html">graph</a>
+        <a href="nodra-runs.1.html">runs</a>
+        <a href="nodra-inspect.1.html">inspect</a>
+        <a href="nodra-artifact.1.html">artifact</a>
+        <a href="nodra-cache.1.html">cache</a>
+        <a href="nodra-log.1.html">log</a>
+        <a href="nodra-storage.1.html">storage</a>
+        <a href="nodra-workspace.1.html">workspace</a>
+        <a href="nodra-pages.1.html">pages</a>
+        <a href="nodra-runners.1.html">runners</a>
+        <a href="nodra-config.1.html">config</a>
+        <a href="nodra-secret.1.html">secret</a>
+      </div>
+    </details>
     <a href="nodra-config.5.html">Configuration</a>
     <a href="nodra-secrets.7.html">Secrets &amp; trust</a>
     <a href="nodra-storage.7.html">Storage</a>
@@ -57,6 +77,8 @@
     for (const link of document.querySelectorAll(".manual-sidebar a")) {
       if (new URL(link.href).pathname === location.pathname) {
         link.setAttribute("aria-current", "page");
+        const commands = link.closest(".command-navigation");
+        if (commands) commands.open = true;
       }
     }
   })();

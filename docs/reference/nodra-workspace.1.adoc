@@ -1,0 +1,65 @@
+= nodra-workspace(1)
+:doctype: manpage
+:idprefix:
+:idseparator: -
+
+== NAME
+
+nodra-workspace - clean workspaces and container resources of finished runs.
+
+== SYNOPSIS
+
+[source,text]
+----
+nod workspace prune [OPTIONS]
+----
+
+== DESCRIPTION
+
+Manage retained isolated job workspaces and related container resources.
+
+== COMMANDS
+
+=== prune
+
+Removes workspaces, containers, and service networks from finished or abandoned
+runs. Failed workspaces retained for inspection are removed after seven days.
+Workspaces of running invocations are never removed.
+If a job used an unrecorded OCI client context, first verify its containers and
+service networks are removed, then pass `--confirm-stopped` to prune that workspace.
+
+== OPTIONS
+
+`--confirm-stopped`::
+With `prune`, confirm that containers and service networks with an unknown
+runtime context have already been removed. Verify this before supplying the flag.
+
+=== Global options
+
+include::partials/global-options.adoc[]
+
+== EXAMPLES
+
+Clean eligible workspaces and recorded container resources:
+
+[source,sh]
+----
+nod workspace prune
+----
+
+After independently verifying that unknown-context resources are removed,
+allow their workspace cleanup:
+
+[source,sh]
+----
+nod workspace prune --confirm-stopped
+----
+
+== SEE ALSO
+
+xref:nodra-cli.1.adoc[NODRA-CLI(1)], xref:nodra-run.1.adoc[NODRA-RUN(1)],
+xref:nodra-runners.1.adoc[NODRA-RUNNERS(1)],
+xref:nodra-storage.1.adoc[NODRA-STORAGE(1)],
+xref:nodra-engine.7.adoc[NODRA-ENGINE(7)].
+
+include::partials/manual-footer.adoc[]

@@ -1,0 +1,108 @@
+= nodra-storage(1)
+:doctype: manpage
+:idprefix:
+:idseparator: -
+
+== NAME
+
+nodra-storage - report private storage usage and prune retained records.
+
+== SYNOPSIS
+
+[source,text]
+----
+nod storage stats [OPTIONS]
+nod storage prune [OPTIONS]
+----
+
+== DESCRIPTION
+
+Inspect retention and disk usage or maintain the private content store.
+See xref:nodra-storage.7.adoc[NODRA-STORAGE(7)] for the storage model.
+
+== COMMANDS
+
+=== stats
+
+Shows record counts, age and expiry information, logical blob bytes, unique
+blob bytes, record-file bytes, temporary-file bytes, and total stored bytes.
+Expired records are included in the report and are not deleted by this command.
+Orphan blobs and records whose blob is missing are counted separately.
+Per-kind unique bytes can overlap because the same blob may be shared across
+kinds; total unique bytes count each stored blob once.
+Opening the store may initialize its directories or migrate a legacy blob layout.
+
+=== prune
+
+Removes expired records across all kinds and collects unreferenced content.
+Store access also performs expired-record cleanup. `--older-than DURATION`
+additionally removes live records older than the duration (for example `4w`,
+`30d`, or `72h`); this destructive operation requires confirmation, or `--yes`
+in non-interactive mode. Repeat `--kind log|run|artifact|cache|pages` to limit
+only the age-based removal; expired cleanup remains global.
+
+`--dry-run` reports record counts, eligible abandoned temporary files, and
+estimated reclaimable blob bytes without pruning records or content.
+Opening the store may initialize directories or migrate a legacy blob layout.
+Age-based pruning is refused while a run is active.
+Logs and run snapshots are independent: pruning one may make `inspect`, `graph`,
+or `artifact extract` unavailable even if related records remain.
+Dry-run output also counts abandoned temporary files eligible for cleanup.
+
+`log prune` has the same behavior. `artifact prune`, `cache prune`, and
+`pages prune` fix the kind used for additional age-based removal and do not
+accept `--kind`. `pages prune` additionally removes superseded deployments.
+
+== OPTIONS
+
+=== Pruning options (prune only)
+
+include::partials/prune-options.adoc[]
+
+`--kind` _KIND_::
+With `prune`, limit age-based removal to one or more logical kinds: `log`,
+`run`, `artifact`, `cache`, or `pages`. May be repeated. Expired-record cleanup
+is not limited by this option.
+
+=== Global options (all subcommands)
+
+include::partials/global-options.adoc[]
+
+== EXAMPLES
+
+Report storage usage without pruning:
+
+[source,sh]
+----
+nod storage stats
+----
+
+Inspect a particular storage root in machine-readable form:
+
+[source,sh]
+----
+nod storage stats --storage-root /private/nod --format json
+----
+
+Preview expired cleanup and age-based removal of caches older than four weeks:
+
+[source,sh]
+----
+nod storage prune --older-than 4w --kind cache --dry-run
+----
+
+Confirm age-based removal of both logs and run snapshots:
+
+[source,sh]
+----
+nod storage prune --older-than 30d --kind log --kind run --yes --non-interactive
+----
+
+== SEE ALSO
+
+xref:nodra-cli.1.adoc[NODRA-CLI(1)], xref:nodra-log.1.adoc[NODRA-LOG(1)],
+xref:nodra-artifact.1.adoc[NODRA-ARTIFACT(1)],
+xref:nodra-cache.1.adoc[NODRA-CACHE(1)], xref:nodra-pages.1.adoc[NODRA-PAGES(1)],
+xref:nodra-storage.7.adoc[NODRA-STORAGE(7)].
+
+include::partials/manual-footer.adoc[]

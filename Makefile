@@ -9,6 +9,7 @@ SIDEBAR := $(REFERENCE_DIR)/docinfo-header.html
 DOCS_DIR := build/docs
 MAN_DIR := build/man
 REFERENCE_NAMES := $(basename $(notdir $(wildcard $(REFERENCE_DIR)/nodra-*.adoc)))
+REFERENCE_PARTIALS := $(wildcard $(REFERENCE_DIR)/partials/*.adoc)
 HTML_PAGES := $(addprefix $(DOCS_DIR)/,$(addsuffix .html,$(REFERENCE_NAMES)))
 MAN_PAGES := $(addprefix $(MAN_DIR)/,$(REFERENCE_NAMES))
 
@@ -32,10 +33,10 @@ $(DOCS_DIR)/index.html: $(REFERENCE_DIR)/index.html $(SIDEBAR) Makefile | $(DOCS
 $(DOCS_DIR)/manual.css: $(REFERENCE_DIR)/manual.css | $(DOCS_DIR)
 	cp "$<" "$@"
 
-$(HTML_PAGES): $(DOCS_DIR)/%.html: $(REFERENCE_DIR)/%.adoc $(SIDEBAR) Makefile | $(DOCS_DIR)
+$(HTML_PAGES): $(DOCS_DIR)/%.html: $(REFERENCE_DIR)/%.adoc $(REFERENCE_PARTIALS) $(SIDEBAR) Makefile | $(DOCS_DIR)
 	$(ASCIIDOCTOR) --failure-level=WARN -b html5 -d article -a role=reference-page \
 		-a docinfo=shared-header -a toc -a nofooter -a webfonts! \
 		-a stylesheet=manual.css -a linkcss -a copycss! -o "$@" "$<"
 
-$(MAN_PAGES): $(MAN_DIR)/%: $(REFERENCE_DIR)/%.adoc Makefile | $(MAN_DIR)
+$(MAN_PAGES): $(MAN_DIR)/%: $(REFERENCE_DIR)/%.adoc $(REFERENCE_PARTIALS) Makefile | $(MAN_DIR)
 	$(ASCIIDOCTOR) --failure-level=WARN -b manpage -o "$@" "$<"

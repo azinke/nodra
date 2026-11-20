@@ -45,7 +45,7 @@
         </a>
         <a class="card" id="cli" href="nodra-cli.1.html" data-search="cli command line configuration settings output progress exit codes">
           <div class="card-top"><span class="section">NODRA-CLI(1)</span><span class="arrow" aria-hidden="true">↗</span></div>
-          <h3>Command-line interface</h3><p>Commands, configuration, interaction, output streams, and exit behavior.</p>
+          <h3>Command-line interface</h3><p>Command index, shared options, output streams, and exit behavior. Each command has a dedicated reference with examples.</p>
         </a>
         <a class="card" id="config" href="nodra-config.5.html" data-search="configuration settings yaml flags environment paths">
           <div class="card-top"><span class="section">NODRA-CONFIG(5)</span><span class="arrow" aria-hidden="true">↗</span></div>
@@ -62,6 +62,69 @@
         <a class="card" id="development" href="nodra-development.7.html" data-search="development packages tests validation roadmap decisions risks open questions">
           <div class="card-top"><span class="section">NODRA-DEVELOPMENT(7)</span><span class="arrow" aria-hidden="true">↗</span></div>
           <h3>Development &amp; roadmap</h3><p>Package guidance, acceptance criteria, decisions, risks, and open questions.</p>
+        </a>
+      </section>
+      <h2>Command references</h2>
+      <section class="grid" aria-label="Command references">
+        <a class="card" href="nodra-validate.1.html" data-search="cli validate workflow json gitlab">
+          <div class="card-top"><span class="section">NODRA-VALIDATE(1)</span></div>
+          <h3>nod validate</h3><p>Check a workflow without running jobs.</p>
+        </a>
+        <a class="card" href="nodra-plan.1.html" data-search="cli plan workflow jobs dependencies">
+          <div class="card-top"><span class="section">NODRA-PLAN(1)</span></div>
+          <h3>nod plan</h3><p>Resolve a workflow and select jobs and dependencies.</p>
+        </a>
+        <a class="card" href="nodra-run.1.html" data-search="cli run jobs retry approve concurrency pages output progress">
+          <div class="card-top"><span class="section">NODRA-RUN(1)</span></div>
+          <h3>nod run</h3><p>Execute workflows, retry jobs, and browse live output.</p>
+        </a>
+        <a class="card" href="nodra-graph.1.html" data-search="cli graph dependencies stages stored runs">
+          <div class="card-top"><span class="section">NODRA-GRAPH(1)</span></div>
+          <h3>nod graph</h3><p>Display a current workflow or retained run graph.</p>
+        </a>
+        <a class="card" href="nodra-runs.1.html" data-search="cli runs list all projects workspace history">
+          <div class="card-top"><span class="section">NODRA-RUNS(1)</span></div>
+          <h3>nod runs</h3><p>List retained runs for one workspace or all projects.</p>
+        </a>
+        <a class="card" href="nodra-inspect.1.html" data-search="cli inspect attempt status image artifacts">
+          <div class="card-top"><span class="section">NODRA-INSPECT(1)</span></div>
+          <h3>nod inspect</h3><p>Inspect a retained job attempt and its artifacts.</p>
+        </a>
+        <a class="card" href="nodra-artifact.1.html" data-search="cli artifact extract prune output force retention">
+          <div class="card-top"><span class="section">NODRA-ARTIFACT(1)</span></div>
+          <h3>nod artifact</h3><p>Extract or prune stored job artifacts.</p>
+        </a>
+        <a class="card" href="nodra-cache.1.html" data-search="cli cache extract remove prune key">
+          <div class="card-top"><span class="section">NODRA-CACHE(1)</span></div>
+          <h3>nod cache</h3><p>Extract, remove, or prune workspace caches.</p>
+        </a>
+        <a class="card" href="nodra-log.1.html" data-search="cli log show prune attempt interactive viewer">
+          <div class="card-top"><span class="section">NODRA-LOG(1)</span></div>
+          <h3>nod log</h3><p>Read job-attempt logs and prune private storage.</p>
+        </a>
+        <a class="card" href="nodra-storage.1.html" data-search="cli storage stats prune retention older-than dry-run kind">
+          <div class="card-top"><span class="section">NODRA-STORAGE(1)</span></div>
+          <h3>nod storage</h3><p>Report storage usage and prune expired content.</p>
+        </a>
+        <a class="card" href="nodra-workspace.1.html" data-search="cli workspace prune containers networks confirm-stopped">
+          <div class="card-top"><span class="section">NODRA-WORKSPACE(1)</span></div>
+          <h3>nod workspace</h3><p>Clean finished or abandoned execution workspaces.</p>
+        </a>
+        <a class="card" href="nodra-pages.1.html" data-search="cli pages list ls serve remove prune https deployments">
+          <div class="card-top"><span class="section">NODRA-PAGES(1)</span></div>
+          <h3>nod pages</h3><p>List, serve, remove, and prune local Pages sites.</p>
+        </a>
+        <a class="card" href="nodra-runners.1.html" data-search="cli runners leases recover confirm-stopped">
+          <div class="card-top"><span class="section">NODRA-RUNNERS(1)</span></div>
+          <h3>nod runners</h3><p>List and recover shared runner-pool allocations.</p>
+        </a>
+        <a class="card" href="nodra-config.1.html" data-search="cli config show set settings show-origin">
+          <div class="card-top"><span class="section">NODRA-CONFIG(1)</span></div>
+          <h3>nod config</h3><p>Inspect effective settings or update user settings.</p>
+        </a>
+        <a class="card" href="nodra-secret.1.html" data-search="cli secret set list ls remove rm keyring scope">
+          <div class="card-top"><span class="section">NODRA-SECRET(1)</span></div>
+          <h3>nod secret</h3><p>Store, list, and remove keyring secrets.</p>
         </a>
       </section>
       <p id="empty" role="status">No references match that search.</p>

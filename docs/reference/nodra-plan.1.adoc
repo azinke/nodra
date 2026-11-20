@@ -1,0 +1,63 @@
+= nodra-plan(1)
+:doctype: manpage
+:idprefix:
+:idseparator: -
+
+== NAME
+
+nodra-plan - resolve a workflow and its selected jobs.
+
+== SYNOPSIS
+
+[source,text]
+----
+nod plan [JOB-NAME...] [OPTIONS]
+----
+
+== DESCRIPTION
+
+Resolves the workflow and optionally limits the plan to the named jobs and
+their dependencies. With no job names, plans the whole workflow.
+Plan JSON contains selected jobs and backend names; `timeout++_++ns` is the
+normalized duration in nanoseconds. Source manifests record absolute identities
+and SHA-256 digests.
+
+Resolved cache keys are recomputed from the current workflow, variables, and
+key files, not retrieved from retained runs. Keys built from per-run values
+such as `CI++_++PIPELINE++_++ID` cannot be rediscovered this way.
+See xref:nodra-cache.1.adoc[NODRA-CACHE(1)].
+For a dependency diagram, use xref:nodra-graph.1.adoc[NODRA-GRAPH(1)].
+
+== OPTIONS
+
+=== Workflow options
+
+include::partials/workflow-options.adoc[]
+
+=== Global options
+
+include::partials/global-options.adoc[]
+
+== EXAMPLES
+
+Plan a named job and its dependencies as structured output:
+
+[source,sh]
+----
+nod plan report --file examples/workflow.json --format json
+----
+
+Resolve the complete GitLab workflow with an explicit ref:
+
+[source,sh]
+----
+nod plan --frontend gitlab --file .gitlab-ci.yml --ref main
+----
+
+== SEE ALSO
+
+xref:nodra-cli.1.adoc[NODRA-CLI(1)], xref:nodra-validate.1.adoc[NODRA-VALIDATE(1)],
+xref:nodra-run.1.adoc[NODRA-RUN(1)], xref:nodra-graph.1.adoc[NODRA-GRAPH(1)],
+xref:nodra-cache.1.adoc[NODRA-CACHE(1)].
+
+include::partials/manual-footer.adoc[]

@@ -1,0 +1,70 @@
+= nodra-runners(1)
+:doctype: manpage
+:idprefix:
+:idseparator: -
+
+== NAME
+
+nodra-runners - list and recover shared runner pool allocations.
+
+== SYNOPSIS
+
+[source,text]
+----
+nod runners leases [OPTIONS]
+nod runners recover LEASE-ID --confirm-stopped [OPTIONS]
+----
+
+== DESCRIPTION
+
+Inspect or recover shared runner allocations.
+See xref:nodra-engine.7.adoc[NODRA-ENGINE(7)] for runner pool behavior.
+
+== COMMANDS
+
+=== leases
+
+Lists shared pool allocations, including inactive allocations retained after
+an interruption or an unconfirmed cleanup.
+
+=== recover LEASE-ID
+
+Releases an inactive retained allocation. First verify that its jobs, processes,
+and containers have stopped; `--confirm-stopped` is mandatory.
+Active leases cannot be recovered. Use `nod runners leases` to find lease IDs.
+
+== OPTIONS
+
+`--confirm-stopped`::
+With `recover`, required confirmation that the allocation's jobs, containers,
+and processes have stopped. This flag does not stop them.
+
+=== Global options (all subcommands)
+
+include::partials/global-options.adoc[]
+
+== EXAMPLES
+
+List active and retained allocations, or retrieve their identifiers as JSON:
+
+[source,sh]
+----
+nod runners leases
+nod runners leases --format json
+----
+
+After verifying all associated execution has stopped, release the selected
+inactive allocation (replace `LEASE-ID` with its listed ID):
+
+[source,sh]
+----
+nod runners recover LEASE-ID --confirm-stopped
+----
+
+== SEE ALSO
+
+xref:nodra-cli.1.adoc[NODRA-CLI(1)], xref:nodra-run.1.adoc[NODRA-RUN(1)],
+xref:nodra-workspace.1.adoc[NODRA-WORKSPACE(1)],
+xref:nodra-engine.7.adoc[NODRA-ENGINE(7)].
+
+include::partials/manual-footer.adoc[]

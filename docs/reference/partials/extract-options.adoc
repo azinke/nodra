@@ -1,0 +1,8 @@
+`--output` _DIR_::
+Select the required destination directory. Relative paths resolve from the
+invocation directory, not `--workspace`. The directory is created when necessary.
+
+`--force`::
+Allow replacing existing files. Directories are never replaced with files.
+Extraction is not an all-files transaction: on failure, files extracted
+earlier may remain.

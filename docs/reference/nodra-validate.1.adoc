@@ -1,0 +1,55 @@
+= nodra-validate(1)
+:doctype: manpage
+:idprefix:
+:idseparator: -
+
+== NAME
+
+nodra-validate - check a workflow without running jobs.
+
+== SYNOPSIS
+
+[source,text]
+----
+nod validate [OPTIONS]
+----
+
+== DESCRIPTION
+
+Checks a workflow without running jobs. The CLI supports provider-neutral JSON
+and a bounded GitLab CI frontend; unsupported execution capabilities fail
+closed and harmless omissions are reported as warnings.
+Use xref:nodra-plan.1.adoc[NODRA-PLAN(1)] to examine selected jobs and dependencies.
+
+== OPTIONS
+
+=== Workflow options
+
+include::partials/workflow-options.adoc[]
+
+=== Global options
+
+include::partials/global-options.adoc[]
+
+== EXAMPLES
+
+Validate a provider-neutral workflow:
+
+[source,sh]
+----
+nod validate --file examples/workflow.json
+----
+
+Check supported GitLab CI syntax without running its jobs:
+
+[source,sh]
+----
+nod validate --frontend gitlab --file .gitlab-ci.yml
+----
+
+== SEE ALSO
+
+xref:nodra-cli.1.adoc[NODRA-CLI(1)], xref:nodra-plan.1.adoc[NODRA-PLAN(1)],
+xref:nodra-run.1.adoc[NODRA-RUN(1)], xref:nodra-frontends.7.adoc[NODRA-FRONTENDS(7)].
+
+include::partials/manual-footer.adoc[]

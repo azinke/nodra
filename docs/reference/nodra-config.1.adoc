@@ -1,0 +1,78 @@
+= nodra-config(1)
+:doctype: manpage
+:idprefix:
+:idseparator: -
+
+== NAME
+
+nodra-config - display effective settings or update a user setting.
+
+== SYNOPSIS
+
+[source,text]
+----
+nod config show [OPTIONS]
+nod config set KEY VALUE [OPTIONS]
+----
+
+== DESCRIPTION
+
+Inspect or update non-secret settings.
+See xref:nodra-config.5.adoc[NODRA-CONFIG(5)] for supported keys, values, and
+configuration sources.
+
+== COMMANDS
+
+=== show
+
+Displays effective settings. Use `--show-origin` to include their origins.
+Project settings, environment variables, and flags can override user settings;
+the displayed settings reflect that precedence.
+
+=== set KEY VALUE
+
+Updates a user setting atomically; it never changes project settings.
+Project settings, environment variables, and flags can override the updated
+value; use `nod config show --show-origin` to inspect the effective settings
+and their origins. Use `nod secret set` rather than configuration settings
+to store secrets.
+
+== OPTIONS
+
+`--show-origin`::
+With `show`, include the origin of each effective setting.
+
+=== Global options (all subcommands)
+
+include::partials/global-options.adoc[]
+
+== EXAMPLES
+
+Include effective setting origins in structured output:
+
+[source,sh]
+----
+nod config show --show-origin --format json
+----
+
+Set the user-default parallel job limit:
+
+[source,sh]
+----
+nod config set concurrency 4
+----
+
+Set the private storage location, then check effective origins:
+
+[source,sh]
+----
+nod config set storage.root /private/nod
+nod config show --show-origin
+----
+
+== SEE ALSO
+
+xref:nodra-cli.1.adoc[NODRA-CLI(1)], xref:nodra-secret.1.adoc[NODRA-SECRET(1)],
+xref:nodra-config.5.adoc[NODRA-CONFIG(5)].
+
+include::partials/manual-footer.adoc[]

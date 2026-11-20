@@ -1,0 +1,236 @@
+= nodra-run(1)
+:doctype: manpage
+:idprefix:
+:idseparator: -
+
+== NAME
+
+nodra-run - execute a workflow or selected jobs.
+
+== SYNOPSIS
+
+[source,text]
+----
+nod run [JOB-NAME...] [OPTIONS]
+----
+
+== DESCRIPTION
+
+Executes the selected jobs, or the whole workflow when no jobs are named.
+Dependencies are included in the selection.
+Provider-neutral JSON and supported GitLab CI YAML share the workflow model.
+The legacy backend uses Podman or Docker for GitLab image jobs and local
+processes otherwise. Explicit runner profiles can select shell or OCI execution
+for either frontend. Local commands and OCI containers run with caller-controlled
+permissions, without sandboxing.
+
+=== Output and interaction
+
+Normal runs show job names and aligned status text, separately from the
+dependency diagram. On supported terminals, circles are green for success, red
+for failure, and amber (ANSI palette 214) for jobs that fail but are configured
+to allow failure (also labeled explicitly). These are ordinary text glyphs,
+not emoji: `○` waiting, `⠋` running, and `●` finished. Pending, manual, skipped,
+and canceled jobs have distinct status labels; dependency conditions other than
+success are annotated on the graph.
+
+GitLab runs group jobs vertically by their declared stages, using the exact
+stage names and stage order from the CI YAML (or GitLab's default stages when
+omitted). Group summaries count all members, including jobs outside the visible
+window. Allowed failures are counted as warnings rather than failures; a stage
+with warnings but no blocking failure uses an amber finished circle.
+A successful run with an allowed failure displays `warning` in its final text
+summary. Its engine/JSON outcome remains `success`, and its exit status remains 0.
+
+On interactive terminals, arrow keys, Page Up/Down, and Home/End navigate the
+bounded job list; Enter collapses or expands the selected job's stage. Hidden
+children are not rendered. Navigation keeps the selected viewport stable as job
+statuses change instead of continuing to follow running jobs automatically.
+Stage groups show membership, not execution barriers: explicit `needs` still
+controls eligibility independently of stage grouping. Grouped live views show
+status rows rather than inline log tails; use F2 for full output.
+Final summaries retain failed-job output and log commands.
+Run status rows omit dependency lists; use
+xref:nodra-inspect.1.adoc[NODRA-INSPECT(1)] for job details or
+xref:nodra-graph.1.adoc[NODRA-GRAPH(1)] for the dependency graph.
+
+Text terminals use a bounded live job/output window with the spinner
+`⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏`. Ungrouped running jobs show up to five recent log
+lines. Each successful job's output window clears automatically, leaving its
+name and final status visible, including in the final run summary. Failures
+retain the last five output lines and log commands; skipped/blocked, manual,
+and canceled jobs also remain visible. Successful jobs retain their status row
+without output or log commands. Elapsed time sums execution time across retries,
+excluding queue time; retry counts appear only after a retry.
+Each attempt has a distinct ID; retries do not reuse IDs. Job status rows include
+the latest attempt's eight-character ID, including on success. Use it with
+`nod log show ID` to retrieve that attempt's output, or `nod inspect ID` for its
+details and dependencies. Inspection reports the selected attempt, even when
+the job subsequently retried.
+
+[source,text]
+----
+Run 8cffec788e: failed
+  ●  test     Failed · exit 1 · 2.8s · id 1a2b3c4d
+     auth.test.ts:42 - expected 200, received 401
+     log: nod log show 1a2b3c4d
+  ○  publish  Blocked by test
+----
+
+While a run is active, `F2` opens full output in a separate scrollable terminal
+screen. Arrow keys, Page Up/Down, Home/End navigate; `F2`, `q`, or Esc returns to
+the run. Output is spooled to a private temporary file, not retained unboundedly
+in memory; the spool is removed and terminal input restored on completion.
+This viewer requires supported terminal input/output and is disabled by
+`--non-interactive`, `--quiet`, `--verbose`, and JSON output. Runs still exit
+normally on failure; use `nod log show ID` to browse afterward.
+
+`nod run --verbose` (`-v`) disables animation and streams *all* sanitized job
+output live, with job/attempt labels, without clearing or truncating it.
+Retries retain their own output. Interleaved partial lines are separated and
+relabeled so concurrent jobs remain identifiable. Default tails indicate
+truncated lines as well as omitted lines. The live window is clamped to terminal
+dimensions and falls back to streaming on a single-row terminal.
+Complete, secret-redacted and terminal-sanitized logs are persisted for every
+attempt, including empty logs, failures, retries, and cancellation.
+Redirecting either output stream disables animation and ANSI output;
+nonterminal job output streams directly with backpressure rather than growing
+an in-memory log. Use `2++>++tools.log` to capture full tool output in a
+caller-owned file. `--quiet` disables progress but retains errors and job output.
+Windows console cursor rendering enables virtual-terminal processing and
+restores the original mode; unsupported consoles fall back to plaintext
+streaming. `--no-color` disables colors while preserving Unicode connectors and
+status text; redirected output never includes reporter-generated ANSI.
+Ordinary commands never prompt; `--non-interactive` also disables viewer key
+handling. Job terminal escapes and control characters are sanitized in every
+output mode.
+
+Run JSON data includes each job's status, allowed failure flag, and attempt
+IDs/numbers/exit codes and `duration++_++ns` execution timing.
+See xref:nodra-cli.1.adoc[NODRA-CLI(1)] for the common JSON envelope and exit codes.
+
+=== Child pipelines and dependency graphs
+
+Child pipelines started by trigger jobs are nested beneath their trigger job
+in the live, final, and stored graphs. Once started, the trigger shows
+`child run` with the child run's eight-character ID, and each child job shows
+its own attempt ID, usable with `nod log show` and `nod inspect`.
+In JSON, a trigger job's `child` field holds the child display plan; the
+result's `children` hold child run results.
+Plain graph output and final run summaries include all jobs, without interactive
+controls or hidden-row placeholders. For stage grouping, dependency rails,
+and compatibility with older snapshots, see
+xref:nodra-graph.1.adoc[NODRA-GRAPH(1)].
+
+== OPTIONS
+
+=== Run options
+
+`--verbose, -v`::
+Stream all sanitized job output continuously instead of showing an animated,
+bounded output tail.
+
+`--concurrency` _COUNT_::
+Set the maximum number of parallel jobs; `0` uses the available processor count
+(`GOMAXPROCS`).
+
+`--approve` _JOB_::
+Explicitly approve a manual job by name; may be repeated.
+
+`--retry`::
+Retry failed and manual jobs from the latest retained run matching this
+workspace, frontend, and workflow file. Successful jobs are reused, including
+their retained artifacts. Manual jobs still require `--approve` for this run.
+If the latest matching run is incomplete or has no failed or manual jobs, the
+command fails rather than falling back to an older run. Skipped jobs remain
+skipped and do not by themselves prevent success; canceled jobs remain canceled.
+A successful job remains reused even if its dependencies are retried; use a
+fresh run when its outputs need to be recomputed. In shared workspace mode,
+reuse does not restore files written by the original job. This option does not
+change ordinary `nod run` behavior.
+
+`--retry-from` _RUN-ID_::
+Use the specified retained run as the retry source instead of selecting the
+latest matching run. The current workflow and execution context must match the
+source run. Each retry creates a new run; it does not modify the source.
+Child-pipeline runs cannot currently be retried.
+
+`--grace-period` _DURATION_::
+Set the time allowed for a job to stop after cancellation, for example `2s`.
+
+`--isolation` _MODE_::
+Select job workspace handling: `isolated` gives each attempt a private copy;
+`shared` uses the workspace directly.
+
+`--workspace-seed` _MODE_::
+Choose the contents of isolated workspaces: `copy`, `git` (tracked and unignored
+files), or `empty`.
+
+`--keep-failed-workspaces`::
+Keep failed-attempt workspaces for inspection; retained workspaces are eventually
+removed by pruning.
+
+`--security-opt` _VALUE_::
+Pass `--security-opt` _VALUE_ to every job, service and cleanup container
+(repeatable), for example `label=disable`. On SELinux hosts the workspace mount
+is relabeled with the shared `z` option by default; `label=disable` skips the
+relabel and runs containers unconfined instead. Runtimes refuse to relabel
+system directories and the home directory, so a shared workspace there fails
+before starting; use isolation, a subdirectory, or `label=disable`.
+
+=== Workflow options
+
+include::partials/workflow-options.adoc[]
+
+=== Global options
+
+include::partials/global-options.adoc[]
+
+== EXAMPLES
+
+Run a selected job and its dependencies with two parallel jobs:
+
+[source,sh]
+----
+nod run report --file examples/workflow.json --concurrency 2
+----
+
+Stream the full output of a GitLab workflow:
+
+[source,sh]
+----
+nod run --frontend gitlab --file .gitlab-ci.yml --verbose
+----
+
+Save the structured result separately from job output:
+
+[source,sh]
+----
+nod run --file examples/workflow.json --quiet --format json >result.json
+----
+
+Retry failed jobs from the latest matching run:
+
+[source,sh]
+----
+nod run --file examples/workflow.json --retry
+----
+
+Deploy successful Pages jobs locally, then view them:
+
+[source,sh]
+----
+nod run --frontend gitlab --file .gitlab-ci.yml --pages --isolation isolated
+nod pages serve
+----
+
+== SEE ALSO
+
+xref:nodra-cli.1.adoc[NODRA-CLI(1)], xref:nodra-plan.1.adoc[NODRA-PLAN(1)],
+xref:nodra-graph.1.adoc[NODRA-GRAPH(1)], xref:nodra-inspect.1.adoc[NODRA-INSPECT(1)],
+xref:nodra-log.1.adoc[NODRA-LOG(1)], xref:nodra-runs.1.adoc[NODRA-RUNS(1)],
+xref:nodra-pages.1.adoc[NODRA-PAGES(1)],
+xref:nodra-workspace.1.adoc[NODRA-WORKSPACE(1)],
+xref:nodra-engine.7.adoc[NODRA-ENGINE(7)].
+
+include::partials/manual-footer.adoc[]

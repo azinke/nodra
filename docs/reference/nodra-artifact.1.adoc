@@ -1,0 +1,90 @@
+= nodra-artifact(1)
+:doctype: manpage
+:idprefix:
+:idseparator: -
+
+== NAME
+
+nodra-artifact - extract and prune stored job-attempt artifacts.
+
+== SYNOPSIS
+
+[source,text]
+----
+nod artifact extract ATTEMPT-ID --output DIR [OPTIONS]
+nod artifact prune [OPTIONS]
+----
+
+== DESCRIPTION
+
+Manage retained artifacts in the private content store.
+
+== COMMANDS
+
+=== extract ATTEMPT-ID
+
+Extracts one attempt's stored artifact files into the required `--output DIR`,
+creating the directory when necessary. Accepts the same attempt ID or unique
+prefix as `inspect` and `log show`. Original relative paths and executable bits
+are preserved; no ZIP archive is involved. Existing files are rejected unless
+`--force` is supplied. Missing, expired, or corrupt artifacts fail explicitly.
+Attempt logs retain their artifact scope, so extraction works from another
+workspace without loading the original workflow, including child-pipeline jobs.
+
+=== prune
+
+Alias for `storage prune --kind artifact`. Expired records of every kind are
+still removed; the fixed artifact kind limits only additional age-based removal.
+Artifact manifests and their file records are pruned together.
+Unreferenced content is collected. Logs and run snapshots are independent:
+pruning related records can make inspection or artifact extraction unavailable.
+See xref:nodra-storage.1.adoc[NODRA-STORAGE(1)] for shared maintenance semantics.
+
+== OPTIONS
+
+=== Extraction options (extract only)
+
+include::partials/extract-options.adoc[]
+
+=== Pruning options (prune only)
+
+include::partials/prune-options.adoc[]
+
+The kind is fixed to `artifact`; `artifact prune` does not accept `--kind`.
+
+=== Global options (all subcommands)
+
+include::partials/global-options.adoc[]
+
+== EXAMPLES
+
+Extract a retained attempt's artifacts:
+
+[source,sh]
+----
+nod artifact extract 1a2b3c4d --output ./artifacts
+----
+
+Explicitly replace existing destination files:
+
+[source,sh]
+----
+nod artifact extract 1a2b3c4d --output ./artifacts --force
+----
+
+Preview expired cleanup and artifacts older than four weeks, then confirm
+the age-based deletion:
+
+[source,sh]
+----
+nod artifact prune --older-than 4w --dry-run
+nod artifact prune --older-than 4w --yes --non-interactive
+----
+
+== SEE ALSO
+
+xref:nodra-cli.1.adoc[NODRA-CLI(1)], xref:nodra-inspect.1.adoc[NODRA-INSPECT(1)],
+xref:nodra-log.1.adoc[NODRA-LOG(1)], xref:nodra-storage.1.adoc[NODRA-STORAGE(1)],
+xref:nodra-storage.7.adoc[NODRA-STORAGE(7)].
+
+include::partials/manual-footer.adoc[]

@@ -1,0 +1,93 @@
+These options are accepted by `validate`, `plan`, `run`, and `graph`.
+Workflow-specific flags do not affect `graph RUN-ID`.
+
+`--file` _FILE_::
+Read the workflow from this file; this is separate from the settings file.
+Relative paths are resolved from the invocation directory; `--workspace`
+affects only the default workflow path.
+
+`--frontend` _FORMAT_::
+Select the workflow format: `json` or `gitlab`.
+
+`--shell` _EXECUTABLE_::
+Set the script shell executable for GitLab workflows; defaults to `sh`.
+
+`--backend` _BACKEND_::
+Select the execution backend; `local` is supported.
+
+`--runners` _FILE_::
+Replace the optional user-default runner file with this explicitly trusted
+YAML file. Relative paths are resolved from the workspace; an explicitly empty
+value disables runner profiles.
+
+`--gitlab-url` _URL_::
+Set the GitLab HTTPS instance URL; defaults to `https://gitlab.com`.
+This does not by itself trust configuration sources.
+
+`--source-host` _HOST_::
+Explicitly trust an HTTPS configuration-source host; may be repeated.
+
+`--gitlab-token-env` _NAME_::
+Name the environment variable containing the GitLab source credential.
+
+`--gitlab-template-ref` _SHA_::
+Pin bundled GitLab CI templates to a commit SHA.
+
+`--offline`::
+Forbid fetching remote sources. JSON workflows always use local input.
+
+`--secret-provider` _PROVIDER_::
+Select `keyring` or `env` for workflow secrets; providers do not fall back to
+one another.
+
+`--secret-env` _MAPPING_::
+Map an approved secret reference to an environment variable as
+`SCOPE/NAME=ENV++_++VAR`; may be repeated.
+
+`--secret-grant` _GRANT_::
+Approve a job secret binding as `JOB/BINDING=SCOPE/NAME`; may be repeated.
+
+`--child-secret-grant` _GRANT_::
+Approve a direct child-workflow binding as `TRIGGER/JOB/BINDING=SCOPE/NAME`;
+may be repeated.
+
+`--env` _ASSIGNMENT_::
+Set a non-secret runtime variable as `NAME=VALUE`; may be repeated.
+
+`--input` _ASSIGNMENT_::
+Set a GitLab pipeline input as `NAME=YAML++_++VALUE`; may be repeated.
+
+`--ref` _REF_::
+Set the GitLab ref used to evaluate context-dependent rules. Without it,
+the GitLab frontend uses the checked-out Git branch, or the single tag at a
+detached `HEAD`, when available, unless `--no-git-context` is set.
+
+`--event` _SOURCE_::
+Set the GitLab event source used to evaluate context-dependent rules.
+
+`--changed-path` _PATH_::
+Supply a changed repository path for GitLab `rules:changes`; may be repeated.
+
+`--compare-to-changes` _MAPPING_::
+Supply a changed path for a GitLab `compare++_++to` ref as `REF=PATH`;
+may be repeated.
+
+`--no-git-context`::
+Do not derive GitLab commit variables, such as `CI++_++COMMIT++_++SHA` and
+`CI++_++COMMIT++_++BRANCH`, from local Git metadata. Context-dependent rules then
+rely only on `--ref`, `--event`, and `--env`. Equivalent to the
+`no++_++git++_++context` setting (`NOD++_++NO++_++GIT++_++CONTEXT`).
+
+`--pages-url` _URL_::
+Set the local base URL exposed as GitLab's `CI++_++PAGES++_++URL`; the default
+is `http://localhost:8080/`, matching `nod pages serve`. For a custom listener
+or base path (including HTTPS), set this to the corresponding URL.
+`CI++_++PAGES++_++HOSTNAME` is derived from its host.
+
+`--pages`::
+Deploy GitLab Pages (or JSON `pages`) jobs locally after a successful attempt,
+for viewing with `nod pages serve`. Accepted on all workflow commands, but
+only `run` deploys sites. Off by default; Pages jobs still run without it,
+but no site is deployed or replaced and a warning is reported.
+Deployment requires isolated workspaces. Replaced deployments are hidden by
+a durable generation record and their archives are pruned after the run.

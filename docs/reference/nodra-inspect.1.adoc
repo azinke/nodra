@@ -1,0 +1,63 @@
+= nodra-inspect(1)
+:doctype: manpage
+:idprefix:
+:idseparator: -
+
+== NAME
+
+nodra-inspect - inspect a retained job attempt.
+
+== SYNOPSIS
+
+[source,text]
+----
+nod inspect ATTEMPT-ID [OPTIONS]
+----
+
+== DESCRIPTION
+
+Displays a retained job attempt's status, exit code, duration (when the run
+result is available), backend, configured job image reference (when present),
+policies, and full dependency list. The image is the resolved reference, not an
+image digest; it appears as `data.job.image` in JSON. Runs recorded before image
+references were retained do not have this field.
+
+Lists the original workspace-relative paths and sizes recorded for that exact
+attempt when its artifact manifest is retained; artifact files are stored in
+the private content store, not at those paths on disk. Missing or expired
+artifacts are reported as unavailable.
+
+Accepts the same attempt ID or unambiguous hexadecimal prefix as `log show`.
+Requires the retained run snapshot and does not read the original workflow file.
+Inspection reports the selected attempt, even when the job subsequently retried.
+Child attempt IDs are accepted. For older child attempts, inspection can locate
+the retained root run when its completed result is still stored.
+
+== OPTIONS
+
+include::partials/global-options.adoc[]
+
+== EXAMPLES
+
+Inspect the attempt ID printed in a run status row:
+
+[source,sh]
+----
+nod inspect 1a2b3c4d
+----
+
+Read retained details without loading the workflow, as JSON:
+
+[source,sh]
+----
+nod inspect 1a2b3c4d --format json
+----
+
+== SEE ALSO
+
+xref:nodra-cli.1.adoc[NODRA-CLI(1)], xref:nodra-run.1.adoc[NODRA-RUN(1)],
+xref:nodra-log.1.adoc[NODRA-LOG(1)],
+xref:nodra-artifact.1.adoc[NODRA-ARTIFACT(1)],
+xref:nodra-graph.1.adoc[NODRA-GRAPH(1)].
+
+include::partials/manual-footer.adoc[]

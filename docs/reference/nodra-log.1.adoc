@@ -1,0 +1,103 @@
+= nodra-log(1)
+:doctype: manpage
+:idprefix:
+:idseparator: -
+
+== NAME
+
+nodra-log - view job-attempt logs and prune retained storage.
+
+== SYNOPSIS
+
+[source,text]
+----
+nod log show ATTEMPT-ID [OPTIONS]
+nod log prune [OPTIONS]
+----
+
+== DESCRIPTION
+
+Browse retained job output or maintain the private store.
+
+== COMMANDS
+
+=== show ATTEMPT-ID
+
+Displays a job-attempt log by its full attempt ID or an unambiguous hexadecimal
+prefix. Logs are complete, secret-redacted and terminal-sanitized, and are
+persisted for every attempt, including empty logs, failures, retries, and
+cancellation. Logs are retained for 30 days by default.
+Child job attempt IDs are accepted. Each retry has a distinct attempt ID.
+Text output on an interactive terminal uses a pager; redirected output streams
+the log. `--interactive` selects a scrollable full-log viewer instead.
+This does not require the original workflow file.
+
+=== prune
+
+Prunes expired records and unreferenced content from the private store, just
+like `storage prune`. It is not limited to logs. Use `--older-than` for
+additional age-based removal and `--kind log` to limit that additional removal
+to logs. Expired cleanup remains global.
+Logs and run snapshots are independent: pruning one may make `inspect`,
+`graph`, or `artifact extract` unavailable even if related records remain.
+See xref:nodra-storage.1.adoc[NODRA-STORAGE(1)] for shared maintenance semantics.
+
+== OPTIONS
+
+=== Viewer option (show only)
+
+`--interactive`::
+Open a scrollable viewer for the full log; requires interactive terminal
+input/output and text format. Arrow keys, Page Up/Down, and Home/End navigate;
+`q` or Esc closes the viewer. Incompatible with `--non-interactive` and JSON.
+
+=== Pruning options (prune only)
+
+include::partials/prune-options.adoc[]
+
+`--kind` _KIND_::
+With `prune`, limit age-based removal to `log`, `run`, `artifact`, `cache`,
+or `pages`. May be repeated. Expired-record cleanup is not limited by this option.
+
+=== Global options (all subcommands)
+
+include::partials/global-options.adoc[]
+
+== EXAMPLES
+
+Display the output of the attempt printed in a run summary:
+
+[source,sh]
+----
+nod log show 1a2b3c4d
+----
+
+Browse an unambiguous attempt prefix in the interactive viewer:
+
+[source,sh]
+----
+nod log show 1a --interactive
+----
+
+Prune expired records of every kind and unreferenced content:
+
+[source,sh]
+----
+nod log prune
+----
+
+Preview additional deletion limited to logs older than four weeks:
+
+[source,sh]
+----
+nod log prune --older-than 4w --kind log --dry-run
+----
+
+== SEE ALSO
+
+xref:nodra-cli.1.adoc[NODRA-CLI(1)], xref:nodra-run.1.adoc[NODRA-RUN(1)],
+xref:nodra-inspect.1.adoc[NODRA-INSPECT(1)],
+xref:nodra-storage.1.adoc[NODRA-STORAGE(1)],
+xref:nodra-storage.7.adoc[NODRA-STORAGE(7)].
+
+include::partials/manual-footer.adoc[]

@@ -11,38 +11,12 @@ nodra-cli - validate, plan, run, and inspect local workflows.
 
 [source,text]
 ----
-nod validate [OPTIONS]
-nod plan [JOB-NAME...] [OPTIONS]
-nod run [JOB-NAME...] [OPTIONS]
-nod graph [RUN-ID] [OPTIONS]
-nod runs [OPTIONS]
-nod inspect ATTEMPT-ID [OPTIONS]
-nod artifact extract ATTEMPT-ID --output DIR [OPTIONS]
-nod artifact prune [OPTIONS]
-nod cache extract KEY --output DIR [OPTIONS]
-nod cache remove KEY [OPTIONS]
-nod cache prune [OPTIONS]
-nod log show ATTEMPT-ID [OPTIONS]
-nod log prune [OPTIONS]
-nod storage stats [OPTIONS]
-nod storage prune [OPTIONS]
-nod workspace prune [OPTIONS]
-nod pages list [OPTIONS]
-nod pages ls [OPTIONS]
-nod pages serve [OPTIONS]
-nod pages remove DEPLOYMENT-ID [OPTIONS]
-nod pages prune [OPTIONS]
-nod runners leases [OPTIONS]
-nod runners recover LEASE-ID --confirm-stopped [OPTIONS]
-nod config show [OPTIONS]
-nod config set KEY VALUE [OPTIONS]
-nod secret set NAME [OPTIONS]
-nod secret list [OPTIONS]
-nod secret ls [OPTIONS]
-nod secret remove NAME [OPTIONS]
-nod version [OPTIONS]
-nod --version
-nod help [COMMAND...]
+nod [GLOBAL-OPTIONS] COMMAND [ARGUMENTS] [OPTIONS]
+nod --version [GLOBAL-OPTIONS]
+nod version [GLOBAL-OPTIONS]
+nod help [COMMAND...] [GLOBAL-OPTIONS]
+nod [COMMAND...] --help
+nod [COMMAND...] -h
 ----
 
 == DESCRIPTION
@@ -51,538 +25,89 @@ The CLI supports provider-neutral JSON workflows and an intentionally
 bounded GitLab CI frontend. GitLab syntax is lowered to the shared workflow
 model; the legacy backend uses Podman or Docker for GitLab image jobs and
 local processes otherwise. Explicit runner profiles can select shell or OCI
-execution for either frontend. This is not GitLab Runner parity: unavailable execution
-capabilities fail closed. Harmless omissions are reported as warnings rather
-than being silently ignored.
+execution for either frontend. This is not GitLab Runner parity: unavailable
+execution capabilities fail closed. Harmless omissions are reported as warnings
+rather than being silently ignored.
+
+Each top-level command has its own reference page, including its subcommands
+and aliases. Version and help are documented here. Invoke `nod help COMMAND...`
+or `nod COMMAND --help` for command-specific help.
 
 == COMMANDS
 
-`validate`::
-Checks a workflow without running jobs.
+xref:nodra-validate.1.adoc[`validate`]::
+Check a workflow without running jobs.
+xref:nodra-plan.1.adoc[`plan`]::
+Resolve the workflow, selected jobs, and their dependencies.
+xref:nodra-run.1.adoc[`run`]::
+Execute jobs; includes retry, isolation, Pages deployment, and live output behavior.
+xref:nodra-graph.1.adoc[`graph`]::
+Display the current workflow or a stored run's dependency graph.
+xref:nodra-runs.1.adoc[`runs`]::
+List retained runs for this workspace or all workspaces.
+xref:nodra-inspect.1.adoc[`inspect`]::
+Inspect a retained job attempt and its artifacts and dependencies.
+xref:nodra-artifact.1.adoc[`artifact`]::
+`extract ATTEMPT-ID` extracts stored artifacts; `prune` cleans expired storage
+and optionally older artifacts.
+xref:nodra-cache.1.adoc[`cache`]::
+`extract KEY` extracts a workspace cache; `remove KEY` removes it; `prune`
+cleans expired storage and optionally older caches.
+xref:nodra-log.1.adoc[`log`]::
+`show ATTEMPT-ID` displays or browses a retained log; `prune` cleans expired
+storage and optionally older records (not limited to logs).
+xref:nodra-storage.1.adoc[`storage`]::
+`stats` reports usage and retention; `prune` removes expired and optionally
+older records and collects unreferenced content.
+xref:nodra-workspace.1.adoc[`workspace`]::
+`prune` cleans workspaces and container resources from finished or abandoned runs.
+xref:nodra-pages.1.adoc[`pages`]::
+`list` (alias `ls`) lists active deployments; `serve` serves HTTP or HTTPS;
+`remove DEPLOYMENT-ID` removes one; `prune` cleans expired storage and
+superseded deployments.
+xref:nodra-runners.1.adoc[`runners`]::
+`leases` lists allocations; `recover LEASE-ID --confirm-stopped` releases
+an inactive allocation after confirming execution has stopped.
+xref:nodra-config.1.adoc[`config`]::
+`show` displays effective settings; `set KEY VALUE` atomically updates
+a non-secret user setting.
+xref:nodra-secret.1.adoc[`secret`]::
+`set NAME` stores a keyring secret; `list` (alias `ls`) lists inventoried
+identifiers; `remove NAME` (alias `rm NAME`) removes a secret.
+`version`, `nod --version`::
+Display the application and result schema versions.
+`help [COMMAND...]`::
+Display help and quick examples for the CLI or a command, including leaf
+subcommands. `--help` and `-h` are equivalent help flags.
 
-`plan`::
-Resolves the workflow and optionally limits the plan to the named jobs and
-their dependencies.
-
-`run`::
-Executes the selected jobs, or the whole workflow when no jobs are named.
-
-`graph`::
-Displays the current workflow graph when given workflow options, or loads a
-stored run graph when given a `RUN-ID`.
-
-`runs`::
-Lists retained runs for the current workspace, newest first. The list includes
-the workflow name (or workflow file name when unnamed) and project path. Use
-`--all` to list runs from every workspace, including older runs without project
-metadata. New run snapshots retain the absolute project path in private storage
-to support this listing. Paths that currently resolve to the same workspace
-through symbolic links are treated as the same project; an unavailable old
-path can only match by its original workspace path. Artifact and cache scopes
-continue to use the original workspace path.
-
-`inspect ATTEMPT-ID`::
-Displays a retained job attempt's status, exit code, duration (when the run
-result is available), backend, configured job image reference (when present),
-policies, and full dependency list. The image is the resolved reference, not an
-image digest; it appears as `data.job.image` in JSON. Runs recorded before image
-references were retained do not have this field.
-Lists the original workspace-relative paths and sizes recorded for that exact
-attempt when its artifact manifest is retained; artifact files are stored in
-the private content store, not at those paths on disk. Missing or expired
-artifacts are reported as unavailable.
-Accepts the same attempt ID or unambiguous hexadecimal prefix as `log show`.
-Requires the retained run snapshot and does not read the original workflow file.
-
-`artifact extract ATTEMPT-ID`::
-Extracts one attempt's stored artifact files into the required `--output DIR`,
-creating the directory when necessary. Accepts the same attempt ID or unique
-prefix as `inspect` and `log show`. Original relative paths and executable bits
-are preserved; no ZIP archive is involved. Existing files are rejected unless
-`--force` is supplied. Missing, expired, or corrupt artifacts fail explicitly.
-Attempt logs retain their artifact scope, so extraction works from another
-workspace without loading the original workflow, including child-pipeline jobs.
-
-`artifact prune`::
-Alias for `storage prune --kind artifact`. Expired records of every kind are
-still removed; `--kind` limits only additional age-based removal. Artifact
-manifests and their file records are pruned together.
-
-`cache extract KEY`::
-Extracts the cache archive stored under the resolved cache `KEY` for the
-current `--workspace` into the required `--output DIR`, creating the directory
-when necessary. Keys are resolved values (for example `default`, or
-`PREFIX-HASH` for GitLab `key:files`); fallback keys are not tried. Resolved
-keys are not retained with runs: `nod plan --format json` recomputes them from
-the current workflow, variables, and key files, so keys built from per-run
-values such as `CI_PIPELINE_ID` cannot be rediscovered this way. Caches are
-scoped per workspace path, so run the command with the same `--workspace` and
-`--storage-root` as the run that saved the cache.
-Existing files are rejected unless `--force` is supplied. Missing, expired, or
-corrupt caches fail explicitly.
-
-`cache remove KEY`::
-Removes the cache entry for the current workspace and resolved key. Confirms
-before removal; use `--yes` to confirm in non-interactive mode. Removal is
-refused while a run is active for this storage root.
-
-`cache prune`::
-Alias for `storage prune --kind cache`. Expired records of every kind are
-still removed; `--kind` limits only additional age-based removal.
-
-`log show ATTEMPT-ID`::
-Displays a job-attempt log.
-
-`log prune`::
-Prunes expired records and unreferenced content from the private store, just
-like `storage prune`. It is not limited to logs. Use `--older-than` for
-additional age-based removal.
-
-`storage stats`::
-Shows record counts, age and expiry information, logical blob bytes, unique
-blob bytes, record-file bytes, temporary-file bytes, and total stored bytes.
-Expired records are included in the report and are not deleted by this command.
-Orphan blobs and records whose blob is missing are counted separately.
-Per-kind unique bytes can overlap because the same blob may be shared across
-kinds; total unique bytes count each stored blob once.
-
-`storage prune`::
-Removes expired records across all kinds and collects unreferenced content.
-Store access also performs expired-record cleanup. `--older-than DURATION`
-additionally removes live records older than the duration (for example `4w`,
-`30d`, or `72h`); this destructive operation requires confirmation, or `--yes`
-in non-interactive mode. Repeat `--kind log|run|artifact|cache|pages` to limit only
-the age-based removal; expired cleanup remains global. `--dry-run` reports
-record counts, eligible abandoned temporary files, and estimated reclaimable
-blob bytes without pruning records or content. Opening the store may initialize
-directories or migrate a legacy blob layout. Age-based pruning is refused while
-a run is active. Logs and run
-snapshots are independent: pruning one may make `inspect`, `graph`, or
-`artifact extract` unavailable even if related records remain. Dry-run output
-also counts abandoned temporary files eligible for cleanup.
-
-`pages list`, `pages ls`::
-Lists the active local Pages deployments of the workspace: the main site and
-each `path++_++prefix` deployment, with their run, job, size, and expiry.
-
-`pages serve`::
-Serves the active deployments of the workspace on `--listen` (default
-`127.0.0.1:8080`) until interrupted. The main site is served under
-`--base-path` and prefix deployments under `BASE-PATH/PREFIX/`. Resolution
-follows GitLab Pages: `index.html`, exact files, directory redirects, `.html`
-fallback, precompressed `.br`/`.gz` variants, and the site's `404.html`. New
-deployments are picked up without restarting. Fails when there is no
-deployment; run a Pages job with `nod run --pages` first.
-
-`pages remove DEPLOYMENT-ID`::
-Removes a deployment of the workspace by ID or unambiguous ID prefix.
-Removal is refused while a run is active for this storage root.
-
-`pages prune`::
-Alias for `storage prune --kind pages` that also removes deployments
-superseded by a newer deployment of the same workspace and prefix.
-
-`workspace prune`::
-Removes workspaces, containers, and service networks from finished or abandoned runs.
-If a job used an unrecorded OCI client context, first verify its containers and
-service networks are removed, then pass `--confirm-stopped` to prune that workspace.
-
-`runners leases`::
-Lists shared pool allocations, including inactive allocations retained after
-an interruption or an unconfirmed cleanup.
-
-`runners recover LEASE-ID`::
-Releases an inactive retained allocation. First verify that its jobs, processes,
-and containers have stopped; `--confirm-stopped` is mandatory. Active leases
-cannot be recovered. See xref:nodra-engine.7.adoc[NODRA-ENGINE(7)].
-
-`config show`::
-Displays effective settings. Use `--show-origin` to include their origins.
-
-`config set KEY VALUE`::
-Updates a user setting.
-Project settings, environment variables, and flags can override the updated value;
-use `nod config show --show-origin` to inspect the effective settings and their origins.
-
-`secret set NAME`::
-Stores a secret in the OS keyring.
-
-`secret list`, `secret ls`::
-Lists locally inventoried secret identifiers without reading the OS keyring.
-The inventory may not reflect the keyring's current contents.
-
-`secret remove NAME`, `secret rm NAME`::
-Removes a secret from the OS keyring. `rm` is an alias for `remove`.
-
-`version`, `--version`::
-Display the application version and result schema version. Builds without a
-release version report `development`.
-
-`+help [COMMAND...]+`::
-Displays help for the CLI or a command.
+Version builds without a release version report `development`.
+`--version` is accepted only on the root command, not on subcommands.
+Version JSON data contains `application++_++version` and `schema++_++version`.
+Invoking `nod` without a command displays root help. In JSON mode, help text
+appears in `data.help` in the common result envelope.
 
 == OPTIONS
 
-Options are shown only with short aliases that the CLI accepts. Unless noted,
-the global options are available to every command.
-
 === Global options
 
-`--config`::
-Use this YAML file for project settings instead of the
-default project settings file.
-
-`--workspace`::
-Set the workspace root; defaults to the current directory.
-
-`--format`::
-Select the result format: `text` or `json`.
-
-`--quiet`::
-Disable progress output while retaining errors and job output.
-
-`--no-color`::
-Disable color while preserving text and Unicode graph
-characters.
-
-`--non-interactive`::
-Disable interactive features and forbid prompts.
-
-`--storage-root`::
-Set the private storage root for persisted runs, logs,
-and related content.
-
-`runs --all`::
-List retained runs from all projects instead of only the current workspace.
-
-`--help, -h`::
-Show help for the selected command.
+include::partials/global-options.adoc[]
 
 `--version`::
 Show version information when used with `nod` instead of a subcommand.
 
-=== Workflow options
+Workflow options are shared by `validate`, `plan`, `run`, and `graph` and are
+documented on those pages. Other options are documented on their command pages.
 
-These options are accepted by `validate`, `plan`, `run`, and `graph`.
-
-`--file`::
-Read the workflow from this file; this is separate from the
-settings file. Relative paths are resolved from the invocation directory;
-`--workspace` affects only the default workflow path.
-
-`--frontend`::
-Select the workflow format: `json` or `gitlab`.
-
-`--shell`::
-Set the script shell executable for GitLab workflows; defaults
-to `sh`.
-
-`--backend`::
-Select the execution backend; `local` is supported.
-
-`--runners`::
-Replace the optional user-default runner file with this explicitly trusted
-YAML file. Relative paths are resolved from the workspace; an explicitly empty
-value disables runner profiles.
-
-`--gitlab-url`::
-Set the GitLab HTTPS instance URL; defaults to
-`https://gitlab.com`. This does not by itself trust configuration sources.
-
-`--source-host`::
-Explicitly trust an HTTPS configuration-source host; may
-be repeated.
-
-`--gitlab-token-env`::
-Name the environment variable containing the GitLab
-source credential.
-
-`--gitlab-template-ref`::
-Pin bundled GitLab CI templates to a commit SHA.
-
-`--offline`::
-Forbid fetching remote sources. JSON workflows always use
-local input.
-
-`--secret-provider`::
-Select `keyring` or `env` for workflow secrets;
-providers do not fall back to one another.
-
-`--secret-env`::
-Map an approved secret reference to an environment
-variable as `SCOPE/NAME=ENV++_++VAR`; may be repeated.
-
-`--secret-grant`::
-Approve a job secret binding as
-`JOB/BINDING=SCOPE/NAME`; may be repeated.
-
-`--child-secret-grant`::
-Approve a direct child-workflow binding as
-`TRIGGER/JOB/BINDING=SCOPE/NAME`; may be repeated.
-
-`--env`::
-Set a non-secret runtime variable as `NAME=VALUE`; may be
-repeated.
-
-`--input`::
-Set a GitLab pipeline input as `NAME=YAML++_++VALUE`; may be
-repeated.
-
-`--ref`::
-Set the GitLab ref used to evaluate context-dependent rules. Without it,
-the GitLab frontend uses the checked-out Git branch, or the single tag at a
-detached `HEAD`, when available, unless `--no-git-context` is set.
-
-`--event`::
-Set the GitLab event source used to evaluate context-dependent
-rules.
-
-`--changed-path`::
-Supply a changed repository path for GitLab
-`rules:changes`; may be repeated.
-
-`--compare-to-changes`::
-Supply a changed path for a GitLab `compare++_++to`
-ref as `REF=PATH`; may be repeated.
-
-`--no-git-context`::
-Do not derive GitLab commit variables, such as `CI++_++COMMIT++_++SHA` and
-`CI++_++COMMIT++_++BRANCH`, from local Git metadata. Context-dependent rules then
-rely only on `--ref`, `--event`, and `--env`. Equivalent to the
-`no++_++git++_++context` setting (`NOD++_++NO++_++GIT++_++CONTEXT`).
-
-`--pages-url`::
-Set the local base URL exposed as GitLab's `CI++_++PAGES++_++URL`; the default
-is `http://localhost:8080/`, matching `nod pages serve`. For a custom listener
-or base path (including HTTPS), set this to the corresponding URL.
-`CI++_++PAGES++_++HOSTNAME` is derived from its host.
-
-=== Run options
-
-These options are accepted only by `run`.
-
-`--verbose, -v`::
-Stream all sanitized job output continuously instead of
-showing an animated, bounded output tail.
-
-`--concurrency`::
-Set the maximum number of parallel jobs; `0` uses the
-available processor count.
-
-`--approve`::
-Explicitly approve a manual job by name; may be repeated.
-
-`--retry`::
-Retry failed and manual jobs from the latest retained run matching this
-workspace, frontend, and workflow file. Successful jobs are reused, including
-their retained artifacts. Manual jobs still require `--approve` for this run.
-If the latest matching run is incomplete or has no failed or manual jobs, the
-command fails rather than falling back to an older run. Skipped jobs remain
-skipped and do not by themselves prevent success; canceled jobs remain canceled.
-A successful job remains reused even if its dependencies are retried; use a
-fresh run when its outputs need to be recomputed. In shared workspace mode,
-reuse does not restore files written by the original job. This option does not
-change ordinary `nod run` behavior.
-
-`--retry-from` _RUN-ID_::
-Use the specified retained run as the retry source instead of selecting the
-latest matching run. The current workflow and execution context must match the
-source run. Each retry creates a new run; it does not modify the source.
-Child-pipeline runs cannot currently be retried.
-
-`--grace-period`::
-Set the time allowed for a job to stop after
-cancellation, for example `2s`.
-
-`--isolation`::
-Select job workspace handling: `isolated` gives each
-attempt a private copy; `shared` uses the workspace directly.
-
-`--workspace-seed`::
-Choose the contents of isolated workspaces: `copy`,
-`git` (tracked and unignored files), or `empty`.
-
-`--keep-failed-workspaces`::
-Keep failed-attempt workspaces for
-inspection; retained workspaces are eventually removed by pruning.
-
-`--security-opt` _VALUE_::
-Pass `--security-opt` _VALUE_ to every job, service and cleanup container
-(repeatable), for example `label=disable`. On SELinux hosts the workspace mount
-is relabeled with the shared `z` option by default; `label=disable` skips the
-relabel and runs containers unconfined instead. Runtimes refuse to relabel
-system directories and the home directory, so a shared workspace there fails
-before starting; use isolation, a subdirectory, or `label=disable`.
-
-`--pages`::
-Deploy GitLab Pages (or JSON `pages`) jobs locally after a successful attempt,
-for viewing with `nod pages serve`. Off by default; Pages jobs still run without
-it, but no site is deployed or replaced and a warning is reported. Deployment
-requires isolated workspaces.
-Replaced deployments are hidden by a durable generation record and their
-archives are pruned after the run.
-
-=== Other command options
-
-`--listen`, `--base-path`::
-With `pages serve`, select the listen address (port `0` picks a free port)
-and the URL path of the main deployment.
-
-`--https`, `--cert`, `--key`::
-With `pages serve`, serve HTTPS. Without `--cert`/`--key` an ephemeral
-self-signed certificate for localhost is generated in memory.
-
-`--show-origin`::
-With `config show`, include the origin of each effective setting.
-
-`--output`::
-With `artifact extract` or `cache extract`, select the required destination directory. Relative
-paths resolve from the invocation directory, not `--workspace`.
-
-`--force`::
-With `artifact extract` or `cache extract`, allow replacing existing files. Directories are never
-replaced with files. Extraction is not an all-files transaction: on failure,
-files extracted earlier may remain.
-
-`--interactive`::
-With `log show`, open a scrollable viewer for the full
-log; requires interactive terminal input/output and text format.
-
-`--scope`::
-With `secret set`, `secret list` (or `ls`), or `secret remove`, select
-the secret scope; defaults to `default`.
-
-`--stdin`::
-With `secret set`, read the secret value from standard input
-rather than prompting.
-
-`--yes`::
-With `secret set`, confirm storing or overwriting; with `secret remove` or
-`cache remove`, confirm removal; with `storage prune --older-than`, confirm
-age-based deletion. Required for these operations when non-interactive.
-
-`--older-than`::
-With `storage prune` and its aliases, also remove live records older than the
-specified positive Go duration; `d` (24 hours) and `w` (7 days) suffixes are
-also accepted. Expired records are always pruned globally.
-
-`--kind`::
-With `storage prune` or `log prune`, limit age-based removal to one or more
-logical kinds: `log`, `run`, `artifact`, `cache`, or `pages`. Expired-record cleanup is
-not limited by this option. `artifact prune`, `cache prune`, and `pages prune` have a fixed
-kind and do not accept `--kind`.
-
-`--dry-run`::
-With `storage prune` and its aliases, report removal candidates without
-changing the store. Reclaimable blob bytes are an estimate; active readers may
-delay actual collection.
-
-[source,sh]
-----
-nod validate --file examples/workflow.json
-nod validate --frontend gitlab --file .gitlab-ci.yml
-nod plan report --file examples/workflow.json --format json
-nod run report --file examples/workflow.json --concurrency 2
-nod run --frontend gitlab --file .gitlab-ci.yml --verbose
-nod graph
-nod graph 8cff
-nod runs
-nod runs --all
-nod inspect 1a2b3c4d
-nod artifact extract 1a2b3c4d --output ./artifacts
-nod artifact prune --older-than 4w --dry-run
-nod cache extract default --output ./cache
-nod cache remove default --yes
-nod log show 1a2b3c4d
-nod log show 1a --interactive
-nod log prune
-nod storage stats
-nod storage prune --older-than 4w --kind cache --dry-run
-nod workspace prune
-nod run --file examples/workflow.json --quiet --format json >result.json
-nod config show --show-origin --format json
-nod config set concurrency 4
-nod config set storage.root /private/nod
-nod run --help
-----
-
-=== Output and interaction
+== OUTPUT AND INTERACTION
 
 `--format text` sends final results to stdout; diagnostics, progress, and job
-stdout/stderr go to stderr. Normal runs show job names and aligned status text,
-separately from the dependency diagram. On supported terminals, circles are
-green for success, red for failure, and amber (ANSI palette 214) for jobs
-that fail but are configured to allow failure (also labeled explicitly). These are ordinary
-text glyphs, not emoji: `○` waiting, `⠋` running, and `●` finished.
-Pending, manual, skipped, and canceled jobs
-have distinct status labels; dependency conditions other than success are
-annotated on the graph.
-GitLab runs group jobs vertically by their declared stages, using the exact stage
-names and stage order from the CI YAML (or GitLab's default stages when omitted).
-Group summaries count all members, including jobs outside the visible window.
-Allowed failures are counted as warnings rather than failures; a stage with
-warnings but no blocking failure uses an amber finished circle.
-A successful run with an allowed failure displays `warning` in its final text
-summary. Its engine/JSON outcome remains `success`, and its exit status remains 0.
-On interactive terminals, arrow keys, Page Up/Down, and Home/End navigate the
-bounded job list; Enter collapses or expands the selected job's stage. Hidden
-children are not rendered. Navigation keeps the selected viewport stable as job
-statuses change instead of continuing to follow running jobs automatically.
-Stage groups show membership, not execution barriers:
-explicit `needs` still controls eligibility independently of stage grouping.
-Grouped live views show status rows rather than inline log tails; use F2 for
-full output. Final summaries retain failed-job output and log commands.
-Run status rows omit dependency lists; use `nod inspect ATTEMPT-ID` for job details
-or `nod graph RUN-ID` for the dependency graph.
-Text terminals use a bounded live job/output window with the spinner
-`⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏`. Ungrouped running jobs show up to five recent log
-lines. Each successful job's output window clears automatically, leaving its
-name and final status visible, including in the final run summary. Failures retain
-the last five output lines and log commands; skipped/blocked, manual, and canceled
-jobs also remain visible. Successful jobs retain their status row without output
-or log commands. Elapsed time sums execution time
-across retries, excluding queue time; retry counts appear only after a retry.
-Each attempt has a distinct ID; retries do not reuse IDs. Job status rows include
-the latest attempt's eight-character ID, including on success. Use it with
-`nod log show ID` to retrieve that attempt's output, or `nod inspect ID` for
-its details and dependencies. Inspection reports the selected attempt, even
-when the job subsequently retried.
-
-[source,text]
-----
-Run 8cffec788e: failed
-  ●  test     Failed · exit 1 · 2.8s · id 1a2b3c4d
-     auth.test.ts:42 - expected 200, received 401
-     log: nod log show 1a2b3c4d
-  ○  publish  Blocked by test
-----
-
-While a run is active, `F2` opens full output in a separate scrollable terminal
-screen. Arrow keys, Page Up/Down, Home/End navigate; `F2`, `q`, or Esc returns to
-the run. Output is spooled to a private temporary file, not retained unboundedly
-in memory; the spool is removed and terminal input restored on completion.
-This viewer requires supported terminal input/output and is disabled by
-`--non-interactive`, `--quiet`, `--verbose`, and JSON output. Runs still exit
-normally on failure; use `nod log show ID` to browse afterward.
-
-`nod run --verbose` (`-v`) disables animation and streams *all* sanitized job output live,
-with job/attempt labels, without clearing or truncating it. Retries retain their
-own output. Interleaved partial lines are separated and relabeled so concurrent
-jobs remain identifiable. Default tails indicate truncated lines as well as
-omitted lines. The live window is clamped to terminal dimensions and falls back to
-streaming on a single-row terminal. Complete, secret-redacted and terminal-sanitized
-logs are persisted
-for every attempt, including empty logs, failures, retries, and cancellation.
-Redirecting either output stream disables animation and ANSI output;
-nonterminal job output streams directly with backpressure rather than growing
-an in-memory log. Use `2++>++tools.log` to capture full tool output in a caller-owned
-file. `--quiet` disables progress but retains errors and job output.
-Windows console cursor rendering enables virtual-terminal processing and restores
-the original mode; unsupported consoles fall back to plaintext streaming.
-`--no-color` disables colors while preserving Unicode connectors and status text;
-redirected output never includes reporter-generated ANSI. Ordinary commands never
-prompt; `--non-interactive` also disables viewer key handling. Job terminal escapes and control
-characters are sanitized in every output mode.
+stdout/stderr go to stderr. `--quiet` disables progress but retains errors and
+job output. `--no-color` disables color while preserving Unicode and status
+text. Redirected output never includes reporter-generated ANSI.
+Job terminal escapes and control characters are sanitized in every output mode.
+Ordinary workflow commands never prompt; secret management and destructive
+age-based storage maintenance require explicit confirmation.
+`--non-interactive` forbids prompts and disables viewer key handling.
 
 `--format json` reserves stdout for exactly *one* schema-versioned result,
 including argument, validation, execution, and infrastructure failures. Help
@@ -595,66 +120,11 @@ written to JSON stdout. Job output still goes to stderr. The envelope contains:
 ----
 
 Optional `diagnostics` and `error` fields describe failures. Diagnostic severities
-are numeric (`1` warning, `2` error). Run data includes each job's status, allowed
-failure flag, and attempt IDs/numbers/exit codes and `duration++_++ns` execution timing. Plan data contains selected jobs
-and backend names; `timeout++_++ns` is the normalized duration in nanoseconds.
-Source manifests record absolute identities and SHA-256 digests.
-
-=== Dependency graphs
-
-`nod graph` resolves the current workflow without executing it or resolving runtime
-secrets. It supports the workflow input flags, including `--file`, `--frontend`,
-`--env`, and `--backend`, and displays what would run with waiting states.
-`nod graph RUN-ID` instead loads the stored resolved graph with completed execution
-statuses, timings, and the latest attempt's eight-character attempt ID, without
-needing the original workflow file or executables. Jobs that have not been
-attempted have no execution ID.
-Workflow-specific flags do not affect a stored graph; a warning identifies any
-such flags supplied explicitly. Settings flags can still be validated.
-Both support `--format json`; graph JSON contains a versioned display plan and,
-for an executed run, its result.
-
-Child pipelines started by trigger jobs are nested beneath their trigger job in
-the live, final, and stored graphs. Once started, the trigger shows
-`child run` with the child run's eight-character ID, and each child job shows its
-own attempt ID, usable with `nod log show`. In JSON, a trigger job's `child` field
-holds the child display plan; the result's `children` hold child run results.
-Child attempt IDs also work with `nod inspect`. Older stored runs without child
-display plans still show child jobs from completed results, but cannot show
-their dependencies or stages. Inspection can locate the retained root run for
-older child attempts when that completed run is still stored.
-
-GitLab graphs show an expanded, vertical list grouped by stage. Stage names and
-job names are preserved without title-casing. Each job lists its actual `needs`;
-tree branches indicate group membership, not additional dependencies.
-Plain graph output and final run summaries include all jobs, without interactive
-controls or hidden-row placeholders. Stage metadata is retained in new stored
-runs; older snapshots without it continue to use dependency rails.
-
-[source,text]
-----
-○ build  0/2 passed · 2 waiting
-  ╭─ ○ build:linux    Waiting
-  ╰─ ○ build:windows  Waiting
-○ test  0/1 passed · 1 waiting
-  ╰─ ○ test           Waiting · needs build:linux
-----
-
-Workflows without stage metadata retain the dependency diagram:
-
-[source,text]
-----
-●  build  Done · 1.4s · id 5e6f7a8b
-│
-●  test   Done · 2.8s · id 1a2b3c4d
-----
-
-Rails are dim; rounded connectors mark forks and joins. Straight pipelines have
-no arrows, boxes, or graph header. The dotted crossing `┊` passes through an
-unrelated dependency lane without joining it. Graphs wider than twelve concurrent
-lanes collapse to explicit `needs` lists. Text status labels preserve meaning
-without color. `--no-color` preserves the Unicode graph, rather than switching to
-ASCII or terminal graphics.
+are numeric (`1` warning, `2` error). Command-specific data is documented on
+the command pages. See xref:nodra-run.1.adoc[NODRA-RUN(1)] for complete live UI,
+output, retry timing, and allowed-failure semantics, and
+xref:nodra-graph.1.adoc[NODRA-GRAPH(1)] for stage groups, child pipelines, and
+dependency rendering.
 
 == EXIT STATUS
 
@@ -668,11 +138,58 @@ ASCII or terminal graphics.
 |130 |Interruption
 |===
 
+== EXAMPLES
+
+Validate, plan, then execute a selected job and its dependencies:
+
+[source,sh]
+----
+nod validate --file examples/workflow.json
+nod plan report --file examples/workflow.json --format json
+nod run report --file examples/workflow.json --concurrency 2
+----
+
+Find a retained run, then inspect its graph and an attempt:
+
+[source,sh]
+----
+nod runs
+nod graph 8cff
+nod inspect 1a2b3c4d
+----
+
+Inspect effective settings and command-specific help:
+
+[source,sh]
+----
+nod config show --show-origin
+nod help run
+----
+
+Show a leaf subcommand's accepted options and run-specific help:
+
+[source,sh]
+----
+nod help artifact extract
+nod run --help
+----
+
+Display application and result schema versions, optionally as JSON:
+
+[source,sh]
+----
+nod version
+nod --version --format json
+----
+
 == SEE ALSO
 
-xref:nodra-config.5.adoc[NODRA-CONFIG(5)], xref:nodra-development.7.adoc[NODRA-DEVELOPMENT(7)],
-xref:nodra-frontends.7.adoc[NODRA-FRONTENDS(7)], xref:nodra-engine.7.adoc[NODRA-ENGINE(7)], xref:nodra-secrets.7.adoc[NODRA-SECRETS(7)], xref:nodra-storage.7.adoc[NODRA-STORAGE(7)].
+xref:nodra-run.1.adoc[NODRA-RUN(1)], xref:nodra-graph.1.adoc[NODRA-GRAPH(1)],
+xref:nodra-config.1.adoc[NODRA-CONFIG(1)], xref:nodra-config.5.adoc[NODRA-CONFIG(5)],
+xref:nodra-development.7.adoc[NODRA-DEVELOPMENT(7)],
+xref:nodra-frontends.7.adoc[NODRA-FRONTENDS(7)],
+xref:nodra-engine.7.adoc[NODRA-ENGINE(7)],
+xref:nodra-secrets.7.adoc[NODRA-SECRETS(7)],
+xref:nodra-storage.7.adoc[NODRA-STORAGE(7)].
 
-ifdef::backend-html5[]
-link:index.html[Back to the Nodra manual]
-endif::[]
+include::partials/manual-footer.adoc[]
