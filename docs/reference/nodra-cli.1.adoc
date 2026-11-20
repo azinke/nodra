@@ -27,6 +27,10 @@ nod log prune [OPTIONS]
 nod storage stats [OPTIONS]
 nod storage prune [OPTIONS]
 nod workspace prune [OPTIONS]
+nod pages list [OPTIONS]
+nod pages serve [OPTIONS]
+nod pages remove DEPLOYMENT-ID [OPTIONS]
+nod pages prune [OPTIONS]
 nod runners leases [OPTIONS]
 nod runners recover LEASE-ID --confirm-stopped [OPTIONS]
 nod config show [OPTIONS]
@@ -145,7 +149,7 @@ Removes expired records across all kinds and collects unreferenced content.
 Store access also performs expired-record cleanup. `--older-than DURATION`
 additionally removes live records older than the duration (for example `4w`,
 `30d`, or `72h`); this destructive operation requires confirmation, or `--yes`
-in non-interactive mode. Repeat `--kind log|run|artifact|cache` to limit only
+in non-interactive mode. Repeat `--kind log|run|artifact|cache|pages` to limit only
 the age-based removal; expired cleanup remains global. `--dry-run` reports
 record counts, eligible abandoned temporary files, and estimated reclaimable
 blob bytes without pruning records or content. Opening the store may initialize
@@ -154,6 +158,27 @@ a run is active. Logs and run
 snapshots are independent: pruning one may make `inspect`, `graph`, or
 `artifact extract` unavailable even if related records remain. Dry-run output
 also counts abandoned temporary files eligible for cleanup.
+
+`pages list`::
+Lists the active local Pages deployments of the workspace: the main site and
+each `path++_++prefix` deployment, with their run, job, size, and expiry.
+
+`pages serve`::
+Serves the active deployments of the workspace on `--listen` (default
+`127.0.0.1:8080`) until interrupted. The main site is served under
+`--base-path` and prefix deployments under `BASE-PATH/PREFIX/`. Resolution
+follows GitLab Pages: `index.html`, exact files, directory redirects, `.html`
+fallback, precompressed `.br`/`.gz` variants, and the site's `404.html`. New
+deployments are picked up without restarting. Fails when there is no
+deployment; run a Pages job with `nod run --pages` first.
+
+`pages remove DEPLOYMENT-ID`::
+Removes a deployment of the workspace by ID or unambiguous ID prefix.
+Removal is refused while a run is active for this storage root.
+
+`pages prune`::
+Alias for `storage prune --kind pages` that also removes deployments
+superseded by a newer deployment of the same workspace and prefix.
 
 `workspace prune`::
 Removes workspaces, containers, and service networks from finished or abandoned runs.
@@ -324,6 +349,12 @@ Do not derive GitLab commit variables, such as `CI++_++COMMIT++_++SHA` and
 rely only on `--ref`, `--event`, and `--env`. Equivalent to the
 `no++_++git++_++context` setting (`NOD++_++NO++_++GIT++_++CONTEXT`).
 
+`--pages-url`::
+Set the local base URL exposed as GitLab's `CI++_++PAGES++_++URL`; the default
+is `http://localhost:8080/`, matching `nod pages serve`. For a custom listener
+or base path (including HTTPS), set this to the corresponding URL.
+`CI++_++PAGES++_++HOSTNAME` is derived from its host.
+
 === Run options
 
 These options are accepted only by `run`.
@@ -355,7 +386,30 @@ Choose the contents of isolated workspaces: `copy`,
 Keep failed-attempt workspaces for
 inspection; retained workspaces are eventually removed by pruning.
 
+`--security-opt` _VALUE_::
+Pass `--security-opt` _VALUE_ to every job, service and cleanup container
+(repeatable), for example `label=disable`. On SELinux hosts the workspace mount
+is relabeled with the shared `z` option by default; `label=disable` skips the
+relabel and runs containers unconfined instead. Runtimes refuse to relabel
+system directories and the home directory, so a shared workspace there fails
+before starting; use isolation, a subdirectory, or `label=disable`.
+
+`--pages`::
+Deploy GitLab Pages (or JSON `pages`) jobs locally after a successful attempt,
+for viewing with `nod pages serve`. Off by default; without it, planning a
+Pages job fails with `plan.pages.disabled`. Requires isolated workspaces.
+Replaced deployments are hidden by a durable generation record and their
+archives are pruned after the run.
+
 === Other command options
+
+`--listen`, `--base-path`::
+With `pages serve`, select the listen address (port `0` picks a free port)
+and the URL path of the main deployment.
+
+`--https`, `--cert`, `--key`::
+With `pages serve`, serve HTTPS. Without `--cert`/`--key` an ephemeral
+self-signed certificate for localhost is generated in memory.
 
 `--show-origin`::
 With `config show`, include the origin of each effective setting.
@@ -393,8 +447,8 @@ also accepted. Expired records are always pruned globally.
 
 `--kind`::
 With `storage prune` or `log prune`, limit age-based removal to one or more
-logical kinds: `log`, `run`, `artifact`, or `cache`. Expired-record cleanup is
-not limited by this option. `artifact prune` and `cache prune` have a fixed
+logical kinds: `log`, `run`, `artifact`, `cache`, or `pages`. Expired-record cleanup is
+not limited by this option. `artifact prune`, `cache prune`, and `pages prune` have a fixed
 kind and do not accept `--kind`.
 
 `--dry-run`::

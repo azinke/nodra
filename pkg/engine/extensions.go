@@ -270,6 +270,9 @@ func (e *engine) checkJob(ctx context.Context, backend Backend, job workflow.Job
 	for _, requirement := range job.Requirements {
 		diagnostics = append(diagnostics, errorDiagnostic("plan.capability.unavailable", "unavailable execution capability: "+requirement, job.ID))
 	}
+	if item, ok := e.files.checkPages(job); ok {
+		diagnostics = append(diagnostics, item)
+	}
 	if job.Hooks != nil && len(job.Hooks.PreGetSources) > 0 && (e.sources == nil || e.files.workspaces == nil) {
 		diagnostics = append(diagnostics, errorDiagnostic("plan.sources.required", "pre-source hooks require an isolated workspace and SourcePreparer", job.ID))
 	}
@@ -285,8 +288,8 @@ func (e *engine) checkJob(ctx context.Context, backend Backend, job workflow.Job
 		}
 	}
 	if job.Trigger != nil {
-		if job.ResourceGroup != "" || job.Environment != nil || (job.Hooks != nil && len(job.Hooks.PreGetSources) > 0) || len(job.Services) > 0 || transfersFiles(job) {
-			diagnostics = append(diagnostics, errorDiagnostic("plan.trigger.operation", "trigger jobs cannot own resource groups, environments, source hooks, services, caches or artifacts; declare these on child jobs", job.ID))
+		if job.ResourceGroup != "" || job.Environment != nil || job.Pages != nil || (job.Hooks != nil && len(job.Hooks.PreGetSources) > 0) || len(job.Services) > 0 || transfersFiles(job) {
+			diagnostics = append(diagnostics, errorDiagnostic("plan.trigger.operation", "trigger jobs cannot own resource groups, environments, Pages, source hooks, services, caches or artifacts; declare these on child jobs", job.ID))
 		}
 		return diagnostics, nil
 	}

@@ -486,6 +486,15 @@ func (reporter *Reporter) writeTextData(data any) error {
 	if prune, ok := data.(StoragePrune); ok {
 		return reporter.writeStoragePrune(prune)
 	}
+	if list, ok := data.(PagesList); ok {
+		return reporter.writePagesList(list)
+	}
+	if removal, ok := data.(PagesRemoval); ok {
+		return reporter.writePagesRemoval(removal)
+	}
+	if _, ok := data.(PagesServe); ok {
+		return nil
+	}
 	if help, ok := data.(map[string]string); ok && len(help) == 1 {
 		if text, exists := help["help"]; exists {
 			return writeFull(reporter.options.Stdout, []byte(text))

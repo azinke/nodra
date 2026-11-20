@@ -67,7 +67,8 @@ func (backend *Backend) startServices(ctx context.Context, runtimePath string, j
 		if runID != "" {
 			args = append(args, "--label", runLabel+"="+runID)
 		}
-		args = append(args, "--mount", "type=bind,source="+workspace+",target="+containerWorkspace)
+		args = append(args, backend.workspaceMount(workspace)...)
+		args = backend.appendSecurity(args)
 		for _, alias := range service.Aliases {
 			args = append(args, "--network-alias", alias)
 		}

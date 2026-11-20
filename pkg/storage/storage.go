@@ -29,13 +29,16 @@ func (err *AmbiguousIDError) Error() string {
 func (err *AmbiguousIDError) Unwrap() error { return ErrAmbiguous }
 
 type Record struct {
-	Version  int             `json:"version"`
-	Kind     string          `json:"kind"`
-	ID       string          `json:"id"`
-	Blob     string          `json:"blob"`
-	Revision string          `json:"revision,omitempty"`
-	Created  time.Time       `json:"created"`
-	Expires  time.Time       `json:"expires,omitempty"`
+	Version  int       `json:"version"`
+	Kind     string    `json:"kind"`
+	ID       string    `json:"id"`
+	Blob     string    `json:"blob"`
+	Revision string    `json:"revision,omitempty"`
+	Created  time.Time `json:"created"`
+	Expires  time.Time `json:"expires,omitempty"`
+	// Retain protects an unexpired record from age-based pruning. Expired
+	// retained records remain eligible for expiration cleanup.
+	Retain   bool            `json:"retain,omitempty"`
 	Metadata json.RawMessage `json:"metadata,omitempty"`
 }
 
@@ -99,6 +102,12 @@ type PruneResult struct {
 // content. Implementations should coordinate deletion with readers.
 type RecordDeleter interface {
 	DeleteRecord(kind, id string) (bool, error)
+}
+
+// RecordExpirer moves a record's expiry no later than the given time. It never
+// extends an expiry, so it is safe while runs are active.
+type RecordExpirer interface {
+	ExpireRecord(kind, id string, at time.Time) error
 }
 
 // Store publishes a blob and its retaining record as one transaction.

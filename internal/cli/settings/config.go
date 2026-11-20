@@ -102,7 +102,7 @@ func configValues(document *yaml.Node, project bool) (map[string]string, error) 
 		switch key {
 		case "version", "concurrency":
 			tag = "!!int"
-		case "offline", "quiet", "no_color", "non_interactive", "keep_failed_workspaces", "no_git_context":
+		case "offline", "quiet", "no_color", "non_interactive", "keep_failed_workspaces", "no_git_context", "pages":
 			tag = "!!bool"
 		case "workspace", "frontend", "file", "backend", "format", "storage.root", "grace_period", "secret_provider",
 			"isolation", "workspace_seed", "scratch_root":
@@ -359,7 +359,7 @@ func scalar(key, value string) *yaml.Node {
 		tag = "!!int"
 		n, _ := strconv.Atoi(value)
 		value = strconv.Itoa(n)
-	case "offline", "quiet", "no_color", "non_interactive", "keep_failed_workspaces", "no_git_context":
+	case "offline", "quiet", "no_color", "non_interactive", "keep_failed_workspaces", "no_git_context", "pages":
 		tag = "!!bool"
 		b, _ := strconv.ParseBool(value)
 		value = strconv.FormatBool(b)

@@ -18,6 +18,7 @@ type fileTransfer struct {
 	sources    SourcePreparer
 	workspaces WorkspaceProvider
 	files      FileStore
+	pages      bool
 }
 
 func transfersFiles(job workflow.Job) bool {
@@ -25,12 +26,47 @@ func transfersFiles(job workflow.Job) bool {
 		(len(job.Artifacts.Paths) > 0 || len(job.Artifacts.Producers) > 0 || len(job.Artifacts.Upstream) > 0)
 }
 
-// check rejects jobs whose artifacts or caches cannot be honored.
+// check rejects jobs whose artifacts, caches or Pages cannot be honored.
 func (transfer *fileTransfer) check(job workflow.Job) (workflow.Diagnostic, bool) {
 	if transfer.workspaces != nil && transfer.files == nil && transfersFiles(job) {
 		return errorDiagnostic("run.files.store", "artifacts and caches require a file store", job.ID), true
 	}
+	if job.Pages != nil && transfer.pages && transfer.workspaces != nil {
+		if _, ok := transfer.files.(PagesPublisher); !ok {
+			return errorDiagnostic("run.pages.store", "Pages deployment requires a file store that publishes Pages", job.ID), true
+		}
+	}
 	return workflow.Diagnostic{}, false
+}
+
+// checkPages rejects Pages jobs that cannot be deployed. Only isolated
+// workspaces publish the artifacts a deployment is made from.
+func (transfer *fileTransfer) checkPages(job workflow.Job) (workflow.Diagnostic, bool) {
+	switch {
+	case job.Pages == nil:
+		return workflow.Diagnostic{}, false
+	case !transfer.pages:
+		return errorDiagnostic("plan.pages.disabled", "local Pages deployment is disabled", job.ID), true
+	case transfer.workspaces == nil:
+		return errorDiagnostic("plan.pages.isolation", "Pages deployment requires isolated workspaces, which publish the job artifacts", job.ID), true
+	}
+	return workflow.Diagnostic{}, false
+}
+
+// publishPages deploys the site of an attempt that succeeded after
+// publishing its artifacts. An attempt without artifacts cannot deploy.
+func (transfer *fileTransfer) publishPages(ctx context.Context, identity JobIdentity, job workflow.Job, published bool) error {
+	if !published {
+		return fmt.Errorf("no artifacts were published, so Pages directory %q cannot be deployed", job.Pages.Publish)
+	}
+	publisher, ok := transfer.files.(PagesPublisher)
+	if !ok {
+		return errors.New("the file store does not publish Pages")
+	}
+	if err := publisher.PublishPages(ctx, identity, *job.Pages); err != nil {
+		return fmt.Errorf("deploy Pages: %w", err)
+	}
+	return nil
 }
 
 // sharedWarning explains that a shared workspace makes transfers implicit.

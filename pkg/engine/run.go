@@ -530,6 +530,15 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 			}
 			executionCanceled := jobCtx.Err() != nil
 			outputErr := errors.Join(finalize(), tracked.stdout.Error(), tracked.stderr.Error())
+			if pages := invocation.Job.Pages; pages != nil && inputErr == nil && run.err == nil && outputErr == nil &&
+				!executionCanceled && run.result.ExitCode == 0 && run.result.FailureKind == "" {
+				// Only a cleanly succeeded attempt deploys; failing to deploy fails it.
+				if err := e.files.publishPages(jobCtx, invocation.Identity, invocation.Job, run.published); err != nil {
+					run.warn("%v", err)
+					run.result.FailureKind = workflow.FailureRunnerSystem
+					executionCanceled = jobCtx.Err() != nil
+				}
+			}
 			var coverageValue *float64
 			if coverage != nil {
 				var err error

@@ -79,8 +79,8 @@ are neither source identities nor cache content. Offline requests must use cache
 fail explicitly. Remote configuration is executable input and must be trusted accordingly.
 
 Environment operations use a deployment-provider port. Local environment state is not a
-GitLab deployment record. Release publication, Pages hosting, external identities, and DAST
-configuration require real service adapters; producing local files does not satisfy those
+GitLab deployment record. Release publication, external identities, and DAST
+configuration require real service adapters; Pages jobs deploy locally only with `--pages`; producing local files does not satisfy those
 capabilities. See xref:nodra-cli.1.adoc[NODRA-CLI(1)] for invocation options and examples.
 
 === Workflow input
@@ -148,7 +148,7 @@ Local coordination::
 `resource++_++group` uses FIFO keyed locks within a caller-owned engine `Coordinator` and `CoordinationScope`. One CLI run has its own coordinator and cannot exclude jobs in another CLI process. Runner resource pools are separate and can coordinate same-user CLI processes. Newer-run cancellation requires an embedder to reuse a coordinator/scope and explicitly supply ref/commit supersession context. No Git polling, daemon, or hosted pipeline coordinator is provided.
 
 Image execution::
-With the legacy backend, `image` names run as OCI containers using the first available `podman` or `docker` on the explicitly configured `PATH`. Explicit shell and OCI runner profiles select their executors and options independently; see xref:nodra-engine.7.adoc[NODRA-ENGINE(7)]. Each container is named, labeled `nod.run=++<++run ID++>++`, and force-removed after the attempt. The job's workspace (the attempt copy when isolated) is mounted read-write at `/workspace`; `--offline` disables image pulls.
+With the legacy backend, `image` names run as OCI containers using the first available `podman` or `docker` on the explicitly configured `PATH`. Explicit shell and OCI runner profiles select their executors and options independently; see xref:nodra-engine.7.adoc[NODRA-ENGINE(7)]. Each container is named, labeled `nod.run=++<++run ID++>++`, and force-removed after the attempt. The job's workspace (the attempt copy when isolated) is mounted read-write at `/workspace`; on hosts enforcing SELinux it is mounted with the shared `z` relabel option (`--volume`) so containers can access it, unless `--security-opt label=disable` is given. `--offline` disables image pulls.
 
 `image:entrypoint` accepts an array of strings; `+[""]+` resets the image
 entrypoint. Other overrides receive the job command and its arguments; wrappers
@@ -216,8 +216,10 @@ must be available locally or in the job image. The Go frontend API also accepts
 Root and job keywords have distinct scopes: root `services` and `cache` are
 legacy global defaults, while `environment` and `description`
 remain available for ordinary jobs. `$schema` is accepted as a string metadata
-field and has no execution effect. The legacy job named `pages` is recognized,
-but actual Pages publication remains capability-gated. YAML
+field and has no execution effect. Pages jobs (the `pages` keyword or the legacy
+job named `pages`; `publish` applies only to them) produce local deployments served by `nod pages serve`; the
+JSON frontend exposes the same `pages` object (`publish`, `path++_++prefix`,
+`expire++_++in` as `never` or a Go duration, 24 hours by default with a prefix). YAML
 `!reference` is supported as a source-composition tag, not as a general YAML
 custom-tag mechanism. Hidden dot-prefixed entries can hold reusable mappings,
 sequences, or non-null scalars, including custom keys. They are not validated
@@ -229,7 +231,8 @@ as jobs; executable jobs must still use supported keywords after inheritance.
 |Supported |`$schema` string metadata (ignored during execution).
 |Partial |The forms in the feature table above; the frontend deliberately supports only a strict subset of each schema keyword's GitLab behavior.
 |Local capabilities |Routing, selection, inline steps, child runs, hooks, secrets and coverage below.
-|Service-gated |Release/Pages publication, identity issuance/federation, DAST and external secrets.
+|Local capabilities (opt-in) |Pages deployment with `--pages`, served by `nod pages serve`.
+|Service-gated |Release publication, identity issuance/federation, DAST and external secrets.
 |Unsupported |Job `inputs`, other custom YAML tags and hosted retry categories.
 |===
 
@@ -326,6 +329,11 @@ them, and they are not forwarded as pipeline variables; each child pipeline deri
 them again. `before++_++script` and `script` share a shell;
 `after++_++script` runs in a fresh shell with `CI++_++JOB++_++STATUS` set to `success` or
 `failed`, and does not change the job exit status.
+GitLab jobs also receive local `CI++_++PAGES++_++URL` and
+`CI++_++PAGES++_++HOSTNAME` defaults (`http://localhost:8080/` and `localhost`).
+`--pages-url` changes the base URL to match a custom `nod pages serve` listener;
+Pages jobs with `pages:path++_++prefix` receive that prefix appended to the URL.
+YAML variables and `--env` can override either value.
 
 When the project directory is inside a Git repository, `nod` also derives commit
 context from local Git metadata, with the same lowest precedence, unless disabled

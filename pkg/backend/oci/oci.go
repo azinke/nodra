@@ -34,14 +34,16 @@ type Options struct {
 	RuntimeEnvironment map[string]string
 	Offline            bool
 	// RequireImage disables the legacy fallback to the local backend.
-	RequireImage  bool
-	DefaultImage  string
-	Platform      string
-	Privileged    bool
-	Mounts        []Mount
-	Devices       []Device
-	Limits        Limits
-	ServiceLimits Limits
+	RequireImage bool
+	DefaultImage string
+	Platform     string
+	Privileged   bool
+	Mounts       []Mount
+	Devices      []Device
+	// SecurityOptions are passed to every container as --security-opt.
+	SecurityOptions []string
+	Limits          Limits
+	ServiceLimits   Limits
 }
 
 // Limits are per-container limits. Zero leaves a resource unlimited.
@@ -77,6 +79,9 @@ type Backend struct {
 	devices       []Device
 	limits        Limits
 	serviceLimits Limits
+	security      []string
+	// relabel shares the workspace SELinux label with containers (:z).
+	relabel bool
 }
 
 var _ engine.Backend = (*Backend)(nil)
@@ -127,7 +132,58 @@ func New(local engine.Backend, options Options) (*Backend, error) {
 		mounts:  append([]Mount(nil), options.Mounts...),
 		devices: append([]Device(nil), options.Devices...),
 		limits:  options.Limits, serviceLimits: options.ServiceLimits,
+		security: append([]string(nil), options.SecurityOptions...),
+		relabel:  selinuxEnabled() && !labelDisabled(options.SecurityOptions),
 	}, nil
+}
+
+// selinuxEnabled reports whether the host enforces SELinux labels, which
+// deny containers access to unlabeled bind mounts. Permissive hosts are not
+// relabeled.
+var selinuxEnabled = func() bool {
+	if runtime.GOOS != "linux" {
+		return false
+	}
+	data, err := os.ReadFile("/sys/fs/selinux/enforce")
+	return err == nil && strings.TrimSpace(string(data)) == "1"
+}
+
+// relabelRefused reports whether container runtimes refuse to relabel
+// directory, mirroring the system paths and home directory they protect.
+func relabelRefused(directory string) bool {
+	switch filepath.Clean(directory) {
+	case "/", "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib64", "/media", "/opt",
+		"/proc", "/root", "/run", "/sbin", "/srv", "/sys", "/tmp", "/usr", "/var":
+		return true
+	}
+	home, err := os.UserHomeDir()
+	return err == nil && home != "" && filepath.Clean(home) == filepath.Clean(directory)
+}
+
+func labelDisabled(options []string) bool {
+	for _, option := range options {
+		if option == "label=disable" || option == "label:disable" {
+			return true
+		}
+	}
+	return false
+}
+
+// workspaceMount binds workspace at /workspace, relabeled for SELinux when
+// needed. --mount cannot relabel with Docker, so the --volume form is used;
+// it cannot express a source containing a colon.
+func (backend *Backend) workspaceMount(workspace string) []string {
+	if backend.relabel && !strings.Contains(workspace, ":") {
+		return []string{"--volume", workspace + ":" + containerWorkspace + ":z"}
+	}
+	return []string{"--mount", "type=bind,source=" + workspace + ",target=" + containerWorkspace}
+}
+
+func (backend *Backend) appendSecurity(args []string) []string {
+	for _, option := range backend.security {
+		args = append(args, "--security-opt", option)
+	}
+	return args
 }
 
 func validateOptions(options Options) error {
@@ -148,6 +204,12 @@ func validateOptions(options Options) error {
 		len(options.Mounts) != 0 || len(options.Devices) != 0 ||
 		options.Limits != (Limits{}) || options.ServiceLimits != (Limits{})) {
 		return errors.New("OCI runner options require image-only execution")
+	}
+	for _, option := range options.SecurityOptions {
+		if option == "" || strings.TrimSpace(option) != option || strings.HasPrefix(option, "-") ||
+			strings.ContainsAny(option, "\x00\r\n") {
+			return fmt.Errorf("invalid OCI security option %q", option)
+		}
 	}
 	if options.Platform != "" {
 		parts := strings.Split(options.Platform, "/")
@@ -353,6 +415,10 @@ func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvoca
 	if invocation.Workspace != "" {
 		workspace = invocation.Workspace
 	}
+	if backend.relabel && relabelRefused(workspace) {
+		return engine.JobResult{}, fmt.Errorf("SELinux relabeling of workspace %q is refused by container runtimes; "+
+			"use an isolated workspace, a project subdirectory, or --security-opt label=disable", workspace)
+	}
 	diagnostics, err := backend.check(ctx, job, workspace)
 	if err != nil {
 		return engine.JobResult{}, fmt.Errorf("check OCI job: %w", err)
@@ -527,10 +593,8 @@ func (backend *Backend) containerArguments(job workflow.Job, target container, v
 	if target.network != "" {
 		args = append(args, "--network", target.network, "--network-alias", "build")
 	}
-	args = append(args,
-		"--mount", "type=bind,source="+target.workspace+",target="+containerWorkspace,
-		"--workdir", target.directory,
-	)
+	args = append(args, backend.workspaceMount(target.workspace)...)
+	args = append(args, "--workdir", target.directory)
 	if backend.offline {
 		args = append(args, "--pull=never")
 	}
@@ -540,6 +604,7 @@ func (backend *Backend) containerArguments(job workflow.Job, target container, v
 	if backend.privileged {
 		args = append(args, "--privileged")
 	}
+	args = backend.appendSecurity(args)
 	args = appendLimits(args, backend.limits)
 	for _, mount := range backend.mounts {
 		value := "type=bind,source=" + mount.Source + ",target=" + mount.Target

@@ -79,6 +79,7 @@ func TestPruneSelectedDryRunAndKindFilter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	if plan.ExpiredRecords != 1 || plan.OlderRecords != 1 || plan.RecordsByKind["log"] != 1 ||
 		plan.RecordsByKind["cache"] != 1 || plan.EstimatedReclaimableBytes != int64(len("expired")+len("cache")) {
 		t.Fatalf("dry-run plan = %+v", plan)
@@ -105,6 +106,39 @@ func TestPruneSelectedDryRunAndKindFilter(t *testing.T) {
 	}
 	if _, err := store.Lookup("runs", oldRun.ID, time.Time{}); err != nil {
 		t.Fatalf("unselected old run was removed: %v", err)
+	}
+}
+
+func TestPrunePreservesRetainedRecords(t *testing.T) {
+	store := testStore(t)
+	now := time.Now().UTC()
+	record := testRecord("pages generation", now.Add(time.Hour))
+	record.Kind = "pages"
+	record.Retain = true
+	record.Created = now.Add(-time.Hour)
+	record.Expires = time.Time{}
+	published, err := storage.Publish(store, record, strings.NewReader("generation"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := store.PruneSelected(now, storage.PruneOptions{
+		Before: now.Add(-time.Minute), Kinds: []string{"pages"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.ExpiredRecords != 0 || result.RecordsByKind["pages"] != 0 {
+		t.Fatalf("retained record selected for pruning: %#v", result)
+	}
+	if _, err := store.Lookup("pages", published.ID, time.Time{}); err != nil {
+		t.Fatalf("retained record was pruned: %v", err)
+	}
+	if err := store.ExpireRecord("pages", published.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	result, err = store.PruneSelected(now.Add(time.Second), storage.PruneOptions{Kinds: []string{"pages"}})
+	if err != nil || result.ExpiredRecords != 1 {
+		t.Fatalf("expired retained record prune = %#v, %v", result, err)
 	}
 }
 
@@ -208,5 +242,32 @@ func TestDeleteRecordPreservesSharedBlob(t *testing.T) {
 	removed, err = store.DeleteRecord(first.Kind, first.ID)
 	if err != nil || removed {
 		t.Fatalf("repeat delete = %v, %v", removed, err)
+	}
+}
+
+func TestExpireRecordOnlyShortensAndStaysValid(t *testing.T) {
+	store := testStore(t)
+	now := time.Now().UTC()
+	finite := publishMaintenanceRecord(t, store, "cache", "cache-a", "a", now, now.Add(time.Hour))
+	permanent := publishMaintenanceRecord(t, store, "cache", "cache-b", "b", now, time.Time{})
+	if err := store.ExpireRecord("cache", finite.ID, now.Add(2*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ExpireRecord("cache", permanent.ID, now.Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ExpireRecord("cache", finite.ID, time.Time{}); err == nil {
+		t.Fatal("zero expiry accepted")
+	}
+	got, err := store.Lookup("cache", finite.ID, time.Time{})
+	if err != nil || !got.Expires.Equal(finite.Expires) {
+		t.Fatalf("expiry extended: %#v, %v", got, err)
+	}
+	got, err = store.Lookup("cache", permanent.ID, time.Time{})
+	if err != nil || !got.Expires.Equal(got.Created.Add(time.Nanosecond)) {
+		t.Fatalf("expired record = %#v, %v", got, err)
+	}
+	if err := store.Prune(now); err != nil {
+		t.Fatalf("prune after expiry: %v", err)
 	}
 }

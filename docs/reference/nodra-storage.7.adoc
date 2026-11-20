@@ -150,7 +150,7 @@ files written before an extraction error may remain in the destination.
 === Storage statistics and pruning
 
 `nod storage stats` reports stored records by logical kind (`log`, `run`,
-`artifact`, and `cache`), including expired records that have not yet been
+`artifact`, `cache`, and `pages`), including expired records that have not yet been
 cleaned up. It reports record counts, oldest/newest creation times, next
 expiration, logical blob bytes (one contribution per record), unique blob bytes
 per kind, record metadata bytes, temporary-file bytes, and total stored bytes.
@@ -170,13 +170,31 @@ alias and has the same global expiration behavior.
 `--older-than 4w` additionally selects live records whose creation time is
 strictly older than the cutoff. Positive Go durations are accepted along with
 `d` (24 hours) and `w` (7 days). `--kind` can be repeated to restrict only this
-age-based selection to `log`, `run`, `artifact`, or `cache`; expiration cleanup
-is always global, even through `nod artifact prune` and `nod cache prune`.
+age-based selection to `log`, `run`, `artifact`, `cache`, or `pages`; expiration cleanup
+is always global, even through `nod artifact prune`, `nod cache prune`, and `nod pages prune`.
 Artifact pruning selects both manifest and file records. Run and log records
 are independent: removing either can break `inspect`, `graph`, or
 `artifact extract` while related records remain. `cache remove KEY` removes a
 specific key only in the current workspace scope and refuses to run while an
 execution is active.
+
+Unexpired records with `retain: true` are excluded from age-based pruning;
+they remain eligible for expiration cleanup. Pages uses this for the current
+site archive until a replacement or Pages prune retires it, and for small
+durable generation records whose removal could make an older deployment active
+again.
+
+Local Pages deployments are `pages` records holding a zip archive of the
+published site, scoped by workspace and path prefix. Main deployments do not
+expire unless `pages:expire++_++in` is set; prefix deployments expire after
+24 hours by default. Only the newest deployment of a workspace and prefix is
+active: publishing a deployment immediately expires the ones it replaces, and
+their records are removed by the next expired-record cleanup. If that step is
+interrupted, a retained generation record per workspace and prefix keeps older
+deployments hidden even after the newer deployment expires or is removed. These
+small records are deliberately preserved by expiration and age-based pruning.
+Superseded site archives are removed by the next `--pages` run or
+`nod pages prune`.
 
 Age-based pruning requires `--yes` in non-interactive mode when it finds live
 records to remove, and takes an exclusive storage activity lease before

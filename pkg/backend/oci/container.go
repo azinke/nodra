@@ -67,8 +67,9 @@ func (backend *Backend) cleanup(runtimePath, name, image, workspace string, isol
 		args = append(args, "--platform", backend.platform)
 	}
 	args = appendLimits(args, backend.limits)
+	args = backend.appendSecurity(args)
+	args = append(args, backend.workspaceMount(workspace)...)
 	args = append(args,
-		"--mount", "type=bind,source="+workspace+",target="+containerWorkspace,
 		"--entrypoint", "sh", image, "-c", `chown -R "$(stat -c %u:%g "$1")" "$1"`, "sh", containerWorkspace,
 	)
 	command := exec.CommandContext(ctx, runtimePath, args...)

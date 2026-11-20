@@ -116,6 +116,7 @@ func (app *application) executionBackends(s settings.Settings, environment map[s
 				Platform: profile.OCI.Platform, Privileged: profile.OCI.Privileged,
 				Limits: ociLimits(profile.Limits), ServiceLimits: ociLimits(profile.ServiceLimits),
 				RuntimeEnvironment: app.ociRuntimeEnvironment(baseEnv),
+				SecurityOptions:    append(append([]string(nil), profile.OCI.SecurityOptions...), app.securityOptions...),
 			}
 			for _, mount := range profile.OCI.Mounts {
 				readOnly := mount.ReadOnly == nil || *mount.ReadOnly

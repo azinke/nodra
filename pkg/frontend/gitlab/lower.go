@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"regexp"
 	"sort"
 	"strings"
@@ -515,7 +516,13 @@ func lower(
 					return nil, []workflow.Diagnostic{diagnostic("gitlab.variables.invalid", err.Error(), jobID)}
 				}
 			}
-			extras, keywordWarnings, err := lowerKeywords(jobID, resolvedJob, env, jobDefinitions, shell, metadata, forwarding)
+			keywords := resolvedJob
+			if _, exists := resolvedJob["pages"]; !exists && name == "pages" && jobID != name {
+				// A parallel legacy pages job keeps its Pages intent after renaming.
+				keywords = maps.Clone(resolvedJob)
+				keywords["pages"] = true
+			}
+			extras, keywordWarnings, err := lowerKeywords(jobID, keywords, env, jobDefinitions, shell, metadata, forwarding)
 			metadata.warnings = append(metadata.warnings, keywordWarnings...)
 			if err != nil {
 				return nil, []workflow.Diagnostic{diagnostic("gitlab.job.invalid", err.Error(), jobID)}
@@ -538,12 +545,20 @@ func lower(
 			if command.Image != "" {
 				command.Env["CI_JOB_IMAGE"] = command.Image
 			}
+			if extras.Pages != nil && extras.Pages.PathPrefix != "" {
+				if baseURL := env["CI_PAGES_URL"]; baseURL != "" {
+					command.Env["CI_PAGES_URL"] = strings.TrimRight(baseURL, "/") + "/" + extras.Pages.PathPrefix + "/"
+				}
+			}
 			artifacts, artifactWarnings, err := artifactOutput(resolvedJob["artifacts"], env)
 			if err != nil {
 				return nil, []workflow.Diagnostic{diagnostic("gitlab.artifacts.invalid", err.Error(), jobID)}
 			}
 			for _, message := range artifactWarnings {
 				metadata.warnings = append(metadata.warnings, warning("gitlab.artifacts.ignored", message, jobID))
+			}
+			if artifacts, err = pagesArtifacts(extras.Pages, artifacts); err != nil {
+				return nil, []workflow.Diagnostic{diagnostic("gitlab.pages.invalid", err.Error(), jobID)}
 			}
 			caches, err := cacheSpecs(resolvedJob["cache"], env, files)
 			if err != nil {

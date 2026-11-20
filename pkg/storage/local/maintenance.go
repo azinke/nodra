@@ -1,6 +1,7 @@
 package local
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -131,6 +132,48 @@ func (store *Store) PruneSelected(now time.Time, options storage.PruneOptions) (
 		return err
 	})
 	return result, err
+}
+
+// ExpireRecord makes a record expire no later than at. Unlike DeleteRecord it
+// needs no maintenance lease: expired records are already pruned while runs
+// are active, and expiring never makes a record live again.
+func (store *Store) ExpireRecord(kind, id string, at time.Time) error {
+	if !validKind(kind) || !validRecordID(kind, id) || at.IsZero() {
+		return storage.ErrInvalidID
+	}
+	return store.locked(func() error {
+		record, err := store.record(kind, id)
+		if errors.Is(err, os.ErrNotExist) {
+			return storage.ErrNotFound
+		} else if err != nil {
+			return err
+		}
+		at = at.UTC()
+		// Keep the record valid: expiry must follow creation.
+		if !at.After(record.Created) {
+			at = record.Created.Add(time.Nanosecond)
+		}
+		if !record.Expires.IsZero() && !record.Expires.After(at) {
+			return nil
+		}
+		record.Expires = at
+		encoded, err := json.Marshal(record)
+		if err != nil {
+			return err
+		}
+		file, name, err := store.temporary()
+		if err != nil {
+			return err
+		}
+		_, writeErr := file.Write(encoded)
+		if err := errors.Join(writeErr, file.Sync(), file.Close()); err != nil {
+			return errors.Join(err, store.root.Remove(name))
+		}
+		if err := store.publish(name, filepath.Join("records", kind, id+".json")); err != nil {
+			return errors.Join(err, store.root.Remove(name))
+		}
+		return nil
+	})
 }
 
 func (store *Store) DeleteRecord(kind, id string) (bool, error) {
@@ -347,7 +390,7 @@ func (store *Store) pruneLocked(now time.Time, options storage.PruneOptions) (st
 	selectedKinds := make(map[string]bool)
 	for _, kind := range options.Kinds {
 		switch kind {
-		case "log", "run", "artifact", "cache":
+		case "log", "run", "artifact", "cache", "pages":
 			selectedKinds[kind] = true
 		default:
 			return result, fmt.Errorf("unknown storage kind %q", kind)
@@ -367,6 +410,9 @@ func (store *Store) pruneLocked(now time.Time, options storage.PruneOptions) (st
 			totalRefs[record.Blob]++
 		}
 		expired := !record.Expires.IsZero() && !now.Before(record.Expires)
+		if record.Retain && !expired {
+			continue
+		}
 		kind := logicalKind(record.Kind)
 		ageSelected := !options.Before.IsZero() && record.Created.Before(options.Before) &&
 			(allKinds || selectedKinds[kind])

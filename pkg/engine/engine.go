@@ -41,6 +41,9 @@ type Options struct {
 	// Files keeps artifacts and caches between workspaces. Running jobs that
 	// declare artifacts or caches requires it when Workspaces is set.
 	Files FileStore
+	// Pages enables jobs that deploy a Pages site. Such jobs also require
+	// Workspaces and, when running, Files implementing PagesPublisher.
+	Pages bool
 }
 
 type Engine interface {
@@ -116,7 +119,7 @@ func New(options Options) (Engine, error) {
 		events:   options.Events,
 		output:   options.Output,
 		secrets:  options.Secrets,
-		files:    &fileTransfer{workspaces: options.Workspaces, files: options.Files, sources: options.Sources},
+		files:    &fileTransfer{workspaces: options.Workspaces, files: options.Files, sources: options.Sources, pages: options.Pages},
 	}, nil
 }
 

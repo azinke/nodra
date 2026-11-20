@@ -297,13 +297,16 @@ values are not passed into the job or services. Client endpoint variables such
 as `DOCKER++_++HOST` are not inherited. For a non-default endpoint, use a
 trusted runtime wrapper that selects it consistently, including during prune.
 
-An OCI profile may set `oci.privileged: true`, bind mounts, and devices. Mount
+An OCI profile may set `oci.privileged: true`, bind mounts, devices, and
+`oci.security++_++opt` (a list passed as `--security-opt` to job, service and
+cleanup containers, before any `run --security-opt` values). Mount
 sources and targets must be absolute; mounts default to read-only. Devices
 require a pool, use absolute paths, and default to `rw` permissions and the
 same target path. Device source paths are resolved before planning and the
 resolved device is reserved across pools during execution. Explicit job mounts,
 devices and privileged mode are *not* inherited by service or cleanup
-containers. Profiles with privileged mode, devices, or writable mounts cannot
+containers. Profiles with privileged mode, devices, security options, or
+writable mounts cannot
 run untagged jobs. The runtime may refuse requested options; nod does not
 fall back to another executor.
 
@@ -519,11 +522,23 @@ deterministic algorithm (at most 24 characters, with a hash suffix when the name
 changed) unless a value is supplied; `environment:name` can reference the slug only
 when it is supplied, because the derived slug depends on the name.
 
-`release`, `pages`/legacy `publish`, `id++_++tokens`, `identity`,
-`dast++_++configuration`, and external secret providers are recognized but require
-real service adapters. The special legacy `pages` job is treated as a publication
-request unless explicitly disabled with `pages: false`. Local artifact
-collection is not publication; locally generated tokens are not GitLab identity.
+`release`, `id++_++tokens`, `identity`, `dast++_++configuration`, and external
+secret providers are recognized but require real service adapters. Locally
+generated tokens are not GitLab identity.
+
+GitLab Pages jobs (`pages: true`, a `pages` mapping, or the legacy job named
+`pages` without `pages: false`) lower to a local Pages deployment. The publish
+directory is `pages:publish`, then the job `publish`, then `public`; it is
+added to the job artifacts. `pages:path++_++prefix` selects a prefix deployment,
+which expires after `pages:expire++_++in` (24 hours by default, `never` keeps it).
+Local deployment is off by default: planning fails with `plan.pages.disabled`
+unless `--pages` (or `NOD++_++PAGES`) is set, and with `plan.pages.isolation` in
+shared workspace mode. Only a cleanly successful attempt is deployed; a
+deployment failure fails the attempt as a runner system failure. A new
+deployment immediately expires the previous one of the same workspace and
+prefix, so a replaced deployment does not become active again when the
+new one expires or is removed.
+Deployments are served by `nod pages serve`; they are not GitLab-hosted Pages.
 Malformed syntax still fails validation. Unsupported operational keywords are
 never ignored to let an otherwise restricted job execute.
 

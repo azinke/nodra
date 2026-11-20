@@ -46,6 +46,8 @@ type application struct {
 	failureFormat string
 	forcedFormat  bool
 	cancel        context.CancelFunc
+	// securityOptions are the --security-opt values of the current command.
+	securityOptions []string
 }
 
 // Execute owns parsing and reporting, returning a process-independent exit code.
@@ -186,6 +188,7 @@ func (app *application) commands() *cobra.Command {
 		cmd.Flags().StringArray("source-host", nil, "Explicitly trust an HTTPS configuration source host (repeatable)")
 		cmd.Flags().String("gitlab-token-env", "", "Environment variable holding the GitLab source credential")
 		cmd.Flags().String("gitlab-template-ref", "", "Pinned GitLab commit SHA for bundled CI templates")
+		cmd.Flags().String("pages-url", "http://localhost:8080/", "Base local Pages URL for CI_PAGES_URL (match nod pages serve)")
 		cmd.Flags().Bool("offline", false, "Forbid source fetching (JSON always reads only local input)")
 		cmd.Flags().String("secret-provider", "", "Secret provider: keyring or env (no fallback)")
 		cmd.Flags().StringArray("secret-env", nil, "Map an approved reference: SCOPE/NAME=ENV_VAR (repeatable)")
@@ -198,6 +201,7 @@ func (app *application) commands() *cobra.Command {
 		cmd.Flags().StringArray("changed-path", nil, "Changed repository path for rules:changes (repeatable)")
 		cmd.Flags().StringArray("compare-to-changes", nil, "Changed path for a compare_to ref: REF=PATH (repeatable)")
 		cmd.Flags().Bool("no-git-context", false, "Do not derive GitLab commit variables from local Git metadata")
+		cmd.Flags().Bool("pages", false, "Deploy the sites of succeeded Pages jobs to local storage for nod pages serve")
 		if operation == "run" {
 			cmd.Flags().BoolP("verbose", "v", false, "Stream all job output permanently instead of animating a bounded tail")
 			cmd.Flags().Int("concurrency", 0, "Maximum parallel jobs; 0 uses GOMAXPROCS")
@@ -206,6 +210,7 @@ func (app *application) commands() *cobra.Command {
 			cmd.Flags().String("isolation", "", "Job workspaces: isolated (private copy per attempt) or shared")
 			cmd.Flags().String("workspace-seed", "", "Isolated workspace content: copy, git (tracked and unignored files) or empty")
 			cmd.Flags().Bool("keep-failed-workspaces", false, "Keep workspaces of failed attempts for inspection")
+			cmd.Flags().StringArray("security-opt", nil, "Security option for every job and service container, e.g. label=disable (repeatable)")
 		}
 		root.AddCommand(cmd)
 	}
@@ -255,6 +260,7 @@ func (app *application) commands() *cobra.Command {
 	root.AddCommand(app.artifactCommand())
 	root.AddCommand(app.cacheCommand())
 	root.AddCommand(app.storageCommand())
+	root.AddCommand(app.pagesCommand())
 	root.AddCommand(app.inspectCommand())
 	root.AddCommand(app.runsCommand())
 	root.AddCommand(app.workspaceCommand())
@@ -325,7 +331,7 @@ func (app *application) settingsOptions(cmd *cobra.Command) settings.Options {
 	cmd.Flags().Visit(func(flag *pflag.Flag) {
 		switch flag.Name {
 		case "workspace", "file", "frontend", "backend", "concurrency", "offline", "format", "quiet", "no-color", "non-interactive", "storage-root", "grace-period", "secret-provider",
-			"isolation", "workspace-seed", "keep-failed-workspaces", "no-git-context":
+			"isolation", "workspace-seed", "keep-failed-workspaces", "no-git-context", "pages":
 			key := strings.ReplaceAll(flag.Name, "-", "_")
 			if flag.Name == "storage-root" {
 				key = "storage.root"
@@ -367,6 +373,9 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 		return err
 	}
 	s := effective.Settings
+	if flag := cmd.Flags().Lookup("security-opt"); flag != nil {
+		app.securityOptions, _ = cmd.Flags().GetStringArray("security-opt")
+	}
 	runnerFile, err := app.runnerFile(cmd)
 	if err != nil {
 		return app.failure(err, true)
@@ -388,7 +397,7 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 		return app.failure(err, true)
 	}
 	if s.Frontend == "json" {
-		for _, name := range []string{"input", "ref", "event", "changed-path", "compare-to-changes", "gitlab-url", "source-host", "gitlab-token-env", "gitlab-template-ref"} {
+		for _, name := range []string{"input", "ref", "event", "changed-path", "compare-to-changes", "gitlab-url", "source-host", "gitlab-token-env", "gitlab-template-ref", "pages-url"} {
 			if cmd.Flags().Changed(name) {
 				return app.failure(fmt.Errorf("--%s is only supported by compatible source frontends", name), true)
 			}
@@ -428,12 +437,24 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 		return app.failure(err, false)
 	}
 	var predefined map[string]string
-	if s.Frontend == "gitlab" && !s.NoGitContext {
-		dir := s.Workspace
-		if dir == "" {
-			dir = filepath.Dir(s.File)
+	if s.Frontend == "gitlab" {
+		pagesURL, err := cmd.Flags().GetString("pages-url")
+		if err != nil {
+			return app.failure(fmt.Errorf("read Pages URL: %w", err), true)
 		}
-		predefined = gitContextVariables(cmd.Context(), newGitContextRequest(dir, environment, invocationContext))
+		predefined, err = localPagesVariables(pagesURL)
+		if err != nil {
+			return app.failure(err, true)
+		}
+		if !s.NoGitContext {
+			dir := s.Workspace
+			if dir == "" {
+				dir = filepath.Dir(s.File)
+			}
+			for key, value := range gitContextVariables(cmd.Context(), newGitContextRequest(dir, environment, invocationContext)) {
+				predefined[key] = value
+			}
+		}
 	}
 	loaded, err := frontend.Load(cmd.Context(), engine.LoadRequest{
 		File: s.File, Workspace: s.Workspace, Offline: s.Offline, Variables: environment,
@@ -468,7 +489,7 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 	runnerOptions := engine.Options{
 		Backends: backends, Events: app.reporter, Output: app.reporter.Output,
 		Secrets: provider, Workspaces: workspaces, Runners: runnerConfig.profiles(),
-		RunnerAllocator: allocator, Deployments: engine.NewLocalDeployments(),
+		RunnerAllocator: allocator, Deployments: engine.NewLocalDeployments(), Pages: s.Pages,
 	}
 	if sources, ok := workspaces.(engine.SourcePreparer); ok && s.WorkspaceSeed != "empty" {
 		runnerOptions.Sources = sources
@@ -488,6 +509,11 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 		Workflow: loaded.Workflow, Jobs: selected, Backend: s.Backend, SecretGrants: grants,
 		WorkflowIdentity: identity, ChildSecretGrants: childGrants,
 	})
+	for index, item := range planned.Diagnostics {
+		if item.Code == "plan.pages.disabled" {
+			planned.Diagnostics[index].Message += "; rerun with --pages to deploy it locally for nod pages serve"
+		}
+	}
 	app.outcome.Diagnostics = append(app.outcome.Diagnostics, planned.Diagnostics...)
 	if err != nil {
 		return app.failure(err, false)
@@ -564,7 +590,8 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 	if result.ID != "" {
 		saveErr = recorder.SaveRun(result)
 	}
-	err = errors.Join(err, saveErr, recorder.Close(), releaseRun(), store.Close())
+	// Retire and prune superseded Pages records after releasing this run's lease.
+	err = errors.Join(err, saveErr, recorder.Close(), releaseRun(), removeSupersededPages(store, s.Pages), store.Close())
 	app.outcome.Data = result
 	app.outcome.Diagnostics = append(app.outcome.Diagnostics, result.Diagnostics...)
 	if err != nil {
@@ -596,7 +623,7 @@ func (app *application) executionBackend(s settings.Settings, environment map[st
 		return localBackend, nil
 	}
 	return ocibackend.New(localBackend, ocibackend.Options{
-		Workspace: s.Workspace, Environment: baseEnv, Offline: s.Offline,
+		Workspace: s.Workspace, Environment: baseEnv, Offline: s.Offline, SecurityOptions: app.securityOptions,
 	})
 }
 

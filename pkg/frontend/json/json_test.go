@@ -204,3 +204,39 @@ func TestLoadArtifactsAndCaches(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadPages(t *testing.T) {
+	result := load(t, `{"version":1,"jobs":[
+		{"id":"site","command":{"path":"make"},"pages":{}},
+		{"id":"review","command":{"path":"make"},"artifacts":{"paths":["log.txt"]},
+		 "pages":{"publish":"dist","path_prefix":"mr-1","expire_in":"2h"}},
+		{"id":"default","command":{"path":"make"},"pages":{"path_prefix":"mr-2"}},
+		{"id":"kept","command":{"path":"make"},"pages":{"path_prefix":"mr-3","expire_in":"never"}}
+	]}`)
+	if len(result.Diagnostics) != 0 {
+		t.Fatalf("load: %#v", result.Diagnostics)
+	}
+	site, _ := result.Workflow.Job("site")
+	review, _ := result.Workflow.Job("review")
+	if site.Pages == nil || *site.Pages != (workflow.Pages{Publish: "public"}) || strings.Join(site.Artifacts.Paths, ",") != "public" ||
+		review.Pages == nil || *review.Pages != (workflow.Pages{Publish: "dist", PathPrefix: "mr-1", ExpireIn: 2 * time.Hour}) ||
+		strings.Join(review.Artifacts.Paths, ",") != "log.txt,dist" {
+		t.Fatalf("pages lowering: %#v %#v", site, review)
+	}
+	defaultExpiry, _ := result.Workflow.Job("default")
+	kept, _ := result.Workflow.Job("kept")
+	if defaultExpiry.Pages.ExpireIn != 24*time.Hour || kept.Pages.ExpireIn != 0 {
+		t.Fatalf("prefix expiry: %v %v", defaultExpiry.Pages.ExpireIn, kept.Pages.ExpireIn)
+	}
+	for name, input := range map[string]string{
+		"unknown member": `{"version":1,"jobs":[{"id":"a","command":{"path":"true"},"pages":{"url":"x"}}]}`,
+		"bad expiry":     `{"version":1,"jobs":[{"id":"a","command":{"path":"true"},"pages":{"expire_in":"-1h"}}]}`,
+		"escaping":       `{"version":1,"jobs":[{"id":"a","command":{"path":"true"},"pages":{"publish":"../x"}}]}`,
+		"bad prefix":     `{"version":1,"jobs":[{"id":"a","command":{"path":"true"},"pages":{"path_prefix":"Not Valid"}}]}`,
+		"failure only":   `{"version":1,"jobs":[{"id":"a","command":{"path":"true"},"artifacts":{"paths":["public"],"when":"on_failure"},"pages":{}}]}`,
+	} {
+		if result := load(t, input); len(result.Diagnostics) == 0 {
+			t.Errorf("%s: accepted invalid workflow", name)
+		}
+	}
+}

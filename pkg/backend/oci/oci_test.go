@@ -18,6 +18,61 @@ import (
 	"github.com/azinke/nodra/pkg/workflow"
 )
 
+// TestMain pins SELinux detection off so argument assertions do not depend
+// on the host.
+func TestMain(m *testing.M) {
+	selinuxEnabled = func() bool { return false }
+	os.Exit(m.Run())
+}
+
+func TestSELinuxRelabelsWorkspaceAndAppliesSecurityOptions(t *testing.T) {
+	selinuxEnabled = func() bool { return true }
+	defer func() { selinuxEnabled = func() bool { return false } }()
+	job := workflow.Job{Action: workflow.Command{Path: "true", Image: "alpine"}}
+	target := container{workspace: "/work", directory: "/workspace"}
+
+	backend, err := New(&localBackend{}, Options{Workspace: t.TempDir(), SecurityOptions: []string{"seccomp=unconfined"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := strings.Join(backend.containerArguments(job, target, nil), "\n")
+	if !strings.Contains(args, "--volume\n/work:/workspace:z\n") || strings.Contains(args, "--mount") ||
+		!strings.Contains(args, "--security-opt\nseccomp=unconfined\n") {
+		t.Fatalf("relabeled arguments = %q", args)
+	}
+	if got := backend.workspaceMount("/a:b"); !reflect.DeepEqual(got, []string{"--mount", "type=bind,source=/a:b,target=/workspace"}) {
+		t.Fatalf("colon source mount = %q", got)
+	}
+
+	disabled, err := New(&localBackend{}, Options{Workspace: t.TempDir(), SecurityOptions: []string{"label=disable"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	args = strings.Join(disabled.containerArguments(job, target, nil), "\n")
+	if strings.Contains(args, ":z") || !strings.Contains(args, "--security-opt\nlabel=disable\n") {
+		t.Fatalf("label-disabled arguments = %q", args)
+	}
+
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused, err := New(&localBackend{}, Options{Workspace: home})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = refused.Execute(context.Background(), engine.JobInvocation{Job: job}, engine.JobOutput{})
+	if !errors.Is(err, engine.ErrExecutionNotStarted) || !strings.Contains(err.Error(), "label=disable") {
+		t.Fatalf("relabeling home = %v", err)
+	}
+
+	for _, option := range []string{"", " label=disable", "--privileged", "a\nb"} {
+		if _, err := New(&localBackend{}, Options{SecurityOptions: []string{option}}); err == nil {
+			t.Errorf("security option %q accepted", option)
+		}
+	}
+}
+
 type localBackend struct {
 	checked  int
 	executed int

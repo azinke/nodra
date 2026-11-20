@@ -81,6 +81,7 @@ func TestRunnerResourceConfigurationRejectsAmbiguity(t *testing.T) {
 		"bad memory":        "pools: {p: {capacity: {cpu: 1, memory: 2GB}}}\nrunners: {x: {backend: local, concurrency: 1}}",
 		"unpooled device":   "runners: {x: {executor: oci, concurrency: 1, oci: {devices: [{source: /dev/a}]}}}",
 		"elevated untagged": "runners: {x: {executor: oci, concurrency: 1, run_untagged: true, oci: {privileged: true}}}",
+		"untagged security": "runners: {x: {executor: oci, concurrency: 1, run_untagged: true, oci: {security_opt: [label=disable]}}}",
 		"unknown device":    "pools: {p: {capacity: {cpu: 2, memory: 2GiB}}}\nrunners: {x: {executor: shell, concurrency: 1, pool: p, resources: {cpu: 1, memory: 1GiB, exclusive: [missing]}}}",
 		"oversized":         "pools: {p: {capacity: {cpu: 2, memory: 2GiB}}}\nrunners: {x: {executor: shell, concurrency: 1, pool: p, resources: {cpu: 3, memory: 1GiB}}}",
 	} {

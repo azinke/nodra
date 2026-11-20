@@ -90,21 +90,20 @@ func lowerKeywords(name string, raw map[string]any, env map[string]string, defin
 			unavailable("secrets:"+provider, "a configured "+provider+" secret provider")
 		}
 	}
-	for _, keyword := range []string{"release", "pages", "publish", "id_tokens", "identity", "dast_configuration"} {
+	if _, trigger := raw["trigger"]; !trigger {
+		var pagesWarnings []workflow.Diagnostic
+		job.Pages, pagesWarnings, err = pagesValue(name, raw, env)
+		if err != nil {
+			return job, warnings, err
+		}
+		warnings = append(warnings, pagesWarnings...)
+	}
+	for _, keyword := range []string{"release", "id_tokens", "identity", "dast_configuration"} {
 		if value, exists := raw[keyword]; exists {
 			if err := validateUnavailableKeyword(keyword, value); err != nil {
 				return job, warnings, err
 			}
-			if keyword != "pages" || value != false {
-				unavailable(keyword, "the GitLab "+keyword+" service")
-			} else {
-				warnings = append(warnings, warning("gitlab.pages.disabled", fmt.Sprintf("job %q keyword %q is false; Pages publication is disabled and the ordinary job can run locally", name, keyword), name))
-			}
-		}
-	}
-	if name == "pages" {
-		if _, exists := raw["pages"]; !exists {
-			unavailable("pages", "the GitLab Pages publication service")
+			unavailable(keyword, "the GitLab "+keyword+" service")
 		}
 	}
 	if value, exists := raw["run"]; exists {

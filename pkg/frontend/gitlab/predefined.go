@@ -17,11 +17,17 @@ var parallelVariantPattern = regexp.MustCompile(`([\x08\t\n\v\f\r :]+((\[.*\])|(
 // precedence: YAML and supplied variables override them, and they are never
 // forwarded to child pipelines as pipeline variables.
 func pipelineDefaults(supplied, predefined map[string]string) map[string]string {
-	defaults := make(map[string]string, len(predefined)+3)
+	defaults := make(map[string]string, len(predefined)+5)
 	for key, value := range predefined {
 		defaults[key] = value
 	}
 	defaults["CI"], defaults["GITLAB_CI"] = "true", "true"
+	if _, exists := defaults["CI_PAGES_URL"]; !exists {
+		defaults["CI_PAGES_URL"] = "http://localhost:8080/"
+	}
+	if _, exists := defaults["CI_PAGES_HOSTNAME"]; !exists {
+		defaults["CI_PAGES_HOSTNAME"] = "localhost"
+	}
 	// Derive the slug only from a known ref so rules that need ref context
 	// still fail closed when no ref is available.
 	ref, exists := supplied["CI_COMMIT_REF_NAME"]

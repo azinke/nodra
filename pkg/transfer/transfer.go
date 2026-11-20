@@ -1,4 +1,4 @@
-// Package transfer keeps job artifacts and caches in a content store. It
+// Package transfer keeps job artifacts, caches and Pages deployments in a content store. It
 // implements the engine's FileStore port with the artifact and cache formats.
 package transfer
 
@@ -10,6 +10,7 @@ import (
 	"github.com/azinke/nodra/pkg/artifact"
 	"github.com/azinke/nodra/pkg/cache"
 	"github.com/azinke/nodra/pkg/engine"
+	"github.com/azinke/nodra/pkg/pages"
 	"github.com/azinke/nodra/pkg/pathglob"
 	"github.com/azinke/nodra/pkg/storage"
 	"github.com/azinke/nodra/pkg/workflow"
@@ -22,7 +23,10 @@ type Files struct {
 	scope  string
 }
 
-var _ engine.FileStore = (*Files)(nil)
+var (
+	_ engine.FileStore      = (*Files)(nil)
+	_ engine.PagesPublisher = (*Files)(nil)
+)
 
 // New returns a FileStore partitioning its records by scope.
 func New(store storage.ExpiringStore, scope string) (*Files, error) {
@@ -63,6 +67,16 @@ func (files *Files) PublishArtifacts(ctx context.Context, job engine.JobIdentity
 		return false, err
 	}
 	return true, nil
+}
+
+// PublishPages deploys the publish directory of the job's stored artifacts.
+func (files *Files) PublishPages(ctx context.Context, job engine.JobIdentity, spec workflow.Pages) error {
+	stored, err := artifact.Load(ctx, files.store, files.scope, identity(job))
+	if err != nil {
+		return fmt.Errorf("load artifacts: %w", err)
+	}
+	_, err = pages.Publish(ctx, files.store, files.scope, stored, spec)
+	return err
 }
 
 func (files *Files) RestoreCache(ctx context.Context, key, root string) (bool, error) {

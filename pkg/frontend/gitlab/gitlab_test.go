@@ -505,10 +505,9 @@ func TestClassifiesGitLabKeywordsByConfigLevel(t *testing.T) {
 			code: "gitlab.keyword.unsupported",
 		},
 		{
-			name:        "publish job keyword",
-			yaml:        "job:\n  publish: public\n  script: echo x\n",
-			code:        "gitlab.keyword.unavailable",
-			requirement: "publish",
+			name: "publish outside pages job",
+			yaml: "job:\n  publish: public\n  script: echo x\n",
+			code: "gitlab.pages.ignored",
 		},
 		{
 			name: "malformed publish job keyword",
@@ -531,7 +530,7 @@ func TestClassifiesGitLabKeywordsByConfigLevel(t *testing.T) {
 			}
 			if test.requirement != "" {
 				assertUnavailableKeywordCannotPlan(t, result, "job", test.requirement)
-			} else if result.Diagnostics[0].Severity != workflow.SeverityError {
+			} else if result.Diagnostics[0].Severity != workflow.SeverityError && !strings.HasPrefix(test.code, "gitlab.pages.") {
 				t.Fatalf("invalid keyword must retain error severity: %#v", result.Diagnostics)
 			}
 		})
@@ -542,7 +541,22 @@ func TestTopLevelSpecialPagesJob(t *testing.T) {
 	root := t.TempDir()
 	write(t, root, ".gitlab-ci.yml", "pages:\n  script: echo x\n")
 	result := load(t, root, ".gitlab-ci.yml")
-	assertUnavailableKeywordCannotPlan(t, result, "pages", "pages")
+	job, exists := result.Workflow.Job("pages")
+	if len(result.Diagnostics) != 0 || !exists || job.Pages == nil || job.Pages.Publish != "public" || len(job.Requirements) != 0 {
+		t.Fatalf("pages job was not lowered: %#v %#v", result.Diagnostics, job)
+	}
+	runner, err := engine.New(engine.Options{Backends: map[string]engine.Backend{"test": &keywordCapabilityBackend{}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	planned, err := runner.Plan(context.Background(), engine.PlanRequest{Workflow: result.Workflow, Backend: "test"})
+	disabled := false
+	for _, diagnostic := range planned.Diagnostics {
+		disabled = disabled || diagnostic.Code == "plan.pages.disabled" && diagnostic.JobID == "pages"
+	}
+	if err != nil || planned.Plan != nil || !disabled {
+		t.Fatalf("pages without opt-in must not plan: %#v error=%v", planned.Diagnostics, err)
+	}
 }
 
 type keywordCapabilityBackend struct {

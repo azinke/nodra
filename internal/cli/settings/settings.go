@@ -32,6 +32,8 @@ type Settings struct {
 	Isolation            string `json:"isolation"`
 	WorkspaceSeed        string `json:"workspace_seed"`
 	KeepFailedWorkspaces bool   `json:"keep_failed_workspaces"`
+	// Pages deploys the sites of succeeded GitLab Pages jobs locally.
+	Pages bool `json:"pages"`
 	// NoGitContext disables deriving GitLab commit variables from local Git.
 	NoGitContext bool `json:"no_git_context"`
 	// ScratchRoot holds isolated workspaces; empty means StorageRoot/workspaces.
@@ -98,6 +100,8 @@ func (e Effective) UserSettingResult(key string) (bool, any, bool) {
 		value = s.WorkspaceSeed
 	case "keep_failed_workspaces":
 		value = s.KeepFailedWorkspaces
+	case "pages":
+		value = s.Pages
 	case "no_git_context":
 		value = s.NoGitContext
 	case "scratch_root":
@@ -156,6 +160,7 @@ var fields = []struct{ key, env string }{
 	{"isolation", "NOD_ISOLATION"},
 	{"workspace_seed", "NOD_WORKSPACE_SEED"},
 	{"keep_failed_workspaces", "NOD_KEEP_FAILED_WORKSPACES"},
+	{"pages", "NOD_PAGES"},
 	{"no_git_context", "NOD_NO_GIT_CONTEXT"},
 	{"scratch_root", "NOD_SCRATCH_ROOT"},
 	{"grace_period", "NOD_GRACE_PERIOD"},
@@ -631,7 +636,7 @@ func assign(s *Settings, key, value, dir string) error {
 			return err
 		}
 		s.SecretGrants = values
-	case "offline", "quiet", "no_color", "non_interactive", "keep_failed_workspaces", "no_git_context":
+	case "offline", "quiet", "no_color", "non_interactive", "keep_failed_workspaces", "no_git_context", "pages":
 		b, err := strconv.ParseBool(value)
 		if err != nil {
 			return invalidf("%s must be a boolean", key)
@@ -647,6 +652,8 @@ func assign(s *Settings, key, value, dir string) error {
 			s.NonInteractive = b
 		case "keep_failed_workspaces":
 			s.KeepFailedWorkspaces = b
+		case "pages":
+			s.Pages = b
 		case "no_git_context":
 			s.NoGitContext = b
 		}

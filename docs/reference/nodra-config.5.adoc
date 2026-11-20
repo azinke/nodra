@@ -43,6 +43,7 @@ isolation: isolated
 workspace_seed: copy
 keep_failed_workspaces: false
 no_git_context: false
+pages: false
 environment:
   TOOL_HOME: /opt/tools
 ----
@@ -61,7 +62,7 @@ Environment variables are `NOD++_++WORKSPACE`, `NOD++_++FRONTEND`, `NOD++_++FILE
 `NOD++_++BACKEND`, `NOD++_++CONCURRENCY`, `NOD++_++OFFLINE`, `NOD++_++FORMAT`, `NOD++_++QUIET`,
 `NOD++_++NO++_++COLOR`, `NOD++_++NON++_++INTERACTIVE`, `NOD++_++STORAGE++_++ROOT`, `NOD++_++GRACE++_++PERIOD`,
 `NOD++_++ISOLATION`, `NOD++_++WORKSPACE++_++SEED`, `NOD++_++KEEP++_++FAILED++_++WORKSPACES`,
-`NOD++_++NO++_++GIT++_++CONTEXT`, `NOD++_++SCRATCH++_++ROOT`, and `NOD++_++SECRET++_++PROVIDER`.
+`NOD++_++NO++_++GIT++_++CONTEXT`, `NOD++_++PAGES`, `NOD++_++SCRATCH++_++ROOT`, and `NOD++_++SECRET++_++PROVIDER`.
 
 `no++_++git++_++context: true` (or `--no-git-context`) stops the GitLab frontend from
 deriving commit variables from local Git metadata, for reproducible rule
@@ -119,8 +120,8 @@ settings; duplicate binding entries are errors. `graph RUN-ID` reads a stored
 run and does not resolve a workflow.
 
 `run` alone accepts `--verbose` (`-v`), `--concurrency`, repeatable `--approve`,
-`--grace-period`, `--isolation`, `--workspace-seed`, and
-`--keep-failed-workspaces`. Settings (not every CLI-only flag) are shown by
+`--grace-period`, `--isolation`, `--workspace-seed`,
+`--keep-failed-workspaces`, and repeatable `--security-opt`. Settings (not every CLI-only flag) are shown by
 `config show`; settings unrelated to a command's operation have no execution
 effect (for example, concurrency never makes `plan` execute).
 

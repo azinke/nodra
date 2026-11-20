@@ -47,7 +47,7 @@ func TestCoreDoesNotDependOnAdaptersOrGlobalOutput(t *testing.T) {
 					}
 				}
 				// The engine reaches artifacts and caches only through FileStore.
-				for _, forbidden := range []string{"storage", "cache", "pathglob", "transfer"} {
+				for _, forbidden := range []string{"storage", "cache", "pathglob", "transfer", "pages"} {
 					if dir == "." && strings.HasPrefix(name, "github.com/azinke/nodra/pkg/"+forbidden) {
 						t.Errorf("%s imports file transfer adapter %s", path, name)
 					}

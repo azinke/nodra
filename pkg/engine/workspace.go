@@ -63,3 +63,10 @@ type FileStore interface {
 	// SaveCache saves the files of spec under root as the cache of spec.Key.
 	SaveCache(ctx context.Context, spec workflow.CacheSpec, root string) error
 }
+
+// PagesPublisher is an optional FileStore capability. It deploys the Pages
+// site of a succeeded attempt from the artifacts that attempt published,
+// replacing the previous deployment with the same path prefix.
+type PagesPublisher interface {
+	PublishPages(ctx context.Context, identity JobIdentity, pages workflow.Pages) error
+}

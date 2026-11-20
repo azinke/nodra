@@ -2,6 +2,7 @@ package workflow
 
 import (
 	"fmt"
+	"path"
 	"regexp"
 	"sort"
 	"strings"
@@ -174,6 +175,7 @@ type Job struct {
 	Steps                 []Step        `json:"steps,omitempty"`
 	Trigger               *Trigger      `json:"trigger,omitempty"`
 	Environment           *Environment  `json:"environment,omitempty"`
+	Pages                 *Pages        `json:"pages,omitempty"`
 	Coverage              string        `json:"coverage,omitempty"`
 	Hooks                 *Hooks        `json:"hooks,omitempty"`
 	Requirements          []string      `json:"requirements,omitempty"`
@@ -235,6 +237,57 @@ type Environment struct {
 
 type Hooks struct {
 	PreGetSources []Command `json:"pre_get_sources,omitempty"`
+}
+
+// MaxPagesPathPrefix bounds Pages path prefixes, as GitLab does.
+const MaxPagesPathPrefix = 63
+
+// Pages deploys the static site under Publish from the job's artifacts once
+// an attempt succeeds. Publish must also be listed in Artifacts.Paths, with or
+// without a trailing slash. PathPrefix is already sanitized; empty selects
+// the main deployment. Frontends resolve defaults: zero ExpireIn never expires.
+type Pages struct {
+	Publish    string        `json:"publish"`
+	PathPrefix string        `json:"path_prefix,omitempty"`
+	ExpireIn   time.Duration `json:"expire_in_ns,omitempty"`
+}
+
+// ValidPagesPathPrefix reports whether prefix is empty or a sanitized GitLab
+// Pages path prefix: lowercase letters, digits, hyphens and periods, neither
+// starting nor ending with a hyphen or period.
+func ValidPagesPathPrefix(prefix string) bool {
+	if prefix == "" {
+		return true
+	}
+	if len(prefix) > MaxPagesPathPrefix || strings.Trim(prefix, "-.") != prefix {
+		return false
+	}
+	for _, char := range prefix {
+		if (char < 'a' || char > 'z') && (char < '0' || char > '9') && char != '-' && char != '.' {
+			return false
+		}
+	}
+	return true
+}
+
+// ValidPagesPublish reports whether publish is a clean, slash-separated
+// relative directory inside the workspace without glob metacharacters.
+func ValidPagesPublish(publish string) bool {
+	if publish == "" || publish == "." || len(publish) > 4096 || strings.ContainsAny(publish, "\x00\\*?[]{}") ||
+		strings.HasPrefix(publish, "/") || publish == ".." || strings.HasPrefix(publish, "../") {
+		return false
+	}
+	return path.Clean(publish) == publish
+}
+
+// ArtifactsInclude reports whether paths select the whole publish directory.
+func (pages Pages) ArtifactsInclude(paths []string) bool {
+	for _, value := range paths {
+		if value == pages.Publish || value == pages.Publish+"/" {
+			return true
+		}
+	}
+	return false
 }
 
 // VariableDefinition contains public workflow metadata, never a variable value.
@@ -697,6 +750,10 @@ func cloneJobGraph(job Job, seen map[*Workflow]*Workflow) Job {
 		env := *job.Environment
 		job.Environment = &env
 	}
+	if job.Pages != nil {
+		pages := *job.Pages
+		job.Pages = &pages
+	}
 	if job.Trigger != nil {
 		trigger := *job.Trigger
 		if source := trigger.Workflow; source != nil {
@@ -838,9 +895,9 @@ func validateExtensions(job Job) []Diagnostic {
 			invalid("trigger cannot also execute a command or steps")
 		}
 		if len(job.Tags) > 0 || len(job.Secrets) > 0 || job.Artifacts != nil || len(job.Caches) > 0 || len(job.Services) > 0 ||
-			job.Hooks != nil || job.Environment != nil || job.ResourceGroup != "" || job.Coverage != "" ||
+			job.Hooks != nil || job.Environment != nil || job.Pages != nil || job.ResourceGroup != "" || job.Coverage != "" ||
 			len(job.Action.Args) > 0 || len(job.Action.Env) > 0 || job.Action.Image != "" || len(job.Action.ImageEntrypoint) > 0 || job.Action.Dir != "" {
-			invalid("trigger jobs cannot own runner tags, secrets, artifacts, caches, services, hooks, environments, resource groups, coverage, or command arguments/environment/image/directory; declare these on child jobs")
+			invalid("trigger jobs cannot own runner tags, secrets, artifacts, caches, services, hooks, environments, Pages, resource groups, coverage, or command arguments/environment/image/directory; declare these on child jobs")
 		}
 		switch job.Trigger.Strategy {
 		case "", "mirror", "depend":
@@ -871,6 +928,14 @@ func validateExtensions(job Job) []Diagnostic {
 		case "", "start", "prepare", "stop", "verify", "access":
 		default:
 			invalid("unknown environment action")
+		}
+	}
+	if pages := job.Pages; pages != nil {
+		if !ValidPagesPublish(pages.Publish) || !ValidPagesPathPrefix(pages.PathPrefix) || pages.ExpireIn < 0 {
+			invalid("pages requires a clean relative publish directory, a sanitized path prefix and a nonnegative expiry")
+		}
+		if job.Artifacts == nil || !pages.ArtifactsInclude(job.Artifacts.Paths) || job.Artifacts.When == artifact.OnFailure {
+			invalid("pages requires artifacts that include the publish directory and are kept on success")
 		}
 	}
 	return diagnostics

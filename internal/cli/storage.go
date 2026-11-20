@@ -91,9 +91,9 @@ func (app *application) storagePruneCommand(name string, defaultKinds []string) 
 			}
 			for _, kind := range selectedKinds {
 				switch kind {
-				case "log", "run", "artifact", "cache":
+				case "log", "run", "artifact", "cache", "pages":
 				default:
-					return app.failure(fmt.Errorf("unknown storage kind %q (choose log, run, artifact, or cache)", kind), true)
+					return app.failure(fmt.Errorf("unknown storage kind %q (choose log, run, artifact, cache, or pages)", kind), true)
 				}
 			}
 			age, err := parseOlderThan(olderThan)
@@ -174,7 +174,7 @@ func (app *application) storagePruneCommand(name string, defaultKinds []string) 
 		},
 	}
 	if len(defaultKinds) == 0 {
-		command.Flags().StringArrayVar(&kinds, "kind", nil, "Limit --older-than removal to log, run, artifact, or cache (repeatable)")
+		command.Flags().StringArrayVar(&kinds, "kind", nil, "Limit --older-than removal to log, run, artifact, cache, or pages (repeatable)")
 	}
 	command.Flags().StringVar(&olderThan, "older-than", "", "Also remove live records older than a duration (e.g. 4w, 30d, 72h)")
 	command.Flags().BoolVar(&dryRun, "dry-run", false, "Report candidates without pruning records or content")

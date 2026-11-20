@@ -226,7 +226,7 @@ func TestRunsFilterByProjectAndShowNameAndProject(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(secondProject, "nod.workflow.json"),
-		[]byte(fmt.Sprintf(`{"version":1,"jobs":[{"id":"job","command":%s}]}`, testCommand(t, "output"))), 0600); err != nil {
+		fmt.Appendf(nil, `{"version":1,"jobs":[{"id":"job","command":%s}]}`, testCommand(t, "output")), 0600); err != nil {
 		t.Fatal(err)
 	}
 	for _, project := range []string{firstProject, secondProject} {

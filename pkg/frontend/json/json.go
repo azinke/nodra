@@ -54,6 +54,13 @@ type job struct {
 	Coverage              string                 `json:"coverage"`
 	Hooks                 *hooks                 `json:"hooks"`
 	Requirements          []string               `json:"requirements"`
+	Pages                 *pages                 `json:"pages"`
+}
+
+type pages struct {
+	Publish    string `json:"publish"`
+	PathPrefix string `json:"path_prefix"`
+	ExpireIn   string `json:"expire_in"`
 }
 
 type step struct {
@@ -238,6 +245,32 @@ func compileDocument(ctx context.Context, doc document, depth int) (workflow.Wor
 				Name: spec.Name, URL: spec.URL, Action: spec.Action, OnStop: spec.OnStop, AutoStopIn: autoStop,
 			}
 		}
+		if item.Pages != nil {
+			spec := workflow.Pages{Publish: item.Pages.Publish, PathPrefix: item.Pages.PathPrefix}
+			if spec.Publish == "" {
+				spec.Publish = "public"
+			}
+			if spec.PathPrefix != "" {
+				// Like GitLab, prefix deployments expire after a day by default.
+				spec.ExpireIn = 24 * time.Hour
+			}
+			if item.Pages.ExpireIn == "never" {
+				spec.ExpireIn = 0
+			} else if item.Pages.ExpireIn != "" {
+				spec.ExpireIn, err = time.ParseDuration(item.Pages.ExpireIn)
+				if err != nil || spec.ExpireIn <= 0 {
+					return fail("frontend.pages.invalid", "pages expire_in must be never or a positive Go duration", item.ID)
+				}
+			}
+			// Like GitLab, the publish directory is always kept as an artifact.
+			if lowered.Artifacts == nil {
+				lowered.Artifacts = &workflow.ArtifactSpec{}
+			}
+			if !spec.ArtifactsInclude(lowered.Artifacts.Paths) {
+				lowered.Artifacts.Paths = append(lowered.Artifacts.Paths, spec.Publish)
+			}
+			lowered.Pages = &spec
+		}
 		if item.Hooks != nil {
 			lowered.Hooks = &workflow.Hooks{}
 			for _, rawHook := range item.Hooks.PreGetSources {
@@ -373,6 +406,8 @@ func validateMembers(data []byte) error {
 					child = "artifacts"
 				case "caches":
 					child = "cache"
+				case "pages":
+					child = "pages"
 				case "when":
 					if kind == "retry_policy" {
 						child = "failure_kinds"
@@ -415,7 +450,7 @@ func knownMember(kind, key string) bool {
 		case "id", "description", "command", "dependencies", "allow_failure", "allow_failure_exit_codes",
 			"manual", "manual_confirmation", "retries", "retry_policy", "delay", "resource_group",
 			"interruptible", "secrets", "artifacts", "caches", "tags", "steps", "trigger",
-			"environment", "coverage", "hooks", "requirements":
+			"environment", "coverage", "hooks", "requirements", "pages":
 			return true
 		}
 	case "step":
@@ -426,6 +461,8 @@ func knownMember(kind, key string) bool {
 		return key == "name" || key == "url" || key == "action" || key == "on_stop" || key == "auto_stop_in"
 	case "hooks":
 		return key == "pre_get_sources"
+	case "pages":
+		return key == "publish" || key == "path_prefix" || key == "expire_in"
 	case "artifacts":
 		return key == "paths" || key == "exclude" || key == "when" || key == "producers"
 	case "cache":

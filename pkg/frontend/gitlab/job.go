@@ -347,14 +347,14 @@ func timeoutValue(value any) (time.Duration, error) {
 		return 0, fmt.Errorf("human-readable timeout exceeds the maximum length of %d", maxTimeoutLength)
 	}
 
-	duration, err := parseHumanTimeout(text)
+	duration, err := parseHumanTimeout(text, gitLabHumanTimeoutLimit)
 	if err != nil {
 		return 0, fmt.Errorf("timeout %q must be a positive Go or human-readable duration", text)
 	}
 	return duration, nil
 }
 
-func parseHumanTimeout(text string) (time.Duration, error) {
+func parseHumanTimeout(text string, limit time.Duration) (time.Duration, error) {
 	if hasInvalidDurationHyphen(text) {
 		return 0, errors.New("negative duration components are not supported")
 	}
@@ -362,7 +362,7 @@ func parseHumanTimeout(text string) (time.Duration, error) {
 		return 0, errors.New("duration has no quantity")
 	}
 	if strings.Contains(text, ":") {
-		return parseColonTimeout(text)
+		return parseColonTimeout(text, limit)
 	}
 
 	tokens := humanDurationTokens(text)
@@ -434,10 +434,10 @@ func parseHumanTimeout(text string) (time.Duration, error) {
 		return 0, errors.New("duration has no components")
 	}
 
-	return finishHumanTimeout(total)
+	return finishHumanTimeout(total, limit)
 }
 
-func parseColonTimeout(text string) (time.Duration, error) {
+func parseColonTimeout(text string, limit time.Duration) (time.Duration, error) {
 	fields := strings.Split(strings.ReplaceAll(text, " ", ""), ":")
 	if len(fields) < 2 || len(fields) > 6 {
 		return 0, errors.New("invalid colon-formatted duration")
@@ -467,13 +467,13 @@ func parseColonTimeout(text string) (time.Duration, error) {
 		amount.Mul(amount, new(big.Rat).SetInt64(unitNanos[unitIndex]))
 		total.Add(total, amount)
 	}
-	return finishHumanTimeout(total)
+	return finishHumanTimeout(total, limit)
 }
 
-func finishHumanTimeout(total *big.Rat) (time.Duration, error) {
-	limit := new(big.Rat).SetInt64(int64(gitLabHumanTimeoutLimit))
-	if total.Cmp(limit) >= 0 {
-		return 0, errors.New("duration must be below the GitLab timeout limit")
+func finishHumanTimeout(total *big.Rat, limit time.Duration) (time.Duration, error) {
+	bound := new(big.Rat).SetInt64(int64(limit))
+	if total.Cmp(bound) >= 0 {
+		return 0, errors.New("duration must be below the GitLab limit")
 	}
 	nanoseconds := new(big.Int).Quo(total.Num(), total.Denom())
 	if !nanoseconds.IsInt64() || nanoseconds.Sign() <= 0 {

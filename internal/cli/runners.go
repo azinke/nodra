@@ -39,12 +39,13 @@ type runnerResources struct {
 }
 
 type runnerOCI struct {
-	Runtime      string         `yaml:"runtime"`
-	DefaultImage string         `yaml:"default_image"`
-	Platform     string         `yaml:"platform"`
-	Privileged   bool           `yaml:"privileged"`
-	Mounts       []runnerMount  `yaml:"mounts"`
-	Devices      []runnerDevice `yaml:"devices"`
+	Runtime         string         `yaml:"runtime"`
+	DefaultImage    string         `yaml:"default_image"`
+	Platform        string         `yaml:"platform"`
+	Privileged      bool           `yaml:"privileged"`
+	Mounts          []runnerMount  `yaml:"mounts"`
+	Devices         []runnerDevice `yaml:"devices"`
+	SecurityOptions []string       `yaml:"security_opt"`
 }
 
 type runnerMount struct {
@@ -234,12 +235,12 @@ func loadRunners(workspace, file string) (*runnerConfig, error) {
 			}
 		}
 		if profile.OCI != nil && profile.RunUntagged {
-			elevated := profile.OCI.Privileged || len(profile.OCI.Devices) > 0
+			elevated := profile.OCI.Privileged || len(profile.OCI.Devices) > 0 || len(profile.OCI.SecurityOptions) > 0
 			for _, mount := range profile.OCI.Mounts {
 				elevated = elevated || (mount.ReadOnly != nil && !*mount.ReadOnly)
 			}
 			if elevated {
-				return nil, fmt.Errorf("runner %q with privileged access, devices or writable mounts cannot run untagged jobs", name)
+				return nil, fmt.Errorf("runner %q with privileged access, devices, security options or writable mounts cannot run untagged jobs", name)
 			}
 		}
 		profile.timeout = timeout

@@ -161,8 +161,38 @@ func TestPredefinedVariablesAreAvailableDuringJobExpansion(t *testing.T) {
 	}
 	job, _ := result.Workflow.Job("job")
 	if job.Action.Image != "alpine:job" || job.Action.Env["JOB_COPY"] != "job" ||
-		job.Action.Env["STAGE_COPY"] != "test" || job.Action.Env["DIRECTORY"] != workflow.WorkspacePlaceholder {
+		job.Action.Env["STAGE_COPY"] != "test" || job.Action.Env["DIRECTORY"] != workflow.WorkspacePlaceholder ||
+		job.Action.Env["CI_PAGES_URL"] != "http://localhost:8080/" ||
+		job.Action.Env["CI_PAGES_HOSTNAME"] != "localhost" {
 		t.Fatalf("predefined variable expansion = %#v", job.Action)
+	}
+}
+
+func TestPagesURLsAreLocalAndPathPrefixAware(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, ".gitlab-ci.yml", `pages:
+  script: echo "$CI_PAGES_URL"
+  pages: {path_prefix: mr-12}
+ordinary:
+  script: echo "$CI_PAGES_URL"
+`)
+	result := loadWithRequest(t, root, engine.LoadRequest{
+		Predefined: map[string]string{
+			"CI_PAGES_URL":      "https://localhost:8443/project/",
+			"CI_PAGES_HOSTNAME": "localhost",
+		},
+	})
+	if len(result.Diagnostics) != 0 {
+		t.Fatal(result.Diagnostics)
+	}
+	pagesJob, ok := result.Workflow.Job("pages")
+	if !ok || pagesJob.Action.Env["CI_PAGES_URL"] != "https://localhost:8443/project/mr-12/" ||
+		pagesJob.Action.Env["CI_PAGES_HOSTNAME"] != "localhost" {
+		t.Fatalf("Pages URL variables = %#v", pagesJob.Action.Env)
+	}
+	ordinary, ok := result.Workflow.Job("ordinary")
+	if !ok || ordinary.Action.Env["CI_PAGES_URL"] != "https://localhost:8443/project/" {
+		t.Fatalf("ordinary URL variables = %#v", ordinary.Action.Env)
 	}
 }
 

@@ -18,7 +18,8 @@ Owned by the frontend and never exposed through the common workflow API.
 * *Load context:* provider source/ref metadata, changed paths, and permitted compile-time
 variables. Required where provider rules affect which sources are loaded.
 * *Workflow:* provider-neutral jobs, typed actions, dependencies, completion policies,
-environment bindings, secret references, capability requirements, and provenance.
+environment bindings, secret references, capability requirements, optional Pages
+deployments (publish directory, path prefix, expiry), and provenance.
 * *Plan request:* explicit job selection, dependency closure, concurrency, manual-job
 approvals, and backend bindings. Missing required inputs are diagnostics, not guesses.
 * *Execution plan:* validated selected graph and policies, with no processes, open files,

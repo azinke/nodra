@@ -142,8 +142,6 @@ job:
     tag_name: v1
     assets:
       links: [{name: binary, url: "https://example.test/binary"}]
-  pages: {publish: public}
-  publish: public
   identity: google_cloud
   id_tokens: {AUTH: {aud: ["https://example.test", local]}}
   dast_configuration: {site_profile: staging}
@@ -154,7 +152,7 @@ remote:
 	if len(diagnostics) != 0 || len(jobs) != 2 {
 		t.Fatalf("jobs=%v diagnostics=%v", jobs, diagnostics)
 	}
-	if len(jobs[0].Requirements) != 7 || len(jobs[1].Requirements) != 1 || len(metadata.warnings) != 8 {
+	if len(jobs[0].Requirements) != 5 || len(jobs[1].Requirements) != 1 || len(metadata.warnings) != 6 {
 		t.Fatalf("requirements/warnings lost: %#v %#v", jobs, metadata.warnings)
 	}
 	for _, warning := range metadata.warnings {
@@ -162,9 +160,80 @@ remote:
 			t.Errorf("warning lacks keyword/consequence: %#v", warning)
 		}
 	}
-	pages, _, diagnostics := lowerKeywordFixture(t, "pages: {script: echo no-publish}\n", nil, engine.InvocationContext{})
-	if len(diagnostics) != 0 || len(pages) != 1 || !reflect.DeepEqual(pages[0].Requirements, []string{"pages"}) {
-		t.Fatalf("legacy pages was not safely classified: %v %v", pages, diagnostics)
+}
+
+func TestKeywordPagesPublication(t *testing.T) {
+	jobs, metadata, diagnostics := lowerKeywordFixture(t, `
+variables: {OUT: dist, BRANCH: Feature/Login_UI}
+pages:
+  script: echo legacy
+explicit:
+  script: echo build
+  publish: ignored
+  pages:
+    publish: $CI_PROJECT_DIR/$OUT/
+    path_prefix: "-$BRANCH."
+  artifacts: {paths: [report.txt], exclude: [dist/*.map]}
+deprecated:
+  script: echo build
+  publish: ./site
+  pages: true
+  artifacts: {paths: [site/]}
+forever:
+  script: echo build
+  pages: {path_prefix: review, expire_in: never}
+long:
+  script: echo build
+  pages: {path_prefix: long, expire_in: 6 mos}
+ordinary:
+  script: echo build
+  publish: public
+`, nil, engine.InvocationContext{})
+	if len(diagnostics) != 0 || len(jobs) != 6 {
+		t.Fatalf("jobs=%v diagnostics=%v", jobs, diagnostics)
+	}
+	want := map[string]struct {
+		pages     *workflow.Pages
+		artifacts []string
+	}{
+		"pages":      {&workflow.Pages{Publish: "public"}, []string{"public"}},
+		"explicit":   {&workflow.Pages{Publish: "dist", PathPrefix: "feature-login-ui", ExpireIn: 24 * time.Hour}, []string{"report.txt", "dist"}},
+		"deprecated": {&workflow.Pages{Publish: "site"}, []string{"site/"}},
+		"forever":    {&workflow.Pages{Publish: "public", PathPrefix: "review"}, []string{"public"}},
+		"ordinary":   {nil, nil},
+	}
+	for _, job := range jobs {
+		if job.ID == "long" {
+			if job.Pages == nil || job.Pages.ExpireIn <= 30*24*time.Hour {
+				t.Errorf("long expiry = %#v", job.Pages)
+			}
+			continue
+		}
+		expected := want[job.ID]
+		var paths []string
+		if job.Artifacts != nil {
+			paths = job.Artifacts.Paths
+		}
+		if len(job.Requirements) != 0 || !reflect.DeepEqual(job.Pages, expected.pages) || !reflect.DeepEqual(paths, expected.artifacts) {
+			t.Errorf("%s: pages=%#v artifacts=%v requirements=%v", job.ID, job.Pages, paths, job.Requirements)
+		}
+	}
+	if len(metadata.warnings) != 1 || metadata.warnings[0].Code != "gitlab.pages.ignored" || metadata.warnings[0].JobID != "ordinary" {
+		t.Fatalf("warnings=%#v", metadata.warnings)
+	}
+	parallel, _, diagnostics := lowerKeywordFixture(t, "pages: {script: echo x, parallel: 2}", nil, engine.InvocationContext{})
+	if len(diagnostics) != 0 || len(parallel) != 2 || parallel[0].Pages == nil || parallel[1].Pages == nil {
+		t.Fatalf("parallel legacy pages job: %#v %v", parallel, diagnostics)
+	}
+	for _, text := range []string{
+		"pages: {script: echo x, pages: {publish: ../out}}",
+		"pages: {script: echo x, pages: {publish: 'dist/*'}}",
+		"pages: {script: echo x, pages: {expire_in: soon}}",
+		"pages: {script: echo x, artifacts: {paths: [public], when: on_failure}}",
+	} {
+		if _, _, diagnostics := lowerKeywordFixture(t, text, nil, engine.InvocationContext{}); len(diagnostics) == 0 {
+			t.Errorf("accepted invalid pages fixture %s", text)
+		}
 	}
 }
 
