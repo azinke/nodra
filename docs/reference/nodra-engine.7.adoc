@@ -191,30 +191,183 @@ slice is checked independently. Known service-only keywords produce warnings
 and retain execution requirements that prevent the affected job from running.
 Warnings do not turn an unperformed operation into a successful job.
 
-==== Runner profiles and legacy selection
+==== Runner profiles and resource pools
 
-Use `--runners FILE` to explicitly load trusted runner configuration:
+Runner configuration is trusted operator configuration, separate from both
+the workflow and `.nod.yaml`. By default, `nod` loads `nod/runners.yaml` under
+the OS user configuration directory, if it exists. On Linux this is
+`$XDG++_++CONFIG++_++HOME/nod/runners.yaml`, or `~/.config/nod/runners.yaml`;
+on macOS, `~/Library/Application Support/nod/runners.yaml`; and on Windows,
+`%AppData%/nod/runners.yaml`.
+The default file and its containing directory must be owned by the current
+user and private (on Unix, mode `0600` and `0700`). `nod` never automatically
+loads runner profiles from the project directory.
+
+`--runners FILE` replaces the default with an explicitly trusted file; a
+relative path is resolved from the workspace. `--runners=""` disables runner
+profiles for that invocation. An explicitly named file must exist. Without
+profiles, untagged jobs use the legacy backend and tagged jobs cannot be planned.
+
+For example:
 
 [source,yaml]
 ----
+pools:
+  workstation:
+    capacity: {cpu: 8, memory: 16GiB}
+    devices: [board-a]
 runners:
+  shell:
+    executor: shell
+    tags: [linux, amd64, shell]
+    concurrency: 2
+    queue_limit: 8
+    queue_timeout: 30s
+    pool: workstation
+    resources: {cpu: 1, memory: 1GiB}
   build:
-    backend: local
-    tags: [linux, build]
+    executor: oci
+    tags: [linux, amd64, container]
     run_untagged: true
     concurrency: 2
-    queue_limit: 16
+    queue_limit: 8
+    queue_timeout: 30s
+    pool: workstation
+    resources: {cpu: 3, memory: 5GiB}
+    limits: {cpu: 2, memory: 4GiB}
+    service_limits: {cpu: 0.5, memory: 512MiB}
+    oci:
+      runtime: podman
+      platform: linux/amd64
+      mounts:
+        - source: /opt/build-tools
+          target: /tools
+          read_only: true
+  arm-board:
+    executor: oci
+    tags: [linux, arm64, emulated, board-a]
+    concurrency: 1
+    queue_limit: 4
+    queue_timeout: 30s
+    pool: workstation
+    resources: {cpu: 2, memory: 4GiB, exclusive: [board-a]}
+    limits: {cpu: 2, memory: 4GiB}
+    oci:
+      runtime: podman
+      platform: linux/arm64
+      devices:
+        - source: /dev/ttyUSB0
+          target: /dev/ttyUSB0
+          permissions: rw
 ----
 
-Every job tag must match. `tags: ++[]++` clears inherited tags; untagged jobs require
-`run++_++untagged` when profiles are configured. Profiles enforce bounded capacity
-and queue waits across runs on the same engine, not across CLI processes.
-An unmatched job fails planning. Busy runners wait only within configured limits.
-Runner profiles are controller-owned local slots, not worker daemons or security
-sandboxes. A workflow cannot authorize itself by choosing tags.
-The optional `workflows` allowlist uses the CLI-selected canonical workflow path,
-not the YAML display name.
-An omitted allowlist is unrestricted and is suitable only for trusted local jobs.
+Adjust the paths, runtimes, capacity and tags for the machine. Use
+`nod plan --frontend gitlab --file .gitlab-ci.yml` to check placement. A job
+tagged `++[++linux, arm64, board-a]` can use `arm-board`; every job tag must
+match exactly, including case, and the runner may have additional tags.
+GitLab `tags: ++[]++` clears inherited tags. Untagged jobs require
+`run++_++untagged: true` when profiles exist. Eligible runners are considered
+in name order, and execution may use another eligible runner if it is free.
+The optional `workflows` list restricts profiles to exact canonical
+workflow-file paths, not YAML display names. An empty list is unrestricted.
+An unmatched job fails planning.
+
+`concurrency` is a positive per-runner attempt limit. `queue++_++limit` defaults
+to zero, so a busy runner fails immediately. Set a positive queue limit and a
+positive Go-duration `queue++_++timeout` to wait; queue limits are per engine,
+and waiting is not guaranteed FIFO across processes. A waiting job occupies a
+run concurrency slot but not a runner or root execution slot; it also holds any
+`resource++_++group` lock acquired before admission. `nod run --concurrency`
+also limits jobs in that run tree, defaulting to `GOMAXPROCS`, but does not
+limit the CPU used by their processes. Without a pool, runner concurrency is
+shared only among runs in the same engine.
+
+`executor: shell` runs on the host and rejects image-backed jobs and services.
+`executor: oci` requires a job image, or `oci.default++_++image`; it never
+falls back to the host. It works with both GitLab and JSON workflows. Set
+`oci.runtime` to an executable name or absolute path; if omitted, nod selects
+the first available Podman or Docker. `oci.platform` is passed to the runtime
+as `--platform`. The runtime and kernel must already support that platform.
+For ARM64 emulation, an administrator must first install and enable QEMU/binfmt
+on the runtime host; a platform tag does not install or verify emulation.
+Native ARM64 means running nod on an ARM64 host, not merely adding a tag.
+Explicit OCI runners inherit the operator's `HOME`, `TMPDIR` and standard XDG
+runtime/configuration/data/cache directories for the container client; these
+values are not passed into the job or services. Client endpoint variables such
+as `DOCKER++_++HOST` are not inherited. For a non-default endpoint, use a
+trusted runtime wrapper that selects it consistently, including during prune.
+
+An OCI profile may set `oci.privileged: true`, bind mounts, and devices. Mount
+sources and targets must be absolute; mounts default to read-only. Devices
+require a pool, use absolute paths, and default to `rw` permissions and the
+same target path. Device source paths are resolved before planning and the
+resolved device is reserved across pools during execution. Explicit job mounts,
+devices and privileged mode are *not* inherited by service or cleanup
+containers. Profiles with privileged mode, devices, or writable mounts cannot
+run untagged jobs. The runtime may refuse requested options; nod does not
+fall back to another executor.
+
+`limits` apply per job container; `service++_++limits` apply separately to
+each service container. CPU values have at most three decimal places; memory
+uses positive whole bytes or `KiB`, `MiB`, `GiB`, or `TiB`. These limits are
+passed to the runtime; actual enforcement depends on its kernel and cgroup
+configuration. Shell jobs do not support these limits. An OCI profile using a
+pool must specify both job limits. When a job has services, the profile must
+also specify both service limits, and job limits plus all service limits must
+fit inside the profile's reservation.
+
+Pool `capacity` is the total CPU and memory available for admission;
+`resources` is reserved for each attempt, including its services. Reservations
+do not enforce limits on host processes, account for workloads outside nod,
+or guarantee that reserved memory is physically available. Give the pool
+headroom. Jobs on profiles without that pool do not consume its budget.
+`exclusive` names must be declared in the pool's `devices` list. The same
+exclusive name conflicts across all pools in the same state directory. Device
+source paths and Linux character/block device numbers are also reserved
+automatically, so aliases of the same device cannot be used concurrently.
+Configure a consistent exclusive name for
+other shared hardware or writable resources. Pooled runners check that a
+device's resolved path and filesystem identity have not changed at admission
+and immediately before execution. Stop jobs before unplugging or replacing
+devices; these checks are not an atomic hardware lock and cannot prevent a
+change between validation and container startup or while a job is running.
+
+Shared pools currently require Linux; unpooled profiles also work on other
+supported platforms. Pool reservations and pooled runner concurrency
+coordinate separate nod processes of the same OS user using the same state
+directory. The Linux
+state is `$XDG++_++STATE++_++HOME/nod/runner-pools`, or
+`~/.local/state/nod/runner-pools`. It must be on a local filesystem with
+reliable locks and durable atomic renames; its ancestors must not be symlinks.
+It is independent of
+`--storage-root`. Different users or state directories do not coordinate.
+Pool capacity and runner concurrency must agree across active configurations.
+Reservations remain held if cleanup cannot be confirmed or nod dies; they are
+never automatically expired because a container or process may still be alive.
+An admission error after a filesystem commit can also leave a lease; the error
+identifies it even though the job did not start.
+Inspect them with `nod runners leases`. After independently stopping the
+associated containers and processes (and, for isolated runs, pruning their
+workspaces), release an inactive retained lease with
+`nod runners recover LEASE-ID --confirm-stopped`. An active lease cannot be
+recovered. Removing or changing the state directory bypasses coordination and
+must not be done while jobs or retained leases exist.
+Do not configure temporary-file cleaners to remove individual state files.
+Owner lock files and staging files from interrupted or failed writes accumulate. To reclaim them, stop
+all nod processes using the state directory, verify `nod runners leases` is
+empty, and then remove that state directory; nod recreates it when needed.
+
+Runner profiles are local execution presets, not worker daemons or security
+sandboxes. Tags are routing labels, not authorization or verified capabilities.
+A shell job can detach descendants from its process group, so cleanup and pool
+accounting require cooperative jobs; detached processes can outlive their lease.
+A matching job from an allowed workflow can use all of the profile's access;
+the workflow-path allowlist does not make its contents trustworthy. Only load
+trusted workflows and images on runners with host mounts, devices, or privileged
+access. For explicit OCI runners, job variables and secret destinations cannot
+override OCI-client control variables such as `PATH`, `HOME`, or `DOCKER_*`.
+Legacy `backend: local` profiles retain automatic GitLab image/host behavior and
+cannot be combined with the new executor or resource options.
 
 Legacy `only` and `except` support a bounded set of ref, event, variable and
 changed-path selectors. They cannot be combined with job `rules`. Supply the
@@ -377,6 +530,8 @@ never ignored to let an otherwise restricted job execute.
 Neutral JSON workflows expose corresponding `tags`, `steps`, `coverage`,
 `hooks`, `environment`, `requirements`, and embedded `trigger` fields.
 Each step has `name` and `command`; hooks use `pre++_++get++_++sources` commands.
+JSON commands may also specify `image` and `image++_++entrypoint` when routed
+to an explicit OCI runner.
 An embedded trigger has `strategy` and `workflow` containing a version-1 JSON
 workflow. JSON command timeouts and environment `auto++_++stop++_++in` accept values such
 as `30s` or `5m`.
@@ -403,7 +558,8 @@ environment variables are passed to services, with service-specific variables ta
 precedence; approved secret bindings
 are passed only to the job container. Service-specific overrides and secret bindings on
 service jobs cannot set OCI-client control variables (such as `PATH`, `HOME`, `DOCKER_*`,
-`CONTAINER_*`, or `XDG_*`); set non-secret runtime controls at job level instead. Services
+`CONTAINER_*`, or `XDG_*`). Explicit OCI profiles also reject these variables in the
+job environment and secret destinations. Services
 require a job image and cannot be combined with inline steps or pre-source hooks. The job
 must wait for service readiness itself.
 
@@ -469,11 +625,25 @@ executable bit are preserved.
 failed attempt and reports its path as a warning. Run directories are removed when
 the run finishes; leftovers from interrupted runs and kept workspaces older than
 7 days are removed by `nod workspace prune`. Before deleting a run that used
-containers, prune force-removes containers and service networks labeled with its run ID,
-and keeps the run when that fails or no container runtime is available. If a job or service container
-cannot be confirmed removed, its workspace is left in place with a warning for a
-later prune. Files a rootful container left in an interrupted run may need to be
-removed by hand (for example with `sudo`) if prune cannot delete them.
+containers, prune uses the recorded runtime executables and non-secret client
+paths to force-remove containers and service networks labeled with its run ID.
+It keeps the run when cleanup cannot be confirmed. Older runs without recorded
+runtimes use the default runtime. Keep runtime wrappers and daemon configuration
+consistent until cleanup: changing them can target a different container store.
+Jobs can pass variables and secrets to the OCI client; these are not stored,
+and even a custom runtime wrapper may use them to choose a container store.
+When the full client context cannot be reconstructed, prune retains the workspace.
+This normally includes GitLab jobs with their predefined variables.
+After independently verifying those containers and service networks are
+removed, use
+`nod workspace prune --confirm-stopped` to remove it. This skips runtime cleanup
+for those contexts; it does not inspect or remove their containers or networks. Runs created by older
+versions do not record this distinction; verify their original container store
+before pruning them.
+If a job or service container cannot be confirmed removed, its workspace is
+left in place with a warning for a later prune. Files a rootful container left
+in an interrupted run may need to be removed by hand (for example with `sudo`)
+if prune cannot delete them.
 Prune only operates on a scratch root created by `nod` (marked with
 `.nod-workspaces`) and only on run directories holding a lease file; directories
 of runs active in any process are never pruned. The scratch root must be empty or

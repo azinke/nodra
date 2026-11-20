@@ -720,7 +720,7 @@ func processExecution(
 	switch {
 	case execution.result.childOutcome == OutcomeIncomplete:
 		status = StatusManual
-	case execution.err != nil && !errors.Is(execution.err, context.Canceled) && !errors.Is(execution.err, context.DeadlineExceeded):
+	case execution.err != nil && !onlyCancellation(execution.err):
 		status = StatusFailed
 		failure = workflow.FailureInfrastructure
 		recordError(fmt.Errorf("execute job %q: %w", execution.jobID, execution.err))

@@ -72,11 +72,12 @@ func (transfer *fileTransfer) producers(job workflow.Job, runID string, publishe
 
 // attemptRun is the outcome of one attempt, including its workspace stages.
 type attemptRun struct {
-	runner    string
-	result    JobResult
-	err       error
-	published bool
-	warnings  []string
+	runner         string
+	result         JobResult
+	err            error
+	published      bool
+	warnings       []string
+	backendInvoked bool
 }
 
 func (run *attemptRun) warn(format string, args ...any) {
@@ -89,7 +90,7 @@ func (run *attemptRun) warn(format string, args ...any) {
 func (transfer *fileTransfer) run(ctx context.Context, backend Backend, invocation JobInvocation, output JobOutput, producers []JobIdentity) attemptRun {
 	if transfer.workspaces == nil {
 		result, err := backend.Execute(ctx, invocation, output)
-		return attemptRun{result: result, err: err}
+		return attemptRun{result: result, err: err, backendInvoked: !errors.Is(err, ErrExecutionNotStarted)}
 	}
 	var run attemptRun
 	workspace, err := transfer.workspaces.Prepare(ctx, invocation.Identity)
@@ -99,6 +100,9 @@ func (transfer *fileTransfer) run(ctx context.Context, backend Backend, invocati
 	}
 	root := workspace.Path()
 	invocation.Workspace = root
+	if recorder, ok := workspace.(ContainerRuntimeRecorder); ok {
+		invocation.RecordContainerRuntime = recorder.RecordContainerRuntime
+	}
 	job := invocation.Job
 
 	if job.Hooks != nil {
@@ -107,7 +111,11 @@ func (transfer *fileTransfer) run(ctx context.Context, backend Backend, invocati
 			hook.Job = workflow.CloneJob(job)
 			hook.Job.Action = inheritedCommand(job.Action, command)
 			hook.Job.Steps, hook.Job.Hooks = nil, nil
+			run.backendInvoked = true
 			run.result, run.err = backend.Execute(ctx, hook, output)
+			if errors.Is(run.err, ErrExecutionNotStarted) {
+				run.backendInvoked = false
+			}
 			if run.err != nil || run.result.ExitCode != 0 || run.result.FailureKind != "" {
 				break
 			}
@@ -124,7 +132,11 @@ func (transfer *fileTransfer) run(ctx context.Context, backend Backend, invocati
 		run.warn("%v", err)
 		run.result = JobResult{FailureKind: workflow.FailureRunnerSystem}
 	} else {
+		run.backendInvoked = true
 		run.result, run.err = backend.Execute(ctx, invocation, output)
+		if errors.Is(run.err, ErrExecutionNotStarted) {
+			run.backendInvoked = false
+		}
 	}
 
 	condition := attemptCondition(run.result, run.err, ctx.Err() != nil)

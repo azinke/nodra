@@ -87,6 +87,24 @@ entire user map. The same entry-update syntax supports
 To replace a whole map, pass a JSON object, for example
 `nod config set environment '++{++"MODE":"development"}'`; `++{++}` clears the user map.
 
+=== Runner configuration
+
+Runner profiles are a separate trusted file, not a setting in `.nod.yaml` or
+`config.yaml`. The optional default is `nod/runners.yaml` in the OS user
+configuration directory: on Linux, `$XDG++_++CONFIG++_++HOME/nod/runners.yaml`
+or `~/.config/nod/runners.yaml`; on macOS,
+`~/Library/Application Support/nod/runners.yaml`; and on Windows,
+`%AppData%/nod/runners.yaml`. The directory and file must be owned by the
+current user and private (Unix modes `0700` and `0600`). nod does not create
+this file. A nonempty `XDG++_++CONFIG++_++HOME` must be absolute.
+
+`--runners FILE` explicitly selects a different trusted file, replacing the
+default; relative paths are resolved from the workspace. `--runners=""` opts
+out. No runner file is discovered automatically in a project. Profiles can
+grant device and host access, so do not select a file from an untrusted
+checkout. For the schema, examples, scheduling and recovery, see
+xref:nodra-engine.7.adoc[NODRA-ENGINE(7)].
+
 Global flags are settings/output selection (`--config`, `--workspace`,
 `--format`, `--quiet`, `--no-color`, `--non-interactive`, `--storage-root`).
 Workflow operations (`validate`, `plan`, `run`, and `graph` without a `RUN-ID`)

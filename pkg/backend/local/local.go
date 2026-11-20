@@ -29,14 +29,18 @@ type Options struct {
 	// Isolated declares that jobs run in per-attempt copies of Workspace, so
 	// Check rejects command directories outside it.
 	Isolated bool
+	// RejectImages prevents an explicitly selected shell runner from silently
+	// executing an image-backed job on the host.
+	RejectImages bool
 }
 
 // Backend executes workflow commands in isolated process groups.
 type Backend struct {
-	workspace   string
-	environment map[string]string
-	gracePeriod time.Duration
-	isolated    bool
+	workspace    string
+	environment  map[string]string
+	gracePeriod  time.Duration
+	isolated     bool
+	rejectImages bool
 }
 
 var _ engine.Backend = (*Backend)(nil)
@@ -65,10 +69,11 @@ func New(options Options) (*Backend, error) {
 		return nil, fmt.Errorf("resolve workspace: %w", err)
 	}
 	return &Backend{
-		workspace:   workspace,
-		environment: cloneEnvironment(options.Environment),
-		gracePeriod: grace,
-		isolated:    options.Isolated,
+		workspace:    workspace,
+		environment:  cloneEnvironment(options.Environment),
+		gracePeriod:  grace,
+		isolated:     options.Isolated,
+		rejectImages: options.RejectImages,
 	}, nil
 }
 
@@ -97,6 +102,9 @@ func (backend *Backend) check(ctx context.Context, job workflow.Job, workspace s
 
 	if job.Action.Timeout < 0 {
 		addDiagnostic("local.command.timeout", "command timeout must not be negative")
+	}
+	if backend.rejectImages && job.Action.Image != "" {
+		addDiagnostic("local.image.unsupported", "image-backed jobs require an OCI runner")
 	}
 	if len(job.Action.ImageEntrypoint) > 0 {
 		addDiagnostic("local.image.entrypoint", "image entrypoint requires an OCI container backend")

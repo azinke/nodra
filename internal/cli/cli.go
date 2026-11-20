@@ -258,6 +258,7 @@ func (app *application) commands() *cobra.Command {
 	root.AddCommand(app.inspectCommand())
 	root.AddCommand(app.runsCommand())
 	root.AddCommand(app.workspaceCommand())
+	root.AddCommand(app.runnersCommand())
 	root.AddCommand(config, &cobra.Command{
 		Use: "version", Short: "Show application and result schema versions", Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -351,9 +352,11 @@ func (app *application) failure(err error, invalid bool) error {
 }
 
 type plannedJob struct {
-	Job     workflow.Job `json:"job"`
-	Backend string       `json:"backend"`
-	Runner  string       `json:"runner,omitempty"`
+	Job      workflow.Job `json:"job"`
+	Backend  string       `json:"backend"`
+	Runner   string       `json:"runner,omitempty"`
+	Executor string       `json:"executor,omitempty"`
+	Pool     string       `json:"pool,omitempty"`
 }
 
 func (app *application) workflowCommand(cmd *cobra.Command, operation string, selected []string) error {
@@ -362,10 +365,17 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 		return err
 	}
 	s := effective.Settings
-	runnerFile, _ := cmd.Flags().GetString("runners")
-	runners, err := loadRunners(s.Workspace, runnerFile)
+	runnerFile, err := app.runnerFile(cmd)
 	if err != nil {
 		return app.failure(err, true)
+	}
+	runnerConfig, err := loadRunners(s.Workspace, runnerFile)
+	if err != nil {
+		return app.failure(err, true)
+	}
+	allocator, err := app.resourceAllocator(runnerConfig)
+	if err != nil {
+		return app.failure(err, false)
 	}
 	provider, grants, environment, err := app.runtimeBindings(cmd, s)
 	if err != nil {
@@ -435,11 +445,18 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 		app.outcome.ExitCode = 2
 		return nil
 	}
-	backend, err := app.executionBackend(s, environment)
+	backends, hasOCI, err := app.executionBackends(s, environment, runnerConfig)
 	if err != nil {
 		return app.failure(err, false)
 	}
-	workspaces, err := workspaceProvider(s, loaded.Workflow)
+	poolRoot := ""
+	if allocator != nil {
+		poolRoot, err = app.runnerStateRoot()
+		if err != nil {
+			return app.failure(err, false)
+		}
+	}
+	workspaces, err := workspaceProvider(s, loaded.Workflow, hasOCI, poolRoot)
 	if err != nil {
 		return app.failure(err, false)
 	}
@@ -447,8 +464,9 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 		app.outcome.Diagnostics = append(app.outcome.Diagnostics, item)
 	}
 	runnerOptions := engine.Options{
-		Backends: map[string]engine.Backend{"local": backend}, Events: app.reporter, Output: app.reporter.Output,
-		Secrets: provider, Workspaces: workspaces, Runners: runners, Deployments: engine.NewLocalDeployments(),
+		Backends: backends, Events: app.reporter, Output: app.reporter.Output,
+		Secrets: provider, Workspaces: workspaces, Runners: runnerConfig.profiles(),
+		RunnerAllocator: allocator, Deployments: engine.NewLocalDeployments(),
 	}
 	if sources, ok := workspaces.(engine.SourcePreparer); ok && s.WorkspaceSeed != "empty" {
 		runnerOptions.Sources = sources
@@ -490,7 +508,12 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 	if operation == "plan" {
 		jobs := make([]plannedJob, 0, len(planned.Plan.Jobs()))
 		for _, job := range planned.Plan.Jobs() {
-			jobs = append(jobs, plannedJob{Job: job.Job(), Backend: job.Backend(), Runner: job.Runner()})
+			entry := plannedJob{Job: job.Job(), Backend: job.Backend(), Runner: job.Runner()}
+			if runnerConfig != nil {
+				profile := runnerConfig.Runners[job.Runner()]
+				entry.Executor, entry.Pool = profile.Executor, profile.Pool
+			}
+			jobs = append(jobs, entry)
 		}
 		data := map[string]any{"jobs": jobs, "sources": loaded.Sources}
 		if planned.Plan.Name() != "" {
@@ -555,6 +578,23 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 // executionBackend builds the local backend, wrapped by the OCI backend for
 // frontends whose jobs may name images.
 func (app *application) executionBackend(s settings.Settings, environment map[string]string) (engine.Backend, error) {
+	baseEnv := app.executionEnvironment(s, environment)
+	localBackend, err := local.New(local.Options{
+		Workspace: s.Workspace, GracePeriod: s.GracePeriod, Environment: baseEnv, Isolated: s.Isolation != "shared",
+		RejectImages: s.Frontend == "json",
+	})
+	if err != nil {
+		return nil, err
+	}
+	if s.Frontend != "gitlab" {
+		return localBackend, nil
+	}
+	return ocibackend.New(localBackend, ocibackend.Options{
+		Workspace: s.Workspace, Environment: baseEnv, Offline: s.Offline,
+	})
+}
+
+func (app *application) executionEnvironment(s settings.Settings, environment map[string]string) map[string]string {
 	baseEnv := make(map[string]string)
 	if path, present := app.options.LookupEnv("PATH"); present {
 		baseEnv["PATH"] = path
@@ -571,18 +611,7 @@ func (app *application) executionBackend(s settings.Settings, environment map[st
 		}
 		baseEnv[name] = value
 	}
-	localBackend, err := local.New(local.Options{
-		Workspace: s.Workspace, GracePeriod: s.GracePeriod, Environment: baseEnv, Isolated: s.Isolation != "shared",
-	})
-	if err != nil {
-		return nil, err
-	}
-	if s.Frontend != "gitlab" {
-		return localBackend, nil
-	}
-	return ocibackend.New(localBackend, ocibackend.Options{
-		Workspace: s.Workspace, Environment: baseEnv, Offline: s.Offline,
-	})
+	return baseEnv
 }
 
 func parseInputs(cmd *cobra.Command) (map[string]any, error) {

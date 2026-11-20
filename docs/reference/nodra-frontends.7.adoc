@@ -62,8 +62,9 @@ Runner profiles bind tags to configured backends, capacity, bounded queue waits,
 controller-supplied workflow restrictions. Matching requires every requested tag; an untagged
 job requires an explicit untagged policy when profiles are configured. Profiles are local
 execution slots, not a distributed worker protocol or an isolation boundary. Tags are routing
-labels, not authorization. Runner limits apply across overlapping runs on the same engine;
-separate CLI processes do not share those limits.
+labels, not authorization. Profiles without a pool share their limits only
+within one engine. Pooled profiles coordinate same-user processes that share
+the configured runner state directory; see xref:nodra-engine.7.adoc[NODRA-ENGINE(7)].
 
 Source preparation is separate from workspace allocation. Deferred workspaces start empty;
 pre-source hooks run before a `SourcePreparer` materializes the run's source snapshot, followed
@@ -96,6 +97,9 @@ Neutral JSON workflows may also specify a top-level `name`, per-job
 `description`, and a `variables` map containing display metadata
 (`description`, `options`, and `expand`); this map does not set environment
 values.
+A JSON command may specify `image` and optional `image++_++entrypoint` for an
+explicit OCI runner. Without an OCI runner, an image-backed JSON job is rejected
+rather than run on the host.
 
 Select `--frontend gitlab --file .gitlab-ci.yml` (or set `frontend: gitlab` in
 settings) to load GitLab CI YAML. Keyword scope is compared with GitLab's editor
@@ -141,10 +145,10 @@ Runtime policies::
 `when: on++_++success`, `on++_++failure`, `always`, `manual`, and paired `delayed`/`start++_++in`; boolean or `allow++_++failure:exit++_++codes`; retries from 0 to 2 with `script++_++failure`, `job++_++execution++_++timeout`, `always`, and/or `exit++_++codes`; positive Go-duration or GitLab-style human-readable `timeout` values. `manual++_++confirmation` text is retained and displayed beside manual jobs; approval remains explicit through `--approve`.
 
 Local coordination::
-`resource++_++group` uses FIFO keyed locks within a caller-owned engine `Coordinator` and `CoordinationScope`. One CLI run has its own coordinator and cannot exclude jobs in another CLI process. Newer-run cancellation requires an embedder to reuse a coordinator/scope and explicitly supply ref/commit supersession context. No Git polling, daemon, hosted pipeline coordinator, or cross-process lock is provided.
+`resource++_++group` uses FIFO keyed locks within a caller-owned engine `Coordinator` and `CoordinationScope`. One CLI run has its own coordinator and cannot exclude jobs in another CLI process. Runner resource pools are separate and can coordinate same-user CLI processes. Newer-run cancellation requires an embedder to reuse a coordinator/scope and explicitly supply ref/commit supersession context. No Git polling, daemon, or hosted pipeline coordinator is provided.
 
 Image execution::
-`image` names run as OCI containers using the first available `podman` or `docker` on the explicitly configured `PATH`. Each container is named, labeled `nod.run=++<++run ID++>++`, and force-removed after the attempt. The job's workspace (the attempt copy when isolated) is mounted read-write at `/workspace`; `--offline` disables image pulls.
+With the legacy backend, `image` names run as OCI containers using the first available `podman` or `docker` on the explicitly configured `PATH`. Explicit shell and OCI runner profiles select their executors and options independently; see xref:nodra-engine.7.adoc[NODRA-ENGINE(7)]. Each container is named, labeled `nod.run=++<++run ID++>++`, and force-removed after the attempt. The job's workspace (the attempt copy when isolated) is mounted read-write at `/workspace`; `--offline` disables image pulls.
 
 `image:entrypoint` accepts an array of strings; `+[""]+` resets the image
 entrypoint. Other overrides receive the job command and its arguments; wrappers

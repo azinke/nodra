@@ -39,6 +39,9 @@ type JobInvocation struct {
 	// engine has no WorkspaceProvider, and backends then use their own
 	// configured workspace.
 	Workspace string
+	// RecordContainerRuntime records a runtime before it starts containers so
+	// abandoned workspaces can later be cleaned by the same runtime.
+	RecordContainerRuntime func(ContainerRuntime) error
 	// Secrets contains only approved environment bindings for this attempt.
 	Secrets map[string]secret.Value
 }

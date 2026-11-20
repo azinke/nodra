@@ -31,6 +31,23 @@ type Workspace interface {
 	Release(ctx context.Context, failed bool) (kept bool, err error)
 }
 
+// ContainerRuntimeRecorder is an optional Workspace capability for safely
+// pruning containers after an interrupted run.
+type ContainerRuntimeRecorder interface {
+	RecordContainerRuntime(runtime ContainerRuntime) error
+}
+
+// ContainerRuntime identifies a runtime and its non-secret client context.
+type ContainerRuntime struct {
+	Path           string            `json:"path"`
+	Environment    map[string]string `json:"environment,omitempty"`
+	ContextUnknown bool              `json:"context_unknown,omitempty"`
+}
+
+// ErrExecutionNotStarted indicates that a backend failed before starting any
+// job process or container, so an acquired runner reservation can be released.
+var ErrExecutionNotStarted = errors.New("backend execution did not start")
+
 // FileStore keeps job artifacts and caches between attempt workspaces. The
 // engine decides which files move when; implementations only store them.
 // Implementations must be safe for concurrent use.

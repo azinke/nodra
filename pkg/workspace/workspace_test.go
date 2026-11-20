@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"sort"
 	"sync"
@@ -464,7 +465,7 @@ func TestPruneOnlyTouchesMarkedRootsAndLeasedRuns(t *testing.T) {
 		stopped = append(stopped, run)
 		return nil
 	}})
-	if err != nil || fmt.Sprint(result.Runs) != "[boxed plain]" || fmt.Sprint(stopped) != "[{boxed true} {plain false}]" {
+	if err != nil || fmt.Sprint(result.Runs) != "[boxed plain]" || fmt.Sprint(stopped) != "[{boxed true []} {plain false []}]" {
 		t.Fatalf("prune = %+v, %v, stopped %v", result, err, stopped)
 	}
 	if _, err := os.Stat(filepath.Join(root, "foreign", "keep")); err != nil {
@@ -494,6 +495,45 @@ func TestPruneSkipsRunWhenBeforeRemoveFails(t *testing.T) {
 	}
 	if _, err := os.Stat(ws.Path()); err != nil {
 		t.Fatalf("workspace removed despite failed container cleanup: %v", err)
+	}
+}
+
+func TestPruneUsesRecordedContainerRuntimes(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("file leases are tested on Unix")
+	}
+	root := filepath.Join(t.TempDir(), "workspaces")
+	manager := newManager(t, Options{Root: root, Seed: SeedEmpty})
+	ws := prepare(t, manager, "stale", "job", 1)
+	recorder, ok := ws.(engine.ContainerRuntimeRecorder)
+	if !ok {
+		t.Fatal("workspace cannot record container runtimes")
+	}
+	runtimes := []engine.ContainerRuntime{
+		{Path: "/opt/podman", Environment: map[string]string{"HOME": "/home/one"}},
+		{Path: "/opt/docker"},
+		{Path: "/opt/podman", Environment: map[string]string{"HOME": "/home/two"}},
+	}
+	for _, entry := range append(runtimes, runtimes[0]) {
+		if err := recorder.RecordContainerRuntime(entry); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := recorder.RecordContainerRuntime(engine.ContainerRuntime{Path: "relative"}); err == nil {
+		t.Fatal("accepted relative runtime path")
+	}
+	manager.mu.Lock()
+	manager.runs["stale"].lease.Close()
+	delete(manager.runs, "stale")
+	manager.mu.Unlock()
+	var got Run
+	result, err := Prune(context.Background(), root, PruneOptions{BeforeRemove: func(_ context.Context, run Run) error {
+		got = run
+		return nil
+	}})
+	if err != nil || len(result.Runs) != 1 || !got.Containers ||
+		!reflect.DeepEqual(got.Runtimes, runtimes) {
+		t.Fatalf("prune = %#v, %v; recorded run %#v", result, err, got)
 	}
 }
 

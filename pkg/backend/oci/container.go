@@ -48,7 +48,7 @@ func (backend *Backend) cleanup(runtimePath, name, image, workspace string, isol
 		networkErr = removeNetwork(ctx, runtimePath, environment, resources.network)
 	}
 	if containerErr != nil {
-		if isolated {
+		if isolated || backend.requireImage {
 			return errors.Join(fmt.Errorf("%w: %v", engine.ErrWorkspaceBusy, containerErr), networkErr)
 		}
 		if resources.network != "" {
@@ -62,10 +62,16 @@ func (backend *Backend) cleanup(runtimePath, name, image, workspace string, isol
 	}
 	// Restoring the owner of the mount point itself is correct for rootful
 	// runtimes (the host user) and rootless ones (container root is the user).
-	command := exec.CommandContext(ctx, runtimePath, "run", "--rm", "--pull=never", "--user", "0",
+	args := []string{"run", "--rm", "--pull=never", "--user", "0"}
+	if backend.platform != "" {
+		args = append(args, "--platform", backend.platform)
+	}
+	args = appendLimits(args, backend.limits)
+	args = append(args,
 		"--mount", "type=bind,source="+workspace+",target="+containerWorkspace,
 		"--entrypoint", "sh", image, "-c", `chown -R "$(stat -c %u:%g "$1")" "$1"`, "sh", containerWorkspace,
 	)
+	command := exec.CommandContext(ctx, runtimePath, args...)
 	command.Env = environment
 	command.WaitDelay = cleanupGracePeriod
 	if err := command.Run(); err != nil {
@@ -112,7 +118,7 @@ func (backend *Backend) RemoveRunContainers(ctx context.Context, runIDs []string
 	if err != nil {
 		return err
 	}
-	environment := environmentList(backend.environment)
+	environment := environmentList(backend.clientEnvironment(backend.environment))
 	for _, runID := range runIDs {
 		command := exec.CommandContext(ctx, runtimePath, "ps", "--all", "--quiet", "--filter", "label="+runLabel+"="+runID)
 		command.Env = environment

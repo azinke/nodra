@@ -52,7 +52,7 @@ func (backend *Backend) startServices(ctx context.Context, runtimePath string, j
 	args = append(args, resources.network)
 	command := exec.CommandContext(ctx, runtimePath, args...)
 	configureRunCommand(command)
-	command.Env, command.Stderr = environmentList(environment), output.Stderr
+	command.Env, command.Stderr = environmentList(backend.clientEnvironment(environment)), output.Stderr
 	if err := command.Run(); err != nil {
 		return fmt.Errorf("create service network: %w", err)
 	}
@@ -74,6 +74,10 @@ func (backend *Backend) startServices(ctx context.Context, runtimePath string, j
 		if backend.offline {
 			args = append(args, "--pull=never")
 		}
+		if backend.platform != "" {
+			args = append(args, "--platform", backend.platform)
+		}
+		args = appendLimits(args, backend.serviceLimits)
 
 		serviceEnvironment := cloneEnvironment(environment)
 		serviceForwarded := make(map[string]bool, len(forwarded)+len(service.Variables))
@@ -95,7 +99,7 @@ func (backend *Backend) startServices(ctx context.Context, runtimePath string, j
 		args = append(args, service.Image)
 		command := exec.CommandContext(ctx, runtimePath, args...)
 		configureRunCommand(command)
-		command.Env, command.Stderr = environmentList(serviceEnvironment), output.Stderr
+		command.Env, command.Stderr = environmentList(backend.clientEnvironment(serviceEnvironment)), output.Stderr
 		if err := command.Run(); err != nil {
 			return fmt.Errorf("start service %q: %w", service.Image, err)
 		}

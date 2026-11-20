@@ -18,17 +18,65 @@ import (
 const maxRunnerConfigBytes = 1 << 20
 
 type runnerConfig struct {
+	Pools   map[string]runnerPool    `yaml:"pools"`
 	Runners map[string]runnerProfile `yaml:"runners"`
 }
 
+type runnerPool struct {
+	Capacity runnerBudget `yaml:"capacity"`
+	Devices  []string     `yaml:"devices"`
+}
+
+type runnerBudget struct {
+	CPU    cpuQuantity    `yaml:"cpu"`
+	Memory memoryQuantity `yaml:"memory"`
+}
+
+type runnerResources struct {
+	CPU       cpuQuantity    `yaml:"cpu"`
+	Memory    memoryQuantity `yaml:"memory"`
+	Exclusive []string       `yaml:"exclusive"`
+}
+
+type runnerOCI struct {
+	Runtime      string         `yaml:"runtime"`
+	DefaultImage string         `yaml:"default_image"`
+	Platform     string         `yaml:"platform"`
+	Privileged   bool           `yaml:"privileged"`
+	Mounts       []runnerMount  `yaml:"mounts"`
+	Devices      []runnerDevice `yaml:"devices"`
+}
+
+type runnerMount struct {
+	Source   string `yaml:"source"`
+	Target   string `yaml:"target"`
+	ReadOnly *bool  `yaml:"read_only"`
+}
+
+type runnerDevice struct {
+	Source      string `yaml:"source"`
+	Target      string `yaml:"target"`
+	Permissions string `yaml:"permissions"`
+	resolved    string
+	resolveErr  error
+	info        os.FileInfo
+}
+
 type runnerProfile struct {
-	Backend      string         `yaml:"backend"`
-	Tags         []string       `yaml:"tags"`
-	RunUntagged  bool           `yaml:"run_untagged"`
-	Concurrency  int            `yaml:"concurrency"`
-	QueueLimit   int            `yaml:"queue_limit"`
-	QueueTimeout durationString `yaml:"queue_timeout"`
-	Workflows    []string       `yaml:"workflows"`
+	Backend       string           `yaml:"backend"`
+	Executor      string           `yaml:"executor"`
+	Tags          []string         `yaml:"tags"`
+	RunUntagged   bool             `yaml:"run_untagged"`
+	Concurrency   int              `yaml:"concurrency"`
+	QueueLimit    int              `yaml:"queue_limit"`
+	QueueTimeout  durationString   `yaml:"queue_timeout"`
+	Workflows     []string         `yaml:"workflows"`
+	Pool          string           `yaml:"pool"`
+	Resources     *runnerResources `yaml:"resources"`
+	Limits        *runnerBudget    `yaml:"limits"`
+	ServiceLimits *runnerBudget    `yaml:"service_limits"`
+	OCI           *runnerOCI       `yaml:"oci"`
+	timeout       time.Duration
 }
 
 type durationString string
@@ -41,7 +89,7 @@ func (value *durationString) UnmarshalYAML(node *yaml.Node) error {
 	return nil
 }
 
-func loadRunners(workspace, file string) (map[string]engine.RunnerProfile, error) {
+func loadRunners(workspace, file string) (*runnerConfig, error) {
 	if file == "" {
 		return nil, nil
 	}
@@ -83,7 +131,17 @@ func loadRunners(workspace, file string) (map[string]engine.RunnerProfile, error
 	if len(config.Runners) == 0 {
 		return nil, errors.New("runner configuration must define at least one runner")
 	}
-	runners := make(map[string]engine.RunnerProfile, len(config.Runners))
+	for name, pool := range config.Pools {
+		if err := validRunnerName(name); err != nil {
+			return nil, fmt.Errorf("pool %q: %w", name, err)
+		}
+		if pool.Capacity.CPU <= 0 || pool.Capacity.Memory <= 0 {
+			return nil, fmt.Errorf("pool %q requires positive CPU and memory capacity", name)
+		}
+		if err := uniqueRunnerValues(pool.Devices); err != nil {
+			return nil, fmt.Errorf("pool %q devices: %w", name, err)
+		}
+	}
 	names := make([]string, 0, len(config.Runners))
 	for name := range config.Runners {
 		names = append(names, name)
@@ -91,14 +149,30 @@ func loadRunners(workspace, file string) (map[string]engine.RunnerProfile, error
 	slices.Sort(names)
 	for _, name := range names {
 		profile := config.Runners[name]
-		if strings.TrimSpace(name) != name || name == "" || strings.ContainsAny(name, "\r\n\t") {
-			return nil, errors.New("runner names must be nonempty and contain no surrounding whitespace or controls")
+		if err := validRunnerName(name); err != nil {
+			return nil, fmt.Errorf("runner %q: %w", name, err)
 		}
-		if profile.Backend == "" || strings.TrimSpace(profile.Backend) != profile.Backend {
-			return nil, fmt.Errorf("runner %q requires a backend", name)
+		if profile.Backend != "" && profile.Executor != "" {
+			return nil, fmt.Errorf("runner %q must specify backend or executor, not both", name)
 		}
-		if profile.Backend != "local" {
+		switch {
+		case profile.Backend == "local":
+			if profile.Pool != "" || profile.Resources != nil || profile.Limits != nil ||
+				profile.ServiceLimits != nil || profile.OCI != nil {
+				return nil, fmt.Errorf("legacy runner %q cannot configure executor or resource options", name)
+			}
+		case profile.Backend != "":
 			return nil, fmt.Errorf("runner %q backend %q is not configured", name, profile.Backend)
+		case profile.Executor == "shell":
+			if profile.OCI != nil || profile.Limits != nil || profile.ServiceLimits != nil {
+				return nil, fmt.Errorf("shell runner %q cannot configure OCI options or limits", name)
+			}
+		case profile.Executor == "oci":
+			if profile.OCI == nil {
+				profile.OCI = &runnerOCI{}
+			}
+		default:
+			return nil, fmt.Errorf("runner %q requires backend: local or executor: shell or oci", name)
 		}
 		if profile.Concurrency < 1 || profile.QueueLimit < 0 {
 			return nil, fmt.Errorf("runner %q requires positive concurrency and nonnegative queue_limit", name)
@@ -114,19 +188,99 @@ func loadRunners(workspace, file string) (map[string]engine.RunnerProfile, error
 			return nil, fmt.Errorf("runner %q requires positive queue_timeout when queue_limit is set", name)
 		}
 		for _, values := range [][]string{profile.Tags, profile.Workflows} {
-			seen := make(map[string]bool, len(values))
-			for _, value := range values {
-				if value == "" || strings.TrimSpace(value) != value || seen[value] {
-					return nil, fmt.Errorf("runner %q tags and workflows must contain unique nonempty values", name)
-				}
-				seen[value] = true
+			if err := uniqueRunnerValues(values); err != nil {
+				return nil, fmt.Errorf("runner %q tags and workflows: %w", name, err)
 			}
 		}
-		runners[name] = engine.RunnerProfile{
-			Backend: profile.Backend, Tags: profile.Tags, RunUntagged: profile.RunUntagged,
-			Concurrency: profile.Concurrency, QueueLimit: profile.QueueLimit, QueueTimeout: timeout,
+		if profile.ServiceLimits != nil && (profile.ServiceLimits.CPU <= 0 || profile.ServiceLimits.Memory <= 0) {
+			return nil, fmt.Errorf("runner %q service_limits require positive CPU and memory", name)
+		}
+		if profile.Limits != nil && profile.Limits.CPU == 0 && profile.Limits.Memory == 0 {
+			return nil, fmt.Errorf("runner %q limits must specify CPU or memory", name)
+		}
+		if profile.Pool == "" {
+			if profile.Resources != nil {
+				return nil, fmt.Errorf("runner %q resources require a pool", name)
+			}
+			if profile.OCI != nil && len(profile.OCI.Devices) > 0 {
+				return nil, fmt.Errorf("runner %q devices require a shared pool for exclusive allocation", name)
+			}
+		} else {
+			pool, ok := config.Pools[profile.Pool]
+			if !ok {
+				return nil, fmt.Errorf("runner %q refers to unknown pool %q", name, profile.Pool)
+			}
+			if profile.Resources == nil || profile.Resources.CPU <= 0 || profile.Resources.Memory <= 0 {
+				return nil, fmt.Errorf("runner %q requires positive CPU and memory resources", name)
+			}
+			if profile.Resources.CPU > pool.Capacity.CPU || profile.Resources.Memory > pool.Capacity.Memory {
+				return nil, fmt.Errorf("runner %q resources exceed pool %q capacity", name, profile.Pool)
+			}
+			if err := uniqueRunnerValues(profile.Resources.Exclusive); err != nil {
+				return nil, fmt.Errorf("runner %q exclusive resources: %w", name, err)
+			}
+			for _, resource := range profile.Resources.Exclusive {
+				if !slices.Contains(pool.Devices, resource) {
+					return nil, fmt.Errorf("runner %q exclusive resource %q is not declared in pool %q", name, resource, profile.Pool)
+				}
+			}
+			if profile.Executor == "oci" {
+				if profile.Limits == nil || profile.Limits.CPU <= 0 || profile.Limits.Memory <= 0 {
+					return nil, fmt.Errorf("pooled OCI runner %q requires positive CPU and memory limits", name)
+				}
+				if profile.Limits.CPU > profile.Resources.CPU || profile.Limits.Memory > profile.Resources.Memory {
+					return nil, fmt.Errorf("runner %q limits exceed its reserved resources", name)
+				}
+			}
+		}
+		if profile.OCI != nil && profile.RunUntagged {
+			elevated := profile.OCI.Privileged || len(profile.OCI.Devices) > 0
+			for _, mount := range profile.OCI.Mounts {
+				elevated = elevated || (mount.ReadOnly != nil && !*mount.ReadOnly)
+			}
+			if elevated {
+				return nil, fmt.Errorf("runner %q with privileged access, devices or writable mounts cannot run untagged jobs", name)
+			}
+		}
+		profile.timeout = timeout
+		config.Runners[name] = profile
+	}
+	return &config, nil
+}
+
+func validRunnerName(value string) error {
+	if value == "" || strings.TrimSpace(value) != value || strings.ContainsAny(value, "\x00\r\n\t") {
+		return errors.New("name must be nonempty and contain no surrounding whitespace or controls")
+	}
+	return nil
+}
+
+func uniqueRunnerValues(values []string) error {
+	seen := make(map[string]bool, len(values))
+	for _, value := range values {
+		if err := validRunnerName(value); err != nil || seen[value] {
+			return errors.New("values must be unique, nonempty and contain no surrounding whitespace or controls")
+		}
+		seen[value] = true
+	}
+	return nil
+}
+
+func (config *runnerConfig) profiles() map[string]engine.RunnerProfile {
+	if config == nil {
+		return nil
+	}
+	profiles := make(map[string]engine.RunnerProfile, len(config.Runners))
+	for name, profile := range config.Runners {
+		backend := profile.Backend
+		if profile.Executor != "" {
+			backend = profile.Executor + "/" + name
+		}
+		profiles[name] = engine.RunnerProfile{
+			Backend: backend, Tags: profile.Tags, RunUntagged: profile.RunUntagged,
+			Concurrency: profile.Concurrency, QueueLimit: profile.QueueLimit, QueueTimeout: profile.timeout,
 			Workflows: profile.Workflows,
 		}
 	}
-	return runners, nil
+	return profiles
 }

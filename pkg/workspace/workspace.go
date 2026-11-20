@@ -12,6 +12,7 @@ package workspace
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -48,6 +49,7 @@ const (
 	keptSuffix     = ".kept"
 	maxJobName     = 40
 	maxRunID       = 128
+	maxLeaseBytes  = 64 << 10
 	leaseTimeout   = 2 * time.Second
 	leaseRetry     = 10 * time.Millisecond
 )
@@ -109,10 +111,12 @@ type run struct {
 	err   error
 	lease *os.File
 
-	mu       sync.Mutex
-	started  bool
-	finished bool
-	sources  map[string]*sourceMaterialization
+	mu         sync.Mutex
+	started    bool
+	finished   bool
+	sources    map[string]*sourceMaterialization
+	containers bool
+	runtimes   map[string]bool
 }
 
 type sourceMaterialization struct {
@@ -299,7 +303,7 @@ func (m *Manager) Prepare(ctx context.Context, identity engine.JobIdentity) (eng
 		r.sources[identity.AttemptID()] = &sourceMaterialization{path: path}
 		r.mu.Unlock()
 	}
-	return &workspace{path: path, keep: m.options.KeepOnFailure}, nil
+	return &workspace{path: path, keep: m.options.KeepOnFailure, run: r}, nil
 }
 
 // PrepareSources materializes the run's source snapshot into its allocated
@@ -349,6 +353,7 @@ func (m *Manager) start(ctx context.Context, r *run) error {
 		if _, err := lease.WriteAt([]byte(containersMark), 0); err != nil {
 			return fmt.Errorf("record run containers: %w", err)
 		}
+		r.containers = true
 	}
 	if m.options.Seed == SeedEmpty {
 		return nil
@@ -439,6 +444,7 @@ func removeIfIdle(dir string, lease *os.File) (err error) {
 type workspace struct {
 	path string
 	keep bool
+	run  *run
 
 	mu       sync.Mutex
 	released bool
@@ -446,6 +452,53 @@ type workspace struct {
 }
 
 func (w *workspace) Path() string { return w.path }
+
+func (w *workspace) RecordContainerRuntime(runtime engine.ContainerRuntime) error {
+	if !filepath.IsAbs(runtime.Path) || strings.ContainsAny(runtime.Path, "\x00\r\n") {
+		return errors.New("container runtime path must be absolute and contain no controls")
+	}
+	record, err := json.Marshal(runtime)
+	if err != nil {
+		return fmt.Errorf("encode container runtime: %w", err)
+	}
+	key := string(record)
+	r := w.run
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.finished || r.lease == nil {
+		return errors.New("cannot record a container runtime without an active run lease")
+	}
+	if r.runtimes[key] {
+		return nil
+	}
+	info, err := r.lease.Stat()
+	if err != nil {
+		return fmt.Errorf("inspect workspace lease: %w", err)
+	}
+	marker := ""
+	if !r.containers {
+		if info.Size() != 0 {
+			return errors.New("unexpected workspace lease contents")
+		}
+		marker = containersMark
+	}
+	data := []byte(marker + key + "\n")
+	if info.Size()+int64(len(data)) > maxLeaseBytes {
+		return errors.New("container runtime records exceed workspace lease size limit")
+	}
+	if _, err := r.lease.WriteAt(data, info.Size()); err != nil {
+		return fmt.Errorf("record container runtime: %w", err)
+	}
+	if err := r.lease.Sync(); err != nil {
+		return fmt.Errorf("sync container runtime record: %w", err)
+	}
+	r.containers = true
+	if r.runtimes == nil {
+		r.runtimes = make(map[string]bool)
+	}
+	r.runtimes[key] = true
+	return nil
+}
 
 // Release removes the workspace, or keeps it when the attempt failed and the
 // manager keeps failures. Repeated calls return the first result.

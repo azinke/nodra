@@ -46,6 +46,19 @@ func TestLoadPoliciesAndSourceManifest(t *testing.T) {
 	}
 }
 
+func TestLoadImageBackedCommand(t *testing.T) {
+	result := load(t, `{"version":1,"jobs":[{"id":"build","tags":["container"],"command":{
+		"path":"sh","args":["-c","echo ok"],"image":"alpine:3","image_entrypoint":[""]
+	}}]}`)
+	if len(result.Diagnostics) != 0 {
+		t.Fatalf("load: %#v", result.Diagnostics)
+	}
+	job, _ := result.Workflow.Job("build")
+	if job.Action.Image != "alpine:3" || len(job.Action.ImageEntrypoint) != 1 || job.Action.ImageEntrypoint[0] != "" {
+		t.Fatalf("image not retained: %#v", job.Action)
+	}
+}
+
 func TestLoadProviderNeutralMetadataWithoutVariableValues(t *testing.T) {
 	result := load(t, `{"version":1,"name":"Release","variables":{
 		"TARGET":{"description":"Deployment destination","options":["staging","production"],"expand":false}

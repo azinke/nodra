@@ -8,7 +8,9 @@ import (
 	"github.com/azinke/nodra/pkg/workflow"
 )
 
-func (e *engine) executeExtended(ctx context.Context, planned PlannedJob, invocation JobInvocation, output JobOutput, producers []JobIdentity, options RunOptions, workflowName, workflowIdentity string) (attemptRun, []RunResult) {
+var errRunnerCleanup = errors.New("runner allocation cleanup failed")
+
+func (e *engine) executeExtended(ctx context.Context, planned PlannedJob, invocation JobInvocation, output JobOutput, producers []JobIdentity, options RunOptions, workflowName, workflowIdentity string) (outcome attemptRun, children []RunResult) {
 	job := invocation.Job
 	if job.Trigger != nil {
 		options.root.mu.Lock()
@@ -44,27 +46,38 @@ func (e *engine) executeExtended(ctx context.Context, planned PlannedJob, invoca
 			run.result.childOutcome = OutcomeIncomplete
 		}
 		if errors.Is(childCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil &&
-			(run.err == nil || errors.Is(run.err, context.DeadlineExceeded) || errors.Is(run.err, context.Canceled)) {
+			onlyCancellation(run.err) {
 			run.err = nil
 			run.result = JobResult{FailureKind: workflow.FailureJobTimeout}
 		}
 		return run, []RunResult{child}
 	}
-	releaseRoot, err := options.root.acquire(ctx)
-	if err != nil {
-		return attemptRun{err: err}, nil
-	}
-	defer releaseRoot()
+	var err error
 	runnerName := ""
 	backendName := planned.backend
 	if planned.runner != "" {
-		name, release, err := e.acquireRunner(ctx, planned.candidates)
+		name, release, err := e.acquireRunner(ctx, planned.candidates, invocation.Identity, options.root)
 		if err != nil {
 			return attemptRun{err: fmt.Errorf("acquire runner %q: %w", planned.runner, err)}, nil
 		}
-		defer release()
+		defer func() {
+			quarantine := outcome.backendInvoked && outcome.err != nil && !onlyCancellation(outcome.err)
+			releaseErr := release(quarantine)
+			if releaseErr != nil && (errors.Is(outcome.err, context.Canceled) || errors.Is(outcome.err, context.DeadlineExceeded)) {
+				outcome.warn("runner allocation cleanup: %v", releaseErr)
+			}
+			if releaseErr != nil {
+				outcome.err = errors.Join(outcome.err, errRunnerCleanup, releaseErr)
+			}
+		}()
 		runnerName = name
 		backendName = e.runners[name].profile.Backend
+	} else {
+		releaseRoot, err := options.root.acquire(ctx)
+		if err != nil {
+			return attemptRun{err: err}, nil
+		}
+		defer releaseRoot()
 	}
 	attemptCtx := ctx
 	if job.Action.Timeout > 0 {
@@ -84,7 +97,7 @@ func (e *engine) executeExtended(ctx context.Context, planned PlannedJob, invoca
 	run := e.files.run(attemptCtx, stepsBackend{e.backends[backendName]}, invocation, output, producers)
 	run.runner = runnerName
 	if errors.Is(attemptCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil &&
-		(run.err == nil || errors.Is(run.err, context.DeadlineExceeded) || errors.Is(run.err, context.Canceled)) {
+		onlyCancellation(run.err) {
 		run.result = JobResult{FailureKind: workflow.FailureJobTimeout}
 		run.err = nil
 	}
@@ -101,4 +114,25 @@ func (e *engine) executeExtended(ctx context.Context, planned PlannedJob, invoca
 		}
 	}
 	return run, nil
+}
+
+func onlyCancellation(err error) bool {
+	if err == nil {
+		return true
+	}
+	if errors.Is(err, ErrWorkspaceBusy) {
+		return false
+	}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, child := range joined.Unwrap() {
+			if !onlyCancellation(child) {
+				return false
+			}
+		}
+		return true
+	}
+	if wrapped := errors.Unwrap(err); wrapped != nil {
+		return onlyCancellation(wrapped)
+	}
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }

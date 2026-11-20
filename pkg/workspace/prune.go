@@ -2,6 +2,7 @@ package workspace
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -10,6 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/azinke/nodra/pkg/engine"
 )
 
 // PruneOptions configures Prune.
@@ -30,6 +33,8 @@ type Run struct {
 	ID string
 	// Containers reports that the run was created with Options.Containers.
 	Containers bool
+	// Runtimes identify the executables and client contexts used by the run.
+	Runtimes []engine.ContainerRuntime
 }
 
 // PruneResult reports what Prune did.
@@ -94,16 +99,42 @@ func pruneRun(ctx context.Context, dir string, now time.Time, options PruneOptio
 	if err != nil || !held || lease == nil {
 		return false, 0, err
 	}
-	mark := make([]byte, len(containersMark)+1)
-	n, readErr := lease.ReadAt(mark, 0)
-	if readErr != nil && !errors.Is(readErr, io.EOF) {
+	mark, readErr := io.ReadAll(io.NewSectionReader(lease, 0, maxLeaseBytes+1))
+	if readErr != nil {
 		return false, 0, errors.Join(fmt.Errorf("read lease marker: %w", readErr), lease.Close())
 	}
-	content := string(mark[:n])
-	if content != "" && content != containersMark {
+	content := string(mark)
+	if len(mark) > maxLeaseBytes || content != "" && !strings.HasPrefix(content, containersMark) {
 		return false, 0, errors.Join(errors.New("invalid workspace lease marker"), lease.Close())
 	}
-	run := Run{ID: filepath.Base(dir), Containers: content == containersMark}
+	run := Run{ID: filepath.Base(dir), Containers: content != ""}
+	if content != "" {
+		rest := strings.TrimPrefix(content, containersMark)
+		if rest != "" && !strings.HasSuffix(rest, "\n") {
+			return false, 0, errors.Join(errors.New("invalid container runtime record"), lease.Close())
+		}
+		seen := make(map[string]bool)
+		for _, line := range strings.Split(strings.TrimSuffix(rest, "\n"), "\n") {
+			if line == "" && rest == "" {
+				break
+			}
+			var runtime engine.ContainerRuntime
+			if strings.HasPrefix(line, "{") {
+				if err := json.Unmarshal([]byte(line), &runtime); err != nil {
+					return false, 0, errors.Join(fmt.Errorf("invalid container runtime record: %w", err), lease.Close())
+				}
+			} else {
+				runtime.Path = line
+			}
+			if !filepath.IsAbs(runtime.Path) || strings.ContainsAny(runtime.Path, "\x00\r\n") {
+				return false, 0, errors.Join(errors.New("invalid container runtime path"), lease.Close())
+			}
+			if !seen[line] {
+				seen[line] = true
+				run.Runtimes = append(run.Runtimes, runtime)
+			}
+		}
+	}
 	if run.Containers && options.BeforeRemove == nil {
 		return false, 0, errors.Join(errors.New("run may have containers but no cleanup callback was provided"), lease.Close())
 	}

@@ -24,11 +24,13 @@ type EventSink interface {
 }
 
 type Options struct {
-	Runners     map[string]RunnerProfile
-	Sources     SourcePreparer
-	Deployments DeploymentProvider
-	Backends    map[string]Backend
-	Events      EventSink
+	Runners map[string]RunnerProfile
+	// RunnerAllocator optionally coordinates runner capacity with other engines.
+	RunnerAllocator RunnerAllocator
+	Sources         SourcePreparer
+	Deployments     DeploymentProvider
+	Backends        map[string]Backend
+	Events          EventSink
 	// Output may be called concurrently across runs and jobs.
 	Output  func(context.Context, JobIdentity) (JobOutput, error)
 	Secrets secret.Provider
@@ -51,6 +53,7 @@ type engine struct {
 	runnerMu    sync.Mutex
 	runnerWake  chan struct{}
 	runners     map[string]*runnerState
+	allocator   RunnerAllocator
 	sources     SourcePreparer
 	deployments DeploymentProvider
 	backends    map[string]Backend
@@ -107,7 +110,8 @@ func New(options Options) (Engine, error) {
 	return &engine{
 		runnerNames: runnerNames,
 		runnerWake:  make(chan struct{}),
-		runners:     runners, sources: options.Sources, deployments: options.Deployments,
+		runners:     runners, allocator: options.RunnerAllocator,
+		sources: options.Sources, deployments: options.Deployments,
 		backends: backends,
 		events:   options.Events,
 		output:   options.Output,

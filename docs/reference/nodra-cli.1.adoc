@@ -27,6 +27,8 @@ nod log prune [OPTIONS]
 nod storage stats [OPTIONS]
 nod storage prune [OPTIONS]
 nod workspace prune [OPTIONS]
+nod runners leases [OPTIONS]
+nod runners recover LEASE-ID --confirm-stopped [OPTIONS]
 nod config show [OPTIONS]
 nod config set KEY VALUE [OPTIONS]
 nod secret set NAME [OPTIONS]
@@ -41,8 +43,9 @@ nod help [COMMAND...]
 
 The CLI supports provider-neutral JSON workflows and an intentionally
 bounded GitLab CI frontend. GitLab syntax is lowered to the shared workflow
-model; image jobs run through Podman or Docker, while jobs without an image use
-local processes. This is not GitLab Runner parity: unavailable execution
+model; the legacy backend uses Podman or Docker for GitLab image jobs and
+local processes otherwise. Explicit runner profiles can select shell or OCI
+execution for either frontend. This is not GitLab Runner parity: unavailable execution
 capabilities fail closed. Harmless omissions are reported as warnings rather
 than being silently ignored.
 
@@ -154,6 +157,17 @@ also counts abandoned temporary files eligible for cleanup.
 
 `workspace prune`::
 Removes workspaces, containers, and service networks from finished or abandoned runs.
+If a job used an unrecorded OCI client context, first verify its containers and
+service networks are removed, then pass `--confirm-stopped` to prune that workspace.
+
+`runners leases`::
+Lists shared pool allocations, including inactive allocations retained after
+an interruption or an unconfirmed cleanup.
+
+`runners recover LEASE-ID`::
+Releases an inactive retained allocation. First verify that its jobs, processes,
+and containers have stopped; `--confirm-stopped` is mandatory. Active leases
+cannot be recovered. See xref:nodra-engine.7.adoc[NODRA-ENGINE(7)].
 
 `config show`::
 Displays effective settings. Use `--show-origin` to include their origins.
@@ -240,7 +254,9 @@ to `sh`.
 Select the execution backend; `local` is supported.
 
 `--runners`::
-Load runner profiles from this explicitly trusted YAML file.
+Replace the optional user-default runner file with this explicitly trusted
+YAML file. Relative paths are resolved from the workspace; an explicitly empty
+value disables runner profiles.
 
 `--gitlab-url`::
 Set the GitLab HTTPS instance URL; defaults to

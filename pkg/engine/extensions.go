@@ -42,6 +42,23 @@ type RunnerProfile struct {
 	Workflows []string `json:"workflows,omitempty" yaml:"workflows,omitempty"`
 }
 
+// RunnerAllocator reserves externally shared resources for an attempt. A nil
+// lease with available=true means that the runner needs no external resources.
+// Implementations must be safe for concurrent calls. When available=false and
+// err=nil, no reservation may be left behind. An error after an uncertain
+// publication must identify any reservation that needs inspection.
+type RunnerAllocator interface {
+	TryAcquire(context.Context, string, JobIdentity) (lease RunnerLease, available bool, err error)
+}
+
+// RunnerLease is held until execution and cleanup finish. Quarantine retains
+// the reservation when cleanup could not be confirmed.
+type RunnerLease interface {
+	ID() string
+	Release(context.Context) error
+	Quarantine() error
+}
+
 type runnerState struct {
 	profile RunnerProfile
 	slots   chan struct{}
@@ -49,72 +66,130 @@ type runnerState struct {
 	waiting int
 }
 
-func (e *engine) acquireRunner(ctx context.Context, candidates []string) (string, func(), error) {
+func (e *engine) acquireRunner(ctx context.Context, candidates []string, identity JobIdentity, root *rootExecution) (string, func(bool) error, error) {
 	e.runnerMu.Lock()
-	try := func() string {
+	try := func() (string, RunnerLease, bool, error) {
+		if root != nil {
+			select {
+			case root.slots <- struct{}{}:
+			default:
+				return "", nil, true, nil
+			}
+		}
 		for _, name := range candidates {
 			select {
 			case e.runners[name].slots <- struct{}{}:
-				return name
+				var lease RunnerLease
+				if e.allocator != nil {
+					var available bool
+					var err error
+					lease, available, err = e.allocator.TryAcquire(ctx, name, identity)
+					if err != nil || !available {
+						<-e.runners[name].slots
+						if err != nil {
+							if root != nil {
+								<-root.slots
+							}
+							return "", nil, false, err
+						}
+						continue
+					}
+				}
+				return name, lease, false, nil
 			default:
 			}
 		}
-		return ""
+		if root != nil {
+			<-root.slots
+		}
+		return "", nil, false, nil
 	}
-	release := func(name string) func() {
-		return func() {
+	release := func(name string, lease RunnerLease) func(bool) error {
+		return func(quarantine bool) error {
+			var err error
+			if lease != nil {
+				if quarantine {
+					err = errors.Join(fmt.Errorf("runner allocation %s was retained because cleanup could not be confirmed", lease.ID()), lease.Quarantine())
+				} else {
+					releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+					err = lease.Release(releaseCtx)
+					cancel()
+					if err != nil {
+						err = errors.Join(fmt.Errorf("release runner allocation %s: %w", lease.ID(), err), lease.Quarantine())
+					}
+				}
+			}
 			e.runnerMu.Lock()
 			<-e.runners[name].slots
+			if root != nil {
+				<-root.slots
+			}
 			close(e.runnerWake)
 			e.runnerWake = make(chan struct{})
 			e.runnerMu.Unlock()
+			return err
 		}
-	}
-	if err := ctx.Err(); err != nil {
-		e.runnerMu.Unlock()
-		return "", nil, err
-	}
-	if name := try(); name != "" {
-		e.runnerMu.Unlock()
-		return name, release(name), nil
 	}
 	var owner *runnerState
-	for _, name := range candidates {
-		runner := e.runners[name]
-		if runner.waiting < runner.profile.QueueLimit {
-			owner = runner
-			break
+	var timer *time.Timer
+	var timeout <-chan time.Time
+	defer func() {
+		if timer != nil {
+			timer.Stop()
 		}
+		if owner != nil {
+			e.runnerMu.Lock()
+			owner.waiting--
+			e.runnerMu.Unlock()
+		}
+	}()
+	var poll <-chan time.Time
+	if e.allocator != nil || root != nil {
+		ticker := time.NewTicker(100 * time.Millisecond)
+		defer ticker.Stop()
+		poll = ticker.C
 	}
-	if owner == nil {
-		e.runnerMu.Unlock()
-		return "", nil, errors.New("matching runner queues are full")
-	}
-	owner.waiting++
-	wake := e.runnerWake
-	e.runnerMu.Unlock()
-	defer func() { e.runnerMu.Lock(); owner.waiting--; e.runnerMu.Unlock() }()
-	timer := time.NewTimer(owner.profile.QueueTimeout)
-	defer timer.Stop()
 	for {
+		if err := ctx.Err(); err != nil {
+			e.runnerMu.Unlock()
+			return "", nil, err
+		}
+		name, lease, rootBusy, err := try()
+		if err != nil {
+			e.runnerMu.Unlock()
+			return "", nil, err
+		}
+		if name != "" {
+			e.runnerMu.Unlock()
+			return name, release(name, lease), nil
+		}
+		if !rootBusy && owner == nil {
+			for _, name := range candidates {
+				runner := e.runners[name]
+				if runner.waiting < runner.profile.QueueLimit {
+					owner = runner
+					break
+				}
+			}
+			if owner == nil {
+				e.runnerMu.Unlock()
+				return "", nil, errors.New("matching runner queues are full")
+			}
+			owner.waiting++
+			timer = time.NewTimer(owner.profile.QueueTimeout)
+			timeout = timer.C
+		}
+		wake := e.runnerWake
+		e.runnerMu.Unlock()
 		select {
 		case <-ctx.Done():
 			return "", nil, ctx.Err()
-		case <-timer.C:
+		case <-timeout:
 			return "", nil, errors.New("runner queue wait timed out")
 		case <-wake:
-			e.runnerMu.Lock()
-			if err := ctx.Err(); err != nil {
-				e.runnerMu.Unlock()
-				return "", nil, err
-			}
-			if name := try(); name != "" {
-				e.runnerMu.Unlock()
-				return name, release(name), nil
-			}
-			wake = e.runnerWake
-			e.runnerMu.Unlock()
+		case <-poll:
 		}
+		e.runnerMu.Lock()
 	}
 }
 

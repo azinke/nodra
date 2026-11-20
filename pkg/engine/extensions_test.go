@@ -160,14 +160,21 @@ func TestRunnerCapacitySharedAndSpillsToIdleMatch(t *testing.T) {
 func TestRunnerBoundedQueueTimeoutAndCancellation(t *testing.T) {
 	profile := RunnerProfile{Backend: "fake", RunUntagged: true, Concurrency: 1, QueueLimit: 1, QueueTimeout: 30 * time.Millisecond}
 	runner := extensionEngine(t, &fakeBackend{}, Options{Runners: map[string]RunnerProfile{"runner": profile}}).(*engine)
-	_, release, err := runner.acquireRunner(context.Background(), []string{"runner"})
+	_, release, err := runner.acquireRunner(context.Background(), []string{"runner"}, JobIdentity{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer release()
+	defer func() {
+		if err := release(false); err != nil {
+			t.Error(err)
+		}
+	}()
 	ctx, cancel := context.WithCancel(context.Background())
 	canceled := make(chan error, 1)
-	go func() { _, _, err := runner.acquireRunner(ctx, []string{"runner"}); canceled <- err }()
+	go func() {
+		_, _, err := runner.acquireRunner(ctx, []string{"runner"}, JobIdentity{}, nil)
+		canceled <- err
+	}()
 	deadline := time.After(time.Second)
 	for {
 		runner.runnerMu.Lock()
@@ -183,15 +190,41 @@ func TestRunnerBoundedQueueTimeoutAndCancellation(t *testing.T) {
 			time.Sleep(time.Millisecond)
 		}
 	}
-	if _, _, err := runner.acquireRunner(context.Background(), []string{"runner"}); err == nil {
+	if _, _, err := runner.acquireRunner(context.Background(), []string{"runner"}, JobIdentity{}, nil); err == nil {
 		t.Fatal("full bounded queue accepted work")
 	}
 	cancel()
 	if err := <-canceled; !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancel = %v", err)
 	}
-	if _, _, err := runner.acquireRunner(context.Background(), []string{"runner"}); err == nil || !strings.Contains(err.Error(), "timed out") {
+	if _, _, err := runner.acquireRunner(context.Background(), []string{"runner"}, JobIdentity{}, nil); err == nil || !strings.Contains(err.Error(), "timed out") {
 		t.Fatalf("timeout = %v", err)
+	}
+}
+
+func TestRunnerWaitsForRootCapacityWithoutUsingRunnerQueue(t *testing.T) {
+	profile := RunnerProfile{Backend: "fake", RunUntagged: true, Concurrency: 1}
+	runner := extensionEngine(t, &fakeBackend{}, Options{Runners: map[string]RunnerProfile{"runner": profile}}).(*engine)
+	root := &rootExecution{slots: make(chan struct{}, 1)}
+	root.slots <- struct{}{}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, release, err := runner.acquireRunner(ctx, []string{"runner"}, JobIdentity{}, root)
+		if err == nil {
+			err = release(false)
+		}
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("runner did not wait for root capacity: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	<-root.slots
+	if err := <-done; err != nil {
+		t.Fatalf("available runner failed while waiting for root capacity: %v", err)
 	}
 }
 

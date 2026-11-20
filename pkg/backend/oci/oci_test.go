@@ -101,13 +101,19 @@ func TestNewRequiresLocalBackend(t *testing.T) {
 	}
 }
 
+func TestExplicitRunnerRejectsRelativeRuntimePath(t *testing.T) {
+	if _, err := New(&localBackend{}, Options{RequireImage: true, Runtime: "./bin/podman"}); err == nil {
+		t.Fatal("accepted a relative runtime path")
+	}
+}
+
 func TestContainerArgumentsPreserveOfflineAndSecretRedactionBoundary(t *testing.T) {
 	job := workflow.Job{Action: workflow.Command{
 		Path: "sh", Args: []string{"-e", "-c", "echo \"$TOKEN\""}, Image: "alpine:latest",
 	}}
-	got := containerArguments(job, container{
+	got := (&Backend{offline: true}).containerArguments(job, container{
 		name: "nod-run-1", runID: "run", workspace: "/work/project", directory: "/workspace",
-	}, []string{"TOKEN"}, true)
+	}, []string{"TOKEN"})
 	want := []string{
 		"run", "--rm", "--init",
 		"--name", "nod-run-1",
@@ -119,9 +125,275 @@ func TestContainerArgumentsPreserveOfflineAndSecretRedactionBoundary(t *testing.
 		"--entrypoint", "sh", "alpine:latest",
 		"-e", "-c", "echo \"$TOKEN\"",
 	}
-
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("container arguments = %#v, want %#v", got, want)
+	}
+}
+
+func TestExplicitRunnerOptionsApplyOnlyToJobAndBoundServices(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake OCI runtime uses a POSIX executable")
+	}
+	dir := t.TempDir()
+	log := filepath.Join(dir, "calls")
+	fakeRuntime := filepath.Join(dir, "runtime")
+	script := `#!/bin/sh
+	printf '%s\n' '---' "$@" >> "$TRACE"
+	`
+	if err := os.WriteFile(fakeRuntime, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	backend, err := New(&localBackend{}, Options{
+		Workspace: dir, Runtime: fakeRuntime, Environment: map[string]string{"TRACE": log},
+		RequireImage: true, DefaultImage: "alpine:3", Platform: "linux/arm64", Privileged: true,
+		Mounts:        []Mount{{Source: "/opt/tools", Target: "/tools", ReadOnly: true}},
+		Devices:       []Device{{Source: "/dev/example", Target: "/dev/example", Permissions: "rw"}},
+		Limits:        Limits{MilliCPU: 1500, MemoryBytes: 2 << 30},
+		ServiceLimits: Limits{MilliCPU: 500, MemoryBytes: 256 << 20},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	job := workflow.Job{
+		ID: "job", Action: workflow.Command{Path: "sh"},
+		Services: []workflow.Service{{Image: "redis:7", Aliases: []string{"redis"}}},
+	}
+	if diagnostics, err := backend.Check(context.Background(), job); err != nil || len(diagnostics) != 0 {
+		t.Fatalf("check: %#v %v", diagnostics, err)
+	}
+	result, err := backend.Execute(context.Background(), engine.JobInvocation{Job: job}, engine.JobOutput{})
+	if err != nil || result.ExitCode != 0 {
+		t.Fatalf("execute: %#v %v", result, err)
+	}
+	data, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var jobCall, serviceCall string
+	for _, call := range strings.Split(string(data), "---\n") {
+		if strings.HasPrefix(call, "run\n--detach\n") {
+			serviceCall = call
+		} else if strings.HasPrefix(call, "run\n--rm\n--init\n") {
+			jobCall = call
+		}
+	}
+	for _, expected := range []string{
+		"--platform\nlinux/arm64\n", "--privileged\n", "--cpus\n1.5\n",
+		"--memory\n2147483648\n", "type=bind,source=/opt/tools,target=/tools,readonly\n",
+		"--device\n/dev/example:/dev/example:rw\n", "alpine:3\n",
+	} {
+		if !strings.Contains(jobCall, expected) {
+			t.Errorf("job call missing %q:\n%s", expected, jobCall)
+		}
+	}
+	for _, expected := range []string{"--platform\nlinux/arm64\n", "--cpus\n0.5\n", "--memory\n268435456\n"} {
+		if !strings.Contains(serviceCall, expected) {
+			t.Errorf("service call missing %q:\n%s", expected, serviceCall)
+		}
+	}
+	for _, forbidden := range []string{"--privileged\n", "--device\n", "source=/opt/tools"} {
+		if strings.Contains(serviceCall, forbidden) {
+			t.Errorf("service inherited %q:\n%s", forbidden, serviceCall)
+		}
+	}
+}
+
+func TestOCICleanupUsesPlatformAndResourceLimits(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake OCI runtime uses a POSIX executable")
+	}
+	dir := t.TempDir()
+	workspace := filepath.Join(dir, "workspace")
+	blocked := filepath.Join(workspace, "blocked")
+	if err := os.MkdirAll(blocked, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(blocked, 0); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(blocked, 0o700)
+	if !foreignOwned(workspace) {
+		t.Skip("cannot simulate a workspace requiring ownership restoration")
+	}
+	trace := filepath.Join(dir, "calls")
+	runtimePath := filepath.Join(dir, "runtime")
+	script := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' '---' \"$@\" >> %q\n", trace)
+	if err := os.WriteFile(runtimePath, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	backend, err := New(&localBackend{}, Options{
+		Workspace: workspace, Runtime: runtimePath, RequireImage: true, Platform: "linux/arm64",
+		Privileged: true, Limits: Limits{MilliCPU: 500, MemoryBytes: 64 << 20},
+		Devices: []Device{{Source: "/dev/example", Target: "/dev/example", Permissions: "rw"}},
+		Mounts:  []Mount{{Source: "/opt/tools", Target: "/tools"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := backend.cleanup(runtimePath, "container", "image", workspace, true, nil, serviceResources{}); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(trace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := strings.Split(string(data), "---\n")
+	if len(calls) != 3 || !strings.Contains(calls[2], "--platform\nlinux/arm64\n") ||
+		!strings.Contains(calls[2], "--cpus\n0.5\n--memory\n67108864\n") ||
+		strings.Contains(calls[2], "--privileged") || strings.Contains(calls[2], "--device") ||
+		strings.Contains(calls[2], "target=/tools") {
+		t.Fatalf("unsafe or unbounded ownership cleanup: %s", data)
+	}
+}
+
+func TestExplicitRunnerRecordsPrivateRuntimeContext(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake OCI runtime uses a POSIX executable")
+	}
+	dir := t.TempDir()
+	trace := filepath.Join(dir, "calls")
+	fakeRuntime := filepath.Join(dir, "runtime")
+	script := fmt.Sprintf(`#!/bin/sh
+printf '%%s|%%s|%%s\n' "$1" "$HOME" "$XDG_RUNTIME_DIR" >> %q
+if [ "$1" = run ]; then printf 'arg:%%s\n' "$@" >> %q; fi
+`, trace, trace)
+	if err := os.WriteFile(fakeRuntime, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	client := map[string]string{"HOME": filepath.Join(dir, "home"), "XDG_RUNTIME_DIR": filepath.Join(dir, "run")}
+	backend, err := New(&localBackend{}, Options{
+		Workspace: dir, Runtime: fakeRuntime, RequireImage: true,
+		Environment: map[string]string{"PATH": "/bin"}, RuntimeEnvironment: client,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, err := secret.NewValue([]byte("private-token"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var recorded engine.ContainerRuntime
+	_, err = backend.Execute(context.Background(), engine.JobInvocation{
+		Job:     workflow.Job{ID: "job", Action: workflow.Command{Path: "sh", Image: "alpine"}},
+		Secrets: map[string]secret.Value{"TOKEN": token},
+		RecordContainerRuntime: func(runtime engine.ContainerRuntime) error {
+			recorded = runtime
+			return nil
+		},
+	}, engine.JobOutput{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{"HOME": client["HOME"], "XDG_RUNTIME_DIR": client["XDG_RUNTIME_DIR"], "PATH": "/bin"}
+	if recorded.Path != fakeRuntime || !recorded.ContextUnknown || !reflect.DeepEqual(recorded.Environment, want) {
+		t.Fatalf("recorded runtime = %#v", recorded)
+	}
+	cleanup, err := New(&localBackend{}, Options{
+		Workspace: dir, Runtime: recorded.Path, RuntimeEnvironment: recorded.Environment,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cleanup.RemoveRunContainers(context.Background(), []string{"run"}); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(trace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(data)
+	if !strings.Contains(text, "run|"+client["HOME"]+"|"+client["XDG_RUNTIME_DIR"]) ||
+		!strings.Contains(text, "ps|"+client["HOME"]+"|"+client["XDG_RUNTIME_DIR"]) ||
+		strings.Contains(text, "arg:HOME\n") || strings.Contains(text, "private-token") {
+		t.Fatalf("runtime context or environment leaked: %s", text)
+	}
+	if _, err := New(&localBackend{}, Options{RuntimeEnvironment: map[string]string{"DOCKER_AUTH_CONFIG": "secret"}}); err == nil {
+		t.Fatal("accepted a secret runtime context variable")
+	}
+}
+
+func TestLegacyRuntimeControlContextIsNotRecorded(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake OCI runtime uses a POSIX executable")
+	}
+	dir := t.TempDir()
+	fakeRuntime := filepath.Join(dir, "runtime")
+	if err := os.WriteFile(fakeRuntime, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	backend, err := New(&localBackend{}, Options{
+		Workspace: dir, Runtime: fakeRuntime, Environment: map[string]string{"PATH": "/bin"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, err := secret.NewValue([]byte("private-daemon"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var recorded engine.ContainerRuntime
+	_, err = backend.Execute(context.Background(), engine.JobInvocation{
+		Job:     workflow.Job{ID: "job", Action: workflow.Command{Path: "sh", Image: "alpine"}},
+		Secrets: map[string]secret.Value{"DOCKER_HOST": token},
+		RecordContainerRuntime: func(runtime engine.ContainerRuntime) error {
+			recorded = runtime
+			return nil
+		},
+	}, engine.JobOutput{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !recorded.ContextUnknown || len(recorded.Environment) != 1 || recorded.Environment["PATH"] != "/bin" {
+		t.Fatalf("unsafe runtime context or secret was recorded: %#v", recorded)
+	}
+}
+
+func TestExplicitRunnerRequiresImageAndProtectsRuntimeEnvironment(t *testing.T) {
+	dir := t.TempDir()
+	fakeRuntime := filepath.Join(dir, "runtime")
+	if err := os.WriteFile(fakeRuntime, nil, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	backend, err := New(&localBackend{}, Options{Workspace: dir, Runtime: fakeRuntime, RequireImage: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	job := workflow.Job{ID: "job", Action: workflow.Command{Path: "sh"}}
+	diagnostics, err := backend.Check(context.Background(), job)
+	if err != nil || len(diagnostics) != 1 || diagnostics[0].Code != "oci.image.required" {
+		t.Fatalf("missing image: %#v %v", diagnostics, err)
+	}
+	job.Action.Image = "alpine"
+	job.Action.Env = map[string]string{"DOCKER_HOST": "tcp://example.test"}
+	diagnostics, err = backend.Check(context.Background(), job)
+	if err != nil || len(diagnostics) != 1 || diagnostics[0].Code != "oci.environment.runtime" {
+		t.Fatalf("runtime override: %#v %v", diagnostics, err)
+	}
+	job.Action.Env = nil
+	token, err := secret.NewValue([]byte("private-daemon"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = backend.Execute(context.Background(), engine.JobInvocation{
+		Job: job, Secrets: map[string]secret.Value{"DOCKER_HOST": token},
+	}, engine.JobOutput{})
+	if !errors.Is(err, engine.ErrExecutionNotStarted) {
+		t.Fatalf("pre-launch rejection did not report that execution never started: %v", err)
+	}
+}
+
+func TestExplicitRunnerRejectsInvalidRuntimeOptions(t *testing.T) {
+	for _, options := range []Options{
+		{Platform: "linux/arm64"},
+		{RequireImage: true, Platform: "arm64"},
+		{RequireImage: true, Mounts: []Mount{{Source: "relative", Target: "/tools"}}},
+		{RequireImage: true, Mounts: []Mount{{Source: "/tools", Target: "/workspace"}}},
+		{RequireImage: true, Devices: []Device{{Source: "/dev/test", Target: "/dev/test", Permissions: "rr"}}},
+		{RequireImage: true, Limits: Limits{MilliCPU: -1}},
+	} {
+		if _, err := New(&localBackend{}, options); err == nil {
+			t.Errorf("accepted invalid options: %#v", options)
+		}
 	}
 }
 
@@ -138,7 +410,7 @@ func TestContainerEntrypointOverrides(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			job := workflow.Job{Action: workflow.Command{Image: "alpine", ImageEntrypoint: test.entrypoint, Path: "sh", Args: []string{"-e", "-c", "echo ok"}}}
-			got := containerArguments(job, container{workspace: "/work", directory: "/workspace"}, nil, false)
+			got := (&Backend{}).containerArguments(job, container{workspace: "/work", directory: "/workspace"}, nil)
 			if !reflect.DeepEqual(got, test.want) {
 				t.Fatalf("arguments = %#v, want %#v", got, test.want)
 			}

@@ -232,6 +232,19 @@ func defaultStorage(lookup func(string) (string, bool)) (string, error) {
 	return filepath.Join(home, ".local", "state", "nod"), nil
 }
 
+// RunnerStateRoot is independent of a command's storage-root override so
+// separate invocations using the same user state directory coordinate.
+func RunnerStateRoot(lookup func(string) (string, bool)) (string, error) {
+	if lookup == nil {
+		lookup = os.LookupEnv
+	}
+	root, err := defaultStorage(lookup)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(root, "runner-pools"), nil
+}
+
 // Load discovers and validates user/project files, then applies environment and
 // flag overrides. A present empty value is always an error, not an unset value.
 // On failure it returns accumulated settings for diagnostic rendering only,

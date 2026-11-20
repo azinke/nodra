@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/azinke/nodra/internal/cli/settings"
+	"github.com/azinke/nodra/pkg/backend/local"
 	ocibackend "github.com/azinke/nodra/pkg/backend/oci"
 	"github.com/azinke/nodra/pkg/engine"
 	"github.com/azinke/nodra/pkg/workflow"
@@ -37,7 +38,7 @@ func storeScope(s settings.Settings) string {
 // workspaceProvider returns nil in shared mode, where every job runs in the
 // configured workspace itself. Runs of loaded that may start containers are
 // marked so that prune removes their containers first.
-func workspaceProvider(s settings.Settings, loaded workflow.Workflow) (engine.WorkspaceProvider, error) {
+func workspaceProvider(s settings.Settings, loaded workflow.Workflow, hasOCI bool, poolRoot string) (engine.WorkspaceProvider, error) {
 	if s.Isolation == "shared" {
 		return nil, nil
 	}
@@ -46,10 +47,14 @@ func workspaceProvider(s settings.Settings, loaded workflow.Workflow) (engine.Wo
 		return nil, err
 	}
 	root := scratchRoot(s)
+	excluded := []string{root, s.StorageRoot}
+	if poolRoot != "" {
+		excluded = append(excluded, poolRoot)
+	}
 	return workspace.New(workspace.Options{
 		Root: root, Source: s.Workspace, Seed: seed, KeepOnFailure: s.KeepFailedWorkspaces,
 		DeferredSources: s.WorkspaceSeed != "empty",
-		Exclude:         []string{root, s.StorageRoot}, Containers: s.Frontend == "gitlab" && workflowUsesContainers(loaded),
+		Exclude:         excluded, Containers: hasOCI || s.Frontend == "gitlab" && workflowUsesContainers(loaded),
 	})
 }
 
@@ -98,7 +103,7 @@ func sharedWorkspaceWarning(s settings.Settings) (workflow.Diagnostic, bool) {
 
 func (app *application) workspaceCommand() *cobra.Command {
 	command := &cobra.Command{Use: "workspace", Short: "Manage isolated job workspaces"}
-	command.AddCommand(&cobra.Command{
+	prune := &cobra.Command{
 		Use:   "prune",
 		Short: "Remove workspaces and container resources of finished or abandoned runs",
 		Long: fmt.Sprintf("Removes job workspaces and container resources left by interrupted runs, and failed workspaces kept for inspection after %s. "+
@@ -109,20 +114,26 @@ func (app *application) workspaceCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			result, err := app.pruneWorkspaces(cmd, effective.Settings)
+			confirmed, err := cmd.Flags().GetBool("confirm-stopped")
+			if err != nil {
+				return err
+			}
+			result, err := app.pruneWorkspaces(cmd, effective.Settings, confirmed)
 			if err != nil {
 				return app.failure(err, false)
 			}
 			app.outcome.Data = map[string]any{"removed_runs": result.Runs, "kept_workspaces": result.Kept}
 			return nil
 		},
-	})
+	}
+	prune.Flags().Bool("confirm-stopped", false, "Confirm containers and networks with an unknown runtime context are removed")
+	command.AddCommand(prune)
 	return command
 }
 
 // pruneWorkspaces removes stale run workspaces. Containers and service networks
 // of each run are removed first, so none can still write into a workspace being deleted.
-func (app *application) pruneWorkspaces(cmd *cobra.Command, s settings.Settings) (workspace.PruneResult, error) {
+func (app *application) pruneWorkspaces(cmd *cobra.Command, s settings.Settings, confirmed bool) (workspace.PruneResult, error) {
 	s.Frontend = "gitlab" // selects the OCI backend
 	backend, err := app.executionBackend(s, nil)
 	if err != nil {
@@ -133,6 +144,32 @@ func (app *application) pruneWorkspaces(cmd *cobra.Command, s settings.Settings)
 		Retention: keptWorkspaceRetention,
 		BeforeRemove: func(ctx context.Context, run workspace.Run) error {
 			if !run.Containers {
+				return nil
+			}
+			if len(run.Runtimes) > 0 {
+				baseEnv := app.executionEnvironment(s, nil)
+				localBackend, err := local.New(local.Options{Workspace: s.Workspace, Environment: baseEnv})
+				if err != nil {
+					return err
+				}
+				for _, runtime := range run.Runtimes {
+					if runtime.ContextUnknown {
+						if !confirmed {
+							return fmt.Errorf("container runtime %s used an unrecoverable client context; verify its containers and service networks are removed and rerun with --confirm-stopped", runtime.Path)
+						}
+						continue
+					}
+					configured, err := ocibackend.New(localBackend, ocibackend.Options{
+						Workspace: s.Workspace, Environment: baseEnv, Runtime: runtime.Path,
+						RuntimeEnvironment: runtime.Environment,
+					})
+					if err != nil {
+						return fmt.Errorf("configure recorded container runtime %s: %w", runtime.Path, err)
+					}
+					if err := configured.RemoveRunContainers(ctx, []string{run.ID}); err != nil {
+						return fmt.Errorf("clean recorded container runtime %s: %w", runtime.Path, err)
+					}
+				}
 				return nil
 			}
 			if containers == nil {

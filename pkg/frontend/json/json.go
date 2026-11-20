@@ -85,11 +85,13 @@ type variableDefinition struct {
 }
 
 type command struct {
-	Path    string            `json:"path"`
-	Args    []string          `json:"args"`
-	Dir     string            `json:"dir"`
-	Env     map[string]string `json:"env"`
-	Timeout string            `json:"timeout"`
+	Path            string            `json:"path"`
+	Args            []string          `json:"args"`
+	Dir             string            `json:"dir"`
+	Env             map[string]string `json:"env"`
+	Timeout         string            `json:"timeout"`
+	Image           string            `json:"image"`
+	ImageEntrypoint []string          `json:"image_entrypoint"`
 }
 
 type dependency struct {
@@ -280,7 +282,10 @@ func compileCommand(raw command) (workflow.Command, error) {
 		}
 		timeout = value
 	}
-	return workflow.Command{Path: raw.Path, Args: raw.Args, Dir: raw.Dir, Env: raw.Env, Timeout: timeout}, nil
+	return workflow.Command{
+		Path: raw.Path, Args: raw.Args, Dir: raw.Dir, Env: raw.Env, Timeout: timeout,
+		Image: raw.Image, ImageEntrypoint: raw.ImageEntrypoint,
+	}, nil
 }
 
 func invalid(code, message, jobID string) engine.LoadResult {
@@ -445,7 +450,7 @@ func knownMember(kind, key string) bool {
 		return true
 	case "command":
 		switch key {
-		case "path", "args", "dir", "env", "timeout":
+		case "path", "args", "dir", "env", "timeout", "image", "image_entrypoint":
 			return true
 		}
 	case "dependency":

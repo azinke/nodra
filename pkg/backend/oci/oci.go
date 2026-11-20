@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -28,15 +29,54 @@ type Options struct {
 	Workspace   string
 	Runtime     string
 	Environment map[string]string
-	Offline     bool
+	// RuntimeEnvironment is a non-secret, operator-owned client context. It is
+	// not forwarded into containers and is recorded for workspace cleanup.
+	RuntimeEnvironment map[string]string
+	Offline            bool
+	// RequireImage disables the legacy fallback to the local backend.
+	RequireImage  bool
+	DefaultImage  string
+	Platform      string
+	Privileged    bool
+	Mounts        []Mount
+	Devices       []Device
+	Limits        Limits
+	ServiceLimits Limits
+}
+
+// Limits are per-container limits. Zero leaves a resource unlimited.
+type Limits struct {
+	MilliCPU    int64
+	MemoryBytes int64
+}
+
+type Mount struct {
+	Source   string
+	Target   string
+	ReadOnly bool
+}
+
+type Device struct {
+	Source      string
+	Target      string
+	Permissions string
 }
 
 type Backend struct {
-	local       engine.Backend
-	workspace   string
-	runtime     string
-	environment map[string]string
-	offline     bool
+	local         engine.Backend
+	workspace     string
+	runtime       string
+	environment   map[string]string
+	runtimeEnv    map[string]string
+	offline       bool
+	requireImage  bool
+	defaultImage  string
+	platform      string
+	privileged    bool
+	mounts        []Mount
+	devices       []Device
+	limits        Limits
+	serviceLimits Limits
 }
 
 var _ engine.Backend = (*Backend)(nil)
@@ -59,16 +99,128 @@ func New(local engine.Backend, options Options) (*Backend, error) {
 	if err := validateEnvironment(options.Environment); err != nil {
 		return nil, err
 	}
+	if err := validateEnvironment(options.RuntimeEnvironment); err != nil {
+		return nil, err
+	}
+	for name := range options.RuntimeEnvironment {
+		if !runtimeContextVariable(name) {
+			return nil, fmt.Errorf("OCI runtime context variable %q is not supported", name)
+		}
+	}
+	if options.RequireImage {
+		for name := range options.Environment {
+			if runtimeControlVariable(name) && !strings.EqualFold(name, "PATH") {
+				return nil, fmt.Errorf("OCI runner environment cannot override runtime control variable %q", name)
+			}
+		}
+	}
+	if err := validateOptions(options); err != nil {
+		return nil, err
+	}
 	return &Backend{
 		local: local, workspace: workspace, runtime: options.Runtime,
-		environment: cloneEnvironment(options.Environment),
-		offline:     options.Offline,
+		environment:  cloneEnvironment(options.Environment),
+		runtimeEnv:   cloneEnvironment(options.RuntimeEnvironment),
+		offline:      options.Offline,
+		requireImage: options.RequireImage, defaultImage: options.DefaultImage,
+		platform: options.Platform, privileged: options.Privileged,
+		mounts:  append([]Mount(nil), options.Mounts...),
+		devices: append([]Device(nil), options.Devices...),
+		limits:  options.Limits, serviceLimits: options.ServiceLimits,
 	}, nil
+}
+
+func validateOptions(options Options) error {
+	if strings.ContainsAny(options.Runtime, "\x00\r\n") ||
+		strings.TrimSpace(options.Runtime) != options.Runtime {
+		return errors.New("OCI runtime must not contain controls or surrounding whitespace")
+	}
+	if options.RequireImage && options.Runtime != "" && !filepath.IsAbs(options.Runtime) &&
+		strings.ContainsAny(options.Runtime, `/\`) {
+		return errors.New("OCI runner runtime must be an executable name or absolute path")
+	}
+	if options.DefaultImage != "" && (!options.RequireImage ||
+		strings.TrimSpace(options.DefaultImage) != options.DefaultImage ||
+		strings.HasPrefix(options.DefaultImage, "-") || strings.ContainsAny(options.DefaultImage, "\x00\r\n\t ")) {
+		return errors.New("default image requires an explicit OCI runner and a valid image name")
+	}
+	if !options.RequireImage && (options.Platform != "" || options.Privileged ||
+		len(options.Mounts) != 0 || len(options.Devices) != 0 ||
+		options.Limits != (Limits{}) || options.ServiceLimits != (Limits{})) {
+		return errors.New("OCI runner options require image-only execution")
+	}
+	if options.Platform != "" {
+		parts := strings.Split(options.Platform, "/")
+		if len(parts) < 2 || len(parts) > 3 {
+			return errors.New("OCI platform must have the form os/architecture[/variant]")
+		}
+		for _, part := range parts {
+			if part == "" || strings.HasPrefix(part, "-") || strings.ContainsAny(part, "\x00\r\n\t ,") {
+				return errors.New("OCI platform must have the form os/architecture[/variant]")
+			}
+		}
+	}
+	for _, limits := range []Limits{options.Limits, options.ServiceLimits} {
+		if limits.MilliCPU < 0 || limits.MemoryBytes < 0 {
+			return errors.New("OCI limits must not be negative")
+		}
+	}
+	targets := make(map[string]bool)
+	for _, mount := range options.Mounts {
+		if !filepath.IsAbs(mount.Source) || !path.IsAbs(mount.Target) ||
+			strings.ContainsAny(mount.Source+mount.Target, "\x00\r\n,") ||
+			path.Clean(mount.Target) == containerWorkspace {
+			return errors.New("OCI mounts require absolute paths without commas or controls and must not replace /workspace")
+		}
+		target := path.Clean(mount.Target)
+		if targets[target] {
+			return fmt.Errorf("duplicate OCI mount target %q", target)
+		}
+		targets[target] = true
+	}
+	for _, device := range options.Devices {
+		if !filepath.IsAbs(device.Source) || !path.IsAbs(device.Target) ||
+			strings.ContainsAny(device.Source+device.Target, "\x00\r\n:") {
+			return errors.New("OCI devices require absolute paths without colons or controls")
+		}
+		seen := make(map[rune]bool)
+		for _, permission := range device.Permissions {
+			if !strings.ContainsRune("rwm", permission) || seen[permission] {
+				return errors.New("OCI device permissions must contain unique r, w or m characters")
+			}
+			seen[permission] = true
+		}
+		if device.Permissions == "" {
+			return errors.New("OCI device permissions must not be empty")
+		}
+		if targets[path.Clean(device.Target)] {
+			return fmt.Errorf("duplicate OCI mount or device target %q", device.Target)
+		}
+		targets[path.Clean(device.Target)] = true
+	}
+	return nil
+}
+
+func (backend *Backend) imageJob(job workflow.Job) workflow.Job {
+	if job.Action.Image == "" && backend.defaultImage != "" {
+		job.Action.Image = backend.defaultImage
+	}
+	return job
 }
 
 // Check validates a job against the configured workspace.
 func (backend *Backend) Check(ctx context.Context, job workflow.Job) ([]workflow.Diagnostic, error) {
+	job = backend.imageJob(job)
 	if job.Action.Image == "" {
+		if backend.requireImage {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			return []workflow.Diagnostic{{
+				Severity: workflow.SeverityError, Code: "oci.image.required",
+				Message: "OCI runners require a job image or configured default image", JobID: job.ID,
+			}}, nil
+		}
 		if len(job.Services) > 0 {
 			if err := ctx.Err(); err != nil {
 				return nil, err
@@ -97,6 +249,9 @@ func (backend *Backend) check(ctx context.Context, job workflow.Job, workspace s
 	}
 	if strings.ContainsAny(job.Action.Image, "\x00\r\n") || strings.TrimSpace(job.Action.Image) == "" {
 		add("oci.image.invalid", "container image name must be non-empty and contain no control characters")
+	}
+	if backend.requireImage && (strings.HasPrefix(job.Action.Image, "-") || strings.ContainsAny(job.Action.Image, "\t ")) {
+		add("oci.image.invalid", "container image name must not contain whitespace or start with a dash")
 	}
 	for index, service := range job.Services {
 		if strings.TrimSpace(service.Image) == "" || strings.HasPrefix(service.Image, "-") ||
@@ -147,6 +302,9 @@ func (backend *Backend) check(ctx context.Context, job workflow.Job, workspace s
 	jobEnvironment := cloneEnvironment(backend.environment)
 	for key, value := range job.Action.Env {
 		setEnvironment(jobEnvironment, key, value)
+		if backend.requireImage && runtimeControlVariable(key) {
+			add("oci.environment.runtime", fmt.Sprintf("OCI runner jobs cannot override runtime control variable %q", key))
+		}
 	}
 	if err := validateEnvironment(jobEnvironment); err != nil {
 		add("oci.environment.invalid", err.Error())
@@ -172,8 +330,11 @@ func (backend *Backend) check(ctx context.Context, job workflow.Job, workspace s
 }
 
 func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvocation, output engine.JobOutput) (_ engine.JobResult, resultErr error) {
-	job := invocation.Job
+	job := backend.imageJob(invocation.Job)
 	if job.Action.Image == "" {
+		if backend.requireImage {
+			return engine.JobResult{}, errors.New("OCI runners require a job image or configured default image")
+		}
 		if len(job.Services) > 0 {
 			if err := ctx.Err(); err != nil {
 				return engine.JobResult{}, fmt.Errorf("run OCI job: %w", err)
@@ -182,6 +343,12 @@ func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvoca
 		}
 		return backend.local.Execute(ctx, invocation, output)
 	}
+	started := false
+	defer func() {
+		if !started && resultErr != nil && !errors.Is(resultErr, context.Canceled) && !errors.Is(resultErr, context.DeadlineExceeded) {
+			resultErr = errors.Join(engine.ErrExecutionNotStarted, resultErr)
+		}
+	}()
 	workspace := backend.workspace
 	if invocation.Workspace != "" {
 		workspace = invocation.Workspace
@@ -196,6 +363,14 @@ func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvoca
 	runtimePath, err := backend.runtimePath()
 	if err != nil {
 		return engine.JobResult{}, err
+	}
+	runtimePath, err = filepath.Abs(runtimePath)
+	if err != nil {
+		return engine.JobResult{}, fmt.Errorf("resolve OCI runtime path: %w", err)
+	}
+	runtimePath, err = filepath.EvalSymlinks(runtimePath)
+	if err != nil {
+		return engine.JobResult{}, fmt.Errorf("resolve OCI runtime executable: %w", err)
 	}
 	containerDirectory, err := containerDirectory(workspace, workflow.BindWorkspace(job.Action, workspace).Dir)
 	if err != nil {
@@ -220,8 +395,8 @@ func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvoca
 		forwarded[key] = true
 	}
 	for key, value := range invocation.Secrets {
-		if len(job.Services) > 0 && runtimeControlVariable(key) {
-			return engine.JobResult{}, fmt.Errorf("service jobs cannot bind a secret to OCI runtime variable %q", key)
+		if (backend.requireImage || len(job.Services) > 0) && runtimeControlVariable(key) {
+			return engine.JobResult{}, fmt.Errorf("job cannot bind a secret to OCI runtime variable %q", key)
 		}
 		setEnvironment(environment, key, string(value.Reveal()))
 		forwarded[key] = true
@@ -229,7 +404,28 @@ func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvoca
 	if err := validateEnvironment(environment); err != nil {
 		return engine.JobResult{}, fmt.Errorf("invalid OCI job environment: %w", err)
 	}
-	runtimeEnvironment := environmentList(environment)
+	clientEnvironment := backend.clientEnvironment(environment)
+	runtimeEnvironment := environmentList(clientEnvironment)
+	if invocation.RecordContainerRuntime != nil {
+		runtimeContext := cloneEnvironment(backend.runtimeEnv)
+		if _, ok := lookupEnvironment(runtimeContext, "PATH"); !ok {
+			if path, ok := lookupEnvironment(backend.environment, "PATH"); ok {
+				runtimeContext["PATH"] = path
+			}
+		}
+		contextUnknown := len(clientEnvironment) != len(runtimeContext)
+		for name, value := range clientEnvironment {
+			recorded, ok := lookupEnvironment(runtimeContext, name)
+			if !ok || recorded != value {
+				contextUnknown = true
+				break
+			}
+		}
+		record := engine.ContainerRuntime{Path: runtimePath, Environment: runtimeContext, ContextUnknown: contextUnknown}
+		if err := invocation.RecordContainerRuntime(record); err != nil {
+			return engine.JobResult{}, fmt.Errorf("record OCI runtime for cleanup: %w", err)
+		}
+	}
 	variables := make([]string, 0, len(forwarded))
 	for name := range forwarded {
 		variables = append(variables, name)
@@ -252,6 +448,7 @@ func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvoca
 			}
 		}
 	}()
+	started = true
 	if len(job.Services) > 0 {
 		if err := backend.startServices(runContext, runtimePath, job, invocation.Identity.RunID, name, workspace, output, &resources); err != nil {
 			if runContext.Err() != nil {
@@ -266,9 +463,9 @@ func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvoca
 		}
 	}
 
-	args := containerArguments(job, container{
+	args := backend.containerArguments(job, container{
 		name: name, runID: invocation.Identity.RunID, workspace: workspace, directory: containerDirectory, network: resources.network,
-	}, variables, backend.offline)
+	}, variables)
 
 	command := exec.CommandContext(runContext, runtimePath, args...)
 	configureRunCommand(command)
@@ -318,7 +515,7 @@ type container struct {
 	network   string
 }
 
-func containerArguments(job workflow.Job, target container, variables []string, offline bool) []string {
+func (backend *Backend) containerArguments(job workflow.Job, target container, variables []string) []string {
 	args := []string{"run", "--rm", "--init"}
 	entrypoint := job.Action.ImageEntrypoint
 	if target.name != "" {
@@ -334,8 +531,25 @@ func containerArguments(job workflow.Job, target container, variables []string, 
 		"--mount", "type=bind,source="+target.workspace+",target="+containerWorkspace,
 		"--workdir", target.directory,
 	)
-	if offline {
+	if backend.offline {
 		args = append(args, "--pull=never")
+	}
+	if backend.platform != "" {
+		args = append(args, "--platform", backend.platform)
+	}
+	if backend.privileged {
+		args = append(args, "--privileged")
+	}
+	args = appendLimits(args, backend.limits)
+	for _, mount := range backend.mounts {
+		value := "type=bind,source=" + mount.Source + ",target=" + mount.Target
+		if mount.ReadOnly {
+			value += ",readonly"
+		}
+		args = append(args, "--mount", value)
+	}
+	for _, device := range backend.devices {
+		args = append(args, "--device", device.Source+":"+device.Target+":"+device.Permissions)
 	}
 	for _, name := range variables {
 		args = append(args, "--env", name)
@@ -354,6 +568,20 @@ func containerArguments(job workflow.Job, target container, variables []string, 
 	}
 	args = append(args, "--entrypoint", job.Action.Path, job.Action.Image)
 	return append(args, job.Action.Args...)
+}
+
+func appendLimits(args []string, limits Limits) []string {
+	if limits.MilliCPU > 0 {
+		cpus := strconv.FormatInt(limits.MilliCPU/1000, 10)
+		if fraction := limits.MilliCPU % 1000; fraction != 0 {
+			cpus += "." + strings.TrimRight(fmt.Sprintf("%03d", fraction), "0")
+		}
+		args = append(args, "--cpus", cpus)
+	}
+	if limits.MemoryBytes > 0 {
+		args = append(args, "--memory", strconv.FormatInt(limits.MemoryBytes, 10))
+	}
+	return args
 }
 
 func shellEntrypoint(name string) bool {
@@ -385,7 +613,10 @@ func (backend *Backend) runtimePath() (string, error) {
 	if backend.runtime == "" {
 		candidates = []string{"podman", "docker"}
 	}
-	path, _ := lookupEnvironment(backend.environment, "PATH")
+	path, ok := lookupEnvironment(backend.runtimeEnv, "PATH")
+	if !ok {
+		path, _ = lookupEnvironment(backend.environment, "PATH")
+	}
 	for _, candidate := range candidates {
 		if candidate == "" {
 			continue
@@ -496,6 +727,23 @@ func cloneEnvironment(environment map[string]string) map[string]string {
 		copy[key] = value
 	}
 	return copy
+}
+
+func (backend *Backend) clientEnvironment(environment map[string]string) map[string]string {
+	client := cloneEnvironment(environment)
+	for name, value := range backend.runtimeEnv {
+		setEnvironment(client, name, value)
+	}
+	return client
+}
+
+func runtimeContextVariable(name string) bool {
+	switch strings.ToUpper(name) {
+	case "PATH", "HOME", "TMPDIR", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME":
+		return true
+	default:
+		return false
+	}
 }
 
 func environmentList(environment map[string]string) []string {

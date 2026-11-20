@@ -18,11 +18,11 @@ func TestRunnerConfiguration(t *testing.T) {
 		}
 	}
 	write("runners:\n  shell:\n    backend: local\n    tags: [linux]\n    run_untagged: true\n    concurrency: 2\n    queue_limit: 4\n    queue_timeout: 3s\n    workflows: [test]\n")
-	profiles, err := loadRunners(dir, "runners.yaml")
+	config, err := loadRunners(dir, "runners.yaml")
 	if err != nil {
 		t.Fatal(err)
 	}
-	profile := profiles["shell"]
+	profile := config.profiles()["shell"]
 	if profile.QueueTimeout != 3*time.Second || profile.Concurrency != 2 || !profile.RunUntagged || len(profile.Tags) != 1 {
 		t.Fatalf("profile = %#v", profile)
 	}
