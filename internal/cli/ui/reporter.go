@@ -496,7 +496,11 @@ func (reporter *Reporter) writeTextData(data any) error {
 		if run.WorkflowName != "" {
 			fmt.Fprintf(&output, "Workflow: %s\n", safeInline(run.WorkflowName))
 		}
-		fmt.Fprintf(&output, "Run %s: %s\n", run.ID, strings.ToLower(string(run.Outcome)))
+		outcome := strings.ToLower(string(run.Outcome))
+		if run.Outcome == engine.OutcomeSuccess && hasAllowedFailure(run.Jobs) {
+			outcome = "warning"
+		}
+		fmt.Fprintf(&output, "Run %s: %s\n", run.ID, outcome)
 		if reporter.graph != nil {
 			reporter.graph.finish(run)
 			for _, line := range reporter.graph.runLines(reporter, true) {
@@ -543,6 +547,15 @@ func runResult(data any) (engine.RunResult, bool) {
 		}
 	}
 	return engine.RunResult{}, false
+}
+
+func hasAllowedFailure(jobs []engine.JobRunResult) bool {
+	for _, job := range jobs {
+		if job.Status == engine.StatusFailed && job.AllowedFailure {
+			return true
+		}
+	}
+	return false
 }
 
 func formatDiagnostic(diagnostic workflow.Diagnostic) string {

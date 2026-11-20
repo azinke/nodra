@@ -185,6 +185,46 @@ func TestStageGroupsBoundVisibleJobsAndRetainAllStatusCounts(t *testing.T) {
 	}
 }
 
+func TestStageGroupAllowedFailuresAreWarnings(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		status  engine.JobStatus
+		allowed bool
+		want    string
+	}{
+		{"allowed failure", engine.StatusSuccess, false, "\x1b[38;5;214m●\x1b[0m Checks  1/2 passed · 1 warning"},
+		{"blocking failure", engine.StatusFailed, false, "\x1b[31m●\x1b[0m Checks  0/2 passed · 1 failed · 1 warning"},
+		{"multiple warnings", engine.StatusFailed, true, "\x1b[38;5;214m●\x1b[0m Checks  0/2 passed · 2 warnings"},
+		{"still running", engine.StatusRunning, false, "\x1b[36m⠋\x1b[0m Checks  0/2 passed · 1 running · 1 warning"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			group := &workflow.Group{Name: "Checks"}
+			graph := newRunGraph(graphPlan(t,
+				workflow.Job{ID: "allowed", Group: group},
+				workflow.Job{ID: "other", Group: group},
+			))
+			jobs := []engine.JobRunResult{
+				{JobID: "allowed", Status: engine.StatusFailed, AllowedFailure: true},
+				{JobID: "other", Status: test.status, AllowedFailure: test.allowed},
+			}
+			reporter := &Reporter{color: true}
+			for _, job := range jobs {
+				graph.update(engine.Event{
+					Type: engine.EventJobFinished, JobID: job.JobID,
+					Status: job.Status, AllowedFailure: job.AllowedFailure,
+				})
+			}
+			if got := graph.groups[0].summary(reporter); got != test.want {
+				t.Fatalf("live summary = %q, want %q", got, test.want)
+			}
+			graph.finish(engine.RunResult{ID: "run", Jobs: jobs})
+			if got := graph.groups[0].summary(reporter); got != test.want {
+				t.Fatalf("final summary = %q, want %q", got, test.want)
+			}
+		})
+	}
+}
+
 func TestStageGroupNavigationStaysWithinWindowAcrossGroups(t *testing.T) {
 	var jobs []workflow.Job
 	for i := 0; i < 30; i++ {

@@ -175,6 +175,73 @@ func TestTextRunResultUsesTypedDomainFields(t *testing.T) {
 	}
 }
 
+func TestTextRunResultMarksAllowedFailureAsWarning(t *testing.T) {
+	var stdout bytes.Buffer
+	reporter, err := New(Options{Stdout: &stdout})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := engine.RunResult{
+		ID:      "run-123",
+		Outcome: engine.OutcomeSuccess,
+		Jobs: []engine.JobRunResult{{
+			JobID:          "lint",
+			Status:         engine.StatusFailed,
+			AllowedFailure: true,
+		}},
+	}
+	if err := reporter.Finish(Outcome{Version: 1, Command: "run", Data: &run}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reporter.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(stdout.String(), "Run run-123: warning\n") {
+		t.Fatalf("run summary = %q, want warning", stdout.String())
+	}
+	if run.Outcome != engine.OutcomeSuccess {
+		t.Fatalf("run outcome = %q, want success", run.Outcome)
+	}
+}
+
+func TestTextRunWarningDoesNotOverrideOtherOutcomes(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		outcome engine.RunOutcome
+		status  engine.JobStatus
+	}{
+		{"recovered retry", engine.OutcomeSuccess, engine.StatusSuccess},
+		{"blocking failure", engine.OutcomeFailed, engine.StatusFailed},
+		{"canceled", engine.OutcomeCanceled, engine.StatusFailed},
+		{"incomplete", engine.OutcomeIncomplete, engine.StatusFailed},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var stdout bytes.Buffer
+			reporter, err := New(Options{Stdout: &stdout})
+			if err != nil {
+				t.Fatal(err)
+			}
+			run := engine.RunResult{
+				ID: "run-123", Outcome: test.outcome,
+				Jobs: []engine.JobRunResult{{
+					JobID: "lint", Status: test.status, AllowedFailure: true,
+					Attempts: []engine.AttemptResult{{Number: 1, ExitCode: 1}},
+				}},
+			}
+			if err := reporter.Finish(Outcome{Version: 1, Command: "run", Data: &run}); err != nil {
+				t.Fatal(err)
+			}
+			if err := reporter.Close(); err != nil {
+				t.Fatal(err)
+			}
+			want := "Run run-123: " + string(test.outcome) + "\n"
+			if !strings.HasPrefix(stdout.String(), want) {
+				t.Fatalf("run summary = %q, want prefix %q", stdout.String(), want)
+			}
+		})
+	}
+}
+
 func TestHelpTextIsRenderedWithoutJSONEncoding(t *testing.T) {
 	const help = "Usage:\n  nodra [flags]\n\nFlags:\n  --help  show help\n"
 	var stdout bytes.Buffer

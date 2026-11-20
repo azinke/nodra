@@ -445,6 +445,10 @@ annotated on the graph.
 GitLab runs group jobs vertically by their declared stages, using the exact stage
 names and stage order from the CI YAML (or GitLab's default stages when omitted).
 Group summaries count all members, including jobs outside the visible window.
+Allowed failures are counted as warnings rather than failures; a stage with
+warnings but no blocking failure uses an amber finished circle.
+A successful run with an allowed failure displays `warning` in its final text
+summary. Its engine/JSON outcome remains `success`, and its exit status remains 0.
 On interactive terminals, arrow keys, Page Up/Down, and Home/End navigate the
 bounded job list; Enter collapses or expands the selected job's stage. Hidden
 children are not rendered. Navigation keeps the selected viewport stable as job

@@ -46,7 +46,12 @@ func (graph *runGraph) setGroups(jobs []workflow.Job) bool {
 
 func (group *graphGroup) summary(reporter *Reporter) string {
 	counts := make(map[engine.JobStatus]int)
+	warnings := 0
 	for _, job := range group.jobs {
+		if job.status == string(engine.StatusFailed) && job.allowFailure {
+			warnings++
+			continue
+		}
 		counts[engine.JobStatus(job.status)]++
 	}
 	status := engine.StatusSuccess
@@ -54,7 +59,7 @@ func (group *graphGroup) summary(reporter *Reporter) string {
 		engine.StatusSkipped, engine.StatusCanceled, engine.StatusManual,
 		engine.StatusBlocked, engine.StatusPending, engine.StatusFailed, engine.StatusRunning,
 	} {
-		if counts[candidate] > 0 {
+		if counts[candidate] > 0 || candidate == engine.StatusFailed && warnings > 0 {
 			status = candidate
 		}
 	}
@@ -72,7 +77,15 @@ func (group *graphGroup) summary(reporter *Reporter) string {
 			parts = append(parts, fmt.Sprintf("%d %s", count, item.label))
 		}
 	}
-	return reporter.jobIcon(string(status), false) + " " + safeInline(group.label.Name) + "  " + strings.Join(parts, " · ")
+	if warnings > 0 {
+		label := "warning"
+		if warnings > 1 {
+			label = "warnings"
+		}
+		parts = append(parts, fmt.Sprintf("%d %s", warnings, label))
+	}
+	allowed := warnings > 0 && counts[engine.StatusFailed] == 0
+	return reporter.jobIcon(string(status), allowed) + " " + safeInline(group.label.Name) + "  " + strings.Join(parts, " · ")
 }
 
 func (graph *runGraph) groupRowCount(interactive bool) int {
