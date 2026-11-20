@@ -161,8 +161,19 @@ func (e *engine) Plan(ctx context.Context, request PlanRequest) (PlanResult, err
 		}
 		runnerName := ""
 		var candidates []string
+		blockedReason := ""
 		if job.Trigger == nil && len(e.runners) > 0 {
 			matches := e.matchingRunners(job, request.WorkflowIdentity, backendName, overridden)
+			if len(matches) == 0 {
+				if e.hasRunnerForTags(job) {
+					diagnostics = append(diagnostics, errorDiagnostic("plan.runner.no_match", "no runner matches all tags and workflow restrictions", job.ID))
+					continue
+				}
+				blockedReason = "no configured runner matches the job tags and workflow restrictions"
+				diagnostics = append(diagnostics, workflow.Diagnostic{
+					Severity: workflow.SeverityWarning, Code: "plan.runner.no_match", Message: blockedReason, JobID: job.ID,
+				})
+			}
 			checked := make(map[string]bool)
 			supported := make(map[string]bool)
 			var rejected []workflow.Diagnostic
@@ -190,27 +201,36 @@ func (e *engine) Plan(ctx context.Context, request PlanRequest) (PlanResult, err
 					candidates = append(candidates, name)
 				}
 			}
-			if len(candidates) == 0 {
+			if len(matches) > 0 && len(candidates) == 0 {
 				diagnostics = append(diagnostics, rejected...)
 				diagnostics = append(diagnostics, errorDiagnostic("plan.runner.no_match", "no runner matches all tags, capabilities and workflow restrictions", job.ID))
 				continue
 			}
-			runnerName = candidates[0]
-			backendName = e.runners[runnerName].profile.Backend
+			if len(candidates) > 0 {
+				runnerName = candidates[0]
+				backendName = e.runners[runnerName].profile.Backend
+			}
 		} else if job.Trigger == nil {
-			var err error
-			backendName, runnerName, err = e.placement(job, request.WorkflowIdentity, backendName, overridden)
-			if err != nil {
-				diagnostics = append(diagnostics, errorDiagnostic("plan.runner.no_match", err.Error(), job.ID))
-				continue
+			if len(job.Tags) > 0 {
+				blockedReason = "no configured runner matches the job tags"
+				diagnostics = append(diagnostics, workflow.Diagnostic{
+					Severity: workflow.SeverityWarning, Code: "plan.runner.no_match", Message: blockedReason, JobID: job.ID,
+				})
+			} else {
+				var err error
+				backendName, runnerName, err = e.placement(job, request.WorkflowIdentity, backendName, overridden)
+				if err != nil {
+					diagnostics = append(diagnostics, errorDiagnostic("plan.runner.no_match", err.Error(), job.ID))
+					continue
+				}
 			}
 		}
 		backend, ok := e.backends[backendName]
-		if !ok && job.Trigger == nil {
+		if !ok && job.Trigger == nil && blockedReason == "" {
 			diagnostics = append(diagnostics, errorDiagnostic("plan.backend.missing", fmt.Sprintf("backend %q is not configured", backendName), job.ID))
 			continue
 		}
-		if len(candidates) == 0 {
+		if len(candidates) == 0 && blockedReason == "" {
 			checkDiagnostics, err := e.checkJob(ctx, backend, cloneWorkflowJob(job))
 			if err != nil {
 				return PlanResult{}, fmt.Errorf("check backend %q for job %q: %w", backendName, job.ID, err)
@@ -236,7 +256,10 @@ func (e *engine) Plan(ctx context.Context, request PlanRequest) (PlanResult, err
 					Message: "local default triggers synchronously await and propagate the child outcome; hosted asynchronous creation semantics are not emulated", JobID: job.ID})
 			}
 		}
-		planned = append(planned, PlannedJob{job: cloneWorkflowJob(job), backend: backendName, runner: runnerName, candidates: candidates, overridden: overridden, child: child, grants: cloneGrants(grants[job.ID])})
+		planned = append(planned, PlannedJob{
+			job: cloneWorkflowJob(job), backend: backendName, runner: runnerName, candidates: candidates,
+			overridden: overridden, child: child, grants: cloneGrants(grants[job.ID]), blockedReason: blockedReason,
+		})
 	}
 	if hasErrors(diagnostics) {
 		return PlanResult{Diagnostics: diagnostics}, nil
@@ -245,6 +268,27 @@ func (e *engine) Plan(ctx context.Context, request PlanRequest) (PlanResult, err
 		Plan:        &Plan{identity: request.WorkflowIdentity, name: request.Workflow.Name(), variables: request.Workflow.Variables(), policies: request.Workflow.Policies(), jobs: planned},
 		Diagnostics: append([]workflow.Diagnostic(nil), diagnostics...),
 	}, nil
+}
+
+func (e *engine) hasRunnerForTags(job workflow.Job) bool {
+	for _, name := range e.runnerNames {
+		if runnerMatchesTags(job, e.runners[name]) {
+			return true
+		}
+	}
+	return false
+}
+
+func runnerMatchesTags(job workflow.Job, runner *runnerState) bool {
+	if len(job.Tags) == 0 && !runner.profile.RunUntagged {
+		return false
+	}
+	for _, tag := range job.Tags {
+		if !runner.tags[tag] {
+			return false
+		}
+	}
+	return true
 }
 
 func selectJobs(request PlanRequest, jobs []workflow.Job) (map[string]struct{}, []workflow.Diagnostic) {

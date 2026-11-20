@@ -226,17 +226,7 @@ func (e *engine) matchingRunners(job workflow.Job, name, fallback string, overri
 		if len(profile.Workflows) > 0 && !contains(profile.Workflows, name) {
 			continue
 		}
-		if len(job.Tags) == 0 && !profile.RunUntagged {
-			continue
-		}
-		match := true
-		for _, tag := range job.Tags {
-			if !e.runners[runner].tags[tag] {
-				match = false
-				break
-			}
-		}
-		if match {
+		if runnerMatchesTags(job, e.runners[runner]) {
 			candidates = append(candidates, runner)
 		}
 	}

@@ -26,16 +26,20 @@ type PlanRequest struct {
 }
 
 type PlannedJob struct {
-	runner     string
-	candidates []string
-	overridden bool
-	child      *Plan
-	job        workflow.Job
-	backend    string
-	grants     map[string]secret.Ref
+	runner        string
+	candidates    []string
+	overridden    bool
+	child         *Plan
+	job           workflow.Job
+	backend       string
+	grants        map[string]secret.Ref
+	blockedReason string
 }
 
 func (job PlannedJob) Runner() string { return job.runner }
+
+// BlockedReason is non-empty when no configured runner can accept the job.
+func (job PlannedJob) BlockedReason() string { return job.blockedReason }
 
 // Child returns the planned child workflow of a trigger job, or nil.
 func (job PlannedJob) Child() *Plan { return job.child }
@@ -88,7 +92,7 @@ func (plan *Plan) Jobs() []PlannedJob {
 	}
 	jobs := make([]PlannedJob, len(plan.jobs))
 	for i, job := range plan.jobs {
-		jobs[i] = PlannedJob{job: cloneWorkflowJob(job.job), backend: job.backend, runner: job.runner, candidates: append([]string(nil), job.candidates...), overridden: job.overridden, child: job.child, grants: cloneGrants(job.grants)}
+		jobs[i] = PlannedJob{job: cloneWorkflowJob(job.job), backend: job.backend, runner: job.runner, candidates: append([]string(nil), job.candidates...), overridden: job.overridden, child: job.child, grants: cloneGrants(job.grants), blockedReason: job.blockedReason}
 	}
 	return jobs
 }

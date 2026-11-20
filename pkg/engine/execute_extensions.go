@@ -44,6 +44,12 @@ func (e *engine) executeExtended(ctx context.Context, planned PlannedJob, invoca
 			}
 		case OutcomeIncomplete:
 			run.result.childOutcome = OutcomeIncomplete
+			for _, job := range child.Jobs {
+				if job.Status == StatusBlocked {
+					run.result.childBlockedReason = fmt.Sprintf("child job %q is blocked: %s", job.JobID, job.BlockedReason)
+					break
+				}
+			}
 		}
 		if errors.Is(childCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil &&
 			onlyCancellation(run.err) {

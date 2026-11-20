@@ -246,6 +246,34 @@ func TestStageGroupSummariesRetainTerminalStatesAndFailureOutput(t *testing.T) {
 	}
 }
 
+func TestBlockedJobGraphStateAndColor(t *testing.T) {
+	graph := graphForPlan(engine.PlanSnapshot{Jobs: []engine.JobSnapshot{{
+		ID: "build", BlockedReason: "no configured runner matches the job tags",
+	}}})
+	job := graph.jobs["build"]
+	if job.status != string(engine.StatusBlocked) {
+		t.Fatalf("planned status = %q, want blocked", job.status)
+	}
+	if got := graph.jobState(job); !strings.Contains(got, "Blocked · no configured runner") {
+		t.Fatalf("blocked state = %q", got)
+	}
+	reporter := &Reporter{color: true}
+	if got := reporter.jobIcon(job.status, false); got != "\x1b[38;5;141m○\x1b[0m" {
+		t.Fatalf("blocked icon = %q, want purple hollow circle", got)
+	}
+	graph.reset("retry")
+	if graph.jobs["build"].status != string(engine.StatusBlocked) {
+		t.Fatal("graph reset lost the planned blocked state")
+	}
+	graph.finish(engine.RunResult{ID: "run", Outcome: engine.OutcomeIncomplete, Jobs: []engine.JobRunResult{{
+		JobID: "build", Status: engine.StatusBlocked, BlockedReason: job.blockedReason,
+	}}})
+	if graph.jobs["build"].status != string(engine.StatusBlocked) ||
+		!strings.Contains(graph.jobState(graph.jobs["build"]), "no configured runner") {
+		t.Fatalf("finished graph lost blocked status or reason: %#v", graph.jobs["build"])
+	}
+}
+
 func TestDependencyGraphFinalStatusesAndColors(t *testing.T) {
 	plan := graphPlan(t,
 		workflow.Job{ID: "build"},

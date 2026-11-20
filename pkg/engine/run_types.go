@@ -47,9 +47,10 @@ type JobInvocation struct {
 }
 
 type JobResult struct {
-	childOutcome RunOutcome
-	ExitCode     int
-	FailureKind  workflow.FailureKind
+	childOutcome       RunOutcome
+	childBlockedReason string
+	ExitCode           int
+	FailureKind        workflow.FailureKind
 }
 
 type RunOptions struct {
@@ -135,6 +136,7 @@ type JobRunResult struct {
 	Environment        *workflow.Environment `json:"environment,omitempty"`
 	JobID              string                `json:"job_id"`
 	Description        string                `json:"description,omitempty"`
+	BlockedReason      string                `json:"blocked_reason,omitempty"`
 	ManualConfirmation string                `json:"manual_confirmation,omitempty"`
 	Status             JobStatus             `json:"status"`
 	AllowedFailure     bool                  `json:"allowed_failure"`

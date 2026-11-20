@@ -39,6 +39,7 @@ type graphJob struct {
 	id                 string
 	description        string
 	manualConfirmation string
+	blockedReason      string
 	attemptID          string
 	dependencies       []workflow.Dependency
 	allowFailure       bool
@@ -121,6 +122,10 @@ func graphForPlanTree(plan engine.PlanSnapshot) *runGraph {
 	graph := graphForJobs(jobs)
 	graph.name = plan.Name
 	for _, job := range plan.Jobs {
+		if job.BlockedReason != "" && graph.jobs[job.ID] != nil {
+			graph.jobs[job.ID].status = string(engine.StatusBlocked)
+			graph.jobs[job.ID].blockedReason = job.BlockedReason
+		}
 		if job.Child != nil && graph.jobs[job.ID] != nil {
 			graph.jobs[job.ID].child = graphForPlanTree(*job.Child)
 		}
@@ -340,6 +345,7 @@ func (graph *runGraph) update(event engine.Event) {
 		job.exitCode = event.ExitCode
 		if event.Type == engine.EventJobFinished {
 			job.allowFailure = event.AllowedFailure
+			job.blockedReason = event.Message
 		}
 		if event.Type == engine.EventJobAttemptFinished && event.Attempt > job.timedAttempt {
 			job.duration += event.Duration
@@ -393,6 +399,9 @@ func (graph *runGraph) reset(runID string) {
 	graph.runID = runID
 	for _, job := range graph.jobs {
 		job.status = string(engine.StatusPending)
+		if job.blockedReason != "" {
+			job.status = string(engine.StatusBlocked)
+		}
 		job.attemptID, job.attempt, job.exitCode = "", 0, 0
 		job.duration, job.started, job.timedAttempt = 0, time.Time{}, 0
 		if job.child != nil {
@@ -428,6 +437,7 @@ func (graph *runGraph) finishRun(run engine.RunResult) {
 		}
 		job.status = string(result.Status)
 		job.allowFailure = result.AllowedFailure
+		job.blockedReason = result.BlockedReason
 		job.duration = 0
 		job.started = time.Time{}
 		for _, attempt := range result.Attempts {
@@ -694,6 +704,11 @@ func (graph *runGraph) jobState(job *graphJob) string {
 		}
 	case engine.StatusManual:
 		label = "Manual"
+	case engine.StatusBlocked:
+		label = "Blocked"
+		if job.blockedReason != "" {
+			label += " · " + safeInline(job.blockedReason)
+		}
 	case engine.StatusCanceled:
 		label = "Canceled"
 	default:
@@ -796,7 +811,7 @@ func statusIcon(status string) string {
 	switch engine.JobStatus(status) {
 	case engine.StatusRunning:
 		return spinnerFrames[0]
-	case engine.StatusPending, engine.StatusManual, engine.StatusSkipped:
+	case engine.StatusPending, engine.StatusManual, engine.StatusSkipped, engine.StatusBlocked:
 		return "○"
 	default:
 		return "●"
@@ -819,6 +834,8 @@ func (reporter *Reporter) jobIcon(status string, allowed bool) string {
 		color = "31"
 	case engine.StatusRunning:
 		color = "36"
+	case engine.StatusBlocked:
+		color = "38;5;141"
 	}
 	if allowed && (status == string(engine.StatusFailed) || status == string(engine.StatusManual)) {
 		color = "38;5;214"

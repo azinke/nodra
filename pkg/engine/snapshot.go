@@ -29,10 +29,11 @@ type PlanSnapshot struct {
 
 // JobSnapshot deliberately has no commands, environment, or secret bindings.
 type JobSnapshot struct {
-	ID           string                `json:"id"`
-	Description  string                `json:"description,omitempty"`
-	Group        *workflow.Group       `json:"group,omitempty"`
-	Dependencies []workflow.Dependency `json:"dependencies,omitempty"`
+	ID            string                `json:"id"`
+	Description   string                `json:"description,omitempty"`
+	BlockedReason string                `json:"blocked_reason,omitempty"`
+	Group         *workflow.Group       `json:"group,omitempty"`
+	Dependencies  []workflow.Dependency `json:"dependencies,omitempty"`
 	// Upstream lists the ancestor-run jobs whose artifacts the job consumes.
 	Upstream              []workflow.UpstreamProducer `json:"upstream,omitempty"`
 	AllowFailure          bool                        `json:"allow_failure,omitempty"`
@@ -64,7 +65,7 @@ func NewPlanSnapshot(plan *Plan) PlanSnapshot {
 	for _, planned := range jobs {
 		job := planned.Job()
 		item := JobSnapshot{
-			ID: job.ID, Description: job.Description, Group: job.Group, Dependencies: job.Dependencies,
+			ID: job.ID, Description: job.Description, BlockedReason: planned.blockedReason, Group: job.Group, Dependencies: job.Dependencies,
 			AllowFailure: job.AllowFailure, AllowFailureExitCodes: job.AllowFailureExitCodes,
 			Manual: job.Manual, ManualConfirmation: job.ManualConfirmation, Retries: job.Retries,
 			RetryPolicy: job.RetryPolicy, Delay: job.Delay, Interruptible: job.Interruptible,

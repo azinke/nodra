@@ -418,6 +418,23 @@ func TestChildPipelineUsesSameCapacityAndDoesNotInheritApprovals(t *testing.T) {
 	}
 }
 
+func TestChildBlockedRunnerPropagatesBlockedStatusToTrigger(t *testing.T) {
+	child := newWorkflow(t, workflow.Job{ID: "build", Tags: []string{"missing"}, Action: workflow.Command{Path: "build"}})
+	parent := newWorkflow(t, workflow.Job{
+		ID: "trigger", Trigger: &workflow.Trigger{Workflow: &child, Strategy: "mirror"},
+	})
+	runner := extensionEngine(t, &fakeBackend{}, Options{})
+	result, err := runner.Run(context.Background(), plan(t, runner, parent), RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Outcome != OutcomeIncomplete || len(result.Children) != 1 ||
+		result.Jobs[0].Status != StatusBlocked || !strings.Contains(result.Jobs[0].BlockedReason, "child job \"build\" is blocked") ||
+		result.Children[0].Jobs[0].Status != StatusBlocked {
+		t.Fatalf("child blocked state was not propagated: %#v", result)
+	}
+}
+
 func TestChildStrategiesPropagateFailureAndWarnForLocalDefault(t *testing.T) {
 	for _, strategy := range []string{"", "mirror", "depend"} {
 		t.Run(strategy, func(t *testing.T) {

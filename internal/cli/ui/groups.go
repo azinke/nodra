@@ -52,7 +52,7 @@ func (group *graphGroup) summary(reporter *Reporter) string {
 	status := engine.StatusSuccess
 	for _, candidate := range []engine.JobStatus{
 		engine.StatusSkipped, engine.StatusCanceled, engine.StatusManual,
-		engine.StatusPending, engine.StatusFailed, engine.StatusRunning,
+		engine.StatusBlocked, engine.StatusPending, engine.StatusFailed, engine.StatusRunning,
 	} {
 		if counts[candidate] > 0 {
 			status = candidate
@@ -66,6 +66,7 @@ func (group *graphGroup) summary(reporter *Reporter) string {
 		{engine.StatusRunning, "running"}, {engine.StatusFailed, "failed"},
 		{engine.StatusPending, "waiting"}, {engine.StatusSkipped, "skipped"},
 		{engine.StatusCanceled, "canceled"}, {engine.StatusManual, "manual"},
+		{engine.StatusBlocked, "blocked"},
 	} {
 		if count := counts[item.status]; count > 0 {
 			parts = append(parts, fmt.Sprintf("%d %s", count, item.label))

@@ -352,11 +352,13 @@ func (app *application) failure(err error, invalid bool) error {
 }
 
 type plannedJob struct {
-	Job      workflow.Job `json:"job"`
-	Backend  string       `json:"backend"`
-	Runner   string       `json:"runner,omitempty"`
-	Executor string       `json:"executor,omitempty"`
-	Pool     string       `json:"pool,omitempty"`
+	Job           workflow.Job     `json:"job"`
+	Backend       string           `json:"backend"`
+	Runner        string           `json:"runner,omitempty"`
+	Status        engine.JobStatus `json:"status,omitempty"`
+	BlockedReason string           `json:"blocked_reason,omitempty"`
+	Executor      string           `json:"executor,omitempty"`
+	Pool          string           `json:"pool,omitempty"`
 }
 
 func (app *application) workflowCommand(cmd *cobra.Command, operation string, selected []string) error {
@@ -509,6 +511,10 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 		jobs := make([]plannedJob, 0, len(planned.Plan.Jobs()))
 		for _, job := range planned.Plan.Jobs() {
 			entry := plannedJob{Job: job.Job(), Backend: job.Backend(), Runner: job.Runner()}
+			if job.BlockedReason() != "" {
+				entry.Status = engine.StatusBlocked
+				entry.BlockedReason = job.BlockedReason()
+			}
 			if runnerConfig != nil {
 				profile := runnerConfig.Runners[job.Runner()]
 				entry.Executor, entry.Pool = profile.Executor, profile.Pool

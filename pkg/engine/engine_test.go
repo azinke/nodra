@@ -18,6 +18,7 @@ type fakeBackend struct {
 	mu            sync.Mutex
 	checkError    error
 	checkResult   []workflow.Diagnostic
+	checks        []string
 	executeErrors map[string]error
 	exitCodes     map[string][]int
 	executions    []string
@@ -25,6 +26,9 @@ type fakeBackend struct {
 }
 
 func (backend *fakeBackend) Check(_ context.Context, job workflow.Job) ([]workflow.Diagnostic, error) {
+	backend.mu.Lock()
+	defer backend.mu.Unlock()
+	backend.checks = append(backend.checks, job.ID)
 	return append([]workflow.Diagnostic(nil), backend.checkResult...), backend.checkError
 }
 
@@ -257,6 +261,133 @@ func TestPlanReportsUnknownBackendOverridesDeterministically(t *testing.T) {
 	want := []string{"a-first", "m-middle", "z-last"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("unknown override diagnostics = %v, want %v", got, want)
+	}
+}
+
+func TestMissingRunnerBlocksJobAndCompletesRun(t *testing.T) {
+	backend := &fakeBackend{}
+	sink := &recordingSink{}
+	runner, err := New(Options{
+		Backends: map[string]Backend{"fake": backend},
+		Runners: map[string]RunnerProfile{
+			"other-tag": {Backend: "fake", Concurrency: 1, RunUntagged: true, Tags: []string{"other"}},
+		},
+		Events: sink,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	graph := newWorkflow(t,
+		workflow.Job{ID: "blocked", Action: workflow.Command{Path: "blocked"}, Tags: []string{"required"}, Delay: time.Hour},
+		workflow.Job{ID: "manual_blocked", Action: workflow.Command{Path: "manual"}, Tags: []string{"missing"}, Manual: true},
+		workflow.Job{ID: "success_path", Action: workflow.Command{Path: "must-not-run"}, Dependencies: []workflow.Dependency{
+			{JobID: "blocked", Condition: workflow.OnSuccess},
+		}},
+		workflow.Job{ID: "always_path", Action: workflow.Command{Path: "always"}, Dependencies: []workflow.Dependency{
+			{JobID: "blocked", Condition: workflow.Always},
+		}},
+	)
+	planned, err := runner.Plan(context.Background(), PlanRequest{Workflow: graph})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if planned.Plan == nil || len(planned.Plan.Jobs()) != 4 {
+		t.Fatalf("plan omitted blocked jobs: %#v", planned)
+	}
+	foundWarning := false
+	for _, diagnostic := range planned.Diagnostics {
+		if diagnostic.Code == "plan.runner.no_match" && diagnostic.Severity == workflow.SeverityWarning &&
+			diagnostic.JobID == "blocked" {
+			foundWarning = true
+		}
+	}
+	if !foundWarning {
+		t.Fatalf("missing no-matching-runner warning: %#v", planned.Diagnostics)
+	}
+	backend.mu.Lock()
+	checks := append([]string(nil), backend.checks...)
+	backend.mu.Unlock()
+	if !reflect.DeepEqual(checks, []string{"success_path", "always_path"}) {
+		t.Fatalf("backend checks = %v, want blocked job excluded", checks)
+	}
+	if got := NewPlanSnapshot(planned.Plan).Jobs[0].BlockedReason; got == "" {
+		t.Fatal("plan snapshot omitted blocked reason")
+	}
+
+	result, err := runner.Run(context.Background(), planned.Plan, RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	statuses := make(map[string]JobStatus, len(result.Jobs))
+	for _, job := range result.Jobs {
+		statuses[job.JobID] = job.Status
+		if job.JobID == "blocked" && job.BlockedReason == "" {
+			t.Fatal("run result omitted blocked reason")
+		}
+	}
+	if statuses["blocked"] != StatusBlocked || statuses["manual_blocked"] != StatusBlocked ||
+		statuses["success_path"] != StatusSkipped ||
+		statuses["always_path"] != StatusSuccess || result.Outcome != OutcomeIncomplete {
+		t.Fatalf("run did not complete with expected blocked behavior: %#v", result)
+	}
+	backend.mu.Lock()
+	executions := append([]string(nil), backend.executions...)
+	backend.mu.Unlock()
+	if !reflect.DeepEqual(executions, []string{"always_path"}) {
+		t.Fatalf("backend executions = %v, want only always_path", executions)
+	}
+	if len(sink.events) == 0 {
+		t.Fatal("run emitted no events")
+	}
+	last := sink.events[len(sink.events)-1]
+	if last.Type != EventRunFinished || last.Outcome != OutcomeIncomplete {
+		t.Fatalf("last event = %#v, want completed incomplete run", last)
+	}
+}
+
+func TestBlockedJobAdvancesWhileExecutionSlotsAreFull(t *testing.T) {
+	backend := &gatedBackend{started: make(chan struct{}), release: make(chan struct{})}
+	events := make(eventChannel, 16)
+	runner := newTestEngine(t, backend, Options{Events: events})
+	graph := newWorkflow(t,
+		workflow.Job{ID: "running", Action: workflow.Command{Path: "running"}},
+		workflow.Job{ID: "blocked", Action: workflow.Command{Path: "blocked"}, Tags: []string{"missing"}},
+		workflow.Job{ID: "always", Action: workflow.Command{Path: "always"}, Dependencies: []workflow.Dependency{
+			{JobID: "blocked", Condition: workflow.Always},
+		}},
+	)
+	executionPlan := plan(t, runner, graph)
+	resultCh := make(chan RunResult, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		result, err := runner.Run(context.Background(), executionPlan, RunOptions{Concurrency: 1})
+		resultCh <- result
+		errCh <- err
+	}()
+	select {
+	case <-backend.started:
+	case <-time.After(time.Second):
+		t.Fatal("runnable job did not start")
+	}
+	for {
+		select {
+		case event := <-events:
+			if event.Type == EventJobFinished && event.JobID == "blocked" && event.Status == StatusBlocked {
+				close(backend.release)
+				result := <-resultCh
+				if err := <-errCh; err != nil {
+					t.Fatal(err)
+				}
+				if result.Outcome != OutcomeIncomplete || result.Jobs[1].Status != StatusBlocked ||
+					result.Jobs[2].Status != StatusSuccess {
+					t.Fatalf("run after blocked progression = %#v", result)
+				}
+				return
+			}
+		case <-time.After(time.Second):
+			close(backend.release)
+			t.Fatal("blocked job did not finish while execution slots were full")
+		}
 	}
 }
 
@@ -534,6 +665,35 @@ func TestDependencySatisfiedTruthTable(t *testing.T) {
 
 type blockingBackend struct {
 	started chan struct{}
+}
+
+type gatedBackend struct {
+	started chan struct{}
+	release chan struct{}
+}
+
+func (*gatedBackend) Check(context.Context, workflow.Job) ([]workflow.Diagnostic, error) {
+	return nil, nil
+}
+
+func (backend *gatedBackend) Execute(ctx context.Context, invocation JobInvocation, _ JobOutput) (JobResult, error) {
+	if invocation.Job.ID != "running" {
+		return JobResult{}, nil
+	}
+	close(backend.started)
+	select {
+	case <-backend.release:
+		return JobResult{}, nil
+	case <-ctx.Done():
+		return JobResult{}, ctx.Err()
+	}
+}
+
+type eventChannel chan Event
+
+func (events eventChannel) Emit(_ context.Context, event Event) error {
+	events <- event
+	return nil
 }
 
 func (backend *blockingBackend) Check(context.Context, workflow.Job) ([]workflow.Diagnostic, error) {

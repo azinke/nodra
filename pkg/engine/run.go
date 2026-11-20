@@ -153,6 +153,9 @@ func (e *engine) recheckBackends(ctx context.Context, plan *Plan) ([]workflow.Di
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		if planned.blockedReason != "" {
+			continue
+		}
 		if planned.job.Trigger == nil {
 			if planned.runner == "" && len(e.runners) > 0 {
 				diagnostics = append(diagnostics, errorDiagnostic("run.runner.unplanned", "execution requires a plan routed through this engine's runner profiles", planned.job.ID))
@@ -253,6 +256,7 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 			Environment:        planned.job.Environment,
 			JobID:              planned.job.ID,
 			Description:        planned.job.Description,
+			BlockedReason:      planned.blockedReason,
 			ManualConfirmation: planned.job.ManualConfirmation,
 			Status:             StatusPending,
 			AllowedFailure:     planned.job.AllowFailure,
@@ -398,6 +402,10 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 		jobResult.Status = status
 		jobResult.AllowedFailure = allowed
 		terminalCount++
+		message := ""
+		if status == StatusBlocked {
+			message = jobResult.BlockedReason
+		}
 		recordError(emit(Event{
 			Type:               EventJobFinished,
 			JobID:              jobID,
@@ -407,6 +415,7 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 			FailureKind:        failure,
 			AllowedFailure:     allowed,
 			ManualConfirmation: jobResult.ManualConfirmation,
+			Message:            message,
 		}))
 		if status == StatusFailed && !allowed && policies.AutoCancel.OnJobFailure == workflow.AutoCancelOnJobFailureAll {
 			cancel()
@@ -421,6 +430,9 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 	finishWithoutAttempt := func(jobID string, status JobStatus) {
 		allowed := result.Jobs[resultIndex[jobID]].AllowedFailure
 		if status == StatusCanceled {
+			allowed = false
+		}
+		if status == StatusBlocked {
 			allowed = false
 		}
 		finish(jobID, status, 0, 0, "", allowed)
@@ -543,7 +555,8 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 			runDone = nil
 		}
 		if !hasError() && runCtx.Err() == nil {
-			for readyHead < len(ready) && slots.count() < limit && runCtx.Err() == nil && !hasError() {
+			var deferred []string
+			for readyHead < len(ready) && runCtx.Err() == nil && !hasError() {
 				id := ready[readyHead]
 				readyHead++
 				if statuses[id] != StatusPending {
@@ -557,6 +570,10 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 				}
 				if !dependenciesMatch(planned.job, statuses, result.Jobs, resultIndex, plannedByID) {
 					finishWithoutAttempt(id, StatusSkipped)
+					continue
+				}
+				if planned.blockedReason != "" {
+					finishWithoutAttempt(id, StatusBlocked)
 					continue
 				}
 				if planned.job.Manual {
@@ -596,13 +613,13 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 				}
 				slot := slots.reserve()
 				if slot == nil {
-					readyHead--
-					break
+					deferred = append(deferred, id)
+					continue
 				}
 				startExecution(id, slot, nil)
 			}
 			if readyHead == len(ready) {
-				ready = ready[:0]
+				ready = append(ready[:0], deferred...)
 				readyHead = 0
 			}
 		}
@@ -719,7 +736,12 @@ func processExecution(
 	status := StatusSuccess
 	switch {
 	case execution.result.childOutcome == OutcomeIncomplete:
-		status = StatusManual
+		if execution.result.childBlockedReason != "" {
+			status = StatusBlocked
+			jobResult.BlockedReason = execution.result.childBlockedReason
+		} else {
+			status = StatusManual
+		}
 	case execution.err != nil && !onlyCancellation(execution.err):
 		status = StatusFailed
 		failure = workflow.FailureInfrastructure
@@ -743,7 +765,7 @@ func processExecution(
 		}
 	}
 	allowed := planned.job.AllowFailure
-	if status == StatusCanceled || failure == workflow.FailureInfrastructure || failure == workflow.FailureOutput {
+	if status == StatusCanceled || status == StatusBlocked || failure == workflow.FailureInfrastructure || failure == workflow.FailureOutput {
 		allowed = false
 	}
 	if !planned.job.AllowFailure && status == StatusFailed && execution.err == nil && execution.outputErr == nil &&
@@ -859,6 +881,8 @@ func outcomeFor(jobs []JobRunResult, canceled, infrastructureFailure bool) RunOu
 			if !job.AllowedFailure {
 				incomplete = true
 			}
+		case StatusBlocked:
+			incomplete = true
 		}
 	}
 	if canceled {

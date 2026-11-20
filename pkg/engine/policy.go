@@ -12,11 +12,12 @@ const (
 	StatusSkipped  JobStatus = "skipped"
 	StatusCanceled JobStatus = "canceled"
 	StatusManual   JobStatus = "manual"
+	StatusBlocked  JobStatus = "blocked"
 )
 
 func (status JobStatus) Terminal() bool {
 	switch status {
-	case StatusSuccess, StatusFailed, StatusSkipped, StatusCanceled, StatusManual:
+	case StatusSuccess, StatusFailed, StatusSkipped, StatusCanceled, StatusManual, StatusBlocked:
 		return true
 	default:
 		return false
