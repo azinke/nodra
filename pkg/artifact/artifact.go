@@ -14,11 +14,67 @@ import (
 	"unicode/utf8"
 )
 
+// Hard ceilings for any stored artifact. Publication is bounded by Limits,
+// which may only lower them, so stored artifacts stay readable when the
+// configured limits change.
 const (
-	MaxFiles      = 256
-	MaxFileBytes  = 16 << 20
-	MaxTotalBytes = 64 << 20
+	MaxFiles      = 50_000
+	MaxFileBytes  = 1 << 30
+	MaxTotalBytes = 4 << 30
 )
+
+// Limits bounds the files one attempt may publish.
+type Limits struct {
+	Files      int
+	FileBytes  int64
+	TotalBytes int64
+}
+
+// DefaultLimits returns the publication limits used when none are configured.
+func DefaultLimits() Limits {
+	return Limits{Files: 10_000, FileBytes: MaxFileBytes, TotalBytes: 1 << 30}
+}
+
+// CeilingLimits returns the hard ceilings as Limits.
+func CeilingLimits() Limits {
+	return Limits{Files: MaxFiles, FileBytes: MaxFileBytes, TotalBytes: MaxTotalBytes}
+}
+
+// Validate reports limits outside 1 and the hard ceilings.
+func (limits Limits) Validate() error {
+	switch {
+	case limits.Files < 1 || limits.Files > MaxFiles:
+		return fmt.Errorf("artifact file limit must be between 1 and %d", MaxFiles)
+	case limits.FileBytes < 1 || limits.FileBytes > MaxFileBytes:
+		return fmt.Errorf("artifact file size limit must be between 1 and %d bytes", int64(MaxFileBytes))
+	case limits.TotalBytes < 1 || limits.TotalBytes > MaxTotalBytes:
+		return fmt.Errorf("artifact total size limit must be between 1 and %d bytes", int64(MaxTotalBytes))
+	}
+	return nil
+}
+
+// ErrLimit reports an artifact exceeding its publication limits.
+var ErrLimit = errors.New("artifact limit exceeded")
+
+// LimitKind names a publication limit.
+type LimitKind string
+
+const (
+	LimitFiles      LimitKind = "files"
+	LimitFileBytes  LimitKind = "file_bytes"
+	LimitTotalBytes LimitKind = "total_bytes"
+)
+
+// LimitError reports the publication limit an artifact exceeded. It matches
+// ErrLimit.
+type LimitError struct {
+	Kind   LimitKind
+	Limit  int64
+	Detail string
+}
+
+func (e *LimitError) Error() string        { return ErrLimit.Error() + ": " + e.Detail }
+func (e *LimitError) Is(target error) bool { return target == ErrLimit }
 
 type When string
 

@@ -106,8 +106,14 @@ transitions centrally: created, pending, running, success, failed, skipped, canc
 Manual jobs without explicit approval stay gated; non-interactive runs never prompt to
 change the plan. Required unresolved gates produce an incomplete outcome, not success.
 Job state, per-attempt state, and aggregate run outcome are separate enums. Run job states are
-pending, running, success, failed, skipped, canceled, and manual. Retrying creates a new
-attempt and returns the job to pending; an incomplete run is not a job state.
+pending, running, success, reused, failed, skipped, canceled, and manual. A retry run
+marks validated successful jobs as reused, preserving their source run and artifact
+identities; failed and manual jobs return to pending and receive new attempts. An
+incomplete run is not a job state. Skipped jobs remain skipped during a retry; the
+retry does not expand to previously skipped downstream jobs. Skipped jobs do not
+by themselves prevent a successful outcome. Canceled jobs retain their canceled
+status and prevent a successful outcome. If a reused job depends on a retried
+job, the engine warns that the reused output is not recomputed.
 Define dependency outcome predicates and legal policy transitions before phase 1 exits.
 
 The backend receives a prepared `JobInvocation`: job/attempt identity, action, attempt
@@ -527,17 +533,18 @@ secret providers are recognized but require real service adapters. Locally
 generated tokens are not GitLab identity.
 
 GitLab Pages jobs (`pages: true`, a `pages` mapping, or the legacy job named
-`pages` without `pages: false`) lower to a local Pages deployment. The publish
+`pages` without `pages: false`) can deploy a local Pages site. The publish
 directory is `pages:publish`, then the job `publish`, then `public`; it is
 added to the job artifacts. `pages:path++_++prefix` selects a prefix deployment,
 which expires after `pages:expire++_++in` (24 hours by default, `never` keeps it).
-Local deployment is off by default: planning fails with `plan.pages.disabled`
-unless `--pages` (or `NOD++_++PAGES`) is set, and with `plan.pages.isolation` in
-shared workspace mode. Only a cleanly successful attempt is deployed; a
-deployment failure fails the attempt as a runner system failure. A new
-deployment immediately expires the previous one of the same workspace and
-prefix, so a replaced deployment does not become active again when the
-new one expires or is removed.
+Local deployment is off by default: Pages jobs still run, with a
+`plan.pages.disabled` warning that no site will be deployed. `--pages` (or
+`NOD++_++PAGES`) enables deployment, which fails planning with
+`plan.pages.isolation` in shared workspace mode. Only a cleanly successful
+attempt is deployed; a deployment failure fails the attempt as a runner system
+failure. A new deployment immediately expires the previous one of the same
+workspace and prefix, so a replaced deployment does not become active again
+when the new one expires or is removed.
 Deployments are served by `nod pages serve`; they are not GitLab-hosted Pages.
 Malformed syntax still fails validation. Unsupported operational keywords are
 never ignored to let an otherwise restricted job execute.
@@ -632,8 +639,9 @@ canceled, and errored attempts publish nothing.
 
 Artifacts and caches are stored in the private content store, scoped per
 workspace path. Artifacts are retained for 24 hours; caches for 7 days after
-the first save of their key (later saves keep that expiry). One job's artifacts are limited to 256 files, 16 MiB per file and
-64 MiB in total; one cache archive to 64 MiB. Only file contents and the
+the first save of their key (later saves keep that expiry). One job's artifacts are limited by default to 10000 files, 1 GiB
+per file and 1 GiB in total, configurable up to 50000 files, 1 GiB per file and 4 GiB in total with the
+`artifact++_++max++_++*` settings (see xref:nodra-config.5.adoc[NODRA-CONFIG(5)]); one cache archive to 64 MiB. Only file contents and the
 executable bit are preserved.
 
 `--keep-failed-workspaces` (`keep++_++failed++_++workspaces`) keeps the directory of a

@@ -86,8 +86,8 @@ func TestRunPersistsDistinctAttemptIDsAndReplaysLogs(t *testing.T) {
 		}
 	}
 	blobs, err := filepath.Glob(filepath.Join(dir, "state", "store", "blobs", "*", "*"))
-	if err != nil || len(blobs) != 2 {
-		t.Fatalf("expected one deduplicated log blob and one run snapshot: %v %v", blobs, err)
+	if err != nil || len(blobs) != 3 {
+		t.Fatalf("expected one deduplicated log blob, one run snapshot, and one retry key: %v %v", blobs, err)
 	}
 }
 

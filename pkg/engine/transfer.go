@@ -39,14 +39,17 @@ func (transfer *fileTransfer) check(job workflow.Job) (workflow.Diagnostic, bool
 	return workflow.Diagnostic{}, false
 }
 
-// checkPages rejects Pages jobs that cannot be deployed. Only isolated
-// workspaces publish the artifacts a deployment is made from.
+// checkPages warns when deployment is disabled and rejects enabled
+// deployments without isolated workspaces.
 func (transfer *fileTransfer) checkPages(job workflow.Job) (workflow.Diagnostic, bool) {
 	switch {
 	case job.Pages == nil:
 		return workflow.Diagnostic{}, false
 	case !transfer.pages:
-		return errorDiagnostic("plan.pages.disabled", "local Pages deployment is disabled", job.ID), true
+		return workflow.Diagnostic{
+			Severity: workflow.SeverityWarning, Code: "plan.pages.disabled",
+			Message: "local Pages deployment is disabled; the Pages job will not deploy a site", JobID: job.ID,
+		}, true
 	case transfer.workspaces == nil:
 		return errorDiagnostic("plan.pages.isolation", "Pages deployment requires isolated workspaces, which publish the job artifacts", job.ID), true
 	}
@@ -90,7 +93,7 @@ func (transfer *fileTransfer) sharedWarning(jobs []workflow.Job) (workflow.Diagn
 // producers first, then local ones in declared order. Local producers that
 // did not publish (skipped, manual, failed) are omitted; upstream producers
 // must have succeeded and published (see upstreamRuns.resolve).
-func (transfer *fileTransfer) producers(job workflow.Job, runID string, published map[string]int, upstream upstreamRuns) ([]JobIdentity, error) {
+func (transfer *fileTransfer) producers(job workflow.Job, published map[string]JobIdentity, upstream upstreamRuns) ([]JobIdentity, error) {
 	if transfer.workspaces == nil || job.Artifacts == nil {
 		return nil, nil
 	}
@@ -99,8 +102,8 @@ func (transfer *fileTransfer) producers(job workflow.Job, runID string, publishe
 		return nil, err
 	}
 	for _, producer := range job.Artifacts.Producers {
-		if attempt, ok := published[producer]; ok {
-			identities = append(identities, JobIdentity{RunID: runID, JobID: producer, Attempt: attempt})
+		if identity, ok := published[producer]; ok {
+			identities = append(identities, identity)
 		}
 	}
 	return identities, nil

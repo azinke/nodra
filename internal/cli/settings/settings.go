@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -11,6 +12,8 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/azinke/nodra/pkg/artifact"
 )
 
 // Settings contains only non-secret settings supported by schema version 1.
@@ -37,12 +40,16 @@ type Settings struct {
 	// NoGitContext disables deriving GitLab commit variables from local Git.
 	NoGitContext bool `json:"no_git_context"`
 	// ScratchRoot holds isolated workspaces; empty means StorageRoot/workspaces.
-	ScratchRoot    string            `json:"scratch_root,omitempty"`
-	GracePeriod    time.Duration     `json:"grace_period"`
-	Environment    map[string]string `json:"environment"`
-	SecretProvider string            `json:"secret_provider"`
-	SecretEnv      map[string]string `json:"secret_env"`
-	SecretGrants   map[string]string `json:"secret_grants"`
+	ScratchRoot string `json:"scratch_root,omitempty"`
+	// Artifact limits bound what one job attempt publishes; sizes are bytes.
+	ArtifactMaxFiles     int               `json:"artifact_max_files"`
+	ArtifactMaxFileSize  int64             `json:"artifact_max_file_size"`
+	ArtifactMaxTotalSize int64             `json:"artifact_max_total_size"`
+	GracePeriod          time.Duration     `json:"grace_period"`
+	Environment          map[string]string `json:"environment"`
+	SecretProvider       string            `json:"secret_provider"`
+	SecretEnv            map[string]string `json:"secret_env"`
+	SecretGrants         map[string]string `json:"secret_grants"`
 }
 
 // MarshalJSON renders durations using the same human-readable syntax as YAML.
@@ -106,6 +113,12 @@ func (e Effective) UserSettingResult(key string) (bool, any, bool) {
 		value = s.NoGitContext
 	case "scratch_root":
 		value = s.ScratchRoot
+	case "artifact_max_files":
+		value = s.ArtifactMaxFiles
+	case "artifact_max_file_size":
+		value = s.ArtifactMaxFileSize
+	case "artifact_max_total_size":
+		value = s.ArtifactMaxTotalSize
 	case "grace_period":
 		value = s.GracePeriod.String()
 	case "secret_provider":
@@ -163,6 +176,9 @@ var fields = []struct{ key, env string }{
 	{"pages", "NOD_PAGES"},
 	{"no_git_context", "NOD_NO_GIT_CONTEXT"},
 	{"scratch_root", "NOD_SCRATCH_ROOT"},
+	{"artifact_max_files", "NOD_ARTIFACT_MAX_FILES"},
+	{"artifact_max_file_size", "NOD_ARTIFACT_MAX_FILE_SIZE"},
+	{"artifact_max_total_size", "NOD_ARTIFACT_MAX_TOTAL_SIZE"},
 	{"grace_period", "NOD_GRACE_PERIOD"},
 	{"secret_provider", "NOD_SECRET_PROVIDER"},
 }
@@ -278,12 +294,14 @@ func load(opts Options, candidate *candidateUserConfig) (Effective, error) {
 	if err != nil {
 		return Effective{}, err
 	}
+	limits := artifact.DefaultLimits()
 	effective := Effective{
 		Settings: Settings{
 			Version: 1, Workspace: dir, Frontend: "json",
 			File: filepath.Join(dir, "nod.workflow.json"), Backend: "local",
 			Format: "text", StorageRoot: storage, GracePeriod: 2 * time.Second,
 			Isolation: "isolated", WorkspaceSeed: "copy",
+			ArtifactMaxFiles: limits.Files, ArtifactMaxFileSize: limits.FileBytes, ArtifactMaxTotalSize: limits.TotalBytes,
 			Environment: make(map[string]string), SecretProvider: "keyring",
 			SecretEnv: make(map[string]string), SecretGrants: make(map[string]string),
 		},
@@ -598,6 +616,26 @@ func assign(s *Settings, key, value, dir string) error {
 			return invalidf("concurrency must be a nonnegative integer")
 		}
 		s.Concurrency = n
+	case "artifact_max_files":
+		n, err := strconv.Atoi(value)
+		if err != nil || n < 1 || n > artifact.MaxFiles {
+			return invalidf("artifact_max_files must be an integer between 1 and %d", artifact.MaxFiles)
+		}
+		s.ArtifactMaxFiles = n
+	case "artifact_max_file_size", "artifact_max_total_size":
+		ceiling := int64(artifact.MaxFileBytes)
+		if key == "artifact_max_total_size" {
+			ceiling = artifact.MaxTotalBytes
+		}
+		size, err := parseByteSize(value)
+		if err != nil || size > ceiling {
+			return invalidf("%s must be a positive size of at most %s, in bytes or with a KiB, MiB or GiB suffix", key, formatByteSize(ceiling))
+		}
+		if key == "artifact_max_file_size" {
+			s.ArtifactMaxFileSize = size
+		} else {
+			s.ArtifactMaxTotalSize = size
+		}
 	case "grace_period":
 		duration, err := time.ParseDuration(value)
 		if err != nil || duration <= 0 {
@@ -802,4 +840,40 @@ func validateStorage(root string) error {
 		return invalidf("storage.root must be a directory")
 	}
 	return nil
+}
+
+// parseByteSize parses positive whole bytes with an optional B, KiB, MiB, GiB
+// or TiB suffix.
+func parseByteSize(value string) (int64, error) {
+	multiplier := int64(1)
+	for _, unit := range []struct {
+		suffix string
+		size   int64
+	}{{"KiB", 1 << 10}, {"MiB", 1 << 20}, {"GiB", 1 << 30}, {"TiB", 1 << 40}, {"B", 1}} {
+		if strings.HasSuffix(value, unit.suffix) {
+			value = strings.TrimSuffix(value, unit.suffix)
+			multiplier = unit.size
+			break
+		}
+	}
+	if value == "" || strings.Trim(value, "0123456789") != "" {
+		return 0, errors.New("invalid size")
+	}
+	number, err := strconv.ParseInt(value, 10, 64)
+	if err != nil || number <= 0 || number > math.MaxInt64/multiplier {
+		return 0, errors.New("size out of range")
+	}
+	return number * multiplier, nil
+}
+
+func formatByteSize(size int64) string {
+	for _, unit := range []struct {
+		suffix string
+		size   int64
+	}{{"TiB", 1 << 40}, {"GiB", 1 << 30}, {"MiB", 1 << 20}, {"KiB", 1 << 10}} {
+		if size%unit.size == 0 {
+			return strconv.FormatInt(size/unit.size, 10) + unit.suffix
+		}
+	}
+	return strconv.FormatInt(size, 10) + "B"
 }

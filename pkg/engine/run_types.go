@@ -65,6 +65,7 @@ type RunOptions struct {
 	// be unique among runs; empty generates a fresh identity.
 	RunID              string
 	ApprovedManualJobs []string
+	Retry              *RetryState
 	Concurrency        int
 	Coordinator        *Coordinator
 	// CoordinationScope separates resource and supersession namespaces.
@@ -72,6 +73,24 @@ type RunOptions struct {
 	CoordinationScope string
 	Supersession      SupersessionContext
 	Clock             Clock
+}
+
+// RetryState seeds a new run with validated terminal results from an earlier
+// run. Successful jobs are reused; failed and manual jobs are executed again.
+type RetryState struct {
+	SourceRunID string
+	Jobs        []RetryJob
+}
+
+// RetryJob is the retained state of one job in the source run.
+type RetryJob struct {
+	JobID              string
+	Status             JobStatus
+	AllowedFailure     bool
+	BlockedReason      string
+	Attempt            int
+	ArtifactsPublished bool
+	ArtifactRunID      string
 }
 
 type SupersessionContext struct {
@@ -119,6 +138,7 @@ type Event struct {
 	FailureKind        workflow.FailureKind
 	AllowedFailure     bool
 	ManualConfirmation string
+	ReusedFrom         string
 	Message            string
 }
 
@@ -140,6 +160,10 @@ type JobRunResult struct {
 	ManualConfirmation string                `json:"manual_confirmation,omitempty"`
 	Status             JobStatus             `json:"status"`
 	AllowedFailure     bool                  `json:"allowed_failure"`
+	ReusedFrom         string                `json:"reused_from,omitempty"`
+	ArtifactsPublished bool                  `json:"artifacts_published,omitempty"`
+	ArtifactRunID      string                `json:"artifact_run_id,omitempty"`
+	ArtifactAttempt    int                   `json:"artifact_attempt,omitempty"`
 	Attempts           []AttemptResult       `json:"attempts"`
 }
 

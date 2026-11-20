@@ -35,7 +35,7 @@ func TestMaterializePreservesExecutableAndReplacesFiles(t *testing.T) {
 	}
 	id := artifact.Identity{RunID: "run", JobID: "build", Attempt: 1}
 	ctx := context.Background()
-	if _, err := artifact.PublishWorkspace(ctx, store, "scope", producer, id, output); err != nil {
+	if _, err := artifact.PublishWorkspace(ctx, store, "scope", producer, id, output, artifact.DefaultLimits()); err != nil {
 		t.Fatal(err)
 	}
 	stored, err := artifact.Load(ctx, store, "scope", id)

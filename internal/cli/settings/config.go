@@ -100,8 +100,14 @@ func configValues(document *yaml.Node, project bool) (map[string]string, error) 
 		}
 		tag := "!!str"
 		switch key {
-		case "version", "concurrency":
+		case "version", "concurrency", "artifact_max_files":
 			tag = "!!int"
+		case "artifact_max_file_size", "artifact_max_total_size":
+			// Sizes are plain integers or strings with a unit; both are
+			// parsed as base-10 text by assign, never as YAML integers.
+			if valueNode.Tag == "!!int" {
+				tag = "!!int"
+			}
 		case "offline", "quiet", "no_color", "non_interactive", "keep_failed_workspaces", "no_git_context", "pages":
 			tag = "!!bool"
 		case "workspace", "frontend", "file", "backend", "format", "storage.root", "grace_period", "secret_provider",
@@ -113,7 +119,7 @@ func configValues(document *yaml.Node, project bool) (map[string]string, error) 
 			return nil, invalidf("%s must be a %s scalar", key, tag[2:])
 		}
 		value := valueNode.Value
-		if tag == "!!int" {
+		if tag == "!!int" && key != "artifact_max_file_size" && key != "artifact_max_total_size" {
 			var n int
 			if err := valueNode.Decode(&n); err != nil {
 				return nil, invalidf("invalid integer for %s: %v", key, err)
@@ -355,10 +361,15 @@ func mapEntryKey(key string) (field, name string, ok bool) {
 func scalar(key, value string) *yaml.Node {
 	tag := "!!str"
 	switch key {
-	case "version", "concurrency":
+	case "version", "concurrency", "artifact_max_files":
 		tag = "!!int"
 		n, _ := strconv.Atoi(value)
 		value = strconv.Itoa(n)
+	case "artifact_max_file_size", "artifact_max_total_size":
+		if n, err := strconv.ParseInt(value, 10, 64); err == nil {
+			tag = "!!int"
+			value = strconv.FormatInt(n, 10)
+		}
 	case "offline", "quiet", "no_color", "non_interactive", "keep_failed_workspaces", "no_git_context", "pages":
 		tag = "!!bool"
 		b, _ := strconv.ParseBool(value)

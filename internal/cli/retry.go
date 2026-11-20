@@ -1,0 +1,556 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/azinke/nodra/internal/cli/logs"
+	"github.com/azinke/nodra/internal/cli/settings"
+	"github.com/azinke/nodra/pkg/engine"
+	"github.com/azinke/nodra/pkg/storage"
+	"github.com/azinke/nodra/pkg/workflow"
+)
+
+type retryFingerprintInput struct {
+	Frontend         string
+	WorkflowIdentity string
+	SourceDigest     string
+	WorkspaceDigest  string
+	RunnerDigest     string
+	Sources          []engine.Source
+	Plan             engine.PlanSnapshot
+	ExecutionPlan    json.RawMessage
+	Environment      map[string]string
+	BaseEnvironment  map[string]string
+	Predefined       map[string]string
+	Inputs           map[string]any
+	Context          engine.InvocationContext
+	Runners          *runnerConfig
+	Grants           []engine.SecretGrant
+	ChildGrants      map[string][]engine.SecretGrant
+	SecretMappings   map[string]string
+	SecurityOptions  []string
+	Shell            string
+	Settings         struct {
+		Backend              string
+		Isolation            string
+		WorkspaceSeed        string
+		Concurrency          int
+		GracePeriod          string
+		Pages                bool
+		Offline              bool
+		NoGitContext         bool
+		SecretProvider       string
+		StorageRoot          string
+		ScratchRoot          string
+		ArtifactMaxFiles     int
+		ArtifactMaxFileSize  int64
+		ArtifactMaxTotalSize int64
+	}
+}
+
+func executionFingerprint(
+	ctx context.Context,
+	store storage.Store,
+	scope string,
+	frontend string,
+	workflowIdentity string,
+	file string,
+	loaded engine.LoadResult,
+	plan *engine.Plan,
+	environment, predefined map[string]string,
+	baseEnvironment map[string]string,
+	inputs map[string]any,
+	invocation engine.InvocationContext,
+	runners *runnerConfig,
+	grants []engine.SecretGrant,
+	childGrants map[string][]engine.SecretGrant,
+	runID string,
+	shell string,
+	runnerFile string,
+	poolRoot string,
+	securityOptions []string,
+	s settings.Settings,
+) (string, error) {
+	var sourceDigest string
+	if file != "" {
+		content, err := os.ReadFile(file)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) || frontend == "json" || frontend == "gitlab" {
+				return "", fmt.Errorf("read workflow for retry validation: %w", err)
+			}
+		} else {
+			digest := sha256.Sum256(content)
+			sourceDigest = hex.EncodeToString(digest[:])
+		}
+	}
+	runnerDigest, err := sourceFileDigest(runnerFile)
+	if err != nil {
+		return "", fmt.Errorf("read runner configuration for retry validation: %w", err)
+	}
+	workspaceDigest, err := workspaceDigest(ctx, s.Workspace, s.StorageRoot, scratchRoot(s), poolRoot)
+	if err != nil {
+		return "", fmt.Errorf("fingerprint workspace for retry validation: %w", err)
+	}
+	sources := append([]engine.Source(nil), loaded.Sources...)
+	sort.Slice(sources, func(i, j int) bool {
+		if sources[i].Identity == sources[j].Identity {
+			return sources[i].Digest < sources[j].Digest
+		}
+		return sources[i].Identity < sources[j].Identity
+	})
+	executionPlan, err := json.Marshal(planForFingerprint(plan))
+	if err != nil {
+		return "", fmt.Errorf("encode executable plan for retry validation: %w", err)
+	}
+	ids := append([]string{runID}, nestedRunIDs(plan)...)
+	for _, id := range ids {
+		if id != "" {
+			executionPlan = bytes.ReplaceAll(executionPlan, []byte(id), []byte("<generated-run-id>"))
+		}
+	}
+	grants = sortedGrants(grants)
+	childGrants = cloneSortedGrants(childGrants)
+	input := retryFingerprintInput{
+		Frontend: frontend, WorkflowIdentity: workflowIdentity,
+		SourceDigest: sourceDigest, WorkspaceDigest: workspaceDigest, RunnerDigest: runnerDigest,
+		Sources: sources, Plan: engine.NewPlanSnapshot(plan),
+		ExecutionPlan: executionPlan,
+		Environment:   environment, Predefined: predefined, Inputs: inputs,
+		BaseEnvironment: baseEnvironment,
+		Context:         invocation, Runners: runners, Grants: grants, ChildGrants: childGrants,
+		SecretMappings: s.SecretEnv, Shell: shell,
+		SecurityOptions: append([]string(nil), securityOptions...),
+	}
+	normalizeRunIDs(&input.Plan)
+	input.Settings.Backend = s.Backend
+	input.Settings.Isolation = s.Isolation
+	input.Settings.WorkspaceSeed = s.WorkspaceSeed
+	input.Settings.Concurrency = s.Concurrency
+	input.Settings.GracePeriod = s.GracePeriod.String()
+	input.Settings.Pages = s.Pages
+	input.Settings.Offline = s.Offline
+	input.Settings.NoGitContext = s.NoGitContext
+	input.Settings.SecretProvider = s.SecretProvider
+	input.Settings.StorageRoot = s.StorageRoot
+	input.Settings.ScratchRoot = s.ScratchRoot
+	input.Settings.ArtifactMaxFiles = s.ArtifactMaxFiles
+	input.Settings.ArtifactMaxFileSize = s.ArtifactMaxFileSize
+	input.Settings.ArtifactMaxTotalSize = s.ArtifactMaxTotalSize
+	encoded, err := json.Marshal(input)
+	if err != nil {
+		return "", fmt.Errorf("encode retry validation data: %w", err)
+	}
+	key, err := retryFingerprintKey(store, scope)
+	if err != nil {
+		return "", err
+	}
+	mac := hmac.New(sha256.New, key)
+	if _, err := mac.Write(encoded); err != nil {
+		return "", fmt.Errorf("compute retry fingerprint: %w", err)
+	}
+	return "hmac-sha256:" + hex.EncodeToString(mac.Sum(nil)), nil
+}
+
+func workspaceDigest(ctx context.Context, root string, excluded ...string) (string, error) {
+	root, err := filepath.Abs(root)
+	if err != nil {
+		return "", err
+	}
+	root, err = filepath.EvalSymlinks(root)
+	if err != nil {
+		return "", err
+	}
+	excludedRoots := make([]string, 0, len(excluded))
+	for _, path := range excluded {
+		if path == "" {
+			continue
+		}
+		absolute, err := filepath.Abs(path)
+		if err != nil {
+			return "", err
+		}
+		if resolved, err := filepath.EvalSymlinks(absolute); err == nil {
+			absolute = resolved
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		excludedRoots = append(excludedRoots, filepath.Clean(absolute))
+	}
+	hash := sha256.New()
+	buffer := make([]byte, 32*1024)
+	err = filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if path != root {
+			relative, err := filepath.Rel(root, path)
+			if err != nil {
+				return err
+			}
+			if pathIsWithinAny(path, excludedRoots) {
+				if entry.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			info, err := entry.Info()
+			if err != nil {
+				return err
+			}
+			if info.IsDir() {
+				writeFingerprintPart(hash, filepath.ToSlash(relative))
+				writeFingerprintPart(hash, fmt.Sprintf("directory:%o", info.Mode().Perm()))
+				return nil
+			}
+			if info.Mode()&fs.ModeType == fs.ModeSymlink {
+				target, err := os.Readlink(path)
+				if err != nil {
+					return err
+				}
+				writeFingerprintPart(hash, filepath.ToSlash(relative))
+				writeFingerprintPart(hash, "symlink:"+target)
+				return nil
+			}
+			if !info.Mode().IsRegular() {
+				return nil
+			}
+			contentDigest, err := fingerprintFile(ctx, path, info, buffer)
+			if err != nil {
+				return err
+			}
+			writeFingerprintPart(hash, filepath.ToSlash(relative))
+			writeFingerprintPart(hash, fmt.Sprintf("file:%o", info.Mode().Perm()))
+			writeFingerprintPart(hash, contentDigest)
+		}
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(hash.Sum(nil)), nil
+}
+
+func fingerprintFile(ctx context.Context, path string, expected fs.FileInfo, buffer []byte) (digest string, err error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer func() { err = errors.Join(err, file.Close()) }()
+	before, err := file.Stat()
+	if err != nil {
+		return "", err
+	}
+	if !before.Mode().IsRegular() || fileChanged(expected, before) {
+		return "", fmt.Errorf("workspace file changed while fingerprinting: %s", path)
+	}
+	hash := sha256.New()
+	if _, err := io.CopyBuffer(hash, contextReader{ctx: ctx, reader: file}, buffer); err != nil {
+		return "", err
+	}
+	after, err := file.Stat()
+	if err != nil {
+		return "", err
+	}
+	current, err := os.Lstat(path)
+	if err != nil {
+		return "", err
+	}
+	if fileChanged(before, after) || fileChanged(after, current) {
+		return "", fmt.Errorf("workspace file changed while fingerprinting: %s", path)
+	}
+	return hex.EncodeToString(hash.Sum(nil)), nil
+}
+
+func fileChanged(before, after fs.FileInfo) bool {
+	return !os.SameFile(before, after) || before.Size() != after.Size() ||
+		!before.ModTime().Equal(after.ModTime()) || before.Mode() != after.Mode()
+}
+
+type contextReader struct {
+	ctx    context.Context
+	reader io.Reader
+}
+
+func (reader contextReader) Read(p []byte) (int, error) {
+	if err := reader.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return reader.reader.Read(p)
+}
+
+func pathIsWithinAny(path string, roots []string) bool {
+	for _, root := range roots {
+		if path == root || strings.HasPrefix(path, root+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
+}
+
+func writeFingerprintPart(hash io.Writer, value string) {
+	_, _ = fmt.Fprintf(hash, "%d:", len(value))
+	_, _ = io.WriteString(hash, value)
+}
+
+func sourceFileDigest(path string) (string, error) {
+	if path == "" {
+		return "", nil
+	}
+	content, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", nil
+		}
+		return "", err
+	}
+	digest := sha256.Sum256(content)
+	return hex.EncodeToString(digest[:]), nil
+}
+
+func sortedGrants(grants []engine.SecretGrant) []engine.SecretGrant {
+	result := append([]engine.SecretGrant(nil), grants...)
+	sort.Slice(result, func(i, j int) bool {
+		left, right := result[i], result[j]
+		if left.JobID != right.JobID {
+			return left.JobID < right.JobID
+		}
+		if left.Binding != right.Binding {
+			return left.Binding < right.Binding
+		}
+		if left.Ref.Scope != right.Ref.Scope {
+			return left.Ref.Scope < right.Ref.Scope
+		}
+		return left.Ref.Name < right.Ref.Name
+	})
+	return result
+}
+
+func cloneSortedGrants(grants map[string][]engine.SecretGrant) map[string][]engine.SecretGrant {
+	if grants == nil {
+		return nil
+	}
+	result := make(map[string][]engine.SecretGrant, len(grants))
+	for trigger, items := range grants {
+		result[trigger] = sortedGrants(items)
+	}
+	return result
+}
+
+type fingerprintPlan struct {
+	Name      string
+	Variables []workflow.VariableDefinition
+	Policies  workflow.Policies
+	Jobs      []fingerprintJob
+}
+
+type fingerprintJob struct {
+	Job     workflow.Job
+	Backend string
+	Runner  string
+	Child   *fingerprintPlan
+}
+
+func planForFingerprint(plan *engine.Plan) fingerprintPlan {
+	if plan == nil {
+		return fingerprintPlan{}
+	}
+	plannedJobs := plan.Jobs()
+	result := fingerprintPlan{
+		Name: plan.Name(), Variables: plan.Variables(), Policies: plan.Policies(),
+		Jobs: make([]fingerprintJob, 0, len(plannedJobs)),
+	}
+	for _, planned := range plannedJobs {
+		job := planned.Job()
+		if job.Trigger != nil {
+			trigger := *job.Trigger
+			trigger.RunID, trigger.Workflow = "", nil
+			job.Trigger = &trigger
+		}
+		if job.Artifacts != nil {
+			for i := range job.Artifacts.Upstream {
+				job.Artifacts.Upstream[i].RunID = ""
+			}
+		}
+		item := fingerprintJob{Job: job, Backend: planned.Backend(), Runner: planned.Runner()}
+		if child := planned.Child(); child != nil {
+			childPlan := planForFingerprint(child)
+			item.Child = &childPlan
+		}
+		result.Jobs = append(result.Jobs, item)
+	}
+	return result
+}
+
+func nestedRunIDs(plan *engine.Plan) []string {
+	if plan == nil {
+		return nil
+	}
+	var result []string
+	for _, planned := range plan.Jobs() {
+		if trigger := planned.Job().Trigger; trigger != nil {
+			result = append(result, trigger.RunID)
+		}
+		result = append(result, nestedRunIDs(planned.Child())...)
+	}
+	return result
+}
+
+func normalizeRunIDs(plan *engine.PlanSnapshot) {
+	for i := range plan.Jobs {
+		for j := range plan.Jobs[i].Upstream {
+			plan.Jobs[i].Upstream[j].RunID = ""
+		}
+		if plan.Jobs[i].Child != nil {
+			normalizeRunIDs(plan.Jobs[i].Child)
+		}
+	}
+}
+
+func retryFingerprintKey(store storage.Store, scope string) ([]byte, error) {
+	scopeDigest := sha256.Sum256([]byte(scope))
+	id := hex.EncodeToString(scopeDigest[:])
+	readKey := func(record storage.Record) ([]byte, error) {
+		var data bytes.Buffer
+		if err := store.Read(record, &data); err != nil {
+			return nil, fmt.Errorf("read retry fingerprint key: %w", err)
+		}
+		if data.Len() != sha256.Size {
+			return nil, errors.New("stored retry fingerprint key has an invalid size")
+		}
+		return data.Bytes(), nil
+	}
+	record, err := store.Lookup("retrykeys", id, time.Time{})
+	if err == nil {
+		return readKey(record)
+	}
+	if !errors.Is(err, storage.ErrNotFound) {
+		return nil, fmt.Errorf("find retry fingerprint key: %w", err)
+	}
+	key := make([]byte, sha256.Size)
+	if _, err := rand.Read(key); err != nil {
+		return nil, fmt.Errorf("generate retry fingerprint key: %w", err)
+	}
+	record, err = storage.Publish(store, storage.Record{
+		Version: 1, Kind: "retrykeys", ID: id, Created: time.Now().UTC(),
+	}, bytes.NewReader(key))
+	if err == nil {
+		return key, nil
+	}
+	// A concurrent invocation may have won the create-only publication.
+	record, lookupErr := store.Lookup("retrykeys", id, time.Time{})
+	if lookupErr == nil {
+		return readKey(record)
+	}
+	return nil, errors.Join(fmt.Errorf("persist retry fingerprint key: %w", err), lookupErr)
+}
+
+func selectRetrySource(
+	store storage.Store,
+	requested, scope, project, frontend, workflowIdentity, fingerprint string,
+) (engine.RunSnapshot, error) {
+	var record storage.Record
+	if requested != "" {
+		found, err := store.Lookup("runs", requested, time.Now())
+		if err != nil {
+			return engine.RunSnapshot{}, fmt.Errorf("find retry source run: %w", err)
+		}
+		record = found
+	} else {
+		lister, ok := store.(interface {
+			List(string, time.Time) ([]storage.Record, error)
+		})
+		if !ok {
+			return engine.RunSnapshot{}, errors.New("storage does not support listing retry source runs")
+		}
+		records, err := lister.List("runs", time.Now())
+		if err != nil {
+			return engine.RunSnapshot{}, fmt.Errorf("list retry source runs: %w", err)
+		}
+		sort.Slice(records, func(i, j int) bool { return records[i].Created.After(records[j].Created) })
+		for _, candidate := range records {
+			var metadata logs.RunRecordMetadata
+			if err := json.Unmarshal(candidate.Metadata, &metadata); err != nil {
+				return engine.RunSnapshot{}, fmt.Errorf("decode retry source metadata %s: %w", candidate.ID, err)
+			}
+			if metadata.Scope == scope && metadata.Project == project &&
+				metadata.Frontend == frontend && metadata.WorkflowIdentity == workflowIdentity {
+				record = candidate
+				break
+			}
+		}
+		if record.ID == "" {
+			return engine.RunSnapshot{}, errors.New("no previous run exists for this workflow; run it once before retrying")
+		}
+	}
+	snapshot, err := readRunSnapshotRecord(store, record)
+	if err != nil {
+		return engine.RunSnapshot{}, fmt.Errorf("read retry source run %s: %w", record.ID, err)
+	}
+	if snapshot.Scope != scope || snapshot.Project != project || snapshot.Frontend != frontend ||
+		snapshot.WorkflowIdentity != workflowIdentity {
+		return engine.RunSnapshot{}, errors.New("retry source belongs to a different workspace or workflow")
+	}
+	if snapshot.ExecutionFingerprint == "" || snapshot.ExecutionFingerprint != fingerprint {
+		return engine.RunSnapshot{}, errors.New("retry source workflow or execution context changed; start a fresh run")
+	}
+	if snapshot.Result == nil {
+		return engine.RunSnapshot{}, errors.New("latest matching run has not completed; wait or use --retry-from RUN-ID to select a completed run")
+	}
+	retryable := false
+	for _, job := range snapshot.Result.Jobs {
+		if job.Status == engine.StatusFailed || job.Status == engine.StatusManual {
+			retryable = true
+			break
+		}
+	}
+	if !retryable {
+		return engine.RunSnapshot{}, errors.New("retry source has no failed or manual jobs")
+	}
+	return snapshot, nil
+}
+
+func retryState(snapshot engine.RunSnapshot) (*engine.RetryState, error) {
+	if snapshot.Result == nil || !workflow.ValidRunID(snapshot.ID) {
+		return nil, errors.New("retry source has no valid completed result")
+	}
+	result := snapshot.Result
+	seen := make(map[string]bool, len(result.Jobs))
+	state := &engine.RetryState{SourceRunID: snapshot.ID, Jobs: make([]engine.RetryJob, 0, len(result.Jobs))}
+	for _, job := range result.Jobs {
+		if seen[job.JobID] {
+			return nil, fmt.Errorf("retry source contains duplicate job %q", job.JobID)
+		}
+		seen[job.JobID] = true
+		retryJob := engine.RetryJob{
+			JobID: job.JobID, Status: job.Status, AllowedFailure: job.AllowedFailure,
+			BlockedReason: job.BlockedReason,
+			Attempt:       job.ArtifactAttempt, ArtifactRunID: job.ArtifactRunID,
+		}
+		if job.Status == engine.StatusSuccess || job.Status == engine.StatusReused {
+			retryJob.ArtifactsPublished = job.ArtifactsPublished
+		}
+		if retryJob.ArtifactsPublished && retryJob.ArtifactRunID == "" {
+			return nil, fmt.Errorf("retry source has no artifact provenance for job %q", job.JobID)
+		}
+		state.Jobs = append(state.Jobs, retryJob)
+	}
+	return state, nil
+}

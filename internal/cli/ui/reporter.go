@@ -521,6 +521,9 @@ func (reporter *Reporter) writeTextData(data any) error {
 		}
 		for _, job := range run.Jobs {
 			fmt.Fprintf(&output, "  %s: %s", job.JobID, strings.ToLower(string(job.Status)))
+			if job.ReusedFrom != "" {
+				fmt.Fprintf(&output, " from %s", safeInline(shortID(job.ReusedFrom)))
+			}
 			if job.AllowedFailure {
 				output.WriteString(" · allow failure")
 			}

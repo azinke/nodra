@@ -52,6 +52,22 @@ func TestPlanGraphDisplaysManualConfirmation(t *testing.T) {
 	}
 }
 
+func TestRunGraphShowsReusedJobSource(t *testing.T) {
+	sourceID := "1234567890abcdef1234567890abcdef"
+	graph := graphForPlan(engine.PlanSnapshot{
+		Jobs: []engine.JobSnapshot{{ID: "build"}},
+	})
+	graph.finish(engine.RunResult{
+		ID: "abcdefabcdefabcdefabcdefabcdefab",
+		Jobs: []engine.JobRunResult{{
+			JobID: "build", Status: engine.StatusReused, ReusedFrom: sourceID,
+		}},
+	})
+	if got := graph.jobState(graph.jobs["build"]); got != "Reused from 12345678" {
+		t.Fatalf("reused job state = %q", got)
+	}
+}
+
 func TestChildEventsDoNotMutateParentGraph(t *testing.T) {
 	var output bytes.Buffer
 	reporter, err := New(Options{Stdout: &output, Stderr: &output})

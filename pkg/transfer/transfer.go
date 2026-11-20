@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/azinke/nodra/pkg/artifact"
 	"github.com/azinke/nodra/pkg/cache"
@@ -21,6 +22,7 @@ type Files struct {
 	store  storage.ExpiringStore
 	caches *storage.Cache
 	scope  string
+	limits artifact.Limits
 }
 
 var (
@@ -28,16 +30,20 @@ var (
 	_ engine.PagesPublisher = (*Files)(nil)
 )
 
-// New returns a FileStore partitioning its records by scope.
-func New(store storage.ExpiringStore, scope string) (*Files, error) {
+// New returns a FileStore partitioning its records by scope and publishing
+// artifacts within limits.
+func New(store storage.ExpiringStore, scope string, limits artifact.Limits) (*Files, error) {
 	if store == nil || scope == "" {
 		return nil, errors.New("file transfer requires a store and a scope")
+	}
+	if err := limits.Validate(); err != nil {
+		return nil, err
 	}
 	caches, err := storage.NewCache(store)
 	if err != nil {
 		return nil, fmt.Errorf("open cache: %w", err)
 	}
-	return &Files{store: store, caches: caches, scope: scope}, nil
+	return &Files{store: store, caches: caches, scope: scope, limits: limits}, nil
 }
 
 func (files *Files) RestoreArtifacts(ctx context.Context, producer engine.JobIdentity, root string) error {
@@ -52,7 +58,12 @@ func (files *Files) RestoreArtifacts(ctx context.Context, producer engine.JobIde
 }
 
 func (files *Files) PublishArtifacts(ctx context.Context, job engine.JobIdentity, spec workflow.ArtifactSpec, root string) (bool, error) {
-	selected, err := pathglob.Select(ctx, root, spec.Paths, spec.Exclude, artifact.MaxFiles)
+	selected, err := pathglob.Select(ctx, root, spec.Paths, spec.Exclude, files.limits.Files)
+	if errors.Is(err, pathglob.ErrTooManyFiles) {
+		err := &artifact.LimitError{Kind: artifact.LimitFiles, Limit: int64(files.limits.Files),
+			Detail: fmt.Sprintf("more than %d files match", files.limits.Files)}
+		return false, fmt.Errorf("select: %w%s", err, limitHint(err))
+	}
 	if err != nil {
 		return false, fmt.Errorf("select: %w", err)
 	}
@@ -63,8 +74,8 @@ func (files *Files) PublishArtifacts(ctx context.Context, job engine.JobIdentity
 	if err != nil {
 		return false, fmt.Errorf("select: %w", err)
 	}
-	if _, err := artifact.PublishWorkspace(ctx, files.store, files.scope, root, identity(job), output); err != nil {
-		return false, err
+	if _, err := artifact.PublishWorkspace(ctx, files.store, files.scope, root, identity(job), output, files.limits); err != nil {
+		return false, fmt.Errorf("%w%s", err, limitHint(err))
 	}
 	return true, nil
 }
@@ -89,6 +100,26 @@ func (files *Files) SaveCache(ctx context.Context, spec workflow.CacheSpec, root
 		return fmt.Errorf("select: %w", err)
 	}
 	return cache.Save(ctx, files.caches, files.scope, spec.Key, root, selected, cache.DefaultRetention)
+}
+
+// limitHint names the setting that raises an exceeded artifact limit, or
+// reports that the limit is a hard ceiling.
+func limitHint(err error) string {
+	var limit *artifact.LimitError
+	if !errors.As(err, &limit) {
+		return ""
+	}
+	setting, ceiling := "artifact_max_files", int64(artifact.MaxFiles)
+	switch limit.Kind {
+	case artifact.LimitFileBytes:
+		setting, ceiling = "artifact_max_file_size", artifact.MaxFileBytes
+	case artifact.LimitTotalBytes:
+		setting, ceiling = "artifact_max_total_size", artifact.MaxTotalBytes
+	}
+	if limit.Limit >= ceiling {
+		return fmt.Sprintf(" (%s is at its hard ceiling; reduce the artifacts)", setting)
+	}
+	return fmt.Sprintf(" (raise %s with nod config set, .nod.yaml or NOD_%s)", setting, strings.ToUpper(setting))
 }
 
 func identity(job engine.JobIdentity) artifact.Identity {

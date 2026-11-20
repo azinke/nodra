@@ -2,10 +2,14 @@ package transfer
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
+	"github.com/azinke/nodra/pkg/artifact"
 	"github.com/azinke/nodra/pkg/engine"
 	storagelocal "github.com/azinke/nodra/pkg/storage/local"
 	"github.com/azinke/nodra/pkg/workflow"
@@ -18,7 +22,7 @@ func newFiles(t *testing.T, scope string) *Files {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
-	files, err := New(store, scope)
+	files, err := New(store, scope, artifact.DefaultLimits())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -74,11 +78,11 @@ func TestCachesAreScoped(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	mine, err := New(store, "mine")
+	mine, err := New(store, "mine", artifact.DefaultLimits())
 	if err != nil {
 		t.Fatal(err)
 	}
-	other, err := New(store, "other")
+	other, err := New(store, "other", artifact.DefaultLimits())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,7 +100,47 @@ func TestCachesAreScoped(t *testing.T) {
 	if data, err := os.ReadFile(filepath.Join(target, ".deps", "lib")); err != nil || string(data) != "cached" {
 		t.Fatalf("restored = %q, %v", data, err)
 	}
-	if _, err := New(store, ""); err == nil {
+	if _, err := New(store, "", artifact.DefaultLimits()); err == nil {
 		t.Fatal("accepted an empty scope")
+	}
+}
+
+func TestPublishArtifactsEnforcesConfiguredLimits(t *testing.T) {
+	ctx := context.Background()
+	store, err := storagelocal.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	producer := t.TempDir()
+	for i := range 300 {
+		write(t, producer, fmt.Sprintf("site/%03d.html", i), "page", 0o644)
+	}
+	write(t, producer, "big/a", "12345678", 0o644)
+	write(t, producer, "big/b", "12345678", 0o644)
+	spec := func(path string) workflow.ArtifactSpec { return workflow.ArtifactSpec{Paths: []string{path}} }
+	for i, test := range []struct {
+		limits artifact.Limits
+		path   string
+		hint   string
+	}{
+		{artifact.DefaultLimits(), "site/", ""},
+		{artifact.Limits{Files: 299, FileBytes: 1 << 20, TotalBytes: 1 << 20}, "site/", "raise artifact_max_files"},
+		{artifact.Limits{Files: 2, FileBytes: 7, TotalBytes: 1 << 20}, "big/", "raise artifact_max_file_size"},
+		{artifact.Limits{Files: 2, FileBytes: 8, TotalBytes: 15}, "big/", "raise artifact_max_total_size"},
+		{artifact.Limits{Files: 2, FileBytes: 8, TotalBytes: 16}, "big/", ""},
+	} {
+		files, err := New(store, "scope", test.limits)
+		if err != nil {
+			t.Fatal(err)
+		}
+		published, err := files.PublishArtifacts(ctx, engine.JobIdentity{RunID: "run", JobID: "job", Attempt: i + 1}, spec(test.path), producer)
+		ok := test.hint == ""
+		if ok != (err == nil && published) || !ok && (!errors.Is(err, artifact.ErrLimit) || !strings.Contains(err.Error(), test.hint)) {
+			t.Errorf("%d: publish %s with %+v = %v, %v", i, test.path, test.limits, published, err)
+		}
+	}
+	if _, err := New(store, "scope", artifact.Limits{Files: artifact.MaxFiles + 1, FileBytes: 1, TotalBytes: 1}); err == nil {
+		t.Error("accepted limits above the ceiling")
 	}
 }

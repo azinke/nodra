@@ -476,3 +476,40 @@ func TestLoadFailureRetainsTrustedDiagnosticFormat(t *testing.T) {
 		}
 	})
 }
+
+func TestArtifactLimitSettings(t *testing.T) {
+	opts := testOptions(t)
+	effective, err := Load(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := effective.Settings; s.ArtifactMaxFiles != 10_000 || s.ArtifactMaxFileSize != 1<<30 || s.ArtifactMaxTotalSize != 1<<30 {
+		t.Fatalf("default artifact limits = %d, %d, %d", s.ArtifactMaxFiles, s.ArtifactMaxFileSize, s.ArtifactMaxTotalSize)
+	}
+	writeConfig(t, filepath.Join(opts.Dir, ".nod.yaml"), "version: 1\nartifact_max_files: 2000\nartifact_max_file_size: 64MiB\nartifact_max_total_size: 1048576\n")
+	opts.LookupEnv = environment(map[string]string{"NOD_ARTIFACT_MAX_TOTAL_SIZE": "2GiB"})
+	effective, err = Load(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := effective.Settings; s.ArtifactMaxFiles != 2000 || s.ArtifactMaxFileSize != 64<<20 || s.ArtifactMaxTotalSize != 2<<30 ||
+		effective.Sources["artifact_max_files"] != "project" || effective.Sources["artifact_max_total_size"] != "env" {
+		t.Fatalf("artifact limits = %d, %d, %d from %v", s.ArtifactMaxFiles, s.ArtifactMaxFileSize, s.ArtifactMaxTotalSize, effective.Sources)
+	}
+	writeConfig(t, filepath.Join(opts.Dir, ".nod.yaml"), "version: 1\nartifact_max_file_size: 010\n")
+	opts.LookupEnv = environment(nil)
+	if effective, err = Load(opts); err != nil || effective.Settings.ArtifactMaxFileSize != 10 {
+		t.Fatalf("leading-zero size = %d, %v", effective.Settings.ArtifactMaxFileSize, err)
+	}
+	for _, text := range []string{
+		"version: 1\nartifact_max_file_size: 0x10\n",
+		"version: 1\nartifact_max_files: \"20\"\n", "version: 1\nartifact_max_files: 0\n",
+		"version: 1\nartifact_max_file_size: 0\n", "version: 1\nartifact_max_file_size: 1.5GiB\n",
+		"version: 1\nartifact_max_total_size: 5GiB\n", "version: 1\nartifact_max_total_size: 1 GiB\n",
+	} {
+		writeConfig(t, filepath.Join(opts.Dir, ".nod.yaml"), text)
+		if _, err := Load(opts); !IsInvalid(err) {
+			t.Errorf("%q accepted: %v", text, err)
+		}
+	}
+}

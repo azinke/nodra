@@ -32,8 +32,10 @@ type Metadata struct {
 }
 
 type RunRecordMetadata struct {
-	Project string `json:"project"`
-	Scope   string `json:"scope"`
+	Project          string `json:"project"`
+	Scope            string `json:"scope"`
+	Frontend         string `json:"frontend,omitempty"`
+	WorkflowIdentity string `json:"workflow_identity,omitempty"`
 }
 
 type Recorder struct {
@@ -48,6 +50,10 @@ type Recorder struct {
 	artifactScope string
 	project       string
 	workflow      string
+	frontend      string
+	workflowID    string
+	fingerprint   string
+	retryOf       string
 	run           *engine.RunSnapshot
 	record        storage.Record
 }
@@ -103,6 +109,14 @@ func (recorder *Recorder) SetRunContext(project, workflow string) {
 	recorder.project, recorder.workflow = project, workflow
 }
 
+// SetRetryContext records non-secret identity used to validate future retries.
+func (recorder *Recorder) SetRetryContext(frontend, workflowIdentity, fingerprint, retryOf string) {
+	recorder.mu.Lock()
+	defer recorder.mu.Unlock()
+	recorder.frontend, recorder.workflowID = frontend, workflowIdentity
+	recorder.fingerprint, recorder.retryOf = fingerprint, retryOf
+}
+
 func (recorder *Recorder) startRun(id string) error {
 	if recorder.plan == nil {
 		return nil
@@ -113,13 +127,17 @@ func (recorder *Recorder) startRun(id string) error {
 	}
 	snapshot := engine.RunSnapshot{
 		Version: 1, ID: id, Project: recorder.project, Scope: recorder.artifactScope,
-		Workflow: recorder.workflow, Plan: *recorder.plan,
+		Workflow: recorder.workflow, Frontend: recorder.frontend, WorkflowIdentity: recorder.workflowID,
+		ExecutionFingerprint: recorder.fingerprint, RetryOf: recorder.retryOf, Plan: *recorder.plan,
 	}
 	data, err := json.Marshal(snapshot)
 	if err != nil {
 		return err
 	}
-	metadata, err := json.Marshal(RunRecordMetadata{Project: recorder.project, Scope: recorder.artifactScope})
+	metadata, err := json.Marshal(RunRecordMetadata{
+		Project: recorder.project, Scope: recorder.artifactScope,
+		Frontend: recorder.frontend, WorkflowIdentity: recorder.workflowID,
+	})
 	if err != nil {
 		return err
 	}

@@ -246,6 +246,84 @@ func TestRunTransfersArtifactsBetweenIsolatedWorkspaces(t *testing.T) {
 	}
 }
 
+func TestRetryReusesSuccessfulJobAndItsArtifacts(t *testing.T) {
+	files := newMemoryFiles()
+	var builds, deployments int
+	backend := scriptBackend{scripts: map[string]func(string, int) (int, error){
+		"build": func(root string, _ int) (int, error) {
+			builds++
+			writeFile(t, root, "out/site", "site")
+			return 0, nil
+		},
+		"deploy": func(root string, _ int) (int, error) {
+			deployments++
+			content, err := os.ReadFile(filepath.Join(root, "out", "site"))
+			if err != nil || string(content) != "site" {
+				return 1, fmt.Errorf("restored site = %q, %v", content, err)
+			}
+			return 0, nil
+		},
+	}}
+	graph, err := workflow.New([]workflow.Job{
+		{ID: "build", Action: workflow.Command{Path: "build"},
+			Artifacts: &workflow.ArtifactSpec{Paths: []string{"out"}}},
+		{ID: "deploy", Action: workflow.Command{Path: "deploy"}, Manual: true,
+			Dependencies: []workflow.Dependency{{JobID: "build", Condition: workflow.OnSuccess}},
+			Artifacts:    &workflow.ArtifactSpec{Producers: []string{"build"}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	makeRunner := func() Engine {
+		t.Helper()
+		runner, err := New(Options{
+			Backends:   map[string]Backend{"fake": backend},
+			Workspaces: newFakeWorkspaces(t),
+			Files:      files,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return runner
+	}
+	firstRunner := makeRunner()
+	firstPlan, err := firstRunner.Plan(context.Background(), PlanRequest{Workflow: graph, Backend: "fake"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := firstRunner.Run(context.Background(), firstPlan.Plan, RunOptions{})
+	if err != nil || first.Jobs[0].Status != StatusSuccess || first.Jobs[1].Status != StatusManual {
+		t.Fatalf("initial run = %#v, %v", first, err)
+	}
+	retry := &RetryState{
+		SourceRunID: first.ID,
+		Jobs: []RetryJob{
+			{
+				JobID: "build", Status: StatusSuccess, ArtifactsPublished: true,
+				Attempt: 1, ArtifactRunID: first.ID,
+			},
+			{JobID: "deploy", Status: StatusManual},
+		},
+	}
+	secondRunner := makeRunner()
+	secondPlan, err := secondRunner.Plan(context.Background(), PlanRequest{Workflow: graph, Backend: "fake"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := secondRunner.Run(context.Background(), secondPlan.Plan, RunOptions{
+		ApprovedManualJobs: []string{"deploy"}, Retry: retry,
+	})
+	if err != nil || second.Outcome != OutcomeSuccess {
+		t.Fatalf("retry = %#v, %v", second, err)
+	}
+	if builds != 1 || deployments != 1 || second.Jobs[0].Status != StatusReused ||
+		second.Jobs[0].ReusedFrom != first.ID || second.Jobs[0].ArtifactRunID != first.ID ||
+		second.Jobs[1].Status != StatusSuccess {
+		t.Fatalf("retry did not reuse producer and artifact: builds=%d deploys=%d result=%#v",
+			builds, deployments, second)
+	}
+}
+
 func TestRunPublishesArtifactsOnlyForMatchingCondition(t *testing.T) {
 	for _, test := range []struct {
 		when      artifact.When

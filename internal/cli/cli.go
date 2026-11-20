@@ -8,11 +8,13 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/azinke/nodra/internal/cli/logs"
 	"github.com/azinke/nodra/internal/cli/settings"
 	"github.com/azinke/nodra/internal/cli/ui"
+	"github.com/azinke/nodra/pkg/artifact"
 	"github.com/azinke/nodra/pkg/backend/local"
 	ocibackend "github.com/azinke/nodra/pkg/backend/oci"
 	"github.com/azinke/nodra/pkg/engine"
@@ -206,6 +208,8 @@ func (app *application) commands() *cobra.Command {
 			cmd.Flags().BoolP("verbose", "v", false, "Stream all job output permanently instead of animating a bounded tail")
 			cmd.Flags().Int("concurrency", 0, "Maximum parallel jobs; 0 uses GOMAXPROCS")
 			cmd.Flags().StringArray("approve", nil, "Explicitly approve manual jobs (repeatable)")
+			cmd.Flags().Bool("retry", false, "Retry failed and manual jobs from the latest matching run")
+			cmd.Flags().String("retry-from", "", "Retry failed and manual jobs from this run ID")
 			cmd.Flags().String("grace-period", "", "Termination grace period, e.g. 2s")
 			cmd.Flags().String("isolation", "", "Job workspaces: isolated (private copy per attempt) or shared")
 			cmd.Flags().String("workspace-seed", "", "Isolated workspace content: copy, git (tracked and unignored files) or empty")
@@ -237,7 +241,7 @@ func (app *application) commands() *cobra.Command {
 	show.Flags().Bool("show-origin", false, "Include field origins")
 	config.AddCommand(show, &cobra.Command{
 		Use: "set KEY VALUE", Short: "Atomically update user settings, never project settings", Args: cobra.ExactArgs(2),
-		Example: "  nod config set concurrency 4\n  nod config set storage.root /private/nod",
+		Example: "  nod config set concurrency 4\n  nod config set storage.root /private/nod\n  nod config set artifact_max_files 20000",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if _, err := app.configure(cmd); err != nil {
 				return err
@@ -509,12 +513,18 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 		Workflow: loaded.Workflow, Jobs: selected, Backend: s.Backend, SecretGrants: grants,
 		WorkflowIdentity: identity, ChildSecretGrants: childGrants,
 	})
-	for index, item := range planned.Diagnostics {
-		if item.Code == "plan.pages.disabled" {
-			planned.Diagnostics[index].Message += "; rerun with --pages to deploy it locally for nod pages serve"
+	addDiagnostics := func(items []workflow.Diagnostic) {
+		for _, item := range items {
+			if item.Code == "plan.pages.disabled" {
+				item.Message += "; use nod run --pages to deploy it locally for nod pages serve"
+				if slices.Contains(app.outcome.Diagnostics, item) {
+					continue
+				}
+			}
+			app.outcome.Diagnostics = append(app.outcome.Diagnostics, item)
 		}
 	}
-	app.outcome.Diagnostics = append(app.outcome.Diagnostics, planned.Diagnostics...)
+	addDiagnostics(planned.Diagnostics)
 	if err != nil {
 		return app.failure(err, false)
 	}
@@ -567,6 +577,63 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 	if err != nil {
 		return app.failure(err, false)
 	}
+	retryRequested, err := cmd.Flags().GetBool("retry")
+	if err != nil {
+		return app.failure(errors.Join(fmt.Errorf("read retry option: %w", err), releaseRun(), store.Close()), true)
+	}
+	retryFrom, err := cmd.Flags().GetString("retry-from")
+	if err != nil {
+		return app.failure(errors.Join(fmt.Errorf("read retry source: %w", err), releaseRun(), store.Close()), true)
+	}
+	shell, err := cmd.Flags().GetString("shell")
+	if err != nil {
+		return app.failure(errors.Join(fmt.Errorf("read shell option: %w", err), releaseRun(), store.Close()), true)
+	}
+	var retry *engine.RetryState
+	retryOf := ""
+	fingerprint, err := executionFingerprint(
+		cmd.Context(), store, storeScope(s), s.Frontend, identity, identity, loaded, planned.Plan,
+		environment, predefined, app.executionEnvironment(s, environment),
+		inputs, invocationContext, runnerConfig, grants, childGrants, runID, shell,
+		runnerFile, poolRoot, app.securityOptions, s,
+	)
+	if err != nil {
+		if retryRequested || retryFrom != "" {
+			return app.failure(errors.Join(err, releaseRun(), store.Close()), false)
+		}
+		app.outcome.Diagnostics = append(app.outcome.Diagnostics, workflow.Diagnostic{
+			Severity: workflow.SeverityWarning, Code: "retry.fingerprint.unavailable",
+			Message: "retry validation is unavailable for this run: " + err.Error(),
+		})
+		fingerprint = ""
+	}
+	if retryRequested || retryFrom != "" {
+		source, err := selectRetrySource(
+			store, retryFrom, storeScope(s), s.Workspace, s.Frontend, identity, fingerprint,
+		)
+		if err != nil {
+			return app.failure(errors.Join(err, releaseRun(), store.Close()), true)
+		}
+		if len(source.Result.Children) > 0 {
+			return app.failure(errors.Join(errors.New("retrying child pipelines is not supported yet"), releaseRun(), store.Close()), true)
+		}
+		retry, err = retryState(source)
+		if err != nil {
+			return app.failure(errors.Join(err, releaseRun(), store.Close()), true)
+		}
+		retryOf = source.ID
+		if s.Isolation == "shared" {
+			for _, job := range retry.Jobs {
+				if job.Status == engine.StatusSuccess || job.Status == engine.StatusReused {
+					app.outcome.Diagnostics = append(app.outcome.Diagnostics, workflow.Diagnostic{
+						Severity: workflow.SeverityWarning, Code: "retry.shared_workspace",
+						Message: "reused jobs do not restore shared workspace outputs; use a fresh run if those outputs are needed",
+					})
+					break
+				}
+			}
+		}
+	}
 	recorder := logs.New(store, app.reporter, app.reporter.Output, app.reporter.LogReady)
 	recorder.SetPlan(planned.Plan)
 	recorder.SetArtifactScope(storeScope(s))
@@ -575,7 +642,8 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 		workflowName = filepath.Base(s.File)
 	}
 	recorder.SetRunContext(s.Workspace, workflowName)
-	files, err := transfer.New(store, storeScope(s))
+	recorder.SetRetryContext(s.Frontend, identity, fingerprint, retryOf)
+	files, err := transfer.New(store, storeScope(s), artifact.Limits{Files: s.ArtifactMaxFiles, FileBytes: s.ArtifactMaxFileSize, TotalBytes: s.ArtifactMaxTotalSize})
 	if err != nil {
 		return app.failure(errors.Join(err, recorder.Close(), releaseRun(), store.Close()), false)
 	}
@@ -585,7 +653,9 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 		return app.failure(errors.Join(err, recorder.Close(), releaseRun(), store.Close()), false)
 	}
 	approved, _ := cmd.Flags().GetStringArray("approve")
-	result, err := runner.Run(cmd.Context(), planned.Plan, engine.RunOptions{RunID: runID, Concurrency: s.Concurrency, ApprovedManualJobs: approved})
+	result, err := runner.Run(cmd.Context(), planned.Plan, engine.RunOptions{
+		RunID: runID, Concurrency: s.Concurrency, ApprovedManualJobs: approved, Retry: retry,
+	})
 	var saveErr error
 	if result.ID != "" {
 		saveErr = recorder.SaveRun(result)
@@ -593,7 +663,7 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 	// Retire and prune superseded Pages records after releasing this run's lease.
 	err = errors.Join(err, saveErr, recorder.Close(), releaseRun(), removeSupersededPages(store, s.Pages), store.Close())
 	app.outcome.Data = result
-	app.outcome.Diagnostics = append(app.outcome.Diagnostics, result.Diagnostics...)
+	addDiagnostics(result.Diagnostics)
 	if err != nil {
 		return app.failure(err, errors.Is(err, secret.ErrNotFound) || errors.Is(err, secret.ErrInvalid))
 	}

@@ -29,7 +29,10 @@ file handles before capture. Producers must stop writing before collection: obse
 are rejected, but this is not a filesystem point-in-time snapshot against malicious same-UID
 writers. File bytes and the owner-executable bit are retained; other modes are not. Collection checks cancellation
 between bounded copy operations; a blocked OS filesystem call cannot be interrupted.
-Limits are 256 files, 16 MiB per file, and 64 MiB total, not a store-wide disk quota.
+Limits are the `artifact++_++max++_++*` settings (default 10000 files, 1 GiB per file, and 1 GiB
+total; at most 50000 files, 1 GiB per file, and 4 GiB total), not a store-wide disk quota.
+A local Pages site is held in memory when served, so one site is limited to 256 MiB of files
+regardless of the artifact limits.
 Failed publications may leave records that expire after 24 hours and are reclaimed by storage
 pruning. The storage root must be trusted and private; scopes partition records but are not
 authorization boundaries. Identical artifacts share blobs across scopes, so anyone with direct
@@ -256,8 +259,25 @@ backend names, image references, and manual/allowed-failure flags, not commands,
 environment values, or secret bindings. Image references may contain expanded
 variables and must not contain secrets. An initial plan is published before
 execution and updated with the result afterward, including failed and canceled
-runs. This is a display snapshot, not an executable plan or a mechanism to resume
-execution.
+runs. A keyed fingerprint of the workflow, resolved plan, workspace contents,
+inputs, and execution context is retained for retry validation; the key is stored
+privately and the fingerprint does not contain the input values. The workspace
+fingerprint reads the whole file tree, including ignored files and `.git`, but
+excludes storage, scratch, and runner-pool state directories. This may add
+startup time for large workspaces and can reject a retry even when the changed
+files would not be used by the jobs. Symbolic links are fingerprinted by their
+target paths, not by the contents of external targets. Changing workspace contents
+prevents reuse; start a fresh run instead.
+
+`nod run --retry` selects the latest retained run matching the current workspace,
+frontend, and workflow file. An incomplete latest run is an error; Nodra does not
+silently fall back to an older run. `--retry-from RUN-ID` selects a specific source
+run. Both require the current plan and context to match, then create a new run that
+reuses successful job results and their original artifact identities. Failed and
+manual jobs run again; skipped jobs remain skipped, and manual approval is not
+inherited. Snapshots remain display records, not executable plans. Retries need
+the source artifacts, which expire after 24 hours, and child-pipeline retries
+are not yet supported.
 
 Logs expire *30 days after the attempt finishes*; run snapshots are retained
 for 30 days after run start. Expired records cannot be read;

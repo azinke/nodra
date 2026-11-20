@@ -40,6 +40,7 @@ type graphJob struct {
 	description        string
 	manualConfirmation string
 	blockedReason      string
+	reusedFrom         string
 	attemptID          string
 	dependencies       []workflow.Dependency
 	allowFailure       bool
@@ -346,6 +347,7 @@ func (graph *runGraph) update(event engine.Event) {
 		if event.Type == engine.EventJobFinished {
 			job.allowFailure = event.AllowedFailure
 			job.blockedReason = event.Message
+			job.reusedFrom = event.ReusedFrom
 		}
 		if event.Type == engine.EventJobAttemptFinished && event.Attempt > job.timedAttempt {
 			job.duration += event.Duration
@@ -438,6 +440,7 @@ func (graph *runGraph) finishRun(run engine.RunResult) {
 		job.status = string(result.Status)
 		job.allowFailure = result.AllowedFailure
 		job.blockedReason = result.BlockedReason
+		job.reusedFrom = result.ReusedFrom
 		job.duration = 0
 		job.started = time.Time{}
 		for _, attempt := range result.Attempts {
@@ -677,6 +680,11 @@ func (graph *runGraph) jobState(job *graphJob) string {
 	switch engine.JobStatus(job.status) {
 	case engine.StatusSuccess:
 		label = "Done"
+	case engine.StatusReused:
+		label = "Reused"
+		if job.reusedFrom != "" {
+			label += " from " + safeInline(shortID(job.reusedFrom))
+		}
 	case engine.StatusRunning:
 		label = "Running"
 	case engine.StatusPending:
@@ -828,7 +836,7 @@ func (reporter *Reporter) jobIcon(status string, allowed bool) string {
 	}
 	color := "90"
 	switch engine.JobStatus(status) {
-	case engine.StatusSuccess:
+	case engine.StatusSuccess, engine.StatusReused:
 		color = "32"
 	case engine.StatusFailed:
 		color = "31"

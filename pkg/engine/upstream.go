@@ -9,8 +9,8 @@ import (
 // upstreamJob is the state of an ancestor run's job when a trigger job
 // started a descendant run. Attempt is the published attempt, or 0.
 type upstreamJob struct {
-	status  JobStatus
-	attempt int
+	status   JobStatus
+	artifact JobIdentity
 }
 
 // upstreamRuns maps ancestor run IDs to the states of their planned jobs.
@@ -20,14 +20,14 @@ type upstreamJob struct {
 type upstreamRuns map[string]map[string]upstreamJob
 
 // with returns a copy of runs extended by the current state of run runID.
-func (runs upstreamRuns) with(runID string, statuses map[string]JobStatus, published map[string]int) upstreamRuns {
+func (runs upstreamRuns) with(runID string, statuses map[string]JobStatus, published map[string]JobIdentity) upstreamRuns {
 	extended := make(upstreamRuns, len(runs)+1)
 	for id, jobs := range runs {
 		extended[id] = jobs
 	}
 	jobs := make(map[string]upstreamJob, len(statuses))
 	for id, status := range statuses {
-		jobs[id] = upstreamJob{status: status, attempt: published[id]}
+		jobs[id] = upstreamJob{status: status, artifact: published[id]}
 	}
 	extended[runID] = jobs
 	return extended
@@ -53,12 +53,12 @@ func (runs upstreamRuns) resolve(job workflow.Job) ([]JobIdentity, error) {
 			continue
 		case !ok:
 			return nil, fmt.Errorf("upstream artifact producer %q is not part of run %s", producer.JobID, producer.RunID)
-		case state.status != StatusSuccess:
+		case state.status != StatusSuccess && state.status != StatusReused:
 			return nil, fmt.Errorf("upstream artifact producer %q of run %s finished with status %s; artifacts require success", producer.JobID, producer.RunID, state.status)
-		case state.attempt == 0:
+		case state.artifact.Attempt == 0:
 			return nil, fmt.Errorf("upstream artifact producer %q of run %s succeeded without publishing artifacts", producer.JobID, producer.RunID)
 		}
-		identities = append(identities, JobIdentity{RunID: producer.RunID, JobID: producer.JobID, Attempt: state.attempt})
+		identities = append(identities, state.artifact)
 	}
 	return identities, nil
 }

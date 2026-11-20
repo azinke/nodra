@@ -402,3 +402,16 @@ func TestNormalizeBasePath(t *testing.T) {
 		}
 	}
 }
+
+type oversizedSnapshot struct{ snapshot }
+
+func (oversizedSnapshot) Size(string) (int64, bool) { return MaxSiteBytes/2 + 1, true }
+
+func TestPublishRejectsSitesBeyondTheSiteLimit(t *testing.T) {
+	source := oversizedSnapshot{snapshot{identity: artifact.Identity{RunID: "run", JobID: "pages", Attempt: 1},
+		files: map[string]string{"public/a.bin": "a", "public/b.bin": "b", "other.bin": "c"}}}
+	_, err := Publish(context.Background(), openStore(t), "a", source, workflow.Pages{Publish: "public"})
+	if err == nil || !strings.Contains(err.Error(), "site limit") {
+		t.Fatalf("oversized site error = %v", err)
+	}
+}

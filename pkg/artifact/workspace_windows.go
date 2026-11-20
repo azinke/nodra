@@ -203,7 +203,7 @@ func (workspace *Workspace) capture(ctx context.Context, name string, destinatio
 	}
 	fileSize := uint64(before.FileSizeHigh)<<32 | uint64(before.FileSizeLow)
 	if fileSize > uint64(limit) {
-		return 0, digest, false, fmt.Errorf("artifact size limit exceeded at %q", name)
+		return 0, digest, false, fmt.Errorf("%w at %q", ErrLimit, name)
 	}
 	// Transfer ownership of the leaf handle to os.File; its Read uses the
 	// synchronous handle opened above.

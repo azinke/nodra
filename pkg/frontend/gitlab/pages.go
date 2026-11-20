@@ -136,7 +136,7 @@ func pagesArtifacts(pages *workflow.Pages, artifacts *workflow.ArtifactSpec) (*w
 		return nil, errors.New("pages jobs cannot keep artifacts only on failure")
 	}
 	if !pages.ArtifactsInclude(artifacts.Paths) {
-		if len(artifacts.Paths) >= artifact.MaxFiles {
+		if len(artifacts.Paths) >= workflow.MaxPathPatterns {
 			return nil, errors.New("pages publish directory exceeds the artifact path limit")
 		}
 		artifacts.Paths = append(artifacts.Paths, pages.Publish)

@@ -20,7 +20,7 @@ import (
 const (
 	fileKind     = "artifactfiles"
 	manifestKind = "artifacts"
-	maxManifest  = 2 << 20
+	maxManifest  = 64 << 20
 	retention    = 24 * time.Hour
 )
 
@@ -93,11 +93,14 @@ func Publish(ctx context.Context, store storage.Store, scope string, snapshot Sn
 		return Stored{}, errors.New("artifact publication requires context, store and snapshot")
 	}
 	modes, _ := snapshot.(executableSnapshot)
-	return publish(ctx, store, scope, snapshot.Identity(), snapshot.Paths(), func(path string, destination io.Writer, limit int64) (int64, [32]byte, bool, error) {
+	return publish(ctx, store, scope, snapshot.Identity(), snapshot.Paths(), CeilingLimits(), func(path string, destination io.Writer, limit int64) (int64, [32]byte, bool, error) {
 		size, ok := snapshot.Size(path)
 		digest, hasDigest := snapshot.Digest(path)
-		if !ok || !hasDigest || size < 0 || size > limit {
+		if !ok || !hasDigest || size < 0 {
 			return 0, [32]byte{}, false, errors.New("invalid artifact size or digest")
+		}
+		if size > limit {
+			return 0, [32]byte{}, false, fmt.Errorf("%w at %q", ErrLimit, path)
 		}
 		return size, digest, modes != nil && modes.Executable(path), snapshot.Copy(ctx, path, destination)
 	})
@@ -106,10 +109,14 @@ func Publish(ctx context.Context, store storage.Store, scope string, snapshot Sn
 // PublishWorkspace captures exact files from one pinned workspace directory
 // directly into the shared blob store. The producer must have stopped writing
 // before capture. It does not evaluate the output condition. Execute
-// permission is recorded where the platform has one. A close error may accompany a committed result.
-func PublishWorkspace(ctx context.Context, store storage.Store, scope, workspace string, id Identity, output Output) (result Stored, resultErr error) {
+// permission is recorded where the platform has one. Files beyond limits fail
+// with ErrLimit. A close error may accompany a committed result.
+func PublishWorkspace(ctx context.Context, store storage.Store, scope, workspace string, id Identity, output Output, limits Limits) (result Stored, resultErr error) {
 	if workspace == "" {
 		return Stored{}, errors.New("artifact workspace must not be empty")
+	}
+	if err := limits.Validate(); err != nil {
+		return Stored{}, err
 	}
 	paths := output.Paths()
 	if _, err := NewOutput(paths, output.When()); err != nil {
@@ -127,20 +134,27 @@ func PublishWorkspace(ctx context.Context, store storage.Store, scope, workspace
 			resultErr = errors.Join(resultErr, err)
 		}
 	}()
-	return publish(ctx, store, scope, id, paths, func(path string, destination io.Writer, limit int64) (int64, [32]byte, bool, error) {
+	return publish(ctx, store, scope, id, paths, limits, func(path string, destination io.Writer, limit int64) (int64, [32]byte, bool, error) {
 		return root.capture(ctx, path, destination, limit)
 	})
 }
 
-func publish(ctx context.Context, store storage.Store, scope string, id Identity, paths []string, copyFile func(string, io.Writer, int64) (int64, [32]byte, bool, error)) (Stored, error) {
+func publish(ctx context.Context, store storage.Store, scope string, id Identity, paths []string, limits Limits, copyFile func(string, io.Writer, int64) (int64, [32]byte, bool, error)) (Stored, error) {
 	if ctx == nil || store == nil || !validScope(scope) || id.validate() != nil {
 		return Stored{}, errors.New("artifact publication requires a valid scope, identity, context and store")
 	}
 	if _, err := NewOutput(paths, OnSuccess); err != nil {
 		return Stored{}, err
 	}
+	if len(paths) > limits.Files {
+		return Stored{}, &LimitError{Kind: LimitFiles, Limit: int64(limits.Files),
+			Detail: fmt.Sprintf("%d files exceed the limit of %d files", len(paths), limits.Files)}
+	}
 	now := time.Now().UTC()
 	expires := now.Add(retention)
+	if err := checkManifestSize(scope, id, paths, now, expires); err != nil {
+		return Stored{}, err
+	}
 	m := manifest{Version: 1, IdentityDigest: manifestID(scope, id), Files: make([]entry, 0, len(paths))}
 	var total int64
 	for _, path := range paths {
@@ -156,9 +170,18 @@ func publish(ctx context.Context, store storage.Store, scope string, id Identity
 			return Stored{}, err
 		}
 		hash := sha256.New()
-		limit := min(int64(MaxFileBytes), int64(MaxTotalBytes)-total)
+		limit := min(limits.FileBytes, limits.TotalBytes-total)
 		limited := &boundedWriter{ctx: ctx, dst: io.MultiWriter(writer, hash), remaining: limit}
 		size, digest, executable, copyErr := copyFile(path, limited, limit)
+		if errors.Is(copyErr, ErrLimit) {
+			if limit < limits.FileBytes {
+				copyErr = &LimitError{Kind: LimitTotalBytes, Limit: limits.TotalBytes,
+					Detail: fmt.Sprintf("%q exceeds the total limit of %d bytes (%d bytes remain)", path, limits.TotalBytes, limit)}
+			} else {
+				copyErr = &LimitError{Kind: LimitFileBytes, Limit: limits.FileBytes,
+					Detail: fmt.Sprintf("%q exceeds the per-file limit of %d bytes", path, limits.FileBytes)}
+			}
+		}
 		if copyErr == nil && (size < 0 || size != limit-limited.remaining || !bytes.Equal(hash.Sum(nil), digest[:])) {
 			copyErr = errors.New("artifact content does not match snapshot")
 		}
@@ -190,6 +213,23 @@ func publish(ctx context.Context, store storage.Store, scope string, id Identity
 		return Stored{}, err
 	}
 	return newStored(store, id, m), nil
+}
+
+// checkManifestSize rejects path lists whose manifest could exceed its size
+// limit before any file is stored, using the largest possible entries.
+func checkManifestSize(scope string, id Identity, paths []string, now, expires time.Time) error {
+	digest := strings.Repeat("f", 64)
+	m := manifest{Version: 1, IdentityDigest: manifestID(scope, id), Files: make([]entry, len(paths))}
+	for i, path := range paths {
+		m.Files[i] = entry{Path: path, Size: MaxTotalBytes, Executable: true, Record: storage.Record{
+			Version: 1, Kind: fileKind, ID: digest, Blob: digest, Revision: digest, Created: now, Expires: expires,
+		}}
+	}
+	data, err := json.Marshal(m)
+	if err != nil || len(data) > maxManifest {
+		return errors.New("artifact manifest would exceed the size limit; reduce the number or length of artifact paths")
+	}
+	return nil
 }
 
 // Load obtains an attempt manifest by its exact scope and identity. It never

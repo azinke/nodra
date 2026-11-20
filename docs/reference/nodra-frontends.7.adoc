@@ -80,8 +80,10 @@ fail explicitly. Remote configuration is executable input and must be trusted ac
 
 Environment operations use a deployment-provider port. Local environment state is not a
 GitLab deployment record. Release publication, external identities, and DAST
-configuration require real service adapters; Pages jobs deploy locally only with `--pages`; producing local files does not satisfy those
-capabilities. See xref:nodra-cli.1.adoc[NODRA-CLI(1)] for invocation options and examples.
+configuration require real service adapters; Pages jobs run without `--pages`
+but deploy locally only with it. Producing local files does not satisfy the
+service-gated capabilities. See xref:nodra-cli.1.adoc[NODRA-CLI(1)] for invocation
+options and examples.
 
 === Workflow input
 
@@ -217,7 +219,8 @@ Root and job keywords have distinct scopes: root `services` and `cache` are
 legacy global defaults, while `environment` and `description`
 remain available for ordinary jobs. `$schema` is accepted as a string metadata
 field and has no execution effect. Pages jobs (the `pages` keyword or the legacy
-job named `pages`; `publish` applies only to them) produce local deployments served by `nod pages serve`; the
+job named `pages`; `publish` applies only to them) can produce local deployments
+with `--pages`, served by `nod pages serve`; the
 JSON frontend exposes the same `pages` object (`publish`, `path++_++prefix`,
 `expire++_++in` as `never` or a Go duration, 24 hours by default with a prefix). YAML
 `!reference` is supported as a source-composition tag, not as a general YAML

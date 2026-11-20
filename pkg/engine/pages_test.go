@@ -74,33 +74,99 @@ func TestRunDeploysPagesOnlyAfterCleanSuccess(t *testing.T) {
 	}
 }
 
-func TestPlanRejectsPagesThatCannotDeploy(t *testing.T) {
-	graph := newWorkflow(t, pagesJob("pages"))
+func TestRunPagesWithoutDeployment(t *testing.T) {
 	for _, test := range []struct {
-		name    string
-		options Options
-		code    string
+		name      string
+		write     bool
+		publisher bool
 	}{
-		{"disabled", Options{Workspaces: newFakeWorkspaces(t), Files: &pagesFiles{memoryFiles: newMemoryFiles()}}, "plan.pages.disabled"},
-		{"shared", Options{Pages: true}, "plan.pages.isolation"},
+		{name: "publisher is not called", write: true, publisher: true},
+		{name: "publisher is not required", write: true},
+		{name: "missing site is not an error"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			test.options.Backends = map[string]Backend{"fake": &fakeBackend{}}
-			runner, err := New(test.options)
+			backend := scriptBackend{scripts: map[string]func(string, int) (int, error){
+				"pages": func(root string, _ int) (int, error) {
+					if test.write {
+						writeFile(t, root, "public/index.html", "site")
+					}
+					return 0, nil
+				},
+			}}
+			files := newMemoryFiles()
+			var store FileStore = files
+			if test.publisher {
+				store = &pagesFiles{memoryFiles: files, err: errors.New("Pages publisher must not be called")}
+			}
+			runner, err := New(Options{Backends: map[string]Backend{"fake": backend}, Workspaces: newFakeWorkspaces(t), Files: store})
 			if err != nil {
 				t.Fatal(err)
 			}
-			result, err := runner.Plan(context.Background(), PlanRequest{Workflow: graph, Backend: "fake"})
-			codes := make([]string, 0, len(result.Diagnostics))
-			for _, item := range result.Diagnostics {
-				codes = append(codes, item.Code)
+			planned, err := runner.Plan(context.Background(), PlanRequest{Workflow: newWorkflow(t, pagesJob("pages")), Backend: "fake"})
+			if err != nil || planned.Plan == nil || !slices.ContainsFunc(planned.Diagnostics, func(item workflow.Diagnostic) bool {
+				return item.Code == "plan.pages.disabled" && item.Severity == workflow.SeverityWarning && item.JobID == "pages"
+			}) {
+				t.Fatalf("plan=%v diagnostics=%#v err=%v", planned.Plan != nil, planned.Diagnostics, err)
 			}
-			if err != nil || result.Plan != nil || !slices.Contains(codes, test.code) {
-				t.Fatalf("plan=%v err=%v codes=%v", result.Plan != nil, err, codes)
+			result, err := runner.Run(context.Background(), planned.Plan, RunOptions{})
+			if err != nil || result.Outcome != OutcomeSuccess || len(result.Jobs) != 1 || result.Jobs[0].Status != StatusSuccess {
+				t.Fatalf("run=%#v err=%v", result, err)
+			}
+			stored := files.artifacts[JobIdentity{RunID: result.ID, JobID: "pages", Attempt: 1}]
+			if test.write && string(stored["public/index.html"]) != "site" || !test.write && len(stored) != 0 {
+				t.Fatalf("artifacts = %#v", stored)
 			}
 		})
 	}
-	runner, err := New(Options{Backends: map[string]Backend{"fake": scriptBackend{}}, Workspaces: newFakeWorkspaces(t), Files: newMemoryFiles(), Pages: true})
+
+	t.Run("shared workspace", func(t *testing.T) {
+		backend := &fakeBackend{}
+		runner, err := New(Options{Backends: map[string]Backend{"fake": backend}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		result := runTransfer(t, runner, newWorkflow(t, pagesJob("pages")))
+		if result.Outcome != OutcomeSuccess || len(result.Jobs) != 1 || result.Jobs[0].Status != StatusSuccess ||
+			!slices.Equal(backend.executions, []string{"pages"}) {
+			t.Fatalf("run=%#v executions=%v", result, backend.executions)
+		}
+	})
+}
+
+func TestRunRechecksPagesDeploymentOption(t *testing.T) {
+	graph := newWorkflow(t, pagesJob("pages"))
+	backend := &fakeBackend{}
+	planner, err := New(Options{Backends: map[string]Backend{"fake": backend}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	planned := plan(t, planner, graph)
+	runner, err := New(Options{Backends: map[string]Backend{"fake": backend}, Pages: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := runner.Run(context.Background(), planned, RunOptions{})
+	if err != nil || result.Outcome != OutcomeFailed || len(backend.executions) != 0 ||
+		!slices.ContainsFunc(result.Diagnostics, func(item workflow.Diagnostic) bool {
+			return item.Code == "plan.pages.isolation" && item.Severity == workflow.SeverityError
+		}) {
+		t.Fatalf("run=%#v executions=%v err=%v", result, backend.executions, err)
+	}
+}
+
+func TestPlanRejectsPagesThatCannotDeploy(t *testing.T) {
+	graph := newWorkflow(t, pagesJob("pages"))
+	runner, err := New(Options{Backends: map[string]Backend{"fake": &fakeBackend{}}, Pages: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	planned, err := runner.Plan(context.Background(), PlanRequest{Workflow: graph, Backend: "fake"})
+	if err != nil || planned.Plan != nil || !slices.ContainsFunc(planned.Diagnostics, func(item workflow.Diagnostic) bool {
+		return item.Code == "plan.pages.isolation" && item.Severity == workflow.SeverityError
+	}) {
+		t.Fatalf("plan=%v diagnostics=%#v err=%v", planned.Plan != nil, planned.Diagnostics, err)
+	}
+	runner, err = New(Options{Backends: map[string]Backend{"fake": scriptBackend{}}, Workspaces: newFakeWorkspaces(t), Files: newMemoryFiles(), Pages: true})
 	if err != nil {
 		t.Fatal(err)
 	}

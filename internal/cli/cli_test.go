@@ -218,6 +218,12 @@ func TestCLIProcessHelper(t *testing.T) {
 				os.Exit(3)
 			}
 		}
+	case "verify-artifacts-failure":
+		content, err := os.ReadFile("out/nested/result.txt")
+		if err != nil || string(content) != "out/nested/result.txt\n" {
+			os.Exit(3)
+		}
+		os.Exit(7)
 	default:
 		return
 	}

@@ -25,6 +25,7 @@ func (e *engine) executeExtended(ctx context.Context, planned PlannedJob, invoca
 		childOptions.parentRunID, childOptions.parentJobID = invocation.Identity.RunID, job.ID
 		childOptions.RunID = job.Trigger.RunID
 		childOptions.ApprovedManualJobs = nil
+		childOptions.Retry = nil
 		childOptions.Supersession = SupersessionContext{}
 		childCtx := ctx
 		if job.Action.Timeout > 0 {

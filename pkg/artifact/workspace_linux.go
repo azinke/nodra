@@ -116,8 +116,11 @@ func (workspace *Workspace) capture(ctx context.Context, name string, destinatio
 	if before.Mode&unix.S_IFMT != unix.S_IFREG || before.Nlink != 1 || uint64(before.Dev) != state.device {
 		return 0, digest, false, fmt.Errorf("artifact %q must be a single-link regular file on the workspace filesystem", name)
 	}
-	if before.Size < 0 || before.Size > limit {
-		return 0, digest, false, fmt.Errorf("artifact size limit exceeded at %q", name)
+	if before.Size < 0 {
+		return 0, digest, false, fmt.Errorf("invalid artifact size at %q", name)
+	}
+	if before.Size > limit {
+		return 0, digest, false, fmt.Errorf("%w at %q", ErrLimit, name)
 	}
 
 	hash := sha256.New()

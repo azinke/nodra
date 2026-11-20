@@ -63,7 +63,10 @@ func (group *graphGroup) summary(reporter *Reporter) string {
 			status = candidate
 		}
 	}
-	parts := []string{fmt.Sprintf("%d/%d passed", counts[engine.StatusSuccess], len(group.jobs))}
+	parts := []string{fmt.Sprintf("%d/%d passed", counts[engine.StatusSuccess]+counts[engine.StatusReused], len(group.jobs))}
+	if counts[engine.StatusReused] > 0 {
+		parts = append(parts, fmt.Sprintf("%d reused", counts[engine.StatusReused]))
+	}
 	for _, item := range []struct {
 		status engine.JobStatus
 		label  string

@@ -8,6 +8,7 @@ const (
 	StatusPending  JobStatus = "pending"
 	StatusRunning  JobStatus = "running"
 	StatusSuccess  JobStatus = "success"
+	StatusReused   JobStatus = "reused"
 	StatusFailed   JobStatus = "failed"
 	StatusSkipped  JobStatus = "skipped"
 	StatusCanceled JobStatus = "canceled"
@@ -17,7 +18,7 @@ const (
 
 func (status JobStatus) Terminal() bool {
 	switch status {
-	case StatusSuccess, StatusFailed, StatusSkipped, StatusCanceled, StatusManual, StatusBlocked:
+	case StatusSuccess, StatusReused, StatusFailed, StatusSkipped, StatusCanceled, StatusManual, StatusBlocked:
 		return true
 	default:
 		return false
@@ -28,7 +29,7 @@ func (status JobStatus) Terminal() bool {
 func DependencySatisfied(condition workflow.Condition, status JobStatus, allowFailure bool) bool {
 	switch condition {
 	case workflow.OnSuccess:
-		return status == StatusSuccess || (status == StatusFailed && allowFailure) ||
+		return status == StatusSuccess || status == StatusReused || (status == StatusFailed && allowFailure) ||
 			(status == StatusManual && allowFailure)
 	case workflow.OnFailure:
 		return status == StatusFailed && !allowFailure

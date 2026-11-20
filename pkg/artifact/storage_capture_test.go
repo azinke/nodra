@@ -24,6 +24,7 @@ func TestWorkspacePublicationBoundsAndCancellation(t *testing.T) {
 	}
 	defer store.Close()
 	id := artifact.Identity{RunID: "run", JobID: "job", Attempt: 1}
+	limits := artifact.Limits{Files: 5, FileBytes: 1 << 20, TotalBytes: 4 << 20}
 	paths := []string{"a", "b", "c", "d", "empty"}
 	for _, name := range paths {
 		path := filepath.Join(workspace, name)
@@ -31,7 +32,7 @@ func TestWorkspacePublicationBoundsAndCancellation(t *testing.T) {
 			t.Fatal(err)
 		}
 		if name != "empty" {
-			if err := os.Truncate(path, artifact.MaxFileBytes); err != nil {
+			if err := os.Truncate(path, limits.FileBytes); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -40,23 +41,32 @@ func TestWorkspacePublicationBoundsAndCancellation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stored, err := artifact.PublishWorkspace(context.Background(), store, "project", workspace, id, output)
+	stored, err := artifact.PublishWorkspace(context.Background(), store, "project", workspace, id, output, limits)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := stored.Copy(context.Background(), "empty", io.Discard); err != nil {
 		t.Fatalf("empty file at byte limit: %v", err)
 	}
-	if err := os.Truncate(filepath.Join(workspace, "a"), artifact.MaxFileBytes+1); err != nil {
+	if err := os.Truncate(filepath.Join(workspace, "a"), limits.FileBytes+1); err != nil {
 		t.Fatal(err)
 	}
 	id.Attempt++
-	if _, err := artifact.PublishWorkspace(context.Background(), store, "project", workspace, id, output); err == nil {
+	if _, err := artifact.PublishWorkspace(context.Background(), store, "project", workspace, id, output, limits); err == nil {
 		t.Fatal("oversized file was accepted")
+	}
+	if err := os.Truncate(filepath.Join(workspace, "a"), limits.FileBytes); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workspace, "empty"), []byte{1}, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := artifact.PublishWorkspace(context.Background(), store, "project", workspace, id, output, limits); !errors.Is(err, artifact.ErrLimit) {
+		t.Fatalf("total limit: %v", err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := artifact.PublishWorkspace(ctx, store, "project", workspace, id, output); !errors.Is(err, context.Canceled) {
+	if _, err := artifact.PublishWorkspace(ctx, store, "project", workspace, id, output, limits); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled publication: %v", err)
 	}
 }
@@ -84,7 +94,7 @@ func BenchmarkPublishWorkspace64KiB(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		_, err := artifact.PublishWorkspace(context.Background(), store, "benchmark", workspace,
-			artifact.Identity{RunID: "run", JobID: "job", Attempt: i + 1}, output)
+			artifact.Identity{RunID: "run", JobID: "job", Attempt: i + 1}, output, artifact.DefaultLimits())
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -112,7 +122,7 @@ func TestPublishAndReplayAfterStoreReopen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := artifact.PublishWorkspace(context.Background(), store, "project", workspace, id, output); err != nil {
+	if _, err := artifact.PublishWorkspace(context.Background(), store, "project", workspace, id, output, artifact.DefaultLimits()); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.Close(); err != nil {

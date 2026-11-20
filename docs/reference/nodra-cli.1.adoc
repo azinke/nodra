@@ -370,6 +370,24 @@ available processor count.
 `--approve`::
 Explicitly approve a manual job by name; may be repeated.
 
+`--retry`::
+Retry failed and manual jobs from the latest retained run matching this
+workspace, frontend, and workflow file. Successful jobs are reused, including
+their retained artifacts. Manual jobs still require `--approve` for this run.
+If the latest matching run is incomplete or has no failed or manual jobs, the
+command fails rather than falling back to an older run. Skipped jobs remain
+skipped and do not by themselves prevent success; canceled jobs remain canceled.
+A successful job remains reused even if its dependencies are retried; use a
+fresh run when its outputs need to be recomputed. In shared workspace mode,
+reuse does not restore files written by the original job. This option does not
+change ordinary `nod run` behavior.
+
+`--retry-from` _RUN-ID_::
+Use the specified retained run as the retry source instead of selecting the
+latest matching run. The current workflow and execution context must match the
+source run. Each retry creates a new run; it does not modify the source.
+Child-pipeline runs cannot currently be retried.
+
 `--grace-period`::
 Set the time allowed for a job to stop after
 cancellation, for example `2s`.
@@ -396,8 +414,9 @@ before starting; use isolation, a subdirectory, or `label=disable`.
 
 `--pages`::
 Deploy GitLab Pages (or JSON `pages`) jobs locally after a successful attempt,
-for viewing with `nod pages serve`. Off by default; without it, planning a
-Pages job fails with `plan.pages.disabled`. Requires isolated workspaces.
+for viewing with `nod pages serve`. Off by default; Pages jobs still run without
+it, but no site is deployed or replaced and a warning is reported. Deployment
+requires isolated workspaces.
 Replaced deployments are hidden by a durable generation record and their
 archives are pruned after the run.
 

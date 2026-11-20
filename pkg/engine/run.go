@@ -26,6 +26,7 @@ func (e *engine) Run(ctx context.Context, plan *Plan, options RunOptions) (RunRe
 			return RunResult{}, fmt.Errorf("create run ID: %w", err)
 		}
 	}
+	options.RunID = runID
 	setup, err := prepareRun(plan, options)
 	if err != nil {
 		return RunResult{}, err
@@ -101,6 +102,7 @@ type runSetup struct {
 	limit       int
 	plannedByID map[string]PlannedJob
 	approved    map[string]struct{}
+	retryJobs   map[string]RetryJob
 	diagnostics []workflow.Diagnostic
 }
 
@@ -127,6 +129,29 @@ func prepareRun(plan *Plan, options RunOptions) (runSetup, error) {
 	setup := runSetup{limit: limit, plannedByID: plannedByID, approved: approved}
 	for _, job := range plan.jobs {
 		plannedByID[job.job.ID] = job
+	}
+	if options.Retry != nil {
+		if !workflow.ValidRunID(options.Retry.SourceRunID) || options.Retry.SourceRunID == options.RunID {
+			return runSetup{}, errors.New("retry source must be a different valid run ID")
+		}
+		setup.retryJobs = make(map[string]RetryJob, len(options.Retry.Jobs))
+		for _, retryJob := range options.Retry.Jobs {
+			if _, exists := plannedByID[retryJob.JobID]; !exists {
+				return runSetup{}, fmt.Errorf("retry source job %q is not in the current plan", retryJob.JobID)
+			}
+			if _, duplicate := setup.retryJobs[retryJob.JobID]; duplicate {
+				return runSetup{}, fmt.Errorf("retry source contains duplicate job %q", retryJob.JobID)
+			}
+			success := retryJob.Status == StatusSuccess || retryJob.Status == StatusReused
+			if !retryJob.Status.Terminal() ||
+				retryJob.ArtifactsPublished && (!success || retryJob.Attempt < 1 || !workflow.ValidRunID(retryJob.ArtifactRunID)) {
+				return runSetup{}, fmt.Errorf("retry source has invalid state for job %q", retryJob.JobID)
+			}
+			setup.retryJobs[retryJob.JobID] = retryJob
+		}
+		if len(setup.retryJobs) != len(plannedByID) {
+			return runSetup{}, errors.New("retry source jobs do not match the current plan")
+		}
 	}
 	for _, id := range options.ApprovedManualJobs {
 		job, exists := plannedByID[id]
@@ -214,6 +239,7 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 	limit := setup.limit
 	plannedByID := setup.plannedByID
 	approved := setup.approved
+	retryJobs := setup.retryJobs
 	coordinator := options.Coordinator
 	if coordinator == nil {
 		coordinator = NewCoordinator()
@@ -242,6 +268,7 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 	}
 
 	statuses := make(map[string]JobStatus, len(plan.jobs))
+	published := make(map[string]JobIdentity)
 	resultIndex := make(map[string]int, len(plan.jobs))
 	indegree := make(map[string]int, len(plan.jobs))
 	dependents := make(map[string][]string, len(plan.jobs))
@@ -315,7 +342,6 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 		result.Outcome = OutcomeFailed
 		return result, err
 	}
-
 	executions := make(chan executionResult, limit)
 	grants := make(chan resourceGrant, len(plan.jobs))
 	slots := &slotCounter{limit: limit, coordinator: coordinator}
@@ -415,6 +441,7 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 			FailureKind:        failure,
 			AllowedFailure:     allowed,
 			ManualConfirmation: jobResult.ManualConfirmation,
+			ReusedFrom:         jobResult.ReusedFrom,
 			Message:            message,
 		}))
 		if status == StatusFailed && !allowed && policies.AutoCancel.OnJobFailure == workflow.AutoCancelOnJobFailureAll {
@@ -436,6 +463,42 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 			allowed = false
 		}
 		finish(jobID, status, 0, 0, "", allowed)
+	}
+	for _, planned := range plan.jobs {
+		retryJob, exists := retryJobs[planned.job.ID]
+		if !exists {
+			continue
+		}
+		switch retryJob.Status {
+		case StatusSuccess, StatusReused:
+			for _, dependency := range planned.job.Dependencies {
+				predecessor, exists := retryJobs[dependency.JobID]
+				_, approvedManual := approved[dependency.JobID]
+				if exists && (predecessor.Status == StatusFailed || predecessor.Status == StatusManual && approvedManual) {
+					warn(retryJob.JobID, 0, fmt.Sprintf("reused job %q depends on retried job %q; its outputs are not recomputed", retryJob.JobID, dependency.JobID))
+					break
+				}
+			}
+			resultJob := &result.Jobs[resultIndex[retryJob.JobID]]
+			resultJob.ReusedFrom = options.Retry.SourceRunID
+			resultJob.AllowedFailure = retryJob.AllowedFailure
+			resultJob.ArtifactsPublished = retryJob.ArtifactsPublished
+			resultJob.ArtifactRunID = retryJob.ArtifactRunID
+			resultJob.ArtifactAttempt = retryJob.Attempt
+			if retryJob.ArtifactsPublished {
+				published[retryJob.JobID] = JobIdentity{
+					RunID: retryJob.ArtifactRunID, JobID: retryJob.JobID, Attempt: retryJob.Attempt,
+				}
+			}
+			finish(retryJob.JobID, StatusReused, 0, 0, "", retryJob.AllowedFailure)
+		case StatusFailed, StatusManual:
+			continue
+		default:
+			resultJob := &result.Jobs[resultIndex[retryJob.JobID]]
+			resultJob.BlockedReason = retryJob.BlockedReason
+			resultJob.AllowedFailure = retryJob.AllowedFailure
+			finish(retryJob.JobID, retryJob.Status, 0, 0, "", retryJob.AllowedFailure)
+		}
 	}
 	cancelPendingJob := func(jobID string) {
 		if waiterID := waitingResources[jobID]; waiterID != 0 {
@@ -461,7 +524,6 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 		}
 	}
 	// published maps each job to the attempt whose artifacts consumers use.
-	published := make(map[string]int)
 	startExecution := func(jobID string, slot *slotReservation, lease *ResourceLease) {
 		planned := plannedByID[jobID]
 		attempt := len(result.Jobs[resultIndex[jobID]].Attempts) + 1
@@ -511,7 +573,7 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 		backend := e.backends[planned.backend]
 		identity := JobIdentity{RunID: runID, JobID: jobID, Attempt: attempt}
 		invocation := JobInvocation{Job: cloneWorkflowJob(planned.job), Attempt: attempt, Identity: identity, Secrets: secrets}
-		producers, inputErr := e.files.producers(planned.job, runID, published, options.upstream)
+		producers, inputErr := e.files.producers(planned.job, published, options.upstream)
 		jobOptions := options
 		if planned.job.Trigger != nil {
 			jobOptions.upstream = options.upstream.with(runID, statuses, published)
@@ -530,7 +592,7 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 			}
 			executionCanceled := jobCtx.Err() != nil
 			outputErr := errors.Join(finalize(), tracked.stdout.Error(), tracked.stderr.Error())
-			if pages := invocation.Job.Pages; pages != nil && inputErr == nil && run.err == nil && outputErr == nil &&
+			if pages := invocation.Job.Pages; pages != nil && e.files.pages && inputErr == nil && run.err == nil && outputErr == nil &&
 				!executionCanceled && run.result.ExitCode == 0 && run.result.FailureKind == "" {
 				// Only a cleanly succeeded attempt deploys; failing to deploy fails it.
 				if err := e.files.publishPages(jobCtx, invocation.Identity, invocation.Job, run.published); err != nil {
@@ -650,7 +712,7 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 			// Only the latest attempt's artifacts count, as with GitLab retries.
 			delete(published, execution.jobID)
 			if execution.published {
-				published[execution.jobID] = execution.attempt
+				published[execution.jobID] = JobIdentity{RunID: runID, JobID: execution.jobID, Attempt: execution.attempt}
 			}
 			for _, message := range execution.warnings {
 				warn(execution.jobID, execution.attempt, message)
@@ -786,6 +848,11 @@ func processExecution(
 		ID: identity.AttemptID(), Number: execution.attempt, ExitCode: execution.result.ExitCode,
 		Duration: execution.duration, FailureKind: failure,
 	})
+	jobResult.ArtifactsPublished = execution.published
+	if execution.published {
+		jobResult.ArtifactRunID = result.ID
+		jobResult.ArtifactAttempt = execution.attempt
+	}
 	if err := emit(Event{
 		Type: EventJobAttemptFinished, JobID: execution.jobID, Attempt: execution.attempt,
 		Status: status, ExitCode: execution.result.ExitCode, Duration: execution.duration, FailureKind: failure,

@@ -10,13 +10,17 @@ import (
 // Result diagnostics are deliberately excluded by the recorder: diagnostic
 // messages may contain backend configuration or secret bindings.
 type RunSnapshot struct {
-	Version  int          `json:"version"`
-	ID       string       `json:"id"`
-	Project  string       `json:"project,omitempty"`
-	Scope    string       `json:"scope,omitempty"`
-	Workflow string       `json:"workflow,omitempty"`
-	Plan     PlanSnapshot `json:"plan"`
-	Result   *RunResult   `json:"result,omitempty"`
+	Version              int          `json:"version"`
+	ID                   string       `json:"id"`
+	Project              string       `json:"project,omitempty"`
+	Scope                string       `json:"scope,omitempty"`
+	Workflow             string       `json:"workflow,omitempty"`
+	Frontend             string       `json:"frontend,omitempty"`
+	WorkflowIdentity     string       `json:"workflow_identity,omitempty"`
+	ExecutionFingerprint string       `json:"execution_fingerprint,omitempty"`
+	RetryOf              string       `json:"retry_of,omitempty"`
+	Plan                 PlanSnapshot `json:"plan"`
+	Result               *RunResult   `json:"result,omitempty"`
 }
 
 // PlanSnapshot is the display-only portion of a resolved engine plan.

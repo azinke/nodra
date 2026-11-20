@@ -44,6 +44,9 @@ workspace_seed: copy
 keep_failed_workspaces: false
 no_git_context: false
 pages: false
+artifact_max_files: 10000
+artifact_max_file_size: 1GiB
+artifact_max_total_size: 1GiB
 environment:
   TOOL_HOME: /opt/tools
 ----
@@ -62,7 +65,18 @@ Environment variables are `NOD++_++WORKSPACE`, `NOD++_++FRONTEND`, `NOD++_++FILE
 `NOD++_++BACKEND`, `NOD++_++CONCURRENCY`, `NOD++_++OFFLINE`, `NOD++_++FORMAT`, `NOD++_++QUIET`,
 `NOD++_++NO++_++COLOR`, `NOD++_++NON++_++INTERACTIVE`, `NOD++_++STORAGE++_++ROOT`, `NOD++_++GRACE++_++PERIOD`,
 `NOD++_++ISOLATION`, `NOD++_++WORKSPACE++_++SEED`, `NOD++_++KEEP++_++FAILED++_++WORKSPACES`,
-`NOD++_++NO++_++GIT++_++CONTEXT`, `NOD++_++PAGES`, `NOD++_++SCRATCH++_++ROOT`, and `NOD++_++SECRET++_++PROVIDER`.
+`NOD++_++NO++_++GIT++_++CONTEXT`, `NOD++_++PAGES`, `NOD++_++SCRATCH++_++ROOT`, `NOD++_++SECRET++_++PROVIDER`,
+`NOD++_++ARTIFACT++_++MAX++_++FILES`, `NOD++_++ARTIFACT++_++MAX++_++FILE++_++SIZE`, and
+`NOD++_++ARTIFACT++_++MAX++_++TOTAL++_++SIZE`.
+
+`artifact++_++max++_++files`, `artifact++_++max++_++file++_++size`, and
+`artifact++_++max++_++total++_++size` bound the artifacts one job attempt publishes
+(defaults: 10000 files, 1 GiB per file, 1 GiB in total). Sizes are whole bytes
+or use a `B`, `KiB`, `MiB`, `GiB`, or `TiB` suffix, for example
+`nod config set artifact++_++max++_++total++_++size 2GiB`. Values may not exceed the
+hard ceilings of 50000 files, 1 GiB per file, and 4 GiB in total. Limits apply
+when artifacts are published; stored artifacts stay readable after a limit is
+lowered. Project configuration may set them.
 
 `no++_++git++_++context: true` (or `--no-git-context`) stops the GitLab frontend from
 deriving commit variables from local Git metadata, for reproducible rule

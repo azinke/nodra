@@ -552,10 +552,11 @@ func TestTopLevelSpecialPagesJob(t *testing.T) {
 	planned, err := runner.Plan(context.Background(), engine.PlanRequest{Workflow: result.Workflow, Backend: "test"})
 	disabled := false
 	for _, diagnostic := range planned.Diagnostics {
-		disabled = disabled || diagnostic.Code == "plan.pages.disabled" && diagnostic.JobID == "pages"
+		disabled = disabled || diagnostic.Code == "plan.pages.disabled" &&
+			diagnostic.Severity == workflow.SeverityWarning && diagnostic.JobID == "pages"
 	}
-	if err != nil || planned.Plan != nil || !disabled {
-		t.Fatalf("pages without opt-in must not plan: %#v error=%v", planned.Diagnostics, err)
+	if err != nil || planned.Plan == nil || !disabled {
+		t.Fatalf("pages without opt-in must plan with a warning: %#v error=%v", planned.Diagnostics, err)
 	}
 }
 

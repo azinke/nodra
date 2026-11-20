@@ -41,8 +41,9 @@ type Options struct {
 	// Files keeps artifacts and caches between workspaces. Running jobs that
 	// declare artifacts or caches requires it when Workspaces is set.
 	Files FileStore
-	// Pages enables jobs that deploy a Pages site. Such jobs also require
-	// Workspaces and, when running, Files implementing PagesPublisher.
+	// Pages enables local deployment of successful Pages jobs. Without it,
+	// those jobs run without deploying. Deployment also requires Workspaces
+	// and, when running, Files implementing PagesPublisher.
 	Pages bool
 }
 

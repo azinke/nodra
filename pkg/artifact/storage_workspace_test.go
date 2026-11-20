@@ -37,7 +37,7 @@ func TestPublishWorkspaceUsesSharedStoreAndIsolatesScopes(t *testing.T) {
 		t.Fatal(err)
 	}
 	id := artifact.Identity{RunID: "private-run", JobID: "private-job", Attempt: 1}
-	if _, err := artifact.PublishWorkspace(context.Background(), store, "private-scope", workspace, id, output); err != nil {
+	if _, err := artifact.PublishWorkspace(context.Background(), store, "private-scope", workspace, id, output, artifact.DefaultLimits()); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(workspace, "out", "result"), []byte("changed"), 0600); err != nil {
@@ -84,7 +84,7 @@ func TestPublishWorkspaceDoesNotPublishPartialManifest(t *testing.T) {
 		t.Fatal(err)
 	}
 	id := artifact.Identity{RunID: "run", JobID: "job", Attempt: 1}
-	if _, err := artifact.PublishWorkspace(context.Background(), store, "project", workspace, id, output); err == nil {
+	if _, err := artifact.PublishWorkspace(context.Background(), store, "project", workspace, id, output, artifact.DefaultLimits()); err == nil {
 		t.Fatal("missing artifact was accepted")
 	}
 	if _, err := artifact.Load(context.Background(), store, "project", id); !errors.Is(err, storage.ErrNotFound) {
@@ -164,7 +164,7 @@ func TestPublishWorkspacePinsRootForEntirePublication(t *testing.T) {
 		t.Fatal(err)
 	}
 	id := artifact.Identity{RunID: "run", JobID: "job", Attempt: 1}
-	published, err := artifact.PublishWorkspace(context.Background(), wrapped, "project", workspace, id, output)
+	published, err := artifact.PublishWorkspace(context.Background(), wrapped, "project", workspace, id, output, artifact.DefaultLimits())
 	if err != nil {
 		t.Fatal(err)
 	}

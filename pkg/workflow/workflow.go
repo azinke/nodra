@@ -610,9 +610,12 @@ func validWhen(when artifact.When) bool {
 	return when == "" || when == artifact.OnSuccess || when == artifact.OnFailure || when == artifact.Always
 }
 
+// MaxPathPatterns bounds each artifact or cache path and exclude list.
+const MaxPathPatterns = 256
+
 func validatePatterns(include, exclude []string) error {
-	if len(include) > artifact.MaxFiles || len(exclude) > artifact.MaxFiles {
-		return fmt.Errorf("path lists must contain at most %d patterns", artifact.MaxFiles)
+	if len(include) > MaxPathPatterns || len(exclude) > MaxPathPatterns {
+		return fmt.Errorf("path lists must contain at most %d patterns", MaxPathPatterns)
 	}
 	for _, pattern := range append(append([]string(nil), include...), exclude...) {
 		if _, err := pathglob.Compile(pattern); err != nil {

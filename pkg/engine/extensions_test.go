@@ -418,6 +418,62 @@ func TestChildPipelineUsesSameCapacityAndDoesNotInheritApprovals(t *testing.T) {
 	}
 }
 
+func TestRetryOfManualTriggerStartsFreshChild(t *testing.T) {
+	child := newWorkflow(t, workflow.Job{ID: "child", Action: workflow.Command{Path: "child"}})
+	parent := newWorkflow(t, workflow.Job{
+		ID: "trigger", Manual: true, Trigger: &workflow.Trigger{Workflow: &child, Strategy: "mirror"},
+	})
+	runner := extensionEngine(t, &fakeBackend{}, Options{})
+	planned := plan(t, runner, parent)
+	first, err := runner.Run(context.Background(), planned, RunOptions{})
+	if err != nil || first.Jobs[0].Status != StatusManual || len(first.Children) != 0 {
+		t.Fatalf("initial manual trigger: %#v %v", first, err)
+	}
+	result, err := runner.Run(context.Background(), planned, RunOptions{
+		ApprovedManualJobs: []string{"trigger"},
+		Retry: &RetryState{
+			SourceRunID: first.ID,
+			Jobs:        []RetryJob{{JobID: "trigger", Status: StatusManual}},
+		},
+	})
+	if err != nil || result.Outcome != OutcomeSuccess || len(result.Children) != 1 ||
+		result.Children[0].Outcome != OutcomeSuccess || result.Children[0].Jobs[0].Status != StatusSuccess {
+		t.Fatalf("retry of manual trigger: %#v %v", result, err)
+	}
+}
+
+func TestRetryWarnsWhenReusedJobDependsOnRetriedJob(t *testing.T) {
+	backend := &fakeBackend{exitCodes: map[string][]int{"build": {1}}}
+	runner := extensionEngine(t, backend, Options{})
+	graph := newWorkflow(t,
+		workflow.Job{ID: "build", AllowFailure: true, Action: workflow.Command{Path: "build"}},
+		workflow.Job{ID: "test", Action: workflow.Command{Path: "test"},
+			Dependencies: []workflow.Dependency{{JobID: "build", Condition: workflow.OnSuccess}}},
+	)
+	planned := plan(t, runner, graph)
+	first, err := runner.Run(context.Background(), planned, RunOptions{})
+	if err != nil || first.Jobs[0].Status != StatusFailed || first.Jobs[1].Status != StatusSuccess {
+		t.Fatalf("initial run: %#v %v", first, err)
+	}
+	backend.exitCodes["build"] = []int{0}
+	result, err := runner.Run(context.Background(), planned, RunOptions{
+		Retry: &RetryState{SourceRunID: first.ID, Jobs: []RetryJob{
+			{JobID: "build", Status: StatusFailed, AllowedFailure: true},
+			{JobID: "test", Status: StatusSuccess},
+		}},
+	})
+	if err != nil || result.Outcome != OutcomeSuccess || result.Jobs[0].Status != StatusSuccess ||
+		result.Jobs[1].Status != StatusReused {
+		t.Fatalf("retry: %#v %v", result, err)
+	}
+	for _, diagnostic := range result.Diagnostics {
+		if diagnostic.JobID == "test" && strings.Contains(diagnostic.Message, `depends on retried job "build"`) {
+			return
+		}
+	}
+	t.Fatalf("missing warning for stale reused output: %#v", result.Diagnostics)
+}
+
 func TestChildBlockedRunnerPropagatesBlockedStatusToTrigger(t *testing.T) {
 	child := newWorkflow(t, workflow.Job{ID: "build", Tags: []string{"missing"}, Action: workflow.Command{Path: "build"}})
 	parent := newWorkflow(t, workflow.Job{

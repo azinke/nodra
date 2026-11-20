@@ -28,9 +28,13 @@ import (
 const (
 	// Kind is the storage record kind of deployments.
 	Kind = "pages"
-	// MaxArchiveBytes bounds a stored archive: the artifact size limit plus
-	// zip framing for the maximum number of files.
-	MaxArchiveBytes = artifact.MaxTotalBytes + 8<<20
+	// MaxSiteBytes bounds the files of one site, independently of artifact
+	// limits, because served sites are held in memory.
+	MaxSiteBytes = 256 << 20
+	// MaxArchiveBytes bounds a stored archive: the site size limit, its
+	// worst-case deflate expansion and zip framing for the maximum number of
+	// files with maximum-length names.
+	MaxArchiveBytes = MaxSiteBytes + MaxSiteBytes/256 + artifact.MaxFiles*(2*4096+256)
 	metadataVersion = 1
 )
 
@@ -111,6 +115,13 @@ func Publish(ctx context.Context, store storage.Store, scope string, source arti
 	}
 	if len(names) == 0 {
 		return Deployment{}, fmt.Errorf("%w: %s", ErrEmptySite, spec.Publish)
+	}
+	var size int64
+	for _, name := range names {
+		n, _ := source.Size(name)
+		if size += n; size > MaxSiteBytes {
+			return Deployment{}, fmt.Errorf("pages directory %q exceeds the site limit of %d bytes", spec.Publish, MaxSiteBytes)
+		}
 	}
 	sort.Strings(names)
 	id, err := randomID()
@@ -412,7 +423,7 @@ func decode(record storage.Record, scope string) (Deployment, error) {
 	if record.Kind != Kind || decoder.Decode(&meta) != nil || meta.Version != metadataVersion ||
 		len(meta.ScopeDigest) != 64 || !workflow.ValidPagesPathPrefix(meta.PathPrefix) ||
 		!workflow.ValidPagesPublish(meta.Publish) || meta.Files < 1 || meta.Files > artifact.MaxFiles ||
-		meta.Bytes < 0 || meta.Bytes > artifact.MaxTotalBytes || meta.Attempt < 1 {
+		meta.Bytes < 0 || meta.Bytes > MaxSiteBytes || meta.Attempt < 1 {
 		return Deployment{}, fmt.Errorf("invalid pages deployment record %s", record.ID)
 	}
 	if scope != "" && meta.ScopeDigest != ScopeDigest(scope) {
@@ -603,7 +614,7 @@ func Open(ctx context.Context, store storage.Store, deployment Deployment) (*Sit
 		name := file.Name
 		if !fs.ValidPath(name) || name == "." || strings.ContainsRune(name, '\\') || files[name] != nil ||
 			file.Mode().IsDir() || (file.Method != zip.Store && file.Method != zip.Deflate) ||
-			file.UncompressedSize64 > artifact.MaxFileBytes || total+file.UncompressedSize64 > artifact.MaxTotalBytes {
+			file.UncompressedSize64 > artifact.MaxFileBytes || total+file.UncompressedSize64 > MaxSiteBytes {
 			return nil, fmt.Errorf("invalid pages archive entry %q", name)
 		}
 		total += file.UncompressedSize64
