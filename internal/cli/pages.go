@@ -33,6 +33,7 @@ func (app *application) pagesCommand() *cobra.Command {
 	}
 	list := &cobra.Command{
 		Use: "list", Short: "List the active Pages deployments of the workspace", Args: cobra.NoArgs,
+		Aliases: []string{"ls"},
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			effective, err := app.configure(cmd)
 			if err != nil {

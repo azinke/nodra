@@ -23,6 +23,8 @@ func TestCommandHelpDescriptionsAndWorkflowGroups(t *testing.T) {
 		{[]string{"cache", "remove", "--help"}, []string{"KEY", "--yes"}},
 		{[]string{"inspect", "--help"}, []string{"ATTEMPT-ID"}},
 		{[]string{"log", "prune", "--help"}, []string{"Expired", "--older-than", "--dry-run"}},
+		{[]string{"pages", "ls", "--help"}, []string{"list", "ls", "Pages"}},
+		{[]string{"secret", "ls", "--help"}, []string{"list", "ls", "--scope"}},
 	} {
 		t.Run(strings.Join(test.args, " "), func(t *testing.T) {
 			code, stdout, stderr := invocation(t, "", test.args...)
@@ -33,6 +35,20 @@ func TestCommandHelpDescriptionsAndWorkflowGroups(t *testing.T) {
 				if !strings.Contains(stdout, text) {
 					t.Errorf("help missing %q:\n%s", text, stdout)
 				}
+			}
+		})
+	}
+}
+
+func TestListAliasesRejectArguments(t *testing.T) {
+	for _, parent := range []string{"pages", "secret"} {
+		t.Run(parent, func(t *testing.T) {
+			code, stdout, stderr := invocation(t, "", parent, "ls", "unexpected", "--format", "json")
+			if code != 2 || stderr != "" {
+				t.Fatalf("unexpected argument accepted: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+			}
+			if doc := document(t, stdout, code); doc["command"] != "nod "+parent+" list" {
+				t.Fatalf("alias changed canonical command reporting: %v", doc)
 			}
 		})
 	}

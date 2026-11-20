@@ -107,6 +107,34 @@ func TestSecretSetAndListDoNotRevealValuesOrReadStoreForList(t *testing.T) {
 	}
 }
 
+func TestSecretListAliasPreservesScopeAndReporting(t *testing.T) {
+	dir := t.TempDir()
+	userConfig := filepath.Join(dir, "config.yaml")
+	for _, ref := range []secret.Ref{
+		{Scope: "release", Name: "token"},
+		{Scope: "default", Name: "other"},
+	} {
+		if err := settings.UpdateSecretInventory(userConfig, dir, ref, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store := newFakeSecretStore()
+	code, want, stderr := secretInvocation(t, store, nil, userConfig, "secret", "list", "--scope", "release", "--format", "json")
+	if code != 0 || stderr != "" {
+		t.Fatalf("secret list: code=%d stdout=%s stderr=%s", code, want, stderr)
+	}
+	code, got, stderr := secretInvocation(t, store, nil, userConfig, "secret", "ls", "--scope", "release", "--format", "json")
+	if code != 0 || stderr != "" || got != want {
+		t.Fatalf("secret ls differs from list: code=%d stdout=%s stderr=%s; want %s", code, got, stderr, want)
+	}
+	if doc := document(t, got, code); doc["command"] != "nod secret list" {
+		t.Fatalf("alias changed canonical command reporting: %v", doc)
+	}
+	if !strings.Contains(got, `"name":"token"`) || strings.Contains(got, `"name":"other"`) || store.resolveN != 0 {
+		t.Fatalf("alias did not preserve scoped inventory listing: %s", got)
+	}
+}
+
 func TestSecretCommandsRequireExplicitNoninteractiveConsent(t *testing.T) {
 	userConfig := filepath.Join(t.TempDir(), "config.yaml")
 	store := newFakeSecretStore()

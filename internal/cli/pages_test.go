@@ -111,6 +111,17 @@ func TestGitLabPagesJobPublicationFlag(t *testing.T) {
 		deployments[0].PathPrefix != "review" || deployments[0].Files != 1 {
 		t.Fatalf("unexpected Pages deployments: %+v", deployments)
 	}
+	code, want, stderr := logInvocation(t, dir, "pages", "list", "--workspace", dir, "--format", "json")
+	if code != 0 || stderr != "" {
+		t.Fatalf("pages list: code=%d stdout=%s stderr=%s", code, want, stderr)
+	}
+	code, got, stderr := logInvocation(t, dir, "pages", "ls", "--workspace", dir, "--format", "json")
+	if code != 0 || stderr != "" || got != want {
+		t.Fatalf("pages ls differs from list: code=%d stdout=%s stderr=%s; want %s", code, got, stderr, want)
+	}
+	if doc := document(t, got, code); doc["command"] != "nod pages list" {
+		t.Fatalf("alias changed canonical command reporting: %v", doc)
+	}
 	later := run("later", false)
 	if after := list(); !reflect.DeepEqual(after, deployments) {
 		t.Fatalf("run without --pages changed deployment: before=%+v after=%+v", deployments, after)

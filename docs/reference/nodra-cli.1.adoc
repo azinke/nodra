@@ -28,6 +28,7 @@ nod storage stats [OPTIONS]
 nod storage prune [OPTIONS]
 nod workspace prune [OPTIONS]
 nod pages list [OPTIONS]
+nod pages ls [OPTIONS]
 nod pages serve [OPTIONS]
 nod pages remove DEPLOYMENT-ID [OPTIONS]
 nod pages prune [OPTIONS]
@@ -37,6 +38,7 @@ nod config show [OPTIONS]
 nod config set KEY VALUE [OPTIONS]
 nod secret set NAME [OPTIONS]
 nod secret list [OPTIONS]
+nod secret ls [OPTIONS]
 nod secret remove NAME [OPTIONS]
 nod version [OPTIONS]
 nod --version
@@ -159,7 +161,7 @@ snapshots are independent: pruning one may make `inspect`, `graph`, or
 `artifact extract` unavailable even if related records remain. Dry-run output
 also counts abandoned temporary files eligible for cleanup.
 
-`pages list`::
+`pages list`, `pages ls`::
 Lists the active local Pages deployments of the workspace: the main site and
 each `path++_++prefix` deployment, with their run, job, size, and expiry.
 
@@ -205,7 +207,7 @@ use `nod config show --show-origin` to inspect the effective settings and their 
 `secret set NAME`::
 Stores a secret in the OS keyring.
 
-`secret list`::
+`secret list`, `secret ls`::
 Lists locally inventoried secret identifiers without reading the OS keyring.
 The inventory may not reflect the keyring's current contents.
 
@@ -447,7 +449,7 @@ With `log show`, open a scrollable viewer for the full
 log; requires interactive terminal input/output and text format.
 
 `--scope`::
-With `secret set`, `secret list`, or `secret remove`, select
+With `secret set`, `secret list` (or `ls`), or `secret remove`, select
 the secret scope; defaults to `default`.
 
 `--stdin`::

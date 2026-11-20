@@ -28,8 +28,9 @@ func (app *application) secretCommand() *cobra.Command {
 	set.Flags().Bool("yes", false, "Confirm overwrite and permit non-interactive input")
 	list := &cobra.Command{
 		Use: "list", Short: "List inventoried secret identifiers without reading the keyring",
-		Args: cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error { return app.secretList(cmd) },
+		Aliases: []string{"ls"},
+		Args:    cobra.NoArgs,
+		RunE:    func(cmd *cobra.Command, _ []string) error { return app.secretList(cmd) },
 	}
 	list.Flags().String("scope", "default", "Secret scope")
 	remove := &cobra.Command{
