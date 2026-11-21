@@ -85,7 +85,7 @@ open the private store and explicit `nod log prune` or `nod storage prune`.
 `nod log show` checks expiry without performing cleanup. Pruning also removes other expired
 records and unreferenced content; it is not limited to logs. The terminal clears
 successful job windows and retains failed job tails, with full output in the F2
-viewer or `nod log show ID`. Redacted display
+viewer (for the selected job in grouped views) or `nod log show ID`. Redacted display
 plans and run results share the content-addressed store; `nod graph` resolves
 the current plan, and `nod graph RUN-ID` renders a stored execution separately
 from normal run output. Jobs run in isolated attempt workspaces by default, with artifact

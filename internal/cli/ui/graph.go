@@ -95,8 +95,19 @@ func (reporter *Reporter) SetPlan(plan *engine.Plan) error {
 	reporter.graph = newRunGraph(plan)
 	if reporter.viewer != nil {
 		reporter.viewer.onKey = nil
+		reporter.viewer.onOpen = nil
+		reporter.viewer.jobSource = nil
 		if len(reporter.graph.groups) > 0 {
 			reporter.viewer.onKey = reporter.graph.navigate
+			reporter.viewer.onOpen = func() {
+				job := reporter.graph.selectedJob()
+				reporter.viewer.jobSource = func() (string, string) {
+					if job == nil {
+						return "", ""
+					}
+					return logKey(job.run.runID, job.id), job.id
+				}
+			}
 		}
 	}
 	return reporter.err

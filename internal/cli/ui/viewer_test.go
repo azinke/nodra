@@ -1,12 +1,16 @@
 package ui
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
 	"strings"
 	"testing"
 	"unicode/utf8"
+
+	"github.com/azinke/nodra/pkg/engine"
+	"github.com/azinke/nodra/pkg/workflow"
 )
 
 func testLogViewer(t *testing.T) *logViewer {
@@ -22,6 +26,104 @@ func testLogViewer(t *testing.T) *logViewer {
 		}
 	})
 	return v
+}
+
+func TestGroupedViewerShowsOnlySelectedJob(t *testing.T) {
+	v := testLogViewer(t)
+	reporter := &Reporter{
+		tty: true, viewer: v, format: "text",
+		options: Options{Stderr: io.Discard, WindowLines: 12},
+		jobs:    make(map[string]*jobView),
+	}
+	if err := reporter.SetPlan(graphPlan(t,
+		workflow.Job{ID: "build", Group: &workflow.Group{Name: "stage"}},
+		workflow.Job{ID: "test", Group: &workflow.Group{Name: "stage"}},
+		workflow.Job{ID: "pending", Group: &workflow.Group{Name: "stage"}},
+	)); err != nil {
+		t.Fatal(err)
+	}
+	child := graphForPlan(engine.PlanSnapshot{Jobs: []engine.JobSnapshot{{ID: "build"}}})
+	reporter.graph.jobs["build"].child = child
+	reporter.graph.cacheDescendants()
+	ctx := context.Background()
+	for _, event := range []engine.Event{
+		{Type: engine.EventRunStarted, RunID: "parent"},
+		{Type: engine.EventRunStarted, RunID: "child", ParentRunID: "parent", ParentJobID: "build"},
+	} {
+		if err := reporter.Emit(ctx, event); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write := func(id engine.JobIdentity, text string) {
+		t.Helper()
+		output, err := reporter.Output(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(output.Stdout, text); err != nil {
+			t.Fatal(err)
+		}
+	}
+	build, err := reporter.Output(ctx, engine.JobIdentity{RunID: "parent", JobID: "build", Attempt: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(build.Stdout, "parent "); err != nil {
+		t.Fatal(err)
+	}
+	write(engine.JobIdentity{RunID: "child", JobID: "build", Attempt: 1}, "child only\n")
+	write(engine.JobIdentity{RunID: "parent", JobID: "test", Attempt: 1}, "other job\n")
+	if _, err := io.WriteString(build.Stdout, "one"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(build.Stderr, "stderr\n"); err != nil {
+		t.Fatal(err)
+	}
+	write(engine.JobIdentity{RunID: "parent", JobID: "build", Attempt: 2}, "parent retry\n")
+
+	check := func(want []string, absent []string) {
+		t.Helper()
+		lines, err := v.Lines(120, 12)
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := strings.Join(lines, "\n")
+		for _, s := range want {
+			if !strings.Contains(text, s) {
+				t.Fatalf("viewer missing %q: %q", s, text)
+			}
+		}
+		for _, s := range absent {
+			if strings.Contains(text, s) {
+				t.Fatalf("viewer unexpectedly contains %q: %q", s, text)
+			}
+		}
+	}
+	viewerKeys(v, "\x1bOQ")
+	check([]string{"Select a job"}, []string{"parent one", "child only", "other job"})
+	viewerKeys(v, "\x1bOQ\x1b[B\x1bOQ")
+	check([]string{"parent one\n[build · attempt 1] stderr", "parent retry"}, []string{"child only", "other job"})
+	write(engine.JobIdentity{RunID: "parent", JobID: "build", Attempt: 2}, "live update\n")
+	check([]string{"live update"}, []string{"child only", "other job"})
+	viewerKeys(v, "\x1bOQ\x1b[B\x1bOQ")
+	check([]string{"child only"}, []string{"parent one", "parent retry", "other job"})
+	viewerKeys(v, "\x1bOQ\x1b[B\x1bOQ")
+	check([]string{"other job"}, []string{"parent one", "child only"})
+	viewerKeys(v, "\x1bOQ\x1b[B\x1bOQ")
+	check([]string{"Output: pending", "0-0/0"}, []string{"parent one", "child only", "other job"})
+
+	paths := make([]string, 0, len(v.jobPaths))
+	for _, path := range v.jobPaths {
+		paths = append(paths, path)
+	}
+	if err := v.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range paths {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("job spool still exists: %v", err)
+		}
+	}
 }
 
 func viewerKeys(v *logViewer, keys string) {

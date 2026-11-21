@@ -44,16 +44,17 @@ type Options struct {
 }
 
 type Reporter struct {
-	options      Options
-	format       string
-	tty          bool
-	color        bool
-	graph        *runGraph
-	stream       *streamWriter
-	viewerStream *streamWriter
-	viewer       *logViewer
-	viewing      bool
-	runID        string
+	options          Options
+	format           string
+	tty              bool
+	color            bool
+	graph            *runGraph
+	stream           *streamWriter
+	viewerStream     *viewerStreamState
+	viewerJobStreams map[string]*viewerStreamState
+	viewer           *logViewer
+	viewing          bool
+	runID            string
 
 	mu            sync.Mutex
 	err           error
@@ -86,11 +87,15 @@ type jobView struct {
 }
 
 type streamWriter struct {
-	reporter        *Reporter
-	job             *jobView
-	filter          termsafe.Filter
-	lineStart       bool
-	viewerLineStart bool
+	reporter    *Reporter
+	job         *jobView
+	filter      termsafe.Filter
+	lineStart   bool
+	viewerState *viewerStreamState
+}
+
+type viewerStreamState struct {
+	lineStart bool
 }
 
 const (
@@ -279,8 +284,8 @@ func (reporter *Reporter) Output(_ context.Context, identity engine.JobIdentity)
 	if reporter.tty {
 		job = reporter.ensureJob(identity)
 	}
-	stdout := &streamWriter{reporter: reporter, job: job, lineStart: true, viewerLineStart: true}
-	stderr := &streamWriter{reporter: reporter, job: job, lineStart: true, viewerLineStart: true}
+	stdout := &streamWriter{reporter: reporter, job: job, lineStart: true, viewerState: &viewerStreamState{lineStart: true}}
+	stderr := &streamWriter{reporter: reporter, job: job, lineStart: true, viewerState: &viewerStreamState{lineStart: true}}
 	return engine.JobOutput{Stdout: stdout, Stderr: stderr}, nil
 }
 
@@ -707,7 +712,11 @@ func (reporter *Reporter) displayLines() []string {
 		}
 		lines = append(lines, reporter.graph.runLines(reporter, false)...)
 		if reporter.viewer != nil {
-			lines = append(lines, "F2  Full output")
+			if len(reporter.graph.groups) > 0 {
+				lines = append(lines, "F2  Selected job output")
+			} else {
+				lines = append(lines, "F2  Full output")
+			}
 		}
 		return lines
 	}
@@ -870,6 +879,12 @@ func (writer *streamWriter) Write(data []byte) (int, error) {
 		}
 	} else if reporter.tty {
 		var full strings.Builder
+		grouped := reporter.graph != nil && len(reporter.graph.groups) > 0
+		key := logKey(writer.job.identity.RunID, writer.job.identity.JobID)
+		previous := reporter.viewerStream
+		if grouped {
+			previous = reporter.viewerJobStreams[key]
+		}
 		for _, value := range data {
 			safe, ok := writer.sanitize(value)
 			if !ok {
@@ -880,20 +895,30 @@ func (writer *streamWriter) Write(data []byte) (int, error) {
 			}
 			writer.consumeSafe(safe)
 			if reporter.viewer != nil && (safe >= 0x20 && safe != 0x7f || safe == '\n' || safe == '\t') {
-				if previous := reporter.viewerStream; previous != nil && previous != writer && !previous.viewerLineStart {
+				if previous != nil && previous != writer.viewerState && !previous.lineStart {
 					full.WriteByte('\n')
-					previous.viewerLineStart = true
+					previous.lineStart = true
 				}
-				reporter.viewerStream = writer
-				if writer.viewerLineStart {
+				previous = writer.viewerState
+				if writer.viewerState.lineStart {
 					fmt.Fprintf(&full, "[%s · attempt %d] ", safeInline(writer.job.identity.JobID), writer.job.identity.Attempt)
 				}
 				full.WriteByte(safe)
-				writer.viewerLineStart = safe == '\n'
+				writer.viewerState.lineStart = safe == '\n'
 			}
 		}
 		if reporter.viewer != nil && full.Len() > 0 {
-			_, err := reporter.viewer.Write([]byte(full.String()))
+			var err error
+			if grouped {
+				if reporter.viewerJobStreams == nil {
+					reporter.viewerJobStreams = make(map[string]*viewerStreamState)
+				}
+				reporter.viewerJobStreams[key] = previous
+				err = reporter.viewer.writeJob(key, []byte(full.String()))
+			} else {
+				reporter.viewerStream = previous
+				_, err = reporter.viewer.Write([]byte(full.String()))
+			}
 			reporter.recordError(err)
 		}
 		if reporter.err == nil && !reporter.options.Quiet {

@@ -154,6 +154,21 @@ func (graph *runGraph) groupRow(index int, interactive bool) (*graphGroup, int) 
 	return nil, -1
 }
 
+func (graph *runGraph) selectedJob() *graphJob {
+	group, index := graph.groupRow(graph.cursor, true)
+	if group == nil || index < 0 {
+		return nil
+	}
+	root, nested := group.entry(index)
+	if root < 0 {
+		return nil
+	}
+	if nested != nil {
+		return nested.job
+	}
+	return group.jobs[root]
+}
+
 func (graph *runGraph) navigate(key string) {
 	total := graph.groupRowCount(true)
 	if total == 0 {

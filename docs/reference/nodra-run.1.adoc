@@ -48,7 +48,7 @@ children are not rendered. Navigation keeps the selected viewport stable as job
 statuses change instead of continuing to follow running jobs automatically.
 Stage groups show membership, not execution barriers: explicit `needs` still
 controls eligibility independently of stage grouping. Grouped live views show
-status rows rather than inline log tails; use F2 for full output.
+status rows rather than inline log tails; select a job and use F2 for its full output.
 Final summaries retain failed-job output and log commands.
 Run status rows omit dependency lists; use
 xref:nodra-inspect.1.adoc[NODRA-INSPECT(1)] for job details or
@@ -77,9 +77,11 @@ Run 8cffec788e: failed
   ○  publish  Blocked by test
 ----
 
-While a run is active, `F2` opens full output in a separate scrollable terminal
-screen. Arrow keys, Page Up/Down, Home/End navigate; `F2`, `q`, or Esc returns to
-the run. Output is spooled to a private temporary file, not retained unboundedly
+While a run is active, `F2` opens output in a separate scrollable terminal
+screen. In grouped views it shows only the selected job, including its attempts;
+select a job rather than a stage header. Other views show all job output.
+Arrow keys, Page Up/Down, Home/End navigate; `F2`, `q`, or Esc returns to
+the run. Output is spooled to private temporary files, not retained unboundedly
 in memory; the spool is removed and terminal input restored on completion.
 This viewer requires supported terminal input/output and is disabled by
 `--non-interactive`, `--quiet`, `--verbose`, and JSON output. Runs still exit

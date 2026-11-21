@@ -21,6 +21,8 @@ import (
 type logViewer struct {
 	file        *os.File
 	path        string
+	jobPaths    map[string]string
+	jobSource   func() (string, string)
 	fd          int
 	state       *term.State
 	active      bool
@@ -34,6 +36,7 @@ type logViewer struct {
 	follow      bool
 	revision    uint64
 	onKey       func(string)
+	onOpen      func()
 }
 
 func newLogViewer(input io.Reader) (*logViewer, error) {
@@ -69,6 +72,31 @@ func (v *logViewer) Write(p []byte) (int, error) {
 		return 0, os.ErrClosed
 	}
 	return v.file.Write(p)
+}
+
+func (v *logViewer) writeJob(key string, p []byte) error {
+	if v.closed {
+		return os.ErrClosed
+	}
+	if v.jobPaths == nil {
+		v.jobPaths = make(map[string]string)
+	}
+	path := v.jobPaths[key]
+	var file *os.File
+	var err error
+	if path == "" {
+		file, err = os.CreateTemp(filepath.Dir(v.path), ".viewer-job-*")
+		if err == nil {
+			path = file.Name()
+			v.jobPaths[key] = path
+		}
+	} else {
+		file, err = os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0600)
+	}
+	if err != nil {
+		return err
+	}
+	return errors.Join(writeFull(file, p), file.Close())
 }
 
 func (v *logViewer) Active() bool { return v.active }
@@ -116,6 +144,10 @@ func (v *logViewer) key(b byte) {
 		switch seq {
 		case "\x1bOQ", "\x1b[12~":
 			v.active = !v.active
+			if v.active && v.onOpen != nil {
+				v.onOpen()
+				v.top, v.total, v.follow = 0, 0, true
+			}
 			v.revision++
 		case "\x1b[A", "\x1b[B", "\x1b[5~", "\x1b[6~", "\x1b[H", "\x1b[F", "\x1b[1~", "\x1b[4~", "\x1b[7~", "\x1b[8~", "\x1bOH", "\x1bOF":
 			if v.active {
@@ -205,11 +237,31 @@ func (v *logViewer) Lines(width, height int) ([]string, error) {
 	width, height = min(width, 4096), min(height, 10000)
 	rows := height - 1
 	v.page = max(1, rows)
-	info, err := v.file.Stat()
+	file := v.file
+	title := "Full output"
+	if v.jobSource != nil {
+		key, name := v.jobSource()
+		if name == "" {
+			return []string{viewerClip("Select a job to view its output  F2/Esc/q close", width)}, nil
+		}
+		title = "Output: " + safeInline(name)
+		path := v.jobPaths[key]
+		if path == "" {
+			v.total, v.top = 0, 0
+			return []string{viewerClip(title+"  0-0/0  F2/Esc/q close", width)}, nil
+		}
+		var err error
+		file, err = os.Open(path)
+		if err != nil {
+			return nil, err
+		}
+		defer file.Close()
+	}
+	info, err := file.Stat()
 	if err != nil {
 		return nil, err
 	}
-	reader := bufio.NewReader(&filteredViewerReader{reader: bufio.NewReader(io.NewSectionReader(v.file, 0, info.Size()))})
+	reader := bufio.NewReader(&filteredViewerReader{reader: bufio.NewReader(io.NewSectionReader(file, 0, info.Size()))})
 	selected := make([]string, 0, rows)
 	var line strings.Builder
 	total, ringStart := 0, 0
@@ -273,7 +325,7 @@ func (v *logViewer) Lines(width, height int) ([]string, error) {
 		v.top = last
 		return v.Lines(width, height)
 	}
-	header := fmt.Sprintf("Full output  %d-%d/%d  ↑↓ PgUp/PgDn Home/End  F2/Esc/q close", min(total, v.top+1), min(total, v.top+rows), total)
+	header := fmt.Sprintf("%s  %d-%d/%d  ↑↓ PgUp/PgDn Home/End  F2/Esc/q close", title, min(total, v.top+1), min(total, v.top+rows), total)
 	header = viewerClip(header, width)
 	return append([]string{header}, selected...), nil
 }
@@ -298,7 +350,11 @@ func (v *logViewer) Close() error {
 	if v.state != nil {
 		restore = term.Restore(v.fd, v.state)
 	}
-	return errors.Join(restore, v.file.Close(), os.Remove(v.path))
+	result := errors.Join(restore, v.file.Close(), os.Remove(v.path))
+	for _, path := range v.jobPaths {
+		result = errors.Join(result, os.Remove(path))
+	}
+	return result
 }
 
 // ViewLog displays a complete log in an alternate screen until closed or cancelled.
