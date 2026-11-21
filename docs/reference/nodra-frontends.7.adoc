@@ -326,7 +326,7 @@ as jobs; executable jobs must still use supported keywords after inheritance.
 |Local capabilities |Routing, selection, inline steps, child runs, hooks, secrets and coverage below.
 |Local capabilities (opt-in) |Pages deployment with `--pages`, served by `nod pages serve`.
 |Service-gated |Release publication, identity issuance/federation, DAST and external secrets.
-|Unsupported |Component contexts, `run`-step inputs, other custom YAML tags and hosted retry categories.
+|Unsupported |Component contexts, `run`-step inputs, other custom YAML tags and hosted-only retry categories.
 |===
 
 The root `retry` and `timeout` keywords, `default:variables`, and rule
@@ -487,8 +487,13 @@ The final attempt determines job and dependency outcomes. Retry selectors are
 ORed: `exit++_++codes` can be combined with `when`; local `always` covers script
 failures and action timeouts. Retries are additional attempts, stop at the
 configured maximum, and do not retry output/preflight failures or cancellation.
-GitLab failure reasons requiring hosted runner state are diagnosed as
-unsupported.
+`runner++_++system++_++failure` retries failures classified by Nodra as local
+runner system failures (such as artifact transfer or Pages deployment
+failures). It does not cover all GitLab-hosted runner failures, and backend
+infrastructure errors are not retried. `stuck++_++or++_++timeout++_++failure`
+retries local action timeouts; hosted jobs stuck waiting for a runner have no
+local equivalent. Other GitLab failure reasons requiring hosted runner state
+are diagnosed as unsupported.
 
 Manual jobs are not auto-approved and commands do not prompt. The
 `manual++_++confirmation` message is display metadata shown in text plan/status

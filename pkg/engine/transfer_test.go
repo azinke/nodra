@@ -575,6 +575,50 @@ func TestArtifactRestoreFailureFailsConsumerAsRunnerSystemFailure(t *testing.T) 
 	}
 }
 
+type transientArtifacts struct {
+	*memoryFiles
+	restores int
+}
+
+func (files *transientArtifacts) RestoreArtifacts(ctx context.Context, producer JobIdentity, root string) error {
+	files.restores++
+	if files.restores == 1 {
+		return errors.New("temporary artifact restore failure")
+	}
+	return files.memoryFiles.RestoreArtifacts(ctx, producer, root)
+}
+
+func TestRunnerSystemFailureRetryRestoresArtifactsBeforeExecuting(t *testing.T) {
+	executed := 0
+	backend := scriptBackend{scripts: map[string]func(string, int) (int, error){
+		"build": func(root string, _ int) (int, error) { writeFile(t, root, "out/app", "binary"); return 0, nil },
+		"test": func(root string, _ int) (int, error) {
+			executed++
+			_, err := os.Stat(filepath.Join(root, "out/app"))
+			return 0, err
+		},
+	}}
+	files := &transientArtifacts{memoryFiles: newMemoryFiles()}
+	runner, err := New(Options{
+		Backends: map[string]Backend{"fake": backend}, Workspaces: newFakeWorkspaces(t), Files: files,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := runTransfer(t, runner, newWorkflow(t,
+		workflow.Job{ID: "build", Action: workflow.Command{Path: "build"}, Artifacts: &workflow.ArtifactSpec{Paths: []string{"out/"}}},
+		workflow.Job{ID: "test", Action: workflow.Command{Path: "test"},
+			Dependencies: []workflow.Dependency{{JobID: "build", Condition: workflow.OnSuccess}},
+			Artifacts:    &workflow.ArtifactSpec{Producers: []string{"build"}}, Retries: 1,
+			RetryPolicy: &workflow.RetryPolicy{When: []workflow.FailureKind{workflow.FailureRunnerSystem}}},
+	))
+	job := result.Jobs[slices.IndexFunc(result.Jobs, func(job JobRunResult) bool { return job.JobID == "test" })]
+	if result.Outcome != OutcomeSuccess || job.Status != StatusSuccess || len(job.Attempts) != 2 ||
+		job.Attempts[0].FailureKind != workflow.FailureRunnerSystem || files.restores != 2 || executed != 1 {
+		t.Fatalf("outcome = %s, test = %#v, restores = %d, executions = %d", result.Outcome, job, files.restores, executed)
+	}
+}
+
 // busyBackend reports that its container could not be confirmed stopped.
 type busyBackend struct{ scriptBackend }
 

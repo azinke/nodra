@@ -360,6 +360,45 @@ job:
 	}
 }
 
+func TestRunnerSystemFailureRetryPolicy(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, ".gitlab-ci.yml", `system:
+  script: echo x
+  retry: {max: 2, when: runner_system_failure}
+combined:
+  script: echo x
+  retry: {max: 1, when: [script_failure, runner_system_failure, stuck_or_timeout_failure, runner_system_failure, job_execution_timeout], exit_codes: [17]}
+stuck:
+  script: echo x
+  retry: {max: 1, when: stuck_or_timeout_failure}
+disabled:
+  script: echo x
+  retry: {max: 0, when: [runner_system_failure]}
+`)
+	result := load(t, root, ".gitlab-ci.yml")
+	if len(result.Diagnostics) != 0 {
+		t.Fatal(result.Diagnostics)
+	}
+	tests := []struct {
+		id      string
+		retries int
+		policy  *workflow.RetryPolicy
+	}{
+		{"system", 2, &workflow.RetryPolicy{When: []workflow.FailureKind{workflow.FailureRunnerSystem}}},
+		{"combined", 1, &workflow.RetryPolicy{
+			When: []workflow.FailureKind{workflow.FailureScript, workflow.FailureRunnerSystem, workflow.FailureJobTimeout}, ExitCodes: []int{17},
+		}},
+		{"stuck", 1, &workflow.RetryPolicy{When: []workflow.FailureKind{workflow.FailureJobTimeout}}},
+		{"disabled", 0, nil},
+	}
+	for _, test := range tests {
+		job, ok := result.Workflow.Job(test.id)
+		if !ok || job.Retries != test.retries || !reflect.DeepEqual(job.RetryPolicy, test.policy) {
+			t.Errorf("%s retries = %d, policy = %#v, found %t", test.id, job.Retries, job.RetryPolicy, ok)
+		}
+	}
+}
+
 func TestManualConfirmationDoesNotImposeAnUnspecifiedLengthLimit(t *testing.T) {
 	root := t.TempDir()
 	message := strings.Repeat("x", 300)

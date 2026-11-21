@@ -241,10 +241,15 @@ func retryPolicy(value any) (int, *workflow.RetryPolicy, error) {
 				policy.When = append(policy.When, workflow.FailureScript)
 				seen[workflow.FailureScript] = true
 			}
-		case "job_execution_timeout":
+		case "job_execution_timeout", "stuck_or_timeout_failure":
 			if !seen[workflow.FailureJobTimeout] {
 				policy.When = append(policy.When, workflow.FailureJobTimeout)
 				seen[workflow.FailureJobTimeout] = true
+			}
+		case "runner_system_failure":
+			if !seen[workflow.FailureRunnerSystem] {
+				policy.When = append(policy.When, workflow.FailureRunnerSystem)
+				seen[workflow.FailureRunnerSystem] = true
 			}
 		default:
 			return 0, nil, fmt.Errorf("retry:when %q requires hosted runner failure information not available to local backends", reason)

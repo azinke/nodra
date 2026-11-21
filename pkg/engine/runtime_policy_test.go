@@ -158,6 +158,22 @@ func TestRetryPolicyMatchesFailureKindOrExitCode(t *testing.T) {
 	}
 }
 
+func TestRunnerSystemFailureRetryDoesNotRetryScriptFailure(t *testing.T) {
+	backend := resultBackend{run: func(context.Context, JobInvocation) (JobResult, error) {
+		return JobResult{ExitCode: 1}, nil
+	}}
+	runner := newTestEngine(t, backend)
+	graph := newWorkflow(t, workflow.Job{
+		ID: "build", Action: workflow.Command{Path: "build"}, Retries: 1,
+		RetryPolicy: &workflow.RetryPolicy{When: []workflow.FailureKind{workflow.FailureRunnerSystem}},
+	})
+	result, err := runner.Run(context.Background(), plan(t, runner, graph), RunOptions{})
+	if err != nil || result.Outcome != OutcomeFailed || len(result.Jobs[0].Attempts) != 1 ||
+		result.Jobs[0].Attempts[0].FailureKind != workflow.FailureScript {
+		t.Fatalf("script failure result = %#v, %v", result, err)
+	}
+}
+
 func TestRetryPolicyClassifiesTimeoutWithoutMagicExitInference(t *testing.T) {
 	backend := resultBackend{run: func(_ context.Context, invocation JobInvocation) (JobResult, error) {
 		if invocation.Attempt == 1 {
