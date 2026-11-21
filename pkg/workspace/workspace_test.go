@@ -100,7 +100,7 @@ func TestConcurrentAttemptsAreIsolated(t *testing.T) {
 				return
 			}
 			paths[i] = ws.Path()
-			errs <- os.WriteFile(filepath.Join(ws.Path(), "dir", "file.txt"), []byte(fmt.Sprint(i)), 0644)
+			errs <- os.WriteFile(filepath.Join(ws.Path(), "dir", "file.txt"), fmt.Append(nil, i), 0644)
 		}()
 	}
 	wg.Wait()

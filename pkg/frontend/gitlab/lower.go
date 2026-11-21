@@ -75,6 +75,189 @@ func isTopLevelKeyword(config map[string]any, key string) bool {
 	}
 }
 
+func validateTopLevelKeywords(config map[string]any) []workflow.Diagnostic {
+	for key := range config {
+		if isTopLevelKeyword(config, key) {
+			if key == "$schema" {
+				if _, ok := config[key].(string); !ok {
+					return []workflow.Diagnostic{diagnostic("gitlab.schema.invalid", "$schema must be a string", "")}
+				}
+			}
+			continue
+		}
+		if knownUnsupportedTopLevelKeywords[key] {
+			return []workflow.Diagnostic{diagnostic("gitlab.keyword.unsupported", fmt.Sprintf("top-level GitLab keyword %q is not supported", key), "")}
+		}
+		if topLevelSpecialJobs[key] {
+			return []workflow.Diagnostic{diagnostic("gitlab.keyword.unsupported", "top-level pages is a GitLab Pages job whose semantics are not supported", key)}
+		}
+		if strings.HasPrefix(key, ".") || configMap(config[key]) != nil {
+			continue
+		}
+		return []workflow.Diagnostic{diagnostic("gitlab.keyword.unknown", fmt.Sprintf("unknown top-level GitLab keyword %q", key), "")}
+	}
+	return nil
+}
+
+type resolvedJobs struct {
+	raw      map[string]map[string]any
+	resolved map[string]map[string]any
+	names    []string
+}
+
+type workflowLowering struct {
+	variables          map[string]variable
+	yamlVariables      map[string]variable
+	predefinedPipeline map[string]string
+	policies           workflow.Policies
+}
+
+func resolveJobs(config map[string]any) (*resolvedJobs, []workflow.Diagnostic) {
+	rawJobs := make(map[string]map[string]any)
+	for name, value := range config {
+		if isTopLevelKeyword(config, name) {
+			if err := validateMatrixExpressionPlacement(value); err != nil {
+				return nil, []workflow.Diagnostic{diagnostic("gitlab.matrix.invalid", err.Error(), "")}
+			}
+			continue
+		}
+		job := configMap(value)
+		if job == nil && !strings.HasPrefix(name, ".") {
+			return nil, []workflow.Diagnostic{diagnostic("gitlab.job.invalid", fmt.Sprintf("job %q must be a mapping", name), name)}
+		}
+		rawJobs[name] = job
+	}
+	if len(rawJobs) == 0 {
+		return nil, []workflow.Diagnostic{diagnostic("gitlab.jobs.empty", "configuration does not define any jobs", "")}
+	}
+
+	resolved := make(map[string]map[string]any, len(rawJobs))
+	resolutionCache := make(map[string]jobResolution, len(rawJobs))
+	for name := range rawJobs {
+		if strings.HasPrefix(name, ".") {
+			continue
+		}
+		job, err := resolveJob(name, rawJobs, resolutionCache, make(map[string]bool), 0)
+		if err != nil {
+			return nil, []workflow.Diagnostic{diagnostic("gitlab.extends.invalid", err.Error(), name)}
+		}
+		for key := range job.config {
+			if !jobKeywords[key] && !knownUnsupportedJobKeywords[key] {
+				return nil, []workflow.Diagnostic{diagnostic("gitlab.keyword.unknown", fmt.Sprintf("unknown keyword %q in job %q", key, name), name)}
+			}
+			if knownUnsupportedJobKeywords[key] {
+				return nil, []workflow.Diagnostic{diagnostic("gitlab.keyword.unsupported", fmt.Sprintf("job keyword %q is not supported in this milestone", key), name)}
+			}
+		}
+		if _, err := parseServices(job.config["services"]); err != nil {
+			return nil, []workflow.Diagnostic{diagnostic("gitlab.job.invalid", err.Error(), name)}
+		}
+		if err := matrixPlacementError(name); err != nil {
+			return nil, []workflow.Diagnostic{diagnostic("gitlab.matrix.invalid", err.Error(), name)}
+		}
+		if err := validateMatrixExpressionPlacement(job.config); err != nil {
+			return nil, []workflow.Diagnostic{diagnostic("gitlab.matrix.invalid", err.Error(), name)}
+		}
+		resolved[name] = job.config
+	}
+	names := make([]string, 0, len(rawJobs))
+	for name := range rawJobs {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	return &resolvedJobs{raw: rawJobs, resolved: resolved, names: names}, nil
+}
+
+func lowerWorkflow(
+	config map[string]any,
+	globalVariables map[string]variable,
+	supplied map[string]variable,
+	suppliedVariables map[string]string,
+	workspace string,
+	invocation engine.InvocationContext,
+	repositoryIndex func() (*repositoryIndex, error),
+	globChecks *pathglob.Budget,
+	metadata *lowerMetadata,
+) (*workflowLowering, []workflow.Diagnostic) {
+	result := &workflowLowering{
+		variables:     cloneVariables(globalVariables),
+		yamlVariables: cloneVariables(globalVariables),
+	}
+	if workflowConfig := configMap(config["workflow"]); workflowConfig != nil {
+		if rawAutoCancel, exists := workflowConfig["auto_cancel"]; exists {
+			policy, err := autoCancelPolicy(rawAutoCancel, true)
+			if err != nil {
+				return nil, []workflow.Diagnostic{diagnostic("gitlab.workflow.invalid", err.Error(), "")}
+			}
+			result.policies.AutoCancel = policy
+		}
+	}
+	for key, value := range supplied {
+		result.variables[key] = value
+	}
+	result.predefinedPipeline = pipelineDefaults(suppliedVariables, metadata.predefined)
+	for key, value := range result.predefinedPipeline {
+		if _, exists := result.variables[key]; !exists {
+			result.variables[key] = variable{value: value, expand: false}
+		}
+	}
+	workflowEnv := rawVariables(result.variables)
+	if value := configMap(config["workflow"]); value != nil {
+		if rules, exists := value["rules"]; exists {
+			matched, ruleVariables, ruleAutoCancel, err := evaluateRules(rules.([]any), workflowEnv, workspace, invocation, repositoryIndex, globChecks)
+			if err != nil {
+				return nil, []workflow.Diagnostic{diagnostic("gitlab.workflow.rules", err.Error(), "")}
+			}
+			if !matched {
+				return nil, []workflow.Diagnostic{diagnostic("gitlab.workflow.excluded", "workflow rules exclude this pipeline", "")}
+			}
+			for key, variable := range ruleVariables {
+				result.variables[key] = variable
+				result.yamlVariables[key] = variable
+			}
+			for key, variable := range supplied {
+				result.variables[key] = variable
+			}
+			if ruleAutoCancel != nil {
+				if result.policies.AutoCancel == (workflow.AutoCancelPolicy{}) {
+					result.policies.AutoCancel = workflow.AutoCancelPolicy{
+						OnNewCommit:  workflow.AutoCancelConservative,
+						OnJobFailure: workflow.AutoCancelOnJobFailureNone,
+					}
+				}
+				if ruleAutoCancel.OnNewCommit != "" {
+					result.policies.AutoCancel.OnNewCommit = ruleAutoCancel.OnNewCommit
+				}
+				if ruleAutoCancel.OnJobFailure != "" {
+					result.policies.AutoCancel.OnJobFailure = ruleAutoCancel.OnJobFailure
+				}
+			}
+		}
+		if name, ok := value["name"].(string); ok {
+			workflowEnv, err := resolveVariables(result.variables, false)
+			if err != nil {
+				return nil, []workflow.Diagnostic{diagnostic("gitlab.variables.invalid", err.Error(), "")}
+			}
+			expanded, err := expandWorkflowName(name, workflowEnv)
+			if err != nil {
+				return nil, []workflow.Diagnostic{diagnostic("gitlab.workflow.invalid", err.Error(), "")}
+			}
+			name = strings.TrimSpace(expanded)
+			for index, offset := 0, 0; offset < len(name); index++ {
+				if index == 255 {
+					name = name[:offset]
+					break
+				}
+				_, width := utf8.DecodeRuneInString(name[offset:])
+				offset += width
+			}
+			metadata.name = name
+		}
+	}
+	return result, nil
+}
+
 type lowerMetadata struct {
 	name       string
 	baseIDs    map[string]string
@@ -99,25 +282,8 @@ func lower(
 	shell string,
 	metadata *lowerMetadata,
 ) ([]workflow.Job, []workflow.Diagnostic) {
-	for key := range config {
-		if isTopLevelKeyword(config, key) {
-			if key == "$schema" {
-				if _, ok := config[key].(string); !ok {
-					return nil, []workflow.Diagnostic{diagnostic("gitlab.schema.invalid", "$schema must be a string", "")}
-				}
-			}
-			continue
-		}
-		if knownUnsupportedTopLevelKeywords[key] {
-			return nil, []workflow.Diagnostic{diagnostic("gitlab.keyword.unsupported", fmt.Sprintf("top-level GitLab keyword %q is not supported", key), "")}
-		}
-		if topLevelSpecialJobs[key] {
-			return nil, []workflow.Diagnostic{diagnostic("gitlab.keyword.unsupported", "top-level pages is a GitLab Pages job whose semantics are not supported", key)}
-		}
-		if strings.HasPrefix(key, ".") || configMap(config[key]) != nil {
-			continue
-		}
-		return nil, []workflow.Diagnostic{diagnostic("gitlab.keyword.unknown", fmt.Sprintf("unknown top-level GitLab keyword %q", key), "")}
+	if diagnostics := validateTopLevelKeywords(config); len(diagnostics) > 0 {
+		return nil, diagnostics
 	}
 
 	defaults := configMap(config["default"])
@@ -176,141 +342,29 @@ func lower(
 		return nil, []workflow.Diagnostic{diagnostic("gitlab.workflow.invalid", err.Error(), "")}
 	}
 
-	rawJobs := make(map[string]map[string]any)
-	for name, value := range config {
-		if isTopLevelKeyword(config, name) {
-			// Hidden keys are only templates; jobs are checked once resolved.
-			if err := validateMatrixExpressionPlacement(value); err != nil {
-				return nil, []workflow.Diagnostic{diagnostic("gitlab.matrix.invalid", err.Error(), "")}
-			}
-			continue
-		}
-		job := configMap(value)
-		if job == nil && !strings.HasPrefix(name, ".") {
-			return nil, []workflow.Diagnostic{diagnostic("gitlab.job.invalid", fmt.Sprintf("job %q must be a mapping", name), name)}
-		}
-		rawJobs[name] = job
+	jobSet, diagnostics := resolveJobs(config)
+	if len(diagnostics) > 0 {
+		return nil, diagnostics
 	}
-	if len(rawJobs) == 0 {
-		return nil, []workflow.Diagnostic{diagnostic("gitlab.jobs.empty", "configuration does not define any jobs", "")}
-	}
+	rawJobs, resolved, names := jobSet.raw, jobSet.resolved, jobSet.names
 
-	resolved := make(map[string]map[string]any, len(rawJobs))
-	resolutionCache := make(map[string]jobResolution, len(rawJobs))
-	for name := range rawJobs {
-		if strings.HasPrefix(name, ".") {
-			continue
-		}
-		job, err := resolveJob(name, rawJobs, resolutionCache, make(map[string]bool), 0)
-		if err != nil {
-			return nil, []workflow.Diagnostic{diagnostic("gitlab.extends.invalid", err.Error(), name)}
-		}
-		for key := range job.config {
-			if !jobKeywords[key] && !knownUnsupportedJobKeywords[key] {
-				return nil, []workflow.Diagnostic{diagnostic("gitlab.keyword.unknown", fmt.Sprintf("unknown keyword %q in job %q", key, name), name)}
-			}
-			if knownUnsupportedJobKeywords[key] {
-				return nil, []workflow.Diagnostic{diagnostic("gitlab.keyword.unsupported", fmt.Sprintf("job keyword %q is not supported in this milestone", key), name)}
-			}
-		}
-		if _, err := parseServices(job.config["services"]); err != nil {
-			return nil, []workflow.Diagnostic{diagnostic("gitlab.job.invalid", err.Error(), name)}
-		}
-		if err := matrixPlacementError(name); err != nil {
-			return nil, []workflow.Diagnostic{diagnostic("gitlab.matrix.invalid", err.Error(), name)}
-		}
-		if err := validateMatrixExpressionPlacement(job.config); err != nil {
-			return nil, []workflow.Diagnostic{diagnostic("gitlab.matrix.invalid", err.Error(), name)}
-		}
-		resolved[name] = job.config
+	workflowState, diagnostics := lowerWorkflow(
+		config, globalVariables, supplied, suppliedVariables, workspace,
+		invocation, repositoryIndex, globChecks, metadata,
+	)
+	if len(diagnostics) > 0 {
+		return nil, diagnostics
 	}
-	names := make([]string, 0, len(rawJobs))
-	for name := range rawJobs {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-
-	workflowVariables := cloneVariables(globalVariables)
-	yamlWorkflowVariables := cloneVariables(globalVariables)
-	workflowPolicies := workflow.Policies{}
-	if workflowConfig := configMap(config["workflow"]); workflowConfig != nil {
-		if rawAutoCancel, exists := workflowConfig["auto_cancel"]; exists {
-			policy, err := autoCancelPolicy(rawAutoCancel, true)
-			if err != nil {
-				return nil, []workflow.Diagnostic{diagnostic("gitlab.workflow.invalid", err.Error(), "")}
-			}
-			workflowPolicies.AutoCancel = policy
-		}
-	}
-	for key, value := range supplied {
-		workflowVariables[key] = value
-	}
-	predefinedPipeline := pipelineDefaults(suppliedVariables, metadata.predefined)
-	for key, value := range predefinedPipeline {
-		if _, exists := workflowVariables[key]; !exists {
-			workflowVariables[key] = variable{value: value, expand: false}
-		}
-	}
-	workflowEnv := rawVariables(workflowVariables)
-	if value := configMap(config["workflow"]); value != nil {
-		if rules, exists := value["rules"]; exists {
-			matched, ruleVariables, ruleAutoCancel, err := evaluateRules(rules.([]any), workflowEnv, workspace, invocation, repositoryIndex, globChecks)
-			if err != nil {
-				return nil, []workflow.Diagnostic{diagnostic("gitlab.workflow.rules", err.Error(), "")}
-			}
-			if !matched {
-				return nil, []workflow.Diagnostic{diagnostic("gitlab.workflow.excluded", "workflow rules exclude this pipeline", "")}
-			}
-			for key, variable := range ruleVariables {
-				workflowVariables[key] = variable
-				yamlWorkflowVariables[key] = variable
-			}
-			for key, variable := range supplied {
-				workflowVariables[key] = variable
-			}
-			if ruleAutoCancel != nil {
-				if workflowPolicies.AutoCancel == (workflow.AutoCancelPolicy{}) {
-					workflowPolicies.AutoCancel = workflow.AutoCancelPolicy{
-						OnNewCommit:  workflow.AutoCancelConservative,
-						OnJobFailure: workflow.AutoCancelOnJobFailureNone,
-					}
-				}
-				if ruleAutoCancel.OnNewCommit != "" {
-					workflowPolicies.AutoCancel.OnNewCommit = ruleAutoCancel.OnNewCommit
-				}
-				if ruleAutoCancel.OnJobFailure != "" {
-					workflowPolicies.AutoCancel.OnJobFailure = ruleAutoCancel.OnJobFailure
-				}
-			}
-		}
-		if name, ok := value["name"].(string); ok {
-			workflowEnv, err = resolveVariables(workflowVariables, false)
-			if err != nil {
-				return nil, []workflow.Diagnostic{diagnostic("gitlab.variables.invalid", err.Error(), "")}
-			}
-			expanded, err := expandWorkflowName(name, workflowEnv)
-			if err != nil {
-				return nil, []workflow.Diagnostic{diagnostic("gitlab.workflow.invalid", err.Error(), "")}
-			}
-			name = strings.TrimSpace(expanded)
-			for index, offset := 0, 0; offset < len(name); index++ {
-				if index == 255 {
-					name = name[:offset]
-					break
-				}
-				_, width := utf8.DecodeRuneInString(name[offset:])
-				offset += width
-			}
-			metadata.name = name
-		}
-	}
+	workflowVariables := workflowState.variables
+	yamlWorkflowVariables := workflowState.yamlVariables
+	predefinedPipeline := workflowState.predefinedPipeline
+	workflowPolicies := workflowState.policies
 
 	stageIndex := make(map[string]int, len(stages))
 	for i, name := range stages {
 		stageIndex[name] = i
 	}
 	var included []workflow.Job
-	includedNames := make(map[string]bool)
 	baseIDs := make(map[string]string)
 	metadata.baseIDs = baseIDs
 	jobRules := make(map[string]ruleResult)
@@ -597,7 +651,6 @@ func lower(
 			extras.Retries, extras.RetryPolicy, extras.Delay, extras.ResourceGroup = retries, retry, delay, resourceGroup
 			extras.Interruptible, extras.Artifacts, extras.Caches = policy.interruptible, artifacts, caches
 			included = append(included, extras)
-			includedNames[jobID] = true
 			environments[jobID] = env
 			jobRules[jobID] = ruleResult{when: policy.when, needs: policy.needs, needsSet: policy.needsSet}
 		}
@@ -618,30 +671,56 @@ func lower(
 		return nil, []workflow.Diagnostic{diagnostic("gitlab.stages.edge_only", "pipelines containing only .pre or .post jobs do not run", "")}
 	}
 
-	for i := range included {
-		job := &included[i]
-		when := jobRules[job.ID].when
+	linker := dependencyLinker{
+		included: included, resolved: resolved, rawJobs: rawJobs, baseIDs: baseIDs,
+		jobRules: jobRules, stageIndex: stageIndex, matrixJobs: matrixJobs,
+		matrixEntries: matrixEntries, environments: environments, metadata: metadata,
+	}
+	if diagnostics := linker.link(); len(diagnostics) > 0 {
+		return nil, diagnostics
+	}
+	metadata.policies = workflowPolicies
+	return included, nil
+}
 
-		raw := resolved[baseIDs[job.ID]]
+type dependencyLinker struct {
+	included      []workflow.Job
+	resolved      map[string]map[string]any
+	rawJobs       map[string]map[string]any
+	baseIDs       map[string]string
+	jobRules      map[string]ruleResult
+	stageIndex    map[string]int
+	matrixJobs    map[string]*MatrixConfig
+	matrixEntries map[string]MatrixEntry
+	environments  map[string]map[string]string
+	metadata      *lowerMetadata
+}
+
+func (l *dependencyLinker) link() []workflow.Diagnostic {
+	for i := range l.included {
+		job := &l.included[i]
+		when := l.jobRules[job.ID].when
+
+		raw := l.resolved[l.baseIDs[job.ID]]
 		needsValue := raw["needs"]
 		if rawNeeds, exists := raw["needs"]; exists && rawNeeds == nil {
-			return nil, []workflow.Diagnostic{diagnostic("gitlab.needs.invalid", "needs must be a list", job.ID)}
+			return []workflow.Diagnostic{diagnostic("gitlab.needs.invalid", "needs must be a list", job.ID)}
 		}
-		if rule := jobRules[job.ID]; rule.needsSet {
+		if rule := l.jobRules[job.ID]; rule.needsSet {
 			needsValue = rule.needs
 		}
 		if job.Trigger != nil {
 			if list, ok := needsValue.([]any); ok {
 				for _, value := range list {
 					if mapping := configMap(value); mapping != nil && mapping["artifacts"] == true {
-						return nil, []workflow.Diagnostic{diagnostic("gitlab.needs.invalid", "trigger needs:artifacts: true requires unsupported cross-pipeline artifact transfer", job.ID)}
+						return []workflow.Diagnostic{diagnostic("gitlab.needs.invalid", "trigger needs:artifacts: true requires unsupported cross-pipeline artifact transfer", job.ID)}
 					}
 				}
 			}
 		}
 		needs, present, err := needs(needsValue)
 		if err != nil {
-			return nil, []workflow.Diagnostic{diagnostic("gitlab.needs.invalid", err.Error(), job.ID)}
+			return []workflow.Diagnostic{diagnostic("gitlab.needs.invalid", err.Error(), job.ID)}
 		}
 		noArtifacts := make(map[string]bool)
 		var upstream []need
@@ -655,85 +734,71 @@ func lower(
 				baseNeedJob := need.job
 				if need.matrix != nil {
 					var code string
-					matchedJobs, code, err = matrixNeedJobs(job.ID, need, rawJobs, matrixJobs, matrixEntries, included, baseIDs)
+					matchedJobs, code, err = matrixNeedJobs(job.ID, need, l.rawJobs, l.matrixJobs, l.matrixEntries, l.included, l.baseIDs)
 					if err != nil {
-						return nil, []workflow.Diagnostic{diagnostic(code, err.Error(), job.ID)}
+						return []workflow.Diagnostic{diagnostic(code, err.Error(), job.ID)}
 					}
 					if len(matchedJobs) == 0 {
 						continue
 					}
 				} else {
-					// Check if this need references a matrix job
 					selector := parseMatrixSelector(need.job)
-					exactJob := baseIDs[need.job]
-					if _, exists := rawJobs[need.job]; exists || exactJob != "" {
+					exactJob := l.baseIDs[need.job]
+					if _, exists := l.rawJobs[need.job]; exists || exactJob != "" {
 						selector = nil
 					}
 
-					// Find matching included jobs
 					if selector != nil {
 						baseNeedJob = selector.Job
 					} else if exactJob != "" {
 						baseNeedJob = exactJob
 					}
 
-					// First, verify the base job exists in rawJobs
-					if _, exists := rawJobs[baseNeedJob]; !exists {
+					if _, exists := l.rawJobs[baseNeedJob]; !exists {
 						if need.optional {
 							continue
 						}
-						return nil, []workflow.Diagnostic{diagnostic("gitlab.needs.missing", fmt.Sprintf("needed job %q does not exist", baseNeedJob), job.ID)}
+						return []workflow.Diagnostic{diagnostic("gitlab.needs.missing", fmt.Sprintf("needed job %q does not exist", baseNeedJob), job.ID)}
 					}
 
-					// Find all included jobs that match
-					for _, candidate := range included {
-						// Check if this candidate matches the base job
-						candidateBase := baseIDs[candidate.ID]
-
+					for _, candidate := range l.included {
+						candidateBase := l.baseIDs[candidate.ID]
 						if candidateBase != baseNeedJob {
 							continue
 						}
 
-						// If we have a selector, check if it matches
 						if selector != nil {
-							if matrixConfig, hasMatrix := matrixJobs[baseNeedJob]; hasMatrix {
-								if selector.Matches(matrixEntries[candidate.ID], matrixConfig) {
+							if matrixConfig, hasMatrix := l.matrixJobs[baseNeedJob]; hasMatrix {
+								if selector.Matches(l.matrixEntries[candidate.ID], matrixConfig) {
 									matchedJobs = append(matchedJobs, candidate.ID)
 								}
-							} else {
-								// Not a matrix job, just check exact match
-								if candidate.ID == need.job {
-									matchedJobs = append(matchedJobs, candidate.ID)
-								}
-							}
-						} else {
-							// No selector - add all matching jobs (usually just one for non-matrix)
-							if candidate.ID == need.job || exactJob == "" {
+							} else if candidate.ID == need.job {
 								matchedJobs = append(matchedJobs, candidate.ID)
 							}
+						} else if candidate.ID == need.job || exactJob == "" {
+							matchedJobs = append(matchedJobs, candidate.ID)
 						}
 					}
 
 					if len(matchedJobs) == 0 {
 						if !need.optional {
-							return nil, []workflow.Diagnostic{diagnostic("gitlab.needs.excluded", fmt.Sprintf("needed job %q is excluded by its rules or matches no matrix entries; mark the need optional to continue", need.job), job.ID)}
+							return []workflow.Diagnostic{diagnostic("gitlab.needs.excluded", fmt.Sprintf("needed job %q is excluded by its rules or matches no matrix entries; mark the need optional to continue", need.job), job.ID)}
 						}
 						continue
 					}
 				}
 
-				// Add dependencies for each matched job
 				for _, matchedID := range matchedJobs {
 					targetStage := "test"
-					if value, ok := resolved[baseNeedJob]["stage"].(string); ok {
+					if value, ok := l.resolved[baseNeedJob]["stage"].(string); ok {
 						targetStage = value
 					}
 					jobStage := "test"
 					if value, ok := raw["stage"].(string); ok {
 						jobStage = value
 					}
-					if stageIndex[targetStage] > stageIndex[jobStage] {
-						return nil, []workflow.Diagnostic{diagnostic("gitlab.needs.stage", fmt.Sprintf("job cannot need later-stage job %q", matchedID), job.ID)}
+					if l.stageIndex[targetStage] > l.stageIndex[jobStage] {
+						return []workflow.Diagnostic{diagnostic("gitlab.needs.stage", fmt.Sprintf("job cannot need later-stage job %q", matchedID), job.ID)}
 					}
 					job.Dependencies = append(job.Dependencies, workflow.Dependency{
 						JobID: matchedID, Condition: conditionFor(when), Optional: need.optional,
@@ -745,15 +810,15 @@ func lower(
 				}
 			}
 			if when == "on_failure" && len(job.Dependencies) == 0 {
-				return nil, []workflow.Diagnostic{diagnostic("gitlab.when.dependencies", "when: on_failure requires at least one dependency", job.ID)}
+				return []workflow.Diagnostic{diagnostic("gitlab.when.dependencies", "when: on_failure requires at least one dependency", job.ID)}
 			}
 		} else {
 			jobStage := "test"
 			if value, ok := raw["stage"].(string); ok {
 				jobStage = value
 			}
-			jobStageIndex := stageIndex[jobStage]
-			for _, earlier := range included {
+			jobStageIndex := l.stageIndex[jobStage]
+			for _, earlier := range l.included {
 				if earlier.ID == job.ID {
 					continue
 				}
@@ -761,29 +826,28 @@ func lower(
 				if earlier.Group != nil {
 					earlierStage = earlier.Group.Name
 				}
-				if stageIndex[earlierStage] < jobStageIndex {
+				if l.stageIndex[earlierStage] < jobStageIndex {
 					job.Dependencies = append(job.Dependencies, workflow.Dependency{
 						JobID: earlier.ID, Condition: conditionFor(when), AnyOf: when == "on_failure",
 					})
 				}
 			}
 			if when == "on_failure" && len(job.Dependencies) == 0 {
-				return nil, []workflow.Diagnostic{diagnostic("gitlab.when.dependencies", "when: on_failure requires an earlier-stage job", job.ID)}
+				return []workflow.Diagnostic{diagnostic("gitlab.when.dependencies", "when: on_failure requires an earlier-stage job", job.ID)}
 			}
 		}
 		if job.Trigger == nil {
-			if err := linkArtifacts(job, raw, present, noArtifacts, included, baseIDs, rawJobs); err != nil {
-				return nil, []workflow.Diagnostic{diagnostic("gitlab.dependencies.invalid", err.Error(), job.ID)}
+			if err := linkArtifacts(job, raw, present, noArtifacts, l.included, l.baseIDs, l.rawJobs); err != nil {
+				return []workflow.Diagnostic{diagnostic("gitlab.dependencies.invalid", err.Error(), job.ID)}
 			}
 		}
 		if len(upstream) > 0 {
-			if item, failed := linkUpstreamArtifacts(job, raw, upstream, environments[job.ID], metadata); failed {
-				return nil, []workflow.Diagnostic{item}
+			if item, failed := linkUpstreamArtifacts(job, raw, upstream, l.environments[job.ID], l.metadata); failed {
+				return []workflow.Diagnostic{item}
 			}
 		}
 	}
-	metadata.policies = workflowPolicies
-	return included, nil
+	return nil
 }
 
 type ruleResult struct {
