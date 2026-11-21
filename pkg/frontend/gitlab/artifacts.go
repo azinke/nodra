@@ -30,8 +30,8 @@ var (
 	cacheKeyKeywords = set("files", "prefix")
 )
 
-// artifactOutput lowers job artifacts:. Display and retention metadata is
-// accepted and ignored; reports are GitLab UI integrations and only warn.
+// artifactOutput lowers job artifacts:. Dotenv reports are retained for
+// downstream variable injection; other reports warn and are ignored.
 func artifactOutput(value any, environment map[string]string) (*workflow.ArtifactSpec, []string, error) {
 	if value == nil {
 		return nil, nil, nil
@@ -49,8 +49,33 @@ func artifactOutput(value any, environment map[string]string) (*workflow.Artifac
 		return nil, nil, err
 	}
 	var warnings []string
-	if _, exists := config["reports"]; exists {
-		warnings = append(warnings, "artifacts:reports are GitLab UI integrations and are ignored")
+	var dotenvReports []string
+	var err error
+	if reports, exists := config["reports"]; exists {
+		if reportMap := configMap(reports); reportMap != nil {
+			ignoredReports := len(reportMap) == 0
+			for reportType := range reportMap {
+				if reportType != "dotenv" {
+					ignoredReports = true
+					break
+				}
+			}
+			if ignoredReports {
+				warnings = append(warnings, "artifacts:reports other than dotenv are ignored")
+			}
+			if raw, exists := reportMap["dotenv"]; exists {
+				reportPath, ok := raw.(string)
+				if !ok {
+					return nil, nil, errors.New("artifacts:reports:dotenv must be a path string")
+				}
+				dotenvReports, err = workspacePatterns(reportPath, "artifacts:reports:dotenv", environment)
+				if err != nil {
+					return nil, nil, err
+				}
+			}
+		} else {
+			warnings = append(warnings, "artifacts:reports are GitLab UI integrations and are ignored")
+		}
 	}
 	paths, err := workspacePatterns(config["paths"], "artifacts:paths", environment)
 	if err != nil {
@@ -64,10 +89,12 @@ func artifactOutput(value any, environment map[string]string) (*workflow.Artifac
 	if err != nil {
 		return nil, nil, err
 	}
-	if len(paths) == 0 {
+	if len(paths) == 0 && len(dotenvReports) == 0 {
 		return nil, warnings, nil
 	}
-	return &workflow.ArtifactSpec{Paths: paths, Exclude: exclude, When: when}, warnings, nil
+	return &workflow.ArtifactSpec{
+		Paths: paths, Exclude: exclude, DotenvReports: dotenvReports, When: when,
+	}, warnings, nil
 }
 
 // linkArtifacts selects the artifact producers a job downloads using GitLab
@@ -76,6 +103,7 @@ func artifactOutput(value any, environment map[string]string) (*workflow.Artifac
 // dependency declaring artifact paths qualifies: the engine starts a job only
 // after all of its planned dependencies finished, and absent or unpublished
 // producers (optional needs, skipped or failed jobs) are omitted at runtime.
+// Jobs declaring dotenv reports also provide variables to their consumers.
 func linkArtifacts(
 	job *workflow.Job,
 	raw map[string]any,
@@ -121,7 +149,9 @@ func linkArtifacts(
 
 	stageOrder := make(map[string]int, len(included))
 	for _, candidate := range included {
-		if candidate.Artifacts != nil && len(candidate.Artifacts.Paths) > 0 && candidate.Group != nil {
+		if candidate.Artifacts != nil &&
+			(len(candidate.Artifacts.Paths) > 0 || len(candidate.Artifacts.DotenvReports) > 0) &&
+			candidate.Group != nil {
 			stageOrder[candidate.ID] = candidate.Group.Order
 		}
 	}
@@ -145,6 +175,14 @@ func linkArtifacts(
 	}
 	if job.Artifacts == nil {
 		job.Artifacts = &workflow.ArtifactSpec{}
+	}
+	for _, producer := range producers {
+		for _, candidate := range included {
+			if candidate.ID == producer && candidate.Artifacts != nil {
+				job.Artifacts.DotenvInputs = append(job.Artifacts.DotenvInputs, candidate.Artifacts.DotenvReports...)
+				break
+			}
+		}
 	}
 	job.Artifacts.Producers = producers
 	return nil

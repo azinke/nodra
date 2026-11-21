@@ -1,12 +1,16 @@
 package artifact
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/azinke/nodra/pkg/pathglob"
 )
 
 const (
@@ -64,6 +68,55 @@ func ParseDotenv(source io.Reader) (map[string]string, error) {
 			return nil, fmt.Errorf("dotenv report exceeds %d variables", MaxDotenvVariables)
 		}
 		result[name] = value
+	}
+	return result, nil
+}
+
+// ReadDotenvReports selects and parses dotenv files from a workspace.
+func ReadDotenvReports(ctx context.Context, root string, patterns []string) (map[string]string, error) {
+	result := make(map[string]string)
+	if len(patterns) == 0 {
+		return result, nil
+	}
+	var files []string
+	seen := make(map[string]bool)
+	for _, pattern := range patterns {
+		matches, err := pathglob.Select(ctx, root, []string{pattern}, nil, MaxFiles)
+		if err != nil {
+			return nil, fmt.Errorf("select dotenv reports: %w", err)
+		}
+		for _, name := range matches {
+			if seen[name] {
+				continue
+			}
+			if len(files) == MaxFiles {
+				return nil, fmt.Errorf("dotenv reports exceed %d files", MaxFiles)
+			}
+			files = append(files, name)
+			seen[name] = true
+		}
+	}
+	if len(files) == 0 {
+		return result, nil
+	}
+	rootFS, err := os.OpenRoot(root)
+	if err != nil {
+		return nil, fmt.Errorf("open workspace for dotenv reports: %w", err)
+	}
+	defer rootFS.Close()
+	for _, name := range files {
+		source, err := rootFS.Open(name)
+		if err != nil {
+			return nil, fmt.Errorf("open dotenv report %q: %w", name, err)
+		}
+		variables, parseErr := ParseDotenv(source)
+		closeErr := source.Close()
+		if parseErr != nil || closeErr != nil {
+			return nil, fmt.Errorf("read dotenv report %q: %w", name, errors.Join(parseErr, closeErr))
+		}
+		for key, value := range variables {
+			result[key] = value
+		}
 	}
 	return result, nil
 }

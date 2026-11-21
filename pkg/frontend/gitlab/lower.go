@@ -675,6 +675,7 @@ func lower(
 		included: included, resolved: resolved, rawJobs: rawJobs, baseIDs: baseIDs,
 		jobRules: jobRules, stageIndex: stageIndex, matrixJobs: matrixJobs,
 		matrixEntries: matrixEntries, environments: environments, metadata: metadata,
+		suppliedVariables: suppliedVariables,
 	}
 	if diagnostics := linker.link(); len(diagnostics) > 0 {
 		return nil, diagnostics
@@ -684,16 +685,17 @@ func lower(
 }
 
 type dependencyLinker struct {
-	included      []workflow.Job
-	resolved      map[string]map[string]any
-	rawJobs       map[string]map[string]any
-	baseIDs       map[string]string
-	jobRules      map[string]ruleResult
-	stageIndex    map[string]int
-	matrixJobs    map[string]*MatrixConfig
-	matrixEntries map[string]MatrixEntry
-	environments  map[string]map[string]string
-	metadata      *lowerMetadata
+	included          []workflow.Job
+	resolved          map[string]map[string]any
+	rawJobs           map[string]map[string]any
+	baseIDs           map[string]string
+	jobRules          map[string]ruleResult
+	stageIndex        map[string]int
+	matrixJobs        map[string]*MatrixConfig
+	matrixEntries     map[string]MatrixEntry
+	environments      map[string]map[string]string
+	suppliedVariables map[string]string
+	metadata          *lowerMetadata
 }
 
 func (l *dependencyLinker) link() []workflow.Diagnostic {
@@ -840,6 +842,12 @@ func (l *dependencyLinker) link() []workflow.Diagnostic {
 			if err := linkArtifacts(job, raw, present, noArtifacts, l.included, l.baseIDs, l.rawJobs); err != nil {
 				return []workflow.Diagnostic{diagnostic("gitlab.dependencies.invalid", err.Error(), job.ID)}
 			}
+		}
+		if job.Artifacts != nil && len(job.Artifacts.DotenvInputs) > 0 {
+			for name := range l.suppliedVariables {
+				job.Artifacts.DotenvProtected = append(job.Artifacts.DotenvProtected, name)
+			}
+			sort.Strings(job.Artifacts.DotenvProtected)
 		}
 		if len(upstream) > 0 {
 			if item, failed := linkUpstreamArtifacts(job, raw, upstream, l.environments[job.ID], l.metadata); failed {

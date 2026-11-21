@@ -68,7 +68,8 @@ func (workspace fakeWorkspace) Release(_ context.Context, failed bool) (bool, er
 
 // scriptBackend runs a Go function per job inside the attempt workspace.
 type scriptBackend struct {
-	scripts map[string]func(workspace string, attempt int) (int, error)
+	scripts         map[string]func(workspace string, attempt int) (int, error)
+	checkInvocation func(JobInvocation) error
 }
 
 func (backend scriptBackend) Check(context.Context, workflow.Job) ([]workflow.Diagnostic, error) {
@@ -78,6 +79,11 @@ func (backend scriptBackend) Check(context.Context, workflow.Job) ([]workflow.Di
 func (backend scriptBackend) Execute(_ context.Context, invocation JobInvocation, _ JobOutput) (JobResult, error) {
 	if invocation.Workspace == "" {
 		return JobResult{}, errors.New("no attempt workspace")
+	}
+	if backend.checkInvocation != nil {
+		if err := backend.checkInvocation(invocation); err != nil {
+			return JobResult{}, err
+		}
 	}
 	script := backend.scripts[invocation.Job.ID]
 	if script == nil {
@@ -111,7 +117,21 @@ func (files *memoryFiles) RestoreArtifacts(_ context.Context, producer JobIdenti
 func (files *memoryFiles) PublishArtifacts(ctx context.Context, identity JobIdentity, spec workflow.ArtifactSpec, root string) (bool, error) {
 	selected, err := readTree(ctx, root, spec.Paths, spec.Exclude)
 	if err != nil || len(selected) == 0 {
-		return false, err
+		if err != nil {
+			return false, err
+		}
+	}
+	if len(spec.DotenvReports) > 0 {
+		reports, err := readTree(ctx, root, spec.DotenvReports, nil)
+		if err != nil {
+			return false, err
+		}
+		for name, data := range reports {
+			selected[name] = data
+		}
+	}
+	if len(selected) == 0 {
+		return false, nil
 	}
 	files.mu.Lock()
 	defer files.mu.Unlock()
@@ -243,6 +263,45 @@ func TestRunTransfersArtifactsBetweenIsolatedWorkspaces(t *testing.T) {
 		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("workspace %s was not released", path)
 		}
+	}
+}
+
+func TestRunInjectsDotenvReportsIntoDependentJobEnvironment(t *testing.T) {
+	backend := scriptBackend{
+		scripts: map[string]func(string, int) (int, error){
+			"build": func(root string, _ int) (int, error) {
+				writeFile(t, root, "reports/build.env", "VERSION=2.4\nMODE=from-report\nPIPELINE=value-from-report\n")
+				return 0, nil
+			},
+		},
+		checkInvocation: func(invocation JobInvocation) error {
+			if invocation.Job.ID != "deploy" {
+				return nil
+			}
+			if invocation.Job.Action.Env["VERSION"] != "2.4" ||
+				invocation.Job.Action.Env["MODE"] != "from-report" ||
+				invocation.Job.Action.Env["PIPELINE"] != "supplied-pipeline-value" {
+				return fmt.Errorf("dotenv environment = %#v", invocation.Job.Action.Env)
+			}
+			return nil
+		},
+	}
+	runner := newTransferEngine(t, backend, newFakeWorkspaces(t), nil)
+	graph := newWorkflow(t,
+		workflow.Job{ID: "build", Action: workflow.Command{Path: "build"},
+			Artifacts: &workflow.ArtifactSpec{DotenvReports: []string{"reports/build.env"}}},
+		workflow.Job{ID: "deploy", Action: workflow.Command{Path: "deploy", Env: map[string]string{
+			"MODE": "from-job", "PIPELINE": "supplied-pipeline-value",
+		}},
+			Dependencies: []workflow.Dependency{{JobID: "build", Condition: workflow.OnSuccess}},
+			Artifacts: &workflow.ArtifactSpec{
+				Producers: []string{"build"}, DotenvInputs: []string{"reports/build.env"},
+				DotenvProtected: []string{"PIPELINE"},
+			}},
+	)
+	result := runTransfer(t, runner, graph)
+	if result.Outcome != OutcomeSuccess {
+		t.Fatalf("outcome = %s: %#v", result.Outcome, result.Jobs)
 	}
 }
 

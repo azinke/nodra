@@ -23,7 +23,9 @@ type fileTransfer struct {
 
 func transfersFiles(job workflow.Job) bool {
 	return len(job.Caches) > 0 || job.Artifacts != nil &&
-		(len(job.Artifacts.Paths) > 0 || len(job.Artifacts.Producers) > 0 || len(job.Artifacts.Upstream) > 0)
+		(len(job.Artifacts.Paths) > 0 || len(job.Artifacts.DotenvReports) > 0 ||
+			len(job.Artifacts.DotenvInputs) > 0 || len(job.Artifacts.Producers) > 0 ||
+			len(job.Artifacts.Upstream) > 0)
 }
 
 // check rejects jobs whose artifacts, caches or Pages cannot be honored.
@@ -167,10 +169,11 @@ func (transfer *fileTransfer) run(ctx context.Context, backend Backend, invocati
 	}
 	if run.err != nil || run.result.ExitCode != 0 || run.result.FailureKind != "" {
 		// Failed hooks/source preparation must not restore or execute sources.
-	} else if err := transfer.prepareInputs(ctx, job, producers, root, &run); err != nil {
+	} else if err := transfer.prepareInputs(ctx, &invocation, producers, root, &run); err != nil {
 		run.warn("%v", err)
 		run.result = JobResult{FailureKind: workflow.FailureRunnerSystem}
 	} else {
+		job = invocation.Job
 		run.backendInvoked = true
 		run.result, run.err = backend.Execute(ctx, invocation, output)
 		if errors.Is(run.err, ErrExecutionNotStarted) {
@@ -206,9 +209,39 @@ func (transfer *fileTransfer) run(ctx context.Context, backend Backend, invocati
 	return run
 }
 
-func (transfer *fileTransfer) prepareInputs(ctx context.Context, job workflow.Job, producers []JobIdentity, root string, run *attemptRun) error {
-	transfer.restoreCaches(ctx, job, root, run)
-	return transfer.materialize(ctx, producers, root)
+func (transfer *fileTransfer) prepareInputs(ctx context.Context, invocation *JobInvocation, producers []JobIdentity, root string, run *attemptRun) error {
+	transfer.restoreCaches(ctx, invocation.Job, root, run)
+	if err := transfer.materialize(ctx, producers, root); err != nil {
+		return err
+	}
+	if invocation.Job.Artifacts == nil {
+		return nil
+	}
+	return applyDotenv(ctx, root, invocation.Job.Artifacts.DotenvInputs,
+		invocation.Job.Artifacts.DotenvProtected, &invocation.Job.Action.Env)
+}
+
+func applyDotenv(ctx context.Context, root string, patterns, protected []string, environment *map[string]string) error {
+	if len(patterns) == 0 {
+		return nil
+	}
+	protectedNames := make(map[string]bool, len(protected))
+	for _, name := range protected {
+		protectedNames[name] = true
+	}
+	variables, err := artifact.ReadDotenvReports(ctx, root, patterns)
+	if err != nil {
+		return err
+	}
+	if *environment == nil {
+		*environment = make(map[string]string)
+	}
+	for key, value := range variables {
+		if !protectedNames[key] {
+			(*environment)[key] = value
+		}
+	}
+	return nil
 }
 
 // attemptCondition classifies a finished attempt for artifact and cache
@@ -244,10 +277,19 @@ func (transfer *fileTransfer) materialize(ctx context.Context, producers []JobId
 
 func (transfer *fileTransfer) publish(ctx context.Context, identity JobIdentity, job workflow.Job, root string, condition artifact.When) (bool, error) {
 	spec := job.Artifacts
-	if spec == nil || len(spec.Paths) == 0 || !conditionMatches(spec.When, condition) {
+	if spec == nil {
 		return false, nil
 	}
-	published, err := transfer.files.PublishArtifacts(ctx, identity, *spec, root)
+	includePaths := conditionMatches(spec.When, condition)
+	if !includePaths && len(spec.DotenvReports) == 0 {
+		return false, nil
+	}
+	output := *spec
+	if !includePaths {
+		output.Paths, output.Exclude = nil, nil
+	}
+	output.When = artifact.Always
+	published, err := transfer.files.PublishArtifacts(ctx, identity, output, root)
 	if err != nil {
 		return false, fmt.Errorf("publish artifacts: %w", err)
 	}

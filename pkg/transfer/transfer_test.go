@@ -71,6 +71,31 @@ func TestArtifactsRoundTripBetweenWorkspaces(t *testing.T) {
 	}
 }
 
+func TestDotenvReportsPublishWithoutArtifactPaths(t *testing.T) {
+	ctx := context.Background()
+	files := newFiles(t, "scope")
+	producer, consumer := t.TempDir(), t.TempDir()
+	write(t, producer, "reports/build.env", "VERSION=2.4\n", 0o644)
+	write(t, producer, "reports/other.txt", "not a report", 0o644)
+	identity := engine.JobIdentity{RunID: "run", JobID: "build", Attempt: 1}
+
+	published, err := files.PublishArtifacts(ctx, identity, workflow.ArtifactSpec{
+		DotenvReports: []string{"reports/*.env"}, Exclude: []string{"reports/*.env"},
+	}, producer)
+	if err != nil || !published {
+		t.Fatalf("publish dotenv report = %v, %v", published, err)
+	}
+	if err := files.RestoreArtifacts(ctx, identity, consumer); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(filepath.Join(consumer, "reports", "build.env")); err != nil || string(data) != "VERSION=2.4\n" {
+		t.Fatalf("dotenv report = %q, %v", data, err)
+	}
+	if _, err := os.Stat(filepath.Join(consumer, "reports", "other.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unselected report file was transferred: %v", err)
+	}
+}
+
 func TestCachesAreScoped(t *testing.T) {
 	ctx := context.Background()
 	store, err := storagelocal.Open(t.TempDir())

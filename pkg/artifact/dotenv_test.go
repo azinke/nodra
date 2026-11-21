@@ -1,8 +1,11 @@
 package artifact
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -87,6 +90,25 @@ func TestParseDotenvPropagatesReadFailure(t *testing.T) {
 	}
 	if _, err := ParseDotenv(nil); err == nil {
 		t.Fatal("nil dotenv reader was accepted")
+	}
+}
+
+func TestReadDotenvReportsUsesPatternOrder(t *testing.T) {
+	root := t.TempDir()
+	for name, content := range map[string]string{
+		"first.env": "VALUE=first\n",
+		"last.env":  "VALUE=last\n",
+	} {
+		if err := os.WriteFile(filepath.Join(root, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := ReadDotenvReports(context.Background(), root, []string{"first.env", "last.env"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got["VALUE"] != "last" {
+		t.Fatalf("dotenv value = %q, want the later report's value", got["VALUE"])
 	}
 }
 

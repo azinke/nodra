@@ -103,10 +103,16 @@ const WorkspacePlaceholder = "{{nod.workspace}}"
 // Paths and Exclude are workspace-relative pathglob patterns; a matching
 // directory selects every regular file beneath it.
 type ArtifactSpec struct {
-	Paths     []string      `json:"paths,omitempty"`
-	Exclude   []string      `json:"exclude,omitempty"`
-	When      artifact.When `json:"when,omitempty"`
-	Producers []string      `json:"producers,omitempty"`
+	Paths   []string `json:"paths,omitempty"`
+	Exclude []string `json:"exclude,omitempty"`
+	// DotenvReports are uploaded independently of Paths and Exclude.
+	DotenvReports []string `json:"dotenv_reports,omitempty"`
+	// DotenvInputs are report patterns from selected artifact producers.
+	DotenvInputs []string `json:"dotenv_inputs,omitempty"`
+	// DotenvProtected names variables that imported reports must not replace.
+	DotenvProtected []string      `json:"dotenv_protected,omitempty"`
+	When            artifact.When `json:"when,omitempty"`
+	Producers       []string      `json:"producers,omitempty"`
 	// Upstream lists producers in ancestor runs of the same run tree. They
 	// add no ordering: an ancestor's trigger job must start the consuming
 	// run only after the producer finished. Their artifacts are restored
@@ -428,11 +434,27 @@ func validateJobs(jobs []Job) []Diagnostic {
 				if err := validatePatterns(spec.Paths, spec.Exclude); err != nil {
 					diagnostics = append(diagnostics, diagnostic("workflow.artifact.output", err.Error(), job.ID))
 				}
+			} else if len(spec.Exclude) != 0 {
+				diagnostics = append(diagnostics, diagnostic("workflow.artifact.output", "artifact exclusions require output paths", job.ID))
+			}
+			if len(spec.Paths) != 0 || len(spec.DotenvReports) != 0 {
 				if !validWhen(spec.When) {
 					diagnostics = append(diagnostics, diagnostic("workflow.artifact.output", fmt.Sprintf("unsupported artifact output condition %q", spec.When), job.ID))
 				}
-			} else if spec.When != "" || len(spec.Exclude) != 0 {
-				diagnostics = append(diagnostics, diagnostic("workflow.artifact.output", "artifact condition and exclusions require output paths", job.ID))
+			} else if spec.When != "" {
+				diagnostics = append(diagnostics, diagnostic("workflow.artifact.output", "artifact condition requires output paths", job.ID))
+			}
+			if err := validatePatterns(spec.DotenvReports, nil); err != nil {
+				diagnostics = append(diagnostics, diagnostic("workflow.artifact.dotenv", err.Error(), job.ID))
+			}
+			if err := validatePatterns(spec.DotenvInputs, nil); err != nil {
+				diagnostics = append(diagnostics, diagnostic("workflow.artifact.dotenv", err.Error(), job.ID))
+			}
+			for _, name := range spec.DotenvProtected {
+				if strings.TrimSpace(name) == "" || strings.IndexByte(name, 0) >= 0 {
+					diagnostics = append(diagnostics, diagnostic("workflow.artifact.dotenv", "protected dotenv environment names must be non-empty and NUL-free", job.ID))
+					break
+				}
 			}
 			if _, err := artifact.NewInput(spec.Producers); err != nil {
 				diagnostics = append(diagnostics, diagnostic("workflow.artifact.input", err.Error(), job.ID))
@@ -486,7 +508,8 @@ func validateJobs(jobs []Job) []Diagnostic {
 		if job.Artifacts != nil {
 			for _, producer := range job.Artifacts.Producers {
 				source, exists := byID[producer]
-				if !exists || source.Artifacts == nil || len(source.Artifacts.Paths) == 0 {
+				if !exists || source.Artifacts == nil ||
+					len(source.Artifacts.Paths) == 0 && len(source.Artifacts.DotenvReports) == 0 {
 					diagnostics = append(diagnostics, diagnostic("workflow.artifact.producer", fmt.Sprintf("artifact producer %q has no output", producer), job.ID))
 					continue
 				}
@@ -778,6 +801,9 @@ func cloneJobGraph(job Job, seen map[*Workflow]*Workflow) Job {
 		spec := *job.Artifacts
 		spec.Paths = append([]string(nil), spec.Paths...)
 		spec.Exclude = append([]string(nil), spec.Exclude...)
+		spec.DotenvReports = append([]string(nil), spec.DotenvReports...)
+		spec.DotenvInputs = append([]string(nil), spec.DotenvInputs...)
+		spec.DotenvProtected = append([]string(nil), spec.DotenvProtected...)
 		spec.Producers = append([]string(nil), spec.Producers...)
 		spec.Upstream = append([]UpstreamProducer(nil), spec.Upstream...)
 		job.Artifacts = &spec

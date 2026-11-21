@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/azinke/nodra/pkg/artifact"
@@ -66,6 +67,33 @@ func (files *Files) PublishArtifacts(ctx context.Context, job engine.JobIdentity
 	}
 	if err != nil {
 		return false, fmt.Errorf("select: %w", err)
+	}
+	if len(spec.DotenvReports) > 0 {
+		reports, err := pathglob.Select(ctx, root, spec.DotenvReports, nil, files.limits.Files)
+		if errors.Is(err, pathglob.ErrTooManyFiles) {
+			err := &artifact.LimitError{Kind: artifact.LimitFiles, Limit: int64(files.limits.Files),
+				Detail: fmt.Sprintf("more than %d dotenv reports match", files.limits.Files)}
+			return false, fmt.Errorf("select: %w%s", err, limitHint(err))
+		}
+		if err != nil {
+			return false, fmt.Errorf("select dotenv reports: %w", err)
+		}
+		seen := make(map[string]bool, len(selected)+len(reports))
+		for _, name := range selected {
+			seen[name] = true
+		}
+		for _, name := range reports {
+			if !seen[name] {
+				selected = append(selected, name)
+				seen[name] = true
+			}
+		}
+		if len(selected) > files.limits.Files {
+			err := &artifact.LimitError{Kind: artifact.LimitFiles, Limit: int64(files.limits.Files),
+				Detail: fmt.Sprintf("more than %d files match", files.limits.Files)}
+			return false, fmt.Errorf("select: %w%s", err, limitHint(err))
+		}
+		sort.Strings(selected)
 	}
 	if len(selected) == 0 {
 		return false, nil

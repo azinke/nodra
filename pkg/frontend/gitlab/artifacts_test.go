@@ -93,6 +93,53 @@ func TestArtifactsLowerPathsExcludeAndWhen(t *testing.T) {
 	}
 }
 
+func TestDotenvReportsAreUploadedAndLinkedToDependentJobs(t *testing.T) {
+	_, jobs := loadJobs(t, `stages: [build, deploy]
+build:
+  stage: build
+  script: build
+  artifacts:
+    reports:
+      dotenv: reports/build.env
+deploy:
+  stage: deploy
+  script: deploy
+`, nil)
+	if got := jobs["build"].Artifacts; got == nil ||
+		!reflect.DeepEqual(got.DotenvReports, []string{"reports/build.env"}) {
+		t.Fatalf("build dotenv report = %#v", got)
+	}
+	if got := jobs["deploy"].Artifacts; got == nil ||
+		!reflect.DeepEqual(got.Producers, []string{"build"}) ||
+		!reflect.DeepEqual(got.DotenvInputs, []string{"reports/build.env"}) {
+		t.Fatalf("deploy artifact input = %#v", got)
+	}
+}
+
+func TestDotenvDoesNotOverrideSuppliedPipelineVariables(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, ".gitlab-ci.yml", `stages: [build, deploy]
+build:
+  stage: build
+  script: build
+  artifacts:
+    reports:
+      dotenv: build.env
+deploy:
+  stage: deploy
+  script: deploy
+`)
+	result := loadWithVariables(t, root, ".gitlab-ci.yml", map[string]string{"DEPLOY_TOKEN": "provided"})
+	if len(result.Diagnostics) != 0 {
+		t.Fatalf("load diagnostics = %#v", result.Diagnostics)
+	}
+	job, ok := result.Workflow.Job("deploy")
+	if !ok || job.Artifacts == nil ||
+		!reflect.DeepEqual(job.Artifacts.DotenvProtected, []string{"CI_PROJECT_DIR", "DEPLOY_TOKEN"}) {
+		t.Fatalf("deploy dotenv precedence = %#v", job.Artifacts)
+	}
+}
+
 func TestArtifactConsumptionFollowsStagesNeedsAndDependencies(t *testing.T) {
 	_, jobs := loadJobs(t, `stages: [build, test, deploy]
 compile:
