@@ -39,17 +39,21 @@ func legacyPolicy(job map[string]any, env map[string]string, invocation engine.I
 	included := invocation.Event != "merge_request_event" && invocation.Event != "merge_requests" &&
 		env["CI_PIPELINE_SOURCE"] != "merge_request_event"
 	excluded := false
+	var missingErrors []error
 	if hasOnly {
 		included, err = legacyMatch(onlyDefinition, env, invocation, checks)
 		if err != nil {
-			return false, fmt.Errorf("only: %w", err)
+			missingErrors = append(missingErrors, fmt.Errorf("only: %w", err))
 		}
 	}
 	if hasExcept {
 		excluded, err = legacyMatch(exceptDefinition, env, invocation, checks)
 		if err != nil {
-			return false, fmt.Errorf("except: %w", err)
+			missingErrors = append(missingErrors, fmt.Errorf("except: %w", err))
 		}
+	}
+	if len(missingErrors) > 0 {
+		return false, errors.Join(missingErrors...)
 	}
 	return included && !excluded, nil
 }
@@ -100,6 +104,7 @@ func legacyDefinition(value any, field string) (map[string]any, error) {
 
 func legacyMatch(definition map[string]any, env map[string]string, invocation engine.InvocationContext, checks *pathglob.Budget) (bool, error) {
 	result := true
+	var missingErrors []error
 	for _, key := range []string{"refs", "variables", "changes"} {
 		raw, exists := definition[key]
 		if !exists {
@@ -110,7 +115,8 @@ func legacyMatch(definition map[string]any, env map[string]string, invocation en
 			var err error
 			matched, err = changesMatch(raw, invocation, checks)
 			if err != nil {
-				return false, err
+				missingErrors = append(missingErrors, err)
+				continue
 			}
 		} else {
 			list, _ := stringList(raw, key)
@@ -125,12 +131,16 @@ func legacyMatch(definition map[string]any, env map[string]string, invocation en
 					}
 				}
 				if err != nil {
-					return false, err
+					missingErrors = append(missingErrors, err)
+					continue
 				}
 				matched = matched || current
 			}
 		}
 		result = result && matched
+	}
+	if len(missingErrors) > 0 {
+		return false, errors.Join(missingErrors...)
 	}
 	return result, nil
 }

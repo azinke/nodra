@@ -205,6 +205,8 @@ the OS user configuration directory, if it exists. On Linux this is
 `$XDG++_++CONFIG++_++HOME/nod/runners.yaml`, or `~/.config/nod/runners.yaml`;
 on macOS, `~/Library/Application Support/nod/runners.yaml`; and on Windows,
 `%AppData%/nod/runners.yaml`.
+If `runners.yaml` is absent, `runners.yml` is used instead; `runners.yaml`
+takes precedence when both exist.
 The default file and its containing directory must be owned by the current
 user and private (on Unix, mode `0600` and `0700`). `nod` never automatically
 loads runner profiles from the project directory.

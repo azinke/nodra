@@ -103,12 +103,16 @@ func (loader *sourceLoader) evaluateIncludeRules(value any) (bool, error) {
 			return false, err
 		}
 	}
-	for _, raw := range rules {
+	for i, raw := range rules {
 		rule := configMap(raw)
 		matched, err := evaluateRuleConditions(
 			rule, loader.variables, loader.root, loader.invocation, loader.repositoryIndex, &loader.globChecks,
 		)
 		if err != nil {
+			var missing *missingContextError
+			if errors.As(err, &missing) {
+				err = errors.Join(err, scanRemainingRules(rules[i+1:], loader.variables))
+			}
 			return false, err
 		}
 		if !matched {

@@ -219,13 +219,41 @@ func (loader *sourceLoader) loadIncludesWithMarks(value any) (map[string]any, *s
 	}
 	merged := make(map[string]any)
 	marks := &sourceTree{children: make(map[string]*sourceTree)}
-	for _, include := range includes {
+	for i, include := range includes {
 		var captured []markedSource
 		previous := loader.capture
 		loader.capture = &captured
 		child, err := loader.loadInclude(include)
 		loader.capture = previous
 		if err != nil {
+			var missing *missingContextError
+			if errors.As(err, &missing) {
+				var rest []error
+				for _, next := range includes[i+1:] {
+					entry := configMap(next)
+					rules, exists := entry["rules"]
+					if !exists {
+						continue
+					}
+					list, ok := rules.([]any)
+					if !ok || len(list) == 0 {
+						rest = append(rest, errors.New("include:rules must be a non-empty list"))
+						continue
+					}
+					valid := true
+					for _, rule := range list {
+						if validationErr := validateIncludeRule(rule); validationErr != nil {
+							rest = append(rest, validationErr)
+							valid = false
+							break
+						}
+					}
+					if valid {
+						rest = append(rest, scanRemainingRules(list, loader.variables))
+					}
+				}
+				err = errors.Join(append([]error{err}, rest...)...)
+			}
 			return nil, nil, err
 		}
 		group := make(map[string]any)

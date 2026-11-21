@@ -9,6 +9,7 @@ import (
 	"slices"
 
 	"github.com/azinke/nodra/internal/cli/settings"
+	"github.com/azinke/nodra/internal/configpath"
 	"github.com/azinke/nodra/internal/privatefs"
 	"github.com/azinke/nodra/pkg/backend/local"
 	"github.com/azinke/nodra/pkg/backend/oci"
@@ -45,6 +46,10 @@ func (app *application) runnerFile(cmd *cobra.Command) (string, error) {
 			return "", fmt.Errorf("find user runner configuration: %w", err)
 		}
 		file = filepath.Join(root, "nod", "runners.yaml")
+	}
+	file, err = configpath.DefaultYAML(file)
+	if err != nil {
+		return "", fmt.Errorf("inspect user runner configuration: %w", err)
 	}
 	info, err := os.Lstat(file)
 	if errors.Is(err, os.ErrNotExist) {

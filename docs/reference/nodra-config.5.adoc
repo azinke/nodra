@@ -16,8 +16,8 @@ Schema-versioned YAML settings are merged per field, highest priority first:
 [arabic]
 . Explicit command flags (including explicit `false`/`0`).
 . Documented `NOD++_*++` environment variables.
-. Workspace `.nod.yaml`, or replacement `--config PATH`.
-. User config at the platform config directory's `nod/config.yaml`.
+. Workspace `.nod.yaml` (or `.nod.yml`), or replacement `--config PATH`.
+. User config at the platform config directory's `nod/config.yaml` (or `config.yml`).
 . Built-in defaults.
 
 Optional missing files are ignored, but an explicitly requested file must exist.
@@ -25,6 +25,11 @@ Malformed files, unknown fields, invalid values, and empty environment settings
 are errors. Relative file/workspace/storage paths in config files resolve from
 that config file's directory; flag/environment paths resolve from the invocation
 directory. Workspace selection determines the default project settings location.
+For each default file, `.yaml` wins if both extensions exist; `.yml` is used
+only when `.yaml` is absent. A dangling symlink selected as a default settings
+file is an error, not an absent file. User configuration updates modify the selected
+file, or create `config.yaml` if neither exists. Explicit paths are used exactly,
+without extension fallback. This discovery does not apply to workflow files.
 
 [source,yaml]
 ----
@@ -93,11 +98,24 @@ permissions. The result retains `key`, `value`, and `updated`, and reports
 `effective: false` if a higher-priority setting replaces the user field (even
 if both values match). For scalar fields it also reports `effective_value`;
 map values are omitted to avoid exposing unrelated potentially sensitive data.
+For a merged environment, an individual user entry is effective if neither the
+project nor a flag overrides it. The whole user map is effective only if no
+project or flag environment entries contribute to the resulting map.
 The result never includes origins. Effective values are a snapshot at the
 update; later changes to configuration or environment may change them.
 Map settings replace the previous map as a field; `config set environment.NAME VALUE`
 updates one entry in the user map, but a higher-priority map still replaces the
-entire user map. The same entry-update syntax supports
+entire user map by default. A project can opt in to merging its `environment`
+over the user map with `environment++_++merge: true` in its project settings.
+Project entries override identically named user entries; names differing only in
+case are rejected, as are collisions with effective secret environment names.
+An empty project map retains the user map when merging. Flag overrides retain
+their normal higher precedence. Merging happens only in memory and does not
+copy user values to the project file. `environment++_++merge` is not a user
+setting or a `config set` key. For `config show --show-origin`, the environment
+field's origin remains the highest-priority layer supplying the whole map,
+so a merged project map is reported as `project` even when it retains user
+entries. The same entry-update syntax supports
 `secret++_++env.SCOPE/NAME` and `secret++_++grants.JOB/BINDING`.
 To replace a whole map, pass a JSON object, for example
 `nod config set environment '++{++"MODE":"development"}'`; `++{++}` clears the user map.
@@ -116,7 +134,8 @@ Runner profiles are a separate trusted file, not a setting in `.nod.yaml` or
 configuration directory: on Linux, `$XDG++_++CONFIG++_++HOME/nod/runners.yaml`
 or `~/.config/nod/runners.yaml`; on macOS,
 `~/Library/Application Support/nod/runners.yaml`; and on Windows,
-`%AppData%/nod/runners.yaml`. The directory and file must be owned by the
+`%AppData%/nod/runners.yaml`. If `runners.yaml` is absent, `runners.yml` is
+used instead; `runners.yaml` wins when both exist. The directory and file must be owned by the
 current user and private (Unix modes `0700` and `0600`). nod does not create
 this file. A nonempty `XDG++_++CONFIG++_++HOME` must be absolute.
 

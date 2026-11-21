@@ -84,6 +84,19 @@ func configValues(document *yaml.Node, project bool) (map[string]string, error) 
 			if project {
 				return nil, invalidf("project configuration cannot set %s", key)
 			}
+		case "environment_merge":
+			if !project {
+				return nil, invalidf("user configuration cannot set %s", key)
+			}
+			if valueNode.Kind != yaml.ScalarNode || valueNode.Tag != "!!bool" {
+				return nil, invalidf("%s must be a bool scalar", key)
+			}
+			var enabled bool
+			if err := valueNode.Decode(&enabled); err != nil {
+				return nil, invalidf("%s must be a bool scalar", key)
+			}
+			values[key] = strconv.FormatBool(enabled)
+			continue
 		}
 		switch key {
 		case "environment", "secret_env", "secret_grants":
@@ -209,6 +222,10 @@ func RemoveEffective(opts Options, key string) (wasRemoved bool, err error) {
 		return false, err
 	}
 	defer func() { err = errors.Join(err, unlock()) }()
+	path, err = userConfigPath(opts.UserConfig, dir)
+	if err != nil {
+		return false, err
+	}
 	_, document, err := readConfig(path, false, false)
 	if err != nil {
 		return false, err
@@ -296,6 +313,10 @@ func set(userConfig, key, value, dir string, validate func(*yaml.Node) error) (e
 		return err
 	}
 	defer func() { err = errors.Join(err, unlock()) }()
+	path, err = userConfigPath(userConfig, dir)
+	if err != nil {
+		return err
+	}
 	values, document, err := readConfig(path, false, false)
 	if err != nil {
 		return err

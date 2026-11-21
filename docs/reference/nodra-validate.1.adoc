@@ -30,6 +30,19 @@ location cannot be determined; ambiguous locations are omitted.
 
 == OPTIONS
 
+`--generate-config`::
+When missing GitLab rule context variables are reported, create a workspace
+`.nod.yaml` with empty non-secret `environment` entries to fill in. Validation
+still fails for the current invocation; fill in the values before retrying,
+because empty entries count as supplied. No file is created if no such
+variables are reported, and an existing `.nod.yaml` or `.nod.yml` is never
+overwritten. This does not discover variables used only by shell scripts.
+Do not put secrets in project settings. An explicit `--config` selects that
+file instead of the generated workspace configuration. The template opts in
+to merging its entries with user-level `environment` values; it does not
+copy those values into the project file. If writing the template fails, an
+incomplete `.nod.yaml` may remain and must be removed before retrying.
+
 === Workflow options
 
 include::partials/workflow-options.adoc[]
@@ -52,6 +65,13 @@ Check supported GitLab CI syntax without running its jobs:
 [source,sh]
 ----
 nod validate --frontend gitlab --file .gitlab-ci.yml
+----
+
+Generate a non-secret context template when validation reports missing variables:
+
+[source,sh]
+----
+nod validate --frontend gitlab --file .gitlab-ci.yml --generate-config
 ----
 
 == SEE ALSO

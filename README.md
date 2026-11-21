@@ -64,6 +64,8 @@ nod config set file .gitlab-ci.yml
 
 These are user-wide defaults; project settings, environment variables, and
 command-line options take precedence.
+Default project, user, and runner configuration files also accept `.yml`;
+`.yaml` takes precedence when both exist. Explicit paths are used exactly.
 
 This example runs `go version` as a local process, so Go must be installed.
 You can still select jobs by name (including their dependencies) or adjust

@@ -101,6 +101,76 @@ func TestSetEffectiveConcurrentSnapshots(t *testing.T) {
 	}
 }
 
+func TestSetEffectiveMergedEnvironmentReporting(t *testing.T) {
+	opts := testOptions(t)
+	project := filepath.Join(opts.Dir, ".nod.yaml")
+	projectContent := "version: 1\nenvironment_merge: true\nenvironment: {SHARED: project}\n"
+	writeConfig(t, project, projectContent)
+	for _, tc := range []struct {
+		key, value string
+		effective  bool
+	}{
+		{"environment.USER", "user", true},
+		{"environment.SHARED", "user", false},
+		{"environment", `{"USER":"user","SHARED":"user"}`, false},
+	} {
+		result, err := SetEffective(opts, tc.key, tc.value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		effective, value, safe := result.UserSettingResult(tc.key)
+		if effective != tc.effective || value != nil || safe {
+			t.Errorf("%s: effective=%t, value=%v, safe=%t", tc.key, effective, value, safe)
+		}
+	}
+	opts.Overrides = map[string]string{"environment.USER": "flag"}
+	result, err := SetEffective(opts, "environment.USER", "new")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if effective, _, _ := result.UserSettingResult("environment.USER"); effective {
+		t.Fatal("flag-overridden user entry reported effective")
+	}
+	opts.Overrides = nil
+	writeConfig(t, project, "version: 1\nenvironment_merge: true\nenvironment: {}\n")
+	result, err = SetEffective(opts, "environment", `{"USER":"user"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if effective, value, safe := result.UserSettingResult("environment"); !effective || value != nil || safe {
+		t.Fatalf("unchanged merged user map: effective=%t, value=%v, safe=%t", effective, value, safe)
+	}
+	writeConfig(t, project, "version: 1\nenvironment_merge: true\n")
+	opts.Overrides = map[string]string{"environment.FLAG": "flag"}
+	result, err = SetEffective(opts, "environment.USER", "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if effective, _, _ := result.UserSettingResult("environment.USER"); !effective {
+		t.Fatal("inherited user entry reported ineffective")
+	}
+	if effective, _, _ := result.UserSettingResult("environment"); effective {
+		t.Fatal("whole user map reported effective despite flag addition")
+	}
+	opts.Overrides = nil
+	writeConfig(t, project, projectContent)
+	before, err := os.ReadFile(opts.UserConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SetEffective(opts, "environment.shared", "invalid alias"); !IsInvalid(err) {
+		t.Fatalf("case alias accepted: %v", err)
+	}
+	after, err := os.ReadFile(opts.UserConfig)
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("invalid update modified user file: %q, %v", after, err)
+	}
+	data, err := os.ReadFile(project)
+	if err != nil || string(data) != projectContent {
+		t.Fatalf("project file modified: %q, %v", data, err)
+	}
+}
+
 func TestRemoveEffectiveMapAndStorageKeys(t *testing.T) {
 	opts := testOptions(t)
 	writeConfig(t, opts.UserConfig, `version: 1

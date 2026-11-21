@@ -150,6 +150,19 @@ job's matrix does not define.
 Eligibility and graph::
 Ordered first-match job `rules` with `if`, `exists`, `changes`, `needs`, `when`, boolean `allow++_++failure`, `variables`, `start++_++in`, and `interruptible`; `rules:needs` replaces job-level needs (including with `++[]++`). Workflow rules also support targeted `auto++_++cancel` overrides. `needs` lists, `optional`, `needs: ++[]++`, and `needs:artifacts` remain supported, along with implicit prior-stage barriers. `rules:if` supports variables, parentheses, `!`, `&&`, `++||++`, `==`, `!=`, `=~`, and `!~`.
 
+Missing invocation-context variables required by include, workflow, job, or
+legacy `only/except:variables` conditions are reported as sorted, deduplicated
+names in diagnostic `missing++_++variables`. Go consumers can access the names
+with `Diagnostic.MissingVariables()`. Ordinary undefined variables and script
+references are not treated as missing context. After an indeterminate condition,
+later potentially reachable conditions are inspected without choosing
+a rule. The frontend does not fetch or load an include whose selection is
+unknown; consequently jobs and variables in that source cannot be reported.
+An unresolved include stops source merging, so job and workflow diagnostics
+may require another load. Unrelated source, validation, or diff-context errors
+can also prevent later analysis. If workflow rules are indeterminate, variables
+that any workflow rule might define are not reported as definitely missing.
+
 Artifacts and caches::
 `artifacts:paths`, `exclude`, and `when` (variables expanded; a leading
 `$CI++_++PROJECT++_++DIR/` or `./` is dropped). `name`, `expose++_++as`,

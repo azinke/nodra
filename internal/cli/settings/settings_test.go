@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -302,6 +303,101 @@ environment:
 	}
 }
 
+func TestProjectEnvironmentMerge(t *testing.T) {
+	for _, tc := range []struct {
+		name, project string
+		want          map[string]string
+		source        string
+	}{
+		{"enabled", "environment_merge: true\nenvironment: {SHARED: project, PROJECT: value}\n",
+			map[string]string{"USER": "user", "SHARED": "project", "PROJECT": "value"}, "project"},
+		{"disabled", "environment_merge: false\nenvironment: {SHARED: project}\n",
+			map[string]string{"SHARED": "project"}, "project"},
+		{"default", "environment: {SHARED: project}\n",
+			map[string]string{"SHARED": "project"}, "project"},
+		{"empty", "environment_merge: true\nenvironment: {}\n",
+			map[string]string{"USER": "user", "SHARED": "user"}, "project"},
+		{"absent", "environment_merge: true\n",
+			map[string]string{"USER": "user", "SHARED": "user"}, "user"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := testOptions(t)
+			writeConfig(t, opts.UserConfig, "version: 1\nenvironment: {USER: user, SHARED: user}\n")
+			project := filepath.Join(opts.Dir, ".nod.yaml")
+			content := "version: 1\n" + tc.project
+			writeConfig(t, project, content)
+			got, err := Load(opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got.Settings.Environment, tc.want) || got.Sources["environment"] != tc.source {
+				t.Fatalf("environment = %#v, source %q", got.Settings.Environment, got.Sources["environment"])
+			}
+			data, err := os.ReadFile(project)
+			if err != nil || string(data) != content {
+				t.Fatalf("project file changed: %q, %v", data, err)
+			}
+		})
+	}
+}
+
+func TestProjectEnvironmentMergeOverridesAndValidation(t *testing.T) {
+	opts := testOptions(t)
+	writeConfig(t, opts.UserConfig, "version: 1\nenvironment: {USER: user, SHARED: user}\n")
+	project := filepath.Join(opts.Dir, ".nod.yaml")
+	writeConfig(t, project, "version: 1\nenvironment_merge: true\nenvironment: {SHARED: project}\n")
+	opts.Overrides = map[string]string{"environment.SHARED": "flag", "environment.FLAG": "flag"}
+	got, err := Load(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{"USER": "user", "SHARED": "flag", "FLAG": "flag"}
+	if !reflect.DeepEqual(got.Settings.Environment, want) || got.Sources["environment"] != "project" || got.Sources["environment.SHARED"] != "flag" {
+		t.Fatalf("flag precedence or origins incorrect: %+v", got)
+	}
+	opts.Overrides = map[string]string{"environment": `{"FLAG":"only"}`}
+	got, err = Load(opts)
+	if err != nil || !reflect.DeepEqual(got.Settings.Environment, map[string]string{"FLAG": "only"}) || got.Sources["environment"] != "flag" {
+		t.Fatalf("whole-map flag replacement: %+v, %v", got, err)
+	}
+	opts.Overrides = nil
+	for _, projectContent := range []string{
+		"environment_merge: true\nenvironment: {user: project}\n",
+		"environment_merge: true\nenvironment: {A: first, a: second}\n",
+		"environment_merge: null\n",
+		"environment_merge: 'true'\n",
+	} {
+		writeConfig(t, project, "version: 1\n"+projectContent)
+		if _, err := Load(opts); !IsInvalid(err) {
+			t.Errorf("invalid project accepted (%q): %v", projectContent, err)
+		}
+	}
+	writeConfig(t, opts.UserConfig, "version: 1\nenvironment: {USER: user}\nsecret_env: {release/key: project}\n")
+	writeConfig(t, project, "version: 1\nenvironment_merge: true\nenvironment: {PROJECT: project}\n")
+	if _, err := Load(opts); !IsInvalid(err) {
+		t.Fatalf("merged environment/secret collision accepted: %v", err)
+	}
+}
+
+func TestEnvironmentMergeRejectedAsUserSetting(t *testing.T) {
+	opts := testOptions(t)
+	writeConfig(t, opts.UserConfig, "version: 1\nenvironment_merge: true\n")
+	if _, err := Load(opts); !IsInvalid(err) {
+		t.Fatalf("user environment_merge accepted: %v", err)
+	}
+	writeConfig(t, opts.UserConfig, "version: 1\n")
+	if err := Set(opts.UserConfig, "environment_merge", "true", opts.Dir); !IsInvalid(err) {
+		t.Fatalf("config set environment_merge accepted: %v", err)
+	}
+	if _, err := RemoveEffective(opts, "environment_merge"); !IsInvalid(err) {
+		t.Fatalf("config remove environment_merge accepted: %v", err)
+	}
+	opts.Overrides = map[string]string{"environment_merge": "true"}
+	if _, err := Load(opts); !IsInvalid(err) {
+		t.Fatalf("environment_merge override accepted: %v", err)
+	}
+}
+
 func TestEnvironmentMappingValidation(t *testing.T) {
 	for _, doc := range []string{
 		"version: 1\nenvironment: null\n",
@@ -409,6 +505,192 @@ func TestDefaultUserConfigAndEmptyInvocationDirectory(t *testing.T) {
 	if !strings.Contains(string(data), `"grace_period":"2s"`) ||
 		!strings.Contains(string(data), `"non_interactive":false`) {
 		t.Fatalf("unexpected JSON: %s", data)
+	}
+}
+
+func TestDefaultYAMLFileSelection(t *testing.T) {
+	opts := testOptions(t)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(opts.Dir, "xdg"))
+	t.Setenv("HOME", opts.Dir)
+	t.Setenv("APPDATA", filepath.Join(opts.Dir, "appdata"))
+	root, err := os.UserConfigDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts.UserConfig = ""
+	userYML := filepath.Join(root, "nod", "config.yml")
+	projectYML := filepath.Join(opts.Dir, ".nod.yml")
+	writeConfig(t, userYML, "version: 1\nquiet: true\n")
+	writeConfig(t, projectYML, "version: 1\nconcurrency: 3\n")
+	writeConfig(t, filepath.Join(opts.Dir, "nod.workflow.yml"), "unused\n")
+	got, err := Load(opts)
+	if err != nil || !got.Settings.Quiet || got.Settings.Concurrency != 3 ||
+		got.Sources["quiet"] != "user" || got.Sources["concurrency"] != "project" ||
+		got.Settings.File != filepath.Join(opts.Dir, "nod.workflow.json") {
+		t.Fatalf("yml defaults: %+v, %v", got, err)
+	}
+	if _, err := SetEffective(opts, "offline", "true"); err != nil {
+		t.Fatal(err)
+	}
+	removed, err := RemoveEffective(opts, "quiet")
+	if err != nil || !removed {
+		t.Fatalf("remove from yml: %v, %v", removed, err)
+	}
+	values, _, err := readConfig(userYML, true, false)
+	if err != nil || values["offline"] != "true" || values["quiet"] != "" {
+		t.Fatalf("updates to yml: %v, %v", values, err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "nod", "config.yaml")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected yaml creation: %v", err)
+	}
+	writeConfig(t, filepath.Join(root, "nod", "config.yaml"), "version: 1\nquiet: true\n")
+	writeConfig(t, filepath.Join(opts.Dir, ".nod.yaml"), "version: 1\nconcurrency: 7\n")
+	got, err = Load(opts)
+	if err != nil || !got.Settings.Quiet || got.Settings.Offline || got.Settings.Concurrency != 7 {
+		t.Fatalf("yaml precedence: %+v, %v", got, err)
+	}
+	if err := Set("", "offline", "true", opts.Dir); err != nil {
+		t.Fatal(err)
+	}
+	values, _, err = readConfig(filepath.Join(root, "nod", "config.yaml"), true, false)
+	if err != nil || values["offline"] != "true" {
+		t.Fatalf("update preferred yaml: %v, %v", values, err)
+	}
+	writeConfig(t, filepath.Join(root, "nod", "config.yaml"), "invalid: true\n")
+	if _, err := Load(opts); !IsInvalid(err) {
+		t.Fatalf("invalid preferred user config must not fall back: %v", err)
+	}
+	writeConfig(t, filepath.Join(root, "nod", "config.yaml"), "version: 1\n")
+	writeConfig(t, filepath.Join(opts.Dir, ".nod.yaml"), "version: 1\nsecret_provider: env\n")
+	if _, err := Load(opts); !IsInvalid(err) {
+		t.Fatalf("invalid preferred project must not fall back: %v", err)
+	}
+	if err := os.Remove(filepath.Join(opts.Dir, ".nod.yaml")); err != nil {
+		t.Fatal(err)
+	}
+	writeConfig(t, projectYML, "version: 1\nsecret_provider: env\n")
+	if _, err := Load(opts); !IsInvalid(err) {
+		t.Fatalf("yml project must respect trust restrictions: %v", err)
+	}
+	opts.ExplicitConfig = true
+	opts.ProjectConfig = ".nod.yaml"
+	if _, err := Load(opts); !IsInvalid(err) {
+		t.Fatalf("explicit missing project must not fall back: %v", err)
+	}
+	opts.ExplicitConfig = false
+	opts.ProjectConfig = ""
+	opts.UserConfig = filepath.Join(root, "nod", "missing.yaml")
+	writeConfig(t, filepath.Join(root, "nod", "missing.yml"), "version: 1\nbad_setting: true\n")
+	if err := os.Remove(projectYML); err != nil {
+		t.Fatal(err)
+	}
+	got, err = Load(opts)
+	if err != nil || got.Sources["quiet"] != "default" {
+		t.Fatalf("explicit user path must not fall back: %+v, %v", got, err)
+	}
+}
+
+func TestDefaultSettingsDanglingSymlink(t *testing.T) {
+	for _, scope := range []string{"user", "workspace"} {
+		for _, tc := range []struct {
+			extension string
+			alternate bool
+		}{{".yaml", false}, {".yaml", true}, {".yml", false}} {
+			t.Run(fmt.Sprintf("%s/%s/alternate=%t", scope, tc.extension, tc.alternate), func(t *testing.T) {
+				opts := testOptions(t)
+				t.Setenv("XDG_CONFIG_HOME", filepath.Join(opts.Dir, "xdg"))
+				t.Setenv("HOME", opts.Dir)
+				t.Setenv("APPDATA", filepath.Join(opts.Dir, "appdata"))
+				root, err := os.UserConfigDir()
+				if err != nil {
+					t.Fatal(err)
+				}
+				opts.UserConfig = ""
+				base := filepath.Join(root, "nod", "config")
+				if scope == "workspace" {
+					base = filepath.Join(opts.Dir, ".nod")
+				}
+				path := base + tc.extension
+				if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if tc.alternate {
+					writeConfig(t, base+".yml", "version: 1\nquiet: true\n")
+				}
+				if err := os.Symlink(filepath.Join(opts.Dir, "missing"), path); err != nil {
+					t.Skipf("cannot create symlink: %v", err)
+				}
+				_, err = Load(opts)
+				if !IsInvalid(err) || !strings.Contains(err.Error(), path) || !strings.Contains(err.Error(), "dangling symlink") {
+					t.Fatalf("dangling default must fail: %v", err)
+				}
+				if scope == "user" {
+					if err := Set("", "offline", "true", opts.Dir); !IsInvalid(err) {
+						t.Fatalf("set must reject dangling default: %v", err)
+					}
+					if _, err := RemoveEffective(opts, "quiet"); !IsInvalid(err) {
+						t.Fatalf("remove must reject dangling default: %v", err)
+					}
+				}
+				if tc.alternate {
+					data, err := os.ReadFile(base + ".yml")
+					if err != nil || string(data) != "version: 1\nquiet: true\n" {
+						t.Fatalf("alternate configuration changed: %q, %v", data, err)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestDefaultSettingsSymlinkStatError(t *testing.T) {
+	opts := testOptions(t)
+	path := filepath.Join(opts.Dir, ".nod.yaml")
+	if err := os.Symlink(filepath.Base(path), path); err != nil {
+		t.Skipf("cannot create symlink: %v", err)
+	}
+	_, err := defaultSettingsPath(path)
+	if err == nil || IsInvalid(err) || !strings.Contains(err.Error(), "inspect configuration") {
+		t.Fatalf("symlink stat error not reported: %v", err)
+	}
+}
+
+func TestSettingsExplicitAndValidSymlinks(t *testing.T) {
+	opts := testOptions(t)
+	path := filepath.Join(opts.Dir, ".nod.yaml")
+	target := filepath.Join(opts.Dir, "target.yaml")
+	writeConfig(t, target, "version: 1\nconcurrency: 7\n")
+	if err := os.Symlink(target, path); err != nil {
+		t.Skipf("cannot create symlink: %v", err)
+	}
+	got, err := Load(opts)
+	if err != nil || got.Settings.Concurrency != 7 {
+		t.Fatalf("valid default symlink: %+v, %v", got, err)
+	}
+	if err := os.Remove(target); err != nil {
+		t.Fatal(err)
+	}
+	opts.ExplicitConfig = true
+	opts.ProjectConfig = path
+	if _, err := Load(opts); !IsInvalid(err) || !strings.Contains(err.Error(), "does not exist") {
+		t.Fatalf("explicit project symlink must retain missing-file behavior: %v", err)
+	}
+	opts.ExplicitConfig = false
+	opts.ProjectConfig = filepath.Join(opts.Dir, "missing-project.yaml")
+	opts.UserConfig = path
+	got, err = Load(opts)
+	if err != nil || got.Sources["concurrency"] != "default" {
+		t.Fatalf("explicit user symlink must remain optional: %+v, %v", got, err)
+	}
+}
+
+func TestWorkspaceSelectionFindsYMLProject(t *testing.T) {
+	opts := testOptions(t)
+	writeConfig(t, opts.UserConfig, "version: 1\nworkspace: ../selected\n")
+	writeConfig(t, filepath.Join(opts.Dir, "selected", ".nod.yml"), "version: 1\nfile: chosen.json\n")
+	got, err := Load(opts)
+	if err != nil || got.Settings.File != filepath.Join(opts.Dir, "selected", "chosen.json") {
+		t.Fatalf("selected workspace yml: %+v, %v", got, err)
 	}
 }
 

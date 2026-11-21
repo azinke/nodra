@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/azinke/nodra/internal/configpath"
 	"github.com/azinke/nodra/pkg/artifact"
 )
 
@@ -63,19 +65,27 @@ func (s Settings) MarshalJSON() ([]byte, error) {
 
 // Effective includes the origin of each effective field.
 type Effective struct {
-	Settings Settings          `json:"settings"`
-	Sources  map[string]string `json:"sources"`
+	Settings                   Settings          `json:"settings"`
+	Sources                    map[string]string `json:"sources"`
+	mergedUserEnvironment      map[string]bool
+	mergedUserEnvironmentWhole bool
 }
 
 // UserSettingResult describes whether a user setting supplies the effective
-// field. Map settings are replaced as a whole, including for entry updates.
+// field or a merged environment entry.
 // Map values are deliberately not returned: they can contain sensitive data.
 func (e Effective) UserSettingResult(key string) (bool, any, bool) {
 	key = canonicalKey(key)
-	if field, _, ok := mapEntryKey(key); ok {
+	field, name, entry := mapEntryKey(key)
+	if entry {
 		key = field
 	}
 	isEffective := e.Sources[key] == "user"
+	if entry && field == "environment" && e.mergedUserEnvironment != nil {
+		isEffective = e.mergedUserEnvironment[name]
+	} else if !entry && key == "environment" && e.mergedUserEnvironment != nil {
+		isEffective = e.mergedUserEnvironmentWhole
+	}
 	s := e.Settings
 	var value any
 	switch key {
@@ -224,7 +234,30 @@ func userConfigPath(path, dir string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("find user configuration directory: %w", err)
 	}
-	return resolvePath(filepath.Join(root, "nod", "config.yaml"), dir), nil
+	return defaultSettingsPath(resolvePath(filepath.Join(root, "nod", "config.yaml"), dir))
+}
+
+func defaultSettingsPath(path string) (string, error) {
+	path, err := configpath.DefaultYAML(path)
+	if err != nil {
+		return "", err
+	}
+	info, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return path, nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("inspect configuration %s: %w", path, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		if _, err := os.Stat(path); err != nil {
+			if os.IsNotExist(err) {
+				return "", invalidf("configuration %s is a dangling symlink", path)
+			}
+			return "", fmt.Errorf("inspect configuration %s: %w", path, err)
+		}
+	}
+	return path, nil
 }
 
 func defaultStorage(lookup func(string) (string, bool)) (string, error) {
@@ -353,6 +386,9 @@ func load(opts Options, candidate *candidateUserConfig) (Effective, error) {
 	}
 	selection := effective
 	selection.Sources = make(map[string]string)
+	selection.Settings.Environment = maps.Clone(effective.Settings.Environment)
+	selection.Settings.SecretEnv = maps.Clone(effective.Settings.SecretEnv)
+	selection.Settings.SecretGrants = maps.Clone(effective.Settings.SecretGrants)
 	if err := apply(&selection, env, dir, "env"); err != nil {
 		return fail(err)
 	}
@@ -364,7 +400,10 @@ func load(opts Options, candidate *candidateUserConfig) (Effective, error) {
 		return fail(invalidf("explicit project configuration path is empty"))
 	}
 	if projectPath == "" {
-		projectPath = filepath.Join(selection.Settings.Workspace, ".nod.yaml")
+		projectPath, err = defaultSettingsPath(filepath.Join(selection.Settings.Workspace, ".nod.yaml"))
+		if err != nil {
+			return fail(err)
+		}
 	} else {
 		projectPath = resolvePath(projectPath, dir)
 	}
@@ -386,6 +425,47 @@ func load(opts Options, candidate *candidateUserConfig) (Effective, error) {
 	}
 	if err != nil {
 		return fail(err)
+	}
+	mergeEnvironment := project["environment_merge"] == "true"
+	delete(project, "environment_merge")
+	if mergeEnvironment {
+		var projectEnvironment map[string]string
+		if encoded, ok := project["environment"]; ok {
+			projectEnvironment, err = parseStringMappingJSON("environment", encoded)
+			if err != nil {
+				return fail(err)
+			}
+		}
+		merged := maps.Clone(effective.Settings.Environment)
+		effective.mergedUserEnvironment = make(map[string]bool, len(merged))
+		effective.mergedUserEnvironmentWhole = effective.Sources["environment"] == "user" && len(projectEnvironment) == 0
+		for name := range merged {
+			effective.mergedUserEnvironment[name] = true
+		}
+		for name, value := range projectEnvironment {
+			merged[name] = value
+			delete(effective.mergedUserEnvironment, name)
+		}
+		if err := validateEnvironment(merged); err != nil {
+			return fail(fmt.Errorf("project setting environment: %w", err))
+		}
+		if _, ok := project["environment"]; ok {
+			combined, err := json.Marshal(merged)
+			if err != nil {
+				return fail(err)
+			}
+			project["environment"] = string(combined)
+		}
+		if _, ok := flags["environment"]; ok {
+			clear(effective.mergedUserEnvironment)
+			effective.mergedUserEnvironmentWhole = false
+		}
+		for key := range flags {
+			if field, name, ok := mapEntryKey(key); ok && field == "environment" {
+				delete(effective.mergedUserEnvironment, name)
+				effective.mergedUserEnvironmentWhole = false
+			}
+		}
 	}
 	for _, layer := range []struct {
 		values map[string]string

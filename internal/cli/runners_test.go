@@ -342,6 +342,77 @@ func TestCLIRunnersListConfigSelection(t *testing.T) {
 	document(t, stdout.String(), code)
 }
 
+func TestDefaultRunnerYMLSelectionAndTrust(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	yml := filepath.Join(dir, "runners.yml")
+	yaml := filepath.Join(dir, "runners.yaml")
+	write := func(path, name string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte("runners:\n  "+name+": {backend: local, concurrency: 1}\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(yml, "alternate")
+	code, output, stderr := logInvocation(t, dir, "runners", "list", "--format", "json")
+	if code != 0 || stderr != "" || !strings.Contains(output, `"name":"alternate"`) {
+		t.Fatalf("yml default: code=%d stdout=%s stderr=%s", code, output, stderr)
+	}
+	code, output, stderr = logInvocation(t, dir, "runners", "list", "--runners", "runners.yaml", "--format", "json")
+	if code != 2 || stderr != "" || !strings.Contains(output, "inspect runner configuration") {
+		t.Fatalf("explicit missing yaml: code=%d stdout=%s stderr=%s", code, output, stderr)
+	}
+	write(yaml, "preferred")
+	code, output, stderr = logInvocation(t, dir, "runners", "list", "--format", "json")
+	if code != 0 || stderr != "" || !strings.Contains(output, `"name":"preferred"`) || strings.Contains(output, `"name":"alternate"`) {
+		t.Fatalf("yaml precedence: code=%d stdout=%s stderr=%s", code, output, stderr)
+	}
+	if runtime.GOOS == "windows" {
+		return
+	}
+	if err := os.Chmod(yaml, 0644); err != nil {
+		t.Fatal(err)
+	}
+	code, output, stderr = logInvocation(t, dir, "runners", "list", "--format", "json")
+	if code != 2 || stderr != "" || !strings.Contains(output, "user runner configuration must be private") {
+		t.Fatalf("untrusted preferred yaml: code=%d stdout=%s stderr=%s", code, output, stderr)
+	}
+	if err := os.Remove(yaml); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(yml, 0644); err != nil {
+		t.Fatal(err)
+	}
+	code, output, stderr = logInvocation(t, dir, "runners", "list", "--format", "json")
+	if code != 2 || stderr != "" || !strings.Contains(output, "user runner configuration must be private") {
+		t.Fatalf("untrusted yml: code=%d stdout=%s stderr=%s", code, output, stderr)
+	}
+	if err := os.Remove(yml); err != nil {
+		t.Fatal(err)
+	}
+	write(filepath.Join(dir, "target"), "target")
+	if err := os.Symlink(filepath.Join(dir, "target"), yml); err != nil {
+		t.Fatal(err)
+	}
+	code, output, stderr = logInvocation(t, dir, "runners", "list", "--format", "json")
+	if code != 2 || stderr != "" || !strings.Contains(output, "regular file, not a symlink") {
+		t.Fatalf("symlink yml: code=%d stdout=%s stderr=%s", code, output, stderr)
+	}
+	if err := os.Remove(yml); err != nil {
+		t.Fatal(err)
+	}
+	write(yml, "alternate")
+	if err := os.Symlink(filepath.Join(dir, "missing"), yaml); err != nil {
+		t.Fatal(err)
+	}
+	code, output, stderr = logInvocation(t, dir, "runners", "list", "--format", "json")
+	if code != 2 || stderr != "" || !strings.Contains(output, "regular file, not a symlink") {
+		t.Fatalf("dangling preferred yaml: code=%d stdout=%s stderr=%s", code, output, stderr)
+	}
+}
+
 func TestCLIRunnersListTextSanitizesControlSequences(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "runners.yaml")

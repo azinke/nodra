@@ -10,7 +10,9 @@
 // configuration, then defaults. Sources uses the labels "flag", "env", "project",
 // "user", and "default", keyed by the YAML field name (including "storage.root").
 // Maps are replaced as a whole when a higher-precedence layer provides that
-// field. Individual environment and secret mapping entries can be updated with
+// field, except when project configuration opts into environment_merge. In
+// that case project environment entries overlay the user environment map.
+// Individual environment and secret mapping entries can be updated with
 // Set using field.NAME or field.SCOPE/NAME keys.
 // Paths declared in configuration are relative to that file's directory; flag
 // and environment paths are relative to Options.Dir. The default workspace is
@@ -18,7 +20,10 @@
 // workspace. The project file is selected using workspace
 // from flags, environment, or user configuration before loading project settings.
 //
-// The default user file is os.UserConfigDir()/nod/config.yaml. On Linux and other
+// The default project and user files are .nod.yaml and
+// os.UserConfigDir()/nod/config.yaml. If either is absent, its .yml counterpart
+// is used; .yaml takes precedence when both exist. Explicit paths are exact.
+// On Linux and other
 // Unix systems the storage default is $XDG_STATE_HOME/nod, or
 // $HOME/.local/state/nod when XDG_STATE_HOME is unset. On macOS it is
 // $HOME/Library/Application Support/nod; on Windows it is

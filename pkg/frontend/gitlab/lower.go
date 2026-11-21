@@ -218,7 +218,21 @@ func lowerWorkflow(
 		if rules, exists := value["rules"]; exists {
 			matched, ruleVariables, ruleAutoCancel, err := evaluateRules(rules.([]any), workflowEnv, workspace, invocation, repositoryIndex, globChecks)
 			if err != nil {
-				return nil, []workflow.Diagnostic{diagnostic("gitlab.workflow.rules", err.Error(), "")}
+				var missing *missingContextError
+				if errors.As(err, &missing) {
+					// Any rule may supply variables; their values are unknown until
+					// the workflow rule is selected.
+					for _, raw := range rules.([]any) {
+						values, _ := variables(configMap(raw)["variables"], ruleScope)
+						for key, value := range values {
+							if _, exists := result.variables[key]; !exists {
+								result.variables[key] = value
+							}
+						}
+					}
+					return result, []workflow.Diagnostic{diagnosticFromError("gitlab.workflow.rules", err, "")}
+				}
+				return nil, []workflow.Diagnostic{diagnosticFromError("gitlab.workflow.rules", err, "")}
 			}
 			if !matched {
 				return nil, []workflow.Diagnostic{diagnostic("gitlab.workflow.excluded", "workflow rules exclude this pipeline", "")}
@@ -330,7 +344,11 @@ func lower(
 	globChecks *pathglob.Budget,
 	shell string,
 	metadata *lowerMetadata,
-) ([]workflow.Job, []workflow.Diagnostic) {
+) (jobs []workflow.Job, resultDiagnostics []workflow.Diagnostic) {
+	var pending []workflow.Diagnostic
+	defer func() {
+		resultDiagnostics = append(pending, resultDiagnostics...)
+	}()
 	if diagnostics := validateTopLevelKeywords(config, metadata.origins); len(diagnostics) > 0 {
 		return nil, diagnostics
 	}
@@ -418,7 +436,22 @@ func lower(
 		invocation, repositoryIndex, globChecks, metadata,
 	)
 	if len(diagnostics) > 0 {
-		return nil, diagnostics
+		if workflowState == nil || len(diagnostics[0].MissingVariables()) == 0 {
+			return nil, diagnostics
+		}
+		pending = append(pending, diagnostics...)
+	}
+	workflowUnknown := len(pending) > 0
+	uncertainVariables := make(map[string]bool)
+	if workflowUnknown {
+		for _, raw := range configMap(config["workflow"])["rules"].([]any) {
+			values, _ := variables(configMap(raw)["variables"], ruleScope)
+			for key := range values {
+				if _, exists := supplied[key]; !exists {
+					uncertainVariables[key] = true
+				}
+			}
+		}
 	}
 	workflowVariables := workflowState.variables
 	yamlWorkflowVariables := workflowState.yamlVariables
@@ -563,9 +596,27 @@ func lower(
 				setDefault("CI_PIPELINE_NAME", metadata.name)
 			}
 			env := rawVariables(jobDefinitions)
+			if workflowUnknown {
+				jobUncertain := make(map[string]bool, len(uncertainVariables))
+				for key := range uncertainVariables {
+					_, jobOverride := jobVariables[key]
+					_, matrixOverride := expansion.Variables[key]
+					_, inherited := jobDefinitions[key]
+					if inherited && !jobOverride && !matrixOverride {
+						jobUncertain[key] = true
+					}
+				}
+				err := scanJobPolicyVariables(resolvedJob, env, jobUncertain)
+				if err != nil {
+					pending = append(pending, metadata.jobDiagnostic("gitlab.rules.invalid", jobID, "", err))
+				}
+				continue
+			}
 			policy, err := jobPolicy(resolvedJob, env, workspace, invocation, repositoryIndex, globChecks)
 			if err != nil {
-				return nil, []workflow.Diagnostic{metadata.jobDiagnostic("gitlab.rules.invalid", jobID, "", err)}
+				item := metadata.jobDiagnostic("gitlab.rules.invalid", jobID, "", err)
+				pending = append(pending, item)
+				continue
 			}
 			if !policy.included || policy.when == "never" {
 				continue
@@ -726,6 +777,9 @@ func lower(
 		}
 	}
 
+	if len(pending) > 0 {
+		return nil, nil
+	}
 	hasRegularStageJob := false
 	for _, job := range included {
 		stage := "test"
