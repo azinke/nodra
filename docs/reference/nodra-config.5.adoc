@@ -101,6 +101,13 @@ entire user map. The same entry-update syntax supports
 `secret++_++env.SCOPE/NAME` and `secret++_++grants.JOB/BINDING`.
 To replace a whole map, pass a JSON object, for example
 `nod config set environment '++{++"MODE":"development"}'`; `++{++}` clears the user map.
+`config remove KEY` (alias `config rm KEY`) removes a setting only from the
+user configuration. It accepts a scalar key, a whole map key, or an individual
+map entry such as `environment.MODE`, `secret++_++env.SCOPE/NAME`, or
+`secret++_++grants.JOB/BINDING`. Removing the last entry also removes its map.
+The command reports `key` and whether a user value was removed; removing an
+absent setting succeeds with `removed: false`. Project, environment, and flag
+values are not changed and may still supply the effective setting afterward.
 
 === Runner configuration
 

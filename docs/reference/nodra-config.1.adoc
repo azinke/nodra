@@ -5,7 +5,7 @@
 
 == NAME
 
-nodra-config - display effective settings or update a user setting.
+nodra-config - display effective settings or manage user settings.
 
 == SYNOPSIS
 
@@ -13,6 +13,8 @@ nodra-config - display effective settings or update a user setting.
 ----
 nod config show [OPTIONS]
 nod config set KEY VALUE [OPTIONS]
+nod config remove KEY [OPTIONS]
+nod config rm KEY [OPTIONS]
 ----
 
 == DESCRIPTION
@@ -43,6 +45,16 @@ Text output confirms the user-setting update and whether it is effective.
 If a higher-priority scalar value overrides it, the effective value is also
 shown. Higher-priority map values are not echoed. JSON reports the same result
 using `key`, `value`, `updated`, `effective`, and an optional `effective_value`.
+
+=== remove KEY (rm)
+
+Removes a setting from the user configuration without changing project
+configuration, environment variables, or command-line flags. For map settings,
+`KEY` may name the whole map or one entry, such as `environment` or
+`environment.MODE`. Removing an entry also removes its map when that was its
+last entry. The command reports whether a user-configured value was removed;
+it succeeds when the setting was not present. The `rm` alias is equivalent to
+`remove`.
 
 == OPTIONS
 
@@ -75,6 +87,14 @@ Set the private storage location, then check effective origins:
 ----
 nod config set storage.root /private/nod
 nod config show --show-origin
+----
+
+Remove a user default, or one entry in a user map:
+
+[source,sh]
+----
+nod config remove concurrency
+nod config rm environment.MODE
 ----
 
 == SEE ALSO

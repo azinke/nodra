@@ -316,3 +316,64 @@ func TestConfigSetRejectsShowOrigin(t *testing.T) {
 		t.Fatalf("rejected flag changed user config: %v", err)
 	}
 }
+
+func TestConfigRemoveAndAlias(t *testing.T) {
+	dir := t.TempDir()
+	user := filepath.Join(dir, "user.yaml")
+	if err := os.WriteFile(user, []byte("version: 1\nconcurrency: 4\nenvironment: {MODE: development}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".nod.yaml"), []byte("version: 1\nconcurrency: 7\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	code, output, stderr := configInvocation(t, dir, user, nil, "config", "rm", "concurrency", "--format", "json")
+	if code != 0 {
+		t.Fatalf("code=%d output=%s stderr=%s", code, output, stderr)
+	}
+	doc := document(t, output, code)
+	if doc["command"] != "nod config remove" ||
+		doc["data"].(map[string]any)["removed"] != true {
+		t.Fatalf("unexpected remove result: %v", doc)
+	}
+	config, err := os.ReadFile(user)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(config), "concurrency:") || !strings.Contains(string(config), "environment:") {
+		t.Fatalf("incorrect user config after scalar removal: %s", config)
+	}
+	code, output, stderr = configInvocation(t, dir, user, nil, "config", "show", "--format", "json")
+	if code != 0 {
+		t.Fatalf("show after removal: code=%d output=%s stderr=%s", code, output, stderr)
+	}
+	settings := document(t, output, code)["data"].(map[string]any)["settings"].(map[string]any)
+	if settings["concurrency"] != float64(7) {
+		t.Fatalf("project setting did not become effective: %v", settings)
+	}
+
+	code, output, stderr = configInvocation(t, dir, user, nil, "config", "remove", "environment.MODE", "--format", "json")
+	if code != 0 {
+		t.Fatalf("code=%d output=%s stderr=%s", code, output, stderr)
+	}
+	doc = document(t, output, code)
+	if doc["data"].(map[string]any)["removed"] != true {
+		t.Fatalf("map entry was not removed: %v", doc)
+	}
+	config, err = os.ReadFile(user)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(config), "environment:") {
+		t.Fatalf("empty map was not removed: %s", config)
+	}
+
+	code, output, stderr = configInvocation(t, dir, user, nil, "config", "rm", "concurrency", "--format", "json")
+	if code != 0 {
+		t.Fatalf("absent setting: code=%d output=%s stderr=%s", code, output, stderr)
+	}
+	doc = document(t, output, code)
+	if doc["data"].(map[string]any)["removed"] != false {
+		t.Fatalf("absent setting reported removed: %v", doc)
+	}
+}

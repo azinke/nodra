@@ -51,6 +51,11 @@ type ConfigSet struct {
 	Value          string `json:"value"`
 }
 
+type ConfigRemoved struct {
+	Key     string `json:"key"`
+	Removed bool   `json:"removed"`
+}
+
 type SecretStored struct {
 	Name   string `json:"name"`
 	Scope  string `json:"scope"`
@@ -209,6 +214,12 @@ func (reporter *Reporter) writeResultText(data any) (bool, error) {
 		text.field("Effective", result.Effective)
 		if result.EffectiveValue != nil {
 			text.field("Effective value", *result.EffectiveValue)
+		}
+	case ConfigRemoved:
+		if result.Removed {
+			fmt.Fprintf(&text.Builder, "Removed user setting %s\n", safeInline(result.Key))
+		} else {
+			fmt.Fprintf(&text.Builder, "User setting %s not found\n", safeInline(result.Key))
 		}
 	case SecretStored:
 		action := "Stored"

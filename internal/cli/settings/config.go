@@ -165,6 +165,102 @@ func SetEffective(opts Options, key, value string) (Effective, error) {
 	return effective, err
 }
 
+// RemoveEffective removes one setting from the user configuration while
+// holding the configuration lock and validates the resulting effective settings.
+func RemoveEffective(opts Options, key string) (wasRemoved bool, err error) {
+	dir, err := invocationDir(opts.Dir)
+	if err != nil {
+		return false, err
+	}
+	key = canonicalKey(key)
+	if key == "version" {
+		return false, invalidf("version is not removable")
+	}
+	field, name, entry := mapEntryKey(key)
+	if entry {
+		if name == "" {
+			return false, invalidf("setting name is empty")
+		}
+	} else if key != "environment" && key != "secret_env" && key != "secret_grants" {
+		known := key == "storage.root"
+		for _, setting := range fields {
+			if setting.key == key {
+				known = true
+				break
+			}
+		}
+		if !known {
+			return false, invalidf("unknown setting %q", key)
+		}
+	}
+	path, err := userConfigPath(opts.UserConfig, dir)
+	if err != nil {
+		return false, err
+	}
+	// A concurrent first write can be ordered after this no-op, so a missing
+	// configuration needs no lock or newly created directory.
+	if _, err := os.Stat(path); os.IsNotExist(err) {
+		return false, nil
+	} else if err != nil {
+		return false, fmt.Errorf("inspect user configuration %s: %w", path, err)
+	}
+	unlock, err := lockUserConfig(path)
+	if err != nil {
+		return false, err
+	}
+	defer func() { err = errors.Join(err, unlock()) }()
+	_, document, err := readConfig(path, false, false)
+	if err != nil {
+		return false, err
+	}
+	if document == nil {
+		return false, nil
+	}
+	mapping := document.Content[0]
+	removed := false
+	switch {
+	case entry:
+		fieldNode := lookupNode(mapping, field)
+		if fieldNode != nil && fieldNode.Kind == yaml.MappingNode {
+			removed = removeNode(fieldNode, name)
+			if removed && len(fieldNode.Content) == 0 {
+				removeNode(mapping, field)
+			}
+		}
+	case key == "environment" || key == "secret_env" || key == "secret_grants":
+		removed = removeNode(mapping, key)
+	case key == "storage.root":
+		storage := lookupNode(mapping, "storage")
+		if storage != nil && storage.Kind == yaml.MappingNode {
+			removed = removeNode(storage, "root")
+			if removed && len(storage.Content) == 0 {
+				removeNode(mapping, "storage")
+			}
+		}
+	default:
+		removed = removeNode(mapping, key)
+	}
+	if !removed {
+		return false, nil
+	}
+	values, err := configValues(document, false)
+	if err != nil {
+		return false, err
+	}
+	if _, err := load(opts, &candidateUserConfig{
+		values: values,
+		project: func() (map[string]string, error) {
+			return configValues(document, true)
+		},
+	}); err != nil {
+		return false, err
+	}
+	if err := writeConfigDocument(path, document); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 func set(userConfig, key, value, dir string, validate func(*yaml.Node) error) (err error) {
 	dir, err = invocationDir(dir)
 	if err != nil {
@@ -275,16 +371,7 @@ func set(userConfig, key, value, dir string, validate func(*yaml.Node) error) (e
 			return err
 		}
 	}
-	var encoded bytes.Buffer
-	encoder := yaml.NewEncoder(&encoded)
-	encoder.SetIndent(2)
-	if err := encoder.Encode(document); err != nil {
-		return fmt.Errorf("encode user configuration: %w", err)
-	}
-	if err := encoder.Close(); err != nil {
-		return fmt.Errorf("encode user configuration: %w", err)
-	}
-	return atomicWrite(path, encoded.Bytes())
+	return writeConfigDocument(path, document)
 }
 
 func stringMappingJSON(field string, node *yaml.Node) (string, error) {
@@ -387,6 +474,16 @@ func lookupNode(mapping *yaml.Node, key string) *yaml.Node {
 	return nil
 }
 
+func removeNode(mapping *yaml.Node, key string) bool {
+	for i := 0; i < len(mapping.Content); i += 2 {
+		if mapping.Content[i].Value == key {
+			mapping.Content = append(mapping.Content[:i], mapping.Content[i+2:]...)
+			return true
+		}
+	}
+	return false
+}
+
 func put(mapping *yaml.Node, key string, value *yaml.Node) {
 	for i := 0; i < len(mapping.Content); i += 2 {
 		if mapping.Content[i].Value == key {
@@ -397,6 +494,19 @@ func put(mapping *yaml.Node, key string, value *yaml.Node) {
 		}
 	}
 	mapping.Content = append(mapping.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key}, value)
+}
+
+func writeConfigDocument(path string, document *yaml.Node) error {
+	var encoded bytes.Buffer
+	encoder := yaml.NewEncoder(&encoded)
+	encoder.SetIndent(2)
+	if err := encoder.Encode(document); err != nil {
+		return fmt.Errorf("encode user configuration: %w", err)
+	}
+	if err := encoder.Close(); err != nil {
+		return fmt.Errorf("encode user configuration: %w", err)
+	}
+	return atomicWrite(path, encoded.Bytes())
 }
 
 func atomicWrite(path string, data []byte) error {

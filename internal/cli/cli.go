@@ -267,6 +267,25 @@ func (app *application) commands() *cobra.Command {
 			return nil
 		},
 	})
+	config.AddCommand(&cobra.Command{
+		Use: "remove KEY", Aliases: []string{"rm"},
+		Short: "Remove a setting from the user configuration",
+		Args:  cobra.ExactArgs(1),
+		Example: "  nod config remove concurrency\n" +
+			"  nod config rm environment.MODE\n" +
+			"  nod config rm storage.root",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if _, err := app.configure(cmd); err != nil {
+				return err
+			}
+			removed, err := settings.RemoveEffective(app.settingsOptions(cmd), args[0])
+			if err != nil {
+				return app.failure(err, settings.IsInvalid(err))
+			}
+			app.outcome.Data = ui.ConfigRemoved{Key: args[0], Removed: removed}
+			return nil
+		},
+	})
 	root.AddCommand(app.secretCommand())
 	root.AddCommand(app.logCommand())
 	root.AddCommand(app.artifactCommand())

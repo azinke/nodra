@@ -51,6 +51,8 @@ func TestCommandResultsTextAndJSONCompatibility(t *testing.T) {
 		{"config-set-zero", ConfigSet{Key: "concurrency", Value: "4", Updated: "user", EffectiveValue: &zero}, `{"key":"concurrency","value":"4","updated":"user","effective":false,"effective_value":0}`, "Effective value: 0"},
 		{"config-set-false", ConfigSet{Key: "quiet", Value: "true", Updated: "user", EffectiveValue: &falseValue}, `{"key":"quiet","value":"true","updated":"user","effective":false,"effective_value":false}`, "Effective value: false"},
 		{"config-set-empty", ConfigSet{Key: "scratch_root", Value: "path", Updated: "user", EffectiveValue: &emptyValue}, `{"key":"scratch_root","value":"path","updated":"user","effective":false,"effective_value":""}`, "Effective value: \n"},
+		{"config-remove", ConfigRemoved{Key: "concurrency", Removed: true}, `{"key":"concurrency","removed":true}`, "Removed user setting concurrency\n"},
+		{"config-remove-not-found", ConfigRemoved{Key: "concurrency"}, `{"key":"concurrency","removed":false}`, "User setting concurrency not found\n"},
 		{"secret-stored", SecretStored{Scope: "default", Name: "TOKEN", Stored: true}, `{"scope":"default","name":"TOKEN","stored":true}`, "Stored secret default/TOKEN\n"},
 		{"secret-set-canceled", SecretStored{Scope: "default", Name: "TOKEN"}, `{"scope":"default","name":"TOKEN","stored":false}`, "Canceled storing secret default/TOKEN\n"},
 		{"secret-list", SecretList{Scope: "default", Secrets: emptySecrets}, `{"scope":"default","secrets":[]}`, "No inventoried secrets"},

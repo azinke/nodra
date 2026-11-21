@@ -71,7 +71,7 @@ xref:nodra-runners.1.adoc[`runners`]::
 confirming execution has stopped.
 xref:nodra-config.1.adoc[`config`]::
 `show` displays effective settings; `set KEY VALUE` atomically updates
-a non-secret user setting.
+a non-secret user setting; `remove KEY` (alias `rm`) unsets a user setting.
 xref:nodra-secret.1.adoc[`secret`]::
 `set NAME` stores a keyring secret; `list` (alias `ls`) lists inventoried
 identifiers; `remove NAME` (alias `rm NAME`) removes a secret.

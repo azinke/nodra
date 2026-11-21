@@ -101,6 +101,106 @@ func TestSetEffectiveConcurrentSnapshots(t *testing.T) {
 	}
 }
 
+func TestRemoveEffectiveMapAndStorageKeys(t *testing.T) {
+	opts := testOptions(t)
+	writeConfig(t, opts.UserConfig, `version: 1
+storage: {root: state}
+environment: {MODE: development}
+secret_env: {release/API: API_TOKEN}
+secret_grants: {deploy/api: release/API}
+`)
+	for _, test := range []struct {
+		key, removedField string
+	}{
+		{"environment", "environment"},
+		{"secret_env.release/API", "secret_env"},
+		{"secret_grants.deploy/api", "secret_grants"},
+		{"storage_root", "storage.root"},
+	} {
+		t.Run(test.key, func(t *testing.T) {
+			removed, err := RemoveEffective(opts, test.key)
+			if err != nil || !removed {
+				t.Fatalf("RemoveEffective(%q) = %t, %v", test.key, removed, err)
+			}
+			values, _, err := readConfig(opts.UserConfig, true, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, exists := values[test.removedField]; exists {
+				t.Fatalf("%s remains after removal: %v", test.removedField, values)
+			}
+			if _, err := Load(opts); err != nil {
+				t.Fatalf("removal produced invalid configuration: %v", err)
+			}
+		})
+	}
+}
+
+func TestRemoveEffectiveMissingConfigDoesNotCreateDirectory(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "not-created", "config.yaml")
+	removed, err := RemoveEffective(Options{Dir: dir, UserConfig: path}, "concurrency")
+	if err != nil || removed {
+		t.Fatalf("RemoveEffective on missing config = %t, %v", removed, err)
+	}
+	if _, err := os.Stat(filepath.Dir(path)); !os.IsNotExist(err) {
+		t.Fatalf("no-op removal created config directory: %v", err)
+	}
+}
+
+func TestRemoveEffectiveRejectsUnknownAndVersion(t *testing.T) {
+	opts := testOptions(t)
+	original := "version: 1\nconcurrency: 3\n"
+	writeConfig(t, opts.UserConfig, original)
+	for _, key := range []string{"unknown", "version"} {
+		if _, err := RemoveEffective(opts, key); !IsInvalid(err) {
+			t.Errorf("RemoveEffective(%q) accepted: %v", key, err)
+		}
+		data, err := os.ReadFile(opts.UserConfig)
+		if err != nil || string(data) != original {
+			t.Fatalf("invalid removal changed config: %q, %v", data, err)
+		}
+	}
+}
+
+func TestRemoveEffectiveConcurrentSetPreservesBothChanges(t *testing.T) {
+	opts := testOptions(t)
+	for i := 0; i < 12; i++ {
+		writeConfig(t, opts.UserConfig, "version: 1\nconcurrency: 3\n")
+		start := make(chan struct{})
+		results := make(chan error, 2)
+		go func() {
+			<-start
+			_, err := SetEffective(opts, "quiet", "true")
+			results <- err
+		}()
+		go func() {
+			<-start
+			removed, err := RemoveEffective(opts, "concurrency")
+			if err == nil && !removed {
+				err = fmt.Errorf("concurrency was not removed")
+			}
+			results <- err
+		}()
+		close(start)
+		for result := 0; result < 2; result++ {
+			if err := <-results; err != nil {
+				t.Fatal(err)
+			}
+		}
+		values, _, err := readConfig(opts.UserConfig, true, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if values["quiet"] != "true" {
+			t.Fatalf("concurrent set was lost: %v", values)
+		}
+		if _, exists := values["concurrency"]; exists {
+			t.Fatalf("concurrent remove was lost: %v", values)
+		}
+	}
+}
+
 func TestSetEverySettingAndPathResolution(t *testing.T) {
 	values := map[string]string{
 		"workspace": "workspace", "frontend": "custom", "file": "custom.json", "backend": "remote",
