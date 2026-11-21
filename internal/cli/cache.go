@@ -107,7 +107,7 @@ func (app *application) cacheCommand() *cobra.Command {
 					return app.failure(err, false)
 				}
 				if !confirmed {
-					app.outcome.Data = map[string]any{"key": key, "removed": false}
+					app.outcome.Data = ui.CacheRemoved{Key: key, Canceled: true}
 					return nil
 				}
 			}
@@ -120,7 +120,7 @@ func (app *application) cacheCommand() *cobra.Command {
 				var removed bool
 				removed, err = caches.Remove(cmd.Context(), storeScope(effective.Settings), key)
 				if err == nil {
-					app.outcome.Data = map[string]any{"key": key, "removed": removed}
+					app.outcome.Data = ui.CacheRemoved{Key: key, Removed: removed}
 				}
 			}
 			err = errors.Join(err, store.Close())

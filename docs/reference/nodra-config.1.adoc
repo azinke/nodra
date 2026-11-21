@@ -28,6 +28,9 @@ configuration sources.
 Displays effective settings. Use `--show-origin` to include their origins.
 Project settings, environment variables, and flags can override user settings;
 the displayed settings reflect that precedence.
+Default text output lists setting names and values; `--show-origin` adds the
+origin of each setting. Use `--format json` for structured settings and,
+when requested, their origins.
 
 === set KEY VALUE
 
@@ -36,6 +39,10 @@ Project settings, environment variables, and flags can override the updated
 value; use `nod config show --show-origin` to inspect the effective settings
 and their origins. Use `nod secret set` rather than configuration settings
 to store secrets.
+Text output confirms the user-setting update and whether it is effective.
+If a higher-priority scalar value overrides it, the effective value is also
+shown. Higher-priority map values are not echoed. JSON reports the same result
+using `key`, `value`, `updated`, `effective`, and an optional `effective_value`.
 
 == OPTIONS
 

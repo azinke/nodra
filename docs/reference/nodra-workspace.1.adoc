@@ -27,6 +27,9 @@ runs. Failed workspaces retained for inspection are removed after seven days.
 Workspaces of running invocations are never removed.
 If a job used an unrecorded OCI client context, first verify its containers and
 service networks are removed, then pass `--confirm-stopped` to prune that workspace.
+Default text output reports removed run IDs and the number of retained
+workspaces. With `--format json`, `data` contains `removed_runs` and
+`kept_workspaces`.
 
 == OPTIONS
 

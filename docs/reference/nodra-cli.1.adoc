@@ -84,6 +84,7 @@ subcommands. `--help` and `-h` are equivalent help flags.
 Version builds without a release version report `development`.
 `--version` is accepted only on the root command, not on subcommands.
 Version JSON data contains `application++_++version` and `schema++_++version`.
+Text output labels the application and result schema versions.
 Invoking `nod` without a command displays root help. In JSON mode, help text
 appears in `data.help` in the common result envelope.
 
@@ -101,7 +102,9 @@ documented on those pages. Other options are documented on their command pages.
 
 == OUTPUT AND INTERACTION
 
-`--format text` sends final results to stdout; diagnostics, progress, and job
+Text is the default result format. `--format text` displays human-readable
+summaries, lists, settings, and confirmations rather than JSON objects.
+It sends final results to stdout; diagnostics, progress, and job
 stdout/stderr go to stderr. `--quiet` disables progress but retains errors and
 job output. `--no-color` disables color while preserving Unicode and status
 text. Redirected output never includes reporter-generated ANSI.

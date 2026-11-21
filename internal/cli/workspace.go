@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/azinke/nodra/internal/cli/settings"
+	"github.com/azinke/nodra/internal/cli/ui"
 	"github.com/azinke/nodra/pkg/backend/local"
 	ocibackend "github.com/azinke/nodra/pkg/backend/oci"
 	"github.com/azinke/nodra/pkg/engine"
@@ -122,7 +123,7 @@ func (app *application) workspaceCommand() *cobra.Command {
 			if err != nil {
 				return app.failure(err, false)
 			}
-			app.outcome.Data = map[string]any{"removed_runs": result.Runs, "kept_workspaces": result.Kept}
+			app.outcome.Data = ui.WorkspacePrune{RemovedRuns: result.Runs, KeptWorkspaces: result.Kept}
 			return nil
 		},
 	}

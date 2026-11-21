@@ -468,6 +468,12 @@ func (reporter *Reporter) writeTextData(data any) error {
 	if data == nil {
 		return nil
 	}
+	if handled, err := reporter.writeResultText(data); handled {
+		return err
+	}
+	if text, ok := data.(string); ok {
+		return writeFull(reporter.options.Stdout, []byte(text))
+	}
 	if graph, ok := data.(GraphContent); ok {
 		return reporter.writeGraph(graph)
 	}
@@ -488,6 +494,9 @@ func (reporter *Reporter) writeTextData(data any) error {
 	}
 	if list, ok := data.(PagesList); ok {
 		return reporter.writePagesList(list)
+	}
+	if list, ok := data.(RunnerList); ok {
+		return reporter.writeRunnerList(list)
 	}
 	if removal, ok := data.(PagesRemoval); ok {
 		return reporter.writePagesRemoval(removal)
@@ -541,12 +550,7 @@ func (reporter *Reporter) writeTextData(data any) error {
 		}
 		return writeFull(reporter.options.Stdout, []byte(output.String()))
 	}
-	encoded, err := json.MarshalIndent(data, "", "  ")
-	if err != nil {
-		return fmt.Errorf("render command result: %w", err)
-	}
-	encoded = append(encoded, '\n')
-	return writeFull(reporter.options.Stdout, encoded)
+	return fmt.Errorf("unsupported text result type %T", data)
 }
 
 func runResult(data any) (engine.RunResult, bool) {

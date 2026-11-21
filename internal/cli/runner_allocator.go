@@ -8,6 +8,7 @@ import (
 	"sort"
 
 	"github.com/azinke/nodra/internal/cli/settings"
+	"github.com/azinke/nodra/internal/cli/ui"
 	"github.com/azinke/nodra/internal/runnerpool"
 	"github.com/azinke/nodra/pkg/engine"
 	"github.com/spf13/cobra"
@@ -16,16 +17,6 @@ import (
 type runnerAllocator struct {
 	pools  *runnerpool.Allocator
 	config *runnerConfig
-}
-
-type runnerSummary struct {
-	Name        string   `json:"name"`
-	Backend     string   `json:"backend,omitempty"`
-	Executor    string   `json:"executor,omitempty"`
-	Tags        []string `json:"tags,omitempty"`
-	RunUntagged bool     `json:"run_untagged"`
-	Concurrency int      `json:"concurrency"`
-	Pool        string   `json:"pool,omitempty"`
 }
 
 func (allocator *runnerAllocator) TryAcquire(ctx context.Context, name string, identity engine.JobIdentity) (engine.RunnerLease, bool, error) {
@@ -125,10 +116,10 @@ func (app *application) runnersCommand() *cobra.Command {
 			if err != nil {
 				return app.failure(err, true)
 			}
-			summaries := make([]runnerSummary, 0)
+			summaries := make([]ui.RunnerSummary, 0)
 			if config != nil {
 				for name, profile := range config.Runners {
-					summaries = append(summaries, runnerSummary{
+					summaries = append(summaries, ui.RunnerSummary{
 						Name: name, Backend: profile.Backend, Executor: profile.Executor,
 						Tags: profile.Tags, RunUntagged: profile.RunUntagged,
 						Concurrency: profile.Concurrency, Pool: profile.Pool,
@@ -136,7 +127,7 @@ func (app *application) runnersCommand() *cobra.Command {
 				}
 			}
 			sort.Slice(summaries, func(i, j int) bool { return summaries[i].Name < summaries[j].Name })
-			app.outcome.Data = map[string]any{"runners": summaries}
+			app.outcome.Data = ui.RunnerList{Runners: summaries}
 			return nil
 		},
 	}
@@ -156,7 +147,7 @@ func (app *application) runnersCommand() *cobra.Command {
 			if err != nil {
 				return app.failure(err, false)
 			}
-			app.outcome.Data = map[string]any{"leases": records}
+			app.outcome.Data = ui.RunnerLeases{Leases: records}
 			return nil
 		},
 	})
@@ -181,7 +172,7 @@ func (app *application) runnersCommand() *cobra.Command {
 			if err := pool.Recover(cmd.Context(), args[0]); err != nil {
 				return app.failure(err, false)
 			}
-			app.outcome.Data = map[string]any{"recovered": args[0]}
+			app.outcome.Data = ui.RunnerRecovered{Recovered: args[0]}
 			return nil
 		},
 	}

@@ -29,21 +29,27 @@ See xref:nodra-engine.7.adoc[NODRA-ENGINE(7)] for runner pool behavior.
 
 Lists configured runner profiles in name order, with their backend or executor,
 untagged-job policy, concurrency, and any configured tags or pool.
-`ls` is an alias for `list`.
+The default text output lists one runner per line; `ls` is an alias for `list`.
 By default, the optional private user runner configuration is selected; if it
 does not exist, the list is empty. The implicit legacy backend used without
-profiles is not a named runner. JSON output contains an array in `data.runners`.
+profiles is not a named runner. With `--format json`, output contains an array
+in `data.runners`.
 
 === leases
 
 Lists shared pool allocations, including inactive allocations retained after
 an interruption or an unconfirmed cleanup.
+Default text output lists lease IDs, runner and pool names, job identities,
+resource reservations, and active status. With `--format json`, allocations
+are returned in `data.leases`.
 
 === recover LEASE-ID
 
 Releases an inactive retained allocation. First verify that its jobs, processes,
 and containers have stopped; `--confirm-stopped` is mandatory.
 Active leases cannot be recovered. Use `nod runners leases` to find lease IDs.
+Text output confirms the recovered lease ID; JSON returns it in
+`data.recovered`.
 
 == OPTIONS
 

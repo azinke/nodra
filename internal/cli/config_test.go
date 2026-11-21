@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"os"
 	"path/filepath"
@@ -42,16 +43,32 @@ func TestConfigShowOriginsOptIn(t *testing.T) {
 			if code != 0 {
 				t.Fatalf("code=%d output=%s stderr=%s", code, output, stderr)
 			}
-			if strings.Contains(output, `"sources"`) != origin || !strings.Contains(output, `"concurrency": 3`) && !strings.Contains(output, `"concurrency":3`) {
-				t.Fatalf("unexpected output: %s", output)
-			}
 			if format == "json" {
 				data := document(t, output, code)["data"].(map[string]any)
+				if _, exists := data["sources"]; exists != origin {
+					t.Fatalf("unexpected origins: %s", output)
+				}
 				if data["settings"].(map[string]any)["concurrency"] != float64(3) {
 					t.Fatalf("settings missing: %v", data)
 				}
 				if origin && data["sources"].(map[string]any)["concurrency"] != "user" {
 					t.Fatalf("sources missing: %v", data)
+				}
+			} else {
+				if json.Valid([]byte(output)) {
+					t.Fatalf("text settings rendered as JSON: %s", output)
+				}
+				found := false
+				for _, line := range strings.Split(strings.ToLower(output), "\n") {
+					if strings.Contains(line, "concurrency") {
+						found = true
+						if !strings.Contains(line, "3") || strings.Contains(line, "user") != origin {
+							t.Fatalf("incorrect setting or origin: %s", line)
+						}
+					}
+				}
+				if !found {
+					t.Fatalf("concurrency missing: %s", output)
 				}
 			}
 		}
@@ -70,6 +87,7 @@ func TestConfigSetPrecedenceAndSensitiveMaps(t *testing.T) {
 		{"project scalar", "concurrency: 7\n", "concurrency", "4", nil, nil, false, float64(7)},
 		{"equal value still shadowed", "concurrency: 4\n", "concurrency", "4", nil, nil, false, float64(4)},
 		{"environment false", "", "offline", "true", map[string]string{"NOD_OFFLINE": "false"}, nil, false, false},
+		{"environment zero", "", "concurrency", "4", map[string]string{"NOD_CONCURRENCY": "0"}, nil, false, float64(0)},
 		{"flag path alias", "", "storage_root", "other", nil, []string{"--storage-root", "selected"}, false, "PATH"},
 		{"hyphenated scalar", "", "non-interactive", "true", nil, []string{"--non-interactive=false"}, false, false},
 		{"entry shadowed", "environment: {EXISTING: TOP-SECRET}\n", "environment.NEW", "literal", nil, nil, false, nil},
@@ -119,8 +137,10 @@ func TestConfigSetTextReportsShadowedValue(t *testing.T) {
 		t.Fatal(err)
 	}
 	code, output, stderr := configInvocation(t, dir, user, nil, "config", "set", "concurrency", "4")
-	if code != 0 || !strings.Contains(output, `"effective": false`) ||
-		!strings.Contains(output, `"effective_value": 7`) || strings.Contains(output, `"sources"`) {
+	text := strings.ToLower(output)
+	if code != 0 || json.Valid([]byte(output)) || !strings.Contains(text, "effective") ||
+		!strings.Contains(text, "false") || !strings.Contains(text, "7") ||
+		!strings.Contains(text, "4") || !strings.Contains(text, "concurrency") {
 		t.Fatalf("code=%d output=%s stderr=%s", code, output, stderr)
 	}
 }

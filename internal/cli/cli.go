@@ -229,11 +229,11 @@ func (app *application) commands() *cobra.Command {
 				if err != nil {
 					return app.failure(err, true)
 				}
+				result := ui.ConfigShow{Settings: effective.Settings}
 				if showOrigin {
-					app.outcome.Data = effective
-				} else {
-					app.outcome.Data = map[string]any{"settings": effective.Settings}
+					result.Sources = &effective.Sources
 				}
+				app.outcome.Data = result
 			}
 			return err
 		},
@@ -251,9 +251,9 @@ func (app *application) commands() *cobra.Command {
 				return app.failure(err, settings.IsInvalid(err))
 			}
 			isEffective, value, safe := effective.UserSettingResult(args[0])
-			result := map[string]any{"key": args[0], "value": args[1], "updated": "user", "effective": isEffective}
+			result := ui.ConfigSet{Key: args[0], Value: args[1], Updated: "user", Effective: isEffective}
 			if !isEffective && safe {
-				result["effective_value"] = value
+				result.EffectiveValue = &value
 			}
 			app.outcome.Data = result
 			return nil
@@ -361,15 +361,7 @@ func (app *application) failure(err error, invalid bool) error {
 	return err
 }
 
-type plannedJob struct {
-	Job           workflow.Job     `json:"job"`
-	Backend       string           `json:"backend"`
-	Runner        string           `json:"runner,omitempty"`
-	Status        engine.JobStatus `json:"status,omitempty"`
-	BlockedReason string           `json:"blocked_reason,omitempty"`
-	Executor      string           `json:"executor,omitempty"`
-	Pool          string           `json:"pool,omitempty"`
-}
+type plannedJob = ui.PlannedJob
 
 func (app *application) workflowCommand(cmd *cobra.Command, operation string, selected []string) error {
 	effective, err := app.configure(cmd)
@@ -533,12 +525,9 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 		return nil
 	}
 	if operation == "validate" {
-		data := map[string]any{"valid": true, "jobs": loaded.Workflow.Len(), "sources": loaded.Sources}
-		if loaded.Workflow.Name() != "" {
-			data["name"] = loaded.Workflow.Name()
-		}
-		if variables := loaded.Workflow.Variables(); len(variables) > 0 {
-			data["variables"] = variables
+		data := ui.ValidationResult{
+			Valid: true, Jobs: loaded.Workflow.Len(), Sources: loaded.Sources,
+			Name: loaded.Workflow.Name(), Variables: loaded.Workflow.Variables(),
 		}
 		app.outcome.Data = data
 		return nil
@@ -557,12 +546,9 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 			}
 			jobs = append(jobs, entry)
 		}
-		data := map[string]any{"jobs": jobs, "sources": loaded.Sources}
-		if planned.Plan.Name() != "" {
-			data["name"] = planned.Plan.Name()
-		}
-		if variables := planned.Plan.Variables(); len(variables) > 0 {
-			data["variables"] = variables
+		data := ui.PlanResult{
+			Jobs: jobs, Sources: loaded.Sources,
+			Name: planned.Plan.Name(), Variables: planned.Plan.Variables(),
 		}
 		app.outcome.Data = data
 		return nil

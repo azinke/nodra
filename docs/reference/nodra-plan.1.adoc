@@ -18,7 +18,10 @@ nod plan [JOB-NAME...] [OPTIONS]
 
 Resolves the workflow and optionally limits the plan to the named jobs and
 their dependencies. With no job names, plans the whole workflow.
-Plan JSON contains selected jobs and backend names; `timeout++_++ns` is the
+Default text output displays selected jobs, their execution settings and
+dependencies, workflow metadata, and source identities and digests.
+Command arguments are quoted so spaces, newlines, and tabs remain distinguishable.
+With `--format json`, the result contains selected jobs and backend names; `timeout++_++ns` is the
 normalized duration in nanoseconds. Source manifests record absolute identities
 and SHA-256 digests.
 

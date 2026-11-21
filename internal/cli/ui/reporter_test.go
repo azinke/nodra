@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -422,6 +423,28 @@ func TestOutputAndLifecyclePropagateWriterFailures(t *testing.T) {
 	}
 	if err := reporter.Close(); !errors.Is(err, failure) {
 		t.Fatalf("Close error = %v, want %v", err, failure)
+	}
+}
+
+func TestRunnerListTextDoesNotAmplifyLongFields(t *testing.T) {
+	var stdout bytes.Buffer
+	reporter, err := New(Options{Stdout: &stdout})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reporter.Close()
+	runners := make([]RunnerSummary, 100)
+	for i := range runners {
+		runners[i] = RunnerSummary{Name: "runner-" + strconv.Itoa(i), Executor: "shell", Concurrency: 1}
+	}
+	long := strings.Repeat("x", 4096)
+	runners[0].Name = long
+	runners[1].Tags = []string{long}
+	if err := reporter.Finish(Outcome{Data: RunnerList{Runners: runners}}); err != nil {
+		t.Fatal(err)
+	}
+	if stdout.Len() > 32768 || strings.Count(stdout.String(), long) != 2 {
+		t.Fatalf("long runner fields amplified or truncated: output size=%d", stdout.Len())
 	}
 }
 

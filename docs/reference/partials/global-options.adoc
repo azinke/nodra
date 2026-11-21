@@ -9,7 +9,9 @@ file.
 Set the workspace root; defaults to the current directory.
 
 `--format` _FORMAT_::
-Select the result format: `text` or `json`.
+Select the result format: `text` (the default) or `json`. Text displays
+human-readable results; JSON uses the common structured result envelope.
+The flag overrides the format selected by settings or `NOD++_++FORMAT`.
 
 `--quiet`::
 Disable progress output while retaining errors and job output.

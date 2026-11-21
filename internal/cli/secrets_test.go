@@ -107,6 +107,29 @@ func TestSecretSetAndListDoNotRevealValuesOrReadStoreForList(t *testing.T) {
 	}
 }
 
+func TestSecretCommandsTextResults(t *testing.T) {
+	userConfig := filepath.Join(t.TempDir(), "config.yaml")
+	store := newFakeSecretStore()
+	for _, test := range []struct {
+		args  []string
+		input string
+	}{
+		{[]string{"secret", "set", "token", "--scope", "deploy", "--stdin", "--yes"}, "private-credential"},
+		{[]string{"secret", "ls", "--scope", "deploy"}, ""},
+		{[]string{"secret", "rm", "token", "--scope", "deploy", "--yes"}, ""},
+	} {
+		code, output, stderr := secretInvocation(t, store, strings.NewReader(test.input), userConfig, test.args...)
+		if code != 0 || stderr != "" || json.Valid([]byte(output)) ||
+			!strings.Contains(output, "deploy") || !strings.Contains(output, "token") ||
+			strings.Contains(output, "private-credential") {
+			t.Fatalf("%v: code=%d output=%s stderr=%s", test.args, code, output, stderr)
+		}
+	}
+	if store.setN != 1 || store.removeN != 1 || store.resolveN != 0 || len(store.values) != 0 {
+		t.Fatalf("text formatting changed store access: %+v", store)
+	}
+}
+
 func TestSecretListAliasPreservesScopeAndReporting(t *testing.T) {
 	dir := t.TempDir()
 	userConfig := filepath.Join(dir, "config.yaml")

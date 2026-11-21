@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -326,6 +327,93 @@ func TestJSONCommandsAndFailures(t *testing.T) {
 	}
 }
 
+func TestCommandResultsUseSelectedFormat(t *testing.T) {
+	source := fmt.Sprintf(`{"version":1,"name":"Release","jobs":[{"id":"build","command":%s}]}`, testCommand(t, "output"))
+	for _, command := range []struct {
+		name     string
+		args     []string
+		text     []string
+		jsonKeys []string
+	}{
+		{"validate", []string{"validate"}, []string{"release", "1"}, []string{"valid", "jobs", "sources", "name"}},
+		{"plan", []string{"plan"}, []string{"release", "build", "local"}, []string{"jobs", "sources", "name"}},
+		{"config show", []string{"config", "show"}, []string{"concurrency", "format", "text"}, []string{"settings"}},
+		{"config set", []string{"config", "set", "concurrency", "4"}, []string{"concurrency", "4"}, []string{"key", "value", "updated", "effective"}},
+		{"secret list", []string{"secret", "list"}, []string{"secret", "default"}, []string{"scope", "secrets"}},
+		{"runner leases", []string{"runners", "leases"}, []string{"no"}, []string{"leases"}},
+		{"cache remove", []string{"cache", "remove", "not-present", "--yes"}, []string{"not-present"}, []string{"key", "removed"}},
+		{"workspace prune", []string{"workspace", "prune"}, []string{"workspace", "0"}, []string{"removed_runs", "kept_workspaces"}},
+		{"version", []string{"version"}, []string{"version", "1"}, []string{"application_version", "schema_version"}},
+		{"version flag", []string{"--version"}, []string{"version", "1"}, []string{"application_version", "schema_version"}},
+	} {
+		t.Run(command.name, func(t *testing.T) {
+			if command.name == "runner leases" && runtime.GOOS != "linux" {
+				t.Skip("runner pool filesystem is supported only on Linux")
+			}
+			for _, format := range []struct {
+				name string
+				env  string
+				flag string
+				json bool
+			}{
+				{name: "default text"},
+				{name: "JSON option", flag: "json", json: true},
+				{name: "JSON environment", env: "json", json: true},
+				{name: "text option overrides JSON environment", env: "json", flag: "text"},
+			} {
+				t.Run(format.name, func(t *testing.T) {
+					dir := t.TempDir()
+					if err := os.WriteFile(filepath.Join(dir, "nod.workflow.json"), []byte(source), 0600); err != nil {
+						t.Fatal(err)
+					}
+					args := append([]string{"--storage-root", filepath.Join(dir, "state")}, command.args...)
+					if format.flag != "" {
+						args = append(args, "--format", format.flag)
+					}
+					var stdout, stderr bytes.Buffer
+					code := Execute(context.Background(), args, Options{
+						Dir: dir, UserConfig: filepath.Join(dir, "user.yaml"),
+						Stdout: &stdout, Stderr: &stderr,
+						LookupEnv: func(name string) (string, bool) {
+							switch name {
+							case "XDG_STATE_HOME":
+								return filepath.Join(dir, "state-home"), true
+							case "NOD_FORMAT":
+								return format.env, format.env != ""
+							}
+							return "", false
+						},
+					})
+					output := stdout.String()
+					if code != 0 || stderr.Len() != 0 {
+						t.Fatalf("code=%d output=%s stderr=%s", code, output, stderr.String())
+					}
+					if strings.Contains(output, "tool-output") || strings.Contains(output, "\x1b") {
+						t.Fatalf("result contains job output or controls: %q", output)
+					}
+					if format.json {
+						data := document(t, output, code)["data"].(map[string]any)
+						for _, key := range command.jsonKeys {
+							if _, exists := data[key]; !exists {
+								t.Errorf("JSON result missing %q: %s", key, output)
+							}
+						}
+					} else {
+						if json.Valid(stdout.Bytes()) {
+							t.Fatalf("text result is JSON: %s", output)
+						}
+						for _, value := range command.text {
+							if !strings.Contains(strings.ToLower(output), value) {
+								t.Errorf("text result missing %q: %s", value, output)
+							}
+						}
+					}
+				})
+			}
+		})
+	}
+}
+
 func TestCLIPropagatesWorkflowMetadataWithoutRuntimeValues(t *testing.T) {
 	source := fmt.Sprintf(`{"version":1,"name":"Release","variables":{
 		"TARGET":{"description":"Deployment destination","options":["staging","production"],"expand":false}
@@ -365,6 +453,31 @@ func TestCLIPropagatesWorkflowMetadataWithoutRuntimeValues(t *testing.T) {
 			}
 			if strings.Contains(output, "runtime-value") {
 				t.Fatalf("runtime variable copied into output metadata: %s", output)
+			}
+		})
+	}
+}
+
+func TestWorkflowTextPreservesMetadataWithoutRuntimeValues(t *testing.T) {
+	source := fmt.Sprintf(`{"version":1,"name":"Release","variables":{
+		"TARGET":{"description":"Deployment destination","options":["staging","production"],"expand":false}
+	},"jobs":[{"id":"build","description":"Compile the application","command":%s}]}`, testCommand(t, "output"))
+	for _, operation := range []string{"validate", "plan"} {
+		t.Run(operation, func(t *testing.T) {
+			code, output, stderr := invocation(t, source, operation, "--env", "PRIVATE=runtime-value")
+			if code != 0 || stderr != "" || json.Valid([]byte(output)) {
+				t.Fatalf("code=%d output=%s stderr=%s", code, output, stderr)
+			}
+			for _, value := range []string{"Release", "TARGET", "Deployment destination", "staging", "production", "false"} {
+				if !strings.Contains(output, value) {
+					t.Errorf("text metadata missing %q: %s", value, output)
+				}
+			}
+			if operation == "plan" && !strings.Contains(output, "Compile the application") {
+				t.Errorf("planned job description missing: %s", output)
+			}
+			if strings.Contains(output, "runtime-value") || strings.Contains(output+stderr, "tool-output") {
+				t.Fatalf("planning/validation exposed runtime data or executed a job: %s %s", output, stderr)
 			}
 		})
 	}

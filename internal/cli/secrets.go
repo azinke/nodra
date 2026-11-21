@@ -71,7 +71,7 @@ func (app *application) secretSet(cmd *cobra.Command, name string) error {
 			return app.failure(confirmErr, false)
 		}
 		if !confirmed {
-			app.outcome.Data = map[string]any{"scope": ref.Scope, "name": ref.Name, "stored": false}
+			app.outcome.Data = ui.SecretStored{Scope: ref.Scope, Name: ref.Name, Stored: false}
 			return nil
 		}
 	}
@@ -109,7 +109,7 @@ func (app *application) secretSet(cmd *cobra.Command, name string) error {
 			ref.Scope, ref.Name, err,
 		), false)
 	}
-	app.outcome.Data = map[string]any{"scope": ref.Scope, "name": ref.Name, "stored": true}
+	app.outcome.Data = ui.SecretStored{Scope: ref.Scope, Name: ref.Name, Stored: true}
 	return nil
 }
 
@@ -125,17 +125,14 @@ func (app *application) secretList(cmd *cobra.Command) error {
 	if err != nil {
 		return app.failure(err, false)
 	}
-	type identifier struct {
-		Name string `json:"name"`
-	}
-	listed := make([]identifier, 0)
+	listed := make([]ui.SecretIdentifier, 0)
 	for _, ref := range refs {
 		if ref.Scope == scope {
-			listed = append(listed, identifier{Name: ref.Name})
+			listed = append(listed, ui.SecretIdentifier{Name: ref.Name})
 		}
 	}
 	sort.Slice(listed, func(i, j int) bool { return listed[i].Name < listed[j].Name })
-	app.outcome.Data = map[string]any{"scope": scope, "secrets": listed}
+	app.outcome.Data = ui.SecretList{Scope: scope, Secrets: listed}
 	return nil
 }
 
@@ -163,7 +160,7 @@ func (app *application) secretRemove(cmd *cobra.Command, name string) error {
 			return app.failure(err, false)
 		}
 		if !confirmed {
-			app.outcome.Data = map[string]any{"scope": ref.Scope, "name": ref.Name, "removed": false}
+			app.outcome.Data = ui.SecretRemoved{Scope: ref.Scope, Name: ref.Name, Removed: false}
 			return nil
 		}
 	}
@@ -181,7 +178,10 @@ func (app *application) secretRemove(cmd *cobra.Command, name string) error {
 			ref.Scope, ref.Name, err,
 		), false)
 	}
-	app.outcome.Data = map[string]any{"scope": ref.Scope, "name": ref.Name, "removed": true}
+	app.outcome.Data = ui.SecretRemoved{
+		Scope: ref.Scope, Name: ref.Name, Removed: true,
+		NotFound: errors.Is(removeErr, secret.ErrNotFound),
+	}
 	return nil
 }
 

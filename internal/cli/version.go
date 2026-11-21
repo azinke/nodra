@@ -3,6 +3,7 @@ package cli
 import (
 	"runtime/debug"
 
+	"github.com/azinke/nodra/internal/cli/ui"
 	"github.com/spf13/cobra"
 )
 
@@ -23,9 +24,9 @@ func (app *application) version(cmd *cobra.Command) error {
 	if _, err := app.configure(cmd); err != nil {
 		return err
 	}
-	app.outcome.Data = map[string]any{
-		"application_version": applicationVersion(),
-		"schema_version":      1,
+	app.outcome.Data = ui.VersionResult{
+		ApplicationVersion: applicationVersion(),
+		SchemaVersion:      1,
 	}
 	return nil
 }

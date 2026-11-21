@@ -40,6 +40,8 @@ corrupt caches fail explicitly.
 Removes the cache entry for the current workspace and resolved key. Confirms
 before removal; use `--yes` to confirm in non-interactive mode. Removal is
 refused while a run is active for this storage root.
+Text output reports whether the entry was removed, absent, or removal was
+canceled. With `--format json`, `data` contains `key` and `removed`.
 
 === prune
 
