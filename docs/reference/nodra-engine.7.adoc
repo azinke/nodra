@@ -213,6 +213,8 @@ loads runner profiles from the project directory.
 relative path is resolved from the workspace. `--runners=""` disables runner
 profiles for that invocation. An explicitly named file must exist. Without
 profiles, untagged jobs use the legacy backend and tagged jobs cannot be planned.
+Use `nod runners list` (alias `ls`) to inspect the selected profiles; it accepts
+the same `--runners` option.
 
 For example:
 

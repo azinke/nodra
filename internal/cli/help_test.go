@@ -25,6 +25,7 @@ func TestCommandHelpDescriptionsAndWorkflowGroups(t *testing.T) {
 		{[]string{"log", "prune", "--help"}, []string{"Expired", "--older-than", "--dry-run"}},
 		{[]string{"pages", "ls", "--help"}, []string{"list", "ls", "Pages"}},
 		{[]string{"secret", "ls", "--help"}, []string{"list", "ls", "--scope"}},
+		{[]string{"runners", "ls", "--help"}, []string{"list", "ls", "--runners"}},
 	} {
 		t.Run(strings.Join(test.args, " "), func(t *testing.T) {
 			code, stdout, stderr := invocation(t, "", test.args...)
@@ -41,7 +42,7 @@ func TestCommandHelpDescriptionsAndWorkflowGroups(t *testing.T) {
 }
 
 func TestListAliasesRejectArguments(t *testing.T) {
-	for _, parent := range []string{"pages", "secret"} {
+	for _, parent := range []string{"pages", "secret", "runners"} {
 		t.Run(parent, func(t *testing.T) {
 			code, stdout, stderr := invocation(t, "", parent, "ls", "unexpected", "--format", "json")
 			if code != 2 || stderr != "" {

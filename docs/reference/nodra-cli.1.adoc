@@ -66,8 +66,9 @@ xref:nodra-pages.1.adoc[`pages`]::
 `remove DEPLOYMENT-ID` removes one; `prune` cleans expired storage and
 superseded deployments.
 xref:nodra-runners.1.adoc[`runners`]::
-`leases` lists allocations; `recover LEASE-ID --confirm-stopped` releases
-an inactive allocation after confirming execution has stopped.
+`list` (alias `ls`) lists configured profiles; `leases` lists allocations;
+`recover LEASE-ID --confirm-stopped` releases an inactive allocation after
+confirming execution has stopped.
 xref:nodra-config.1.adoc[`config`]::
 `show` displays effective settings; `set KEY VALUE` atomically updates
 a non-secret user setting.

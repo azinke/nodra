@@ -5,22 +5,34 @@
 
 == NAME
 
-nodra-runners - list and recover shared runner pool allocations.
+nodra-runners - list runner profiles and manage shared runner pool allocations.
 
 == SYNOPSIS
 
 [source,text]
 ----
+nod runners list [OPTIONS]
+nod runners ls [OPTIONS]
 nod runners leases [OPTIONS]
 nod runners recover LEASE-ID --confirm-stopped [OPTIONS]
 ----
 
 == DESCRIPTION
 
-Inspect or recover shared runner allocations.
+List configured runner profiles, or inspect and recover shared runner
+allocations.
 See xref:nodra-engine.7.adoc[NODRA-ENGINE(7)] for runner pool behavior.
 
 == COMMANDS
+
+=== list, ls
+
+Lists configured runner profiles in name order, with their backend or executor,
+untagged-job policy, concurrency, and any configured tags or pool.
+`ls` is an alias for `list`.
+By default, the optional private user runner configuration is selected; if it
+does not exist, the list is empty. The implicit legacy backend used without
+profiles is not a named runner. JSON output contains an array in `data.runners`.
 
 === leases
 
@@ -35,6 +47,11 @@ Active leases cannot be recovered. Use `nod runners leases` to find lease IDs.
 
 == OPTIONS
 
+`--runners` _FILE_::
+With `list` (or `ls`), select an explicitly trusted runner configuration instead
+of the default. A relative path is resolved from the workspace. An empty value
+disables the default configuration.
+
 `--confirm-stopped`::
 With `recover`, required confirmation that the allocation's jobs, containers,
 and processes have stopped. This flag does not stop them.
@@ -44,6 +61,14 @@ and processes have stopped. This flag does not stop them.
 include::partials/global-options.adoc[]
 
 == EXAMPLES
+
+List configured profiles, or select an explicit runner configuration as JSON:
+
+[source,sh]
+----
+nod runners list
+nod runners ls --runners ./runners.yaml --format json
+----
 
 List active and retained allocations, or retrieve their identifiers as JSON:
 

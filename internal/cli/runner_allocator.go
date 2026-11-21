@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"sort"
 
 	"github.com/azinke/nodra/internal/cli/settings"
 	"github.com/azinke/nodra/internal/runnerpool"
@@ -15,6 +16,16 @@ import (
 type runnerAllocator struct {
 	pools  *runnerpool.Allocator
 	config *runnerConfig
+}
+
+type runnerSummary struct {
+	Name        string   `json:"name"`
+	Backend     string   `json:"backend,omitempty"`
+	Executor    string   `json:"executor,omitempty"`
+	Tags        []string `json:"tags,omitempty"`
+	RunUntagged bool     `json:"run_untagged"`
+	Concurrency int      `json:"concurrency"`
+	Pool        string   `json:"pool,omitempty"`
 }
 
 func (allocator *runnerAllocator) TryAcquire(ctx context.Context, name string, identity engine.JobIdentity) (engine.RunnerLease, bool, error) {
@@ -98,7 +109,39 @@ func (app *application) resourceAllocator(config *runnerConfig) (engine.RunnerAl
 }
 
 func (app *application) runnersCommand() *cobra.Command {
-	command := &cobra.Command{Use: "runners", Short: "Inspect or recover shared runner allocations"}
+	command := &cobra.Command{Use: "runners", Short: "List runner profiles or inspect and recover shared allocations"}
+	listCommand := &cobra.Command{
+		Use: "list", Aliases: []string{"ls"}, Short: "List configured runner profiles", Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			effective, err := app.configure(cmd)
+			if err != nil {
+				return err
+			}
+			file, err := app.runnerFile(cmd)
+			if err != nil {
+				return app.failure(err, true)
+			}
+			config, err := loadRunners(effective.Settings.Workspace, file)
+			if err != nil {
+				return app.failure(err, true)
+			}
+			summaries := make([]runnerSummary, 0)
+			if config != nil {
+				for name, profile := range config.Runners {
+					summaries = append(summaries, runnerSummary{
+						Name: name, Backend: profile.Backend, Executor: profile.Executor,
+						Tags: profile.Tags, RunUntagged: profile.RunUntagged,
+						Concurrency: profile.Concurrency, Pool: profile.Pool,
+					})
+				}
+			}
+			sort.Slice(summaries, func(i, j int) bool { return summaries[i].Name < summaries[j].Name })
+			app.outcome.Data = map[string]any{"runners": summaries}
+			return nil
+		},
+	}
+	listCommand.Flags().String("runners", "", "Explicit trusted runner profile YAML file")
+	command.AddCommand(listCommand)
 	command.AddCommand(&cobra.Command{
 		Use: "leases", Short: "List active and retained runner allocations", Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
