@@ -43,6 +43,8 @@ type sourceLoader struct {
 	stack      map[string]bool
 	sources    map[string]engine.Source
 	origins    map[string]sourceMark
+	sourceTree *sourceTree
+	capture    *[]markedSource
 	index      *repositoryIndex
 	globChecks pathglob.Budget
 	resolver   SourceResolver
@@ -56,6 +58,40 @@ type sourceMark struct {
 	file   string
 	line   int
 	column int
+}
+
+type sourceTree struct {
+	mark      sourceMark
+	children  map[string]*sourceTree
+	ambiguous bool
+}
+
+type markedSource struct {
+	config map[string]any
+	tree   *sourceTree
+}
+
+type sourceError struct {
+	mark sourceMark
+	err  error
+}
+
+func (err *sourceError) Error() string { return err.err.Error() }
+func (err *sourceError) Unwrap() error { return err.err }
+
+func withSource(err error, file string, node *yaml.Node) error {
+	var existing *sourceError
+	if errors.As(err, &existing) {
+		return err
+	}
+	mark := sourceMark{file: file}
+	var located *yamlNodeError
+	if errors.As(err, &located) {
+		mark.line, mark.column = located.line, located.column
+	} else if node != nil {
+		mark.line, mark.column = node.Line, node.Column
+	}
+	return &sourceError{mark: mark, err: err}
 }
 
 func (loader *sourceLoader) load(path string, providedInputs map[string]any) (map[string]any, error) {
@@ -133,23 +169,23 @@ func (loader *sourceLoader) loadData(path string, data []byte, providedInputs ma
 
 	bodyNode, definitions, err := parseSourceDocuments(data)
 	if err != nil {
-		return nil, invalidConfig(fmt.Errorf("parse GitLab CI source %q: %w", path, err))
+		return nil, invalidConfig(withSource(fmt.Errorf("parse GitLab CI source %q: %w", path, err), path, nil))
 	}
 	inputs, err := resolveInputs(definitions, providedInputs)
 	if err != nil {
-		return nil, invalidConfig(fmt.Errorf("resolve inputs in %q: %w", path, err))
+		return nil, invalidConfig(withSource(fmt.Errorf("resolve inputs in %q: %w", path, err), path, nil))
 	}
 	value, err := decodeYAMLNodeFromSource(bodyNode, make(map[*yaml.Node]bool), path)
 	if err != nil {
-		return nil, invalidConfig(fmt.Errorf("decode GitLab CI source %q: %w", path, err))
+		return nil, invalidConfig(withSource(fmt.Errorf("decode GitLab CI source %q: %w", path, err), path, nil))
 	}
 	mapping, ok := value.(map[string]any)
 	if !ok {
 		return nil, invalidConfig(fmt.Errorf("GitLab CI source %q must contain a mapping", path))
 	}
-	value, err = interpolateInputs(mapping, inputs, loader.variables)
+	value, err = interpolateInputsWithNode(mapping, bodyNode, inputs, loader.variables)
 	if err != nil {
-		return nil, invalidConfig(fmt.Errorf("interpolate GitLab CI source %q: %w", path, err))
+		return nil, invalidConfig(withSource(fmt.Errorf("interpolate GitLab CI source %q: %w", path, err), path, nil))
 	}
 	mapping = value.(map[string]any)
 	loader.stack[path] = true
@@ -158,16 +194,113 @@ func (loader *sourceLoader) loadData(path string, data []byte, providedInputs ma
 	loader.repository, loader.remote = repository, remote
 	defer func() { loader.repository, loader.remote = previousRepository, previousRemote }()
 
-	merged, err := loader.loadIncludes(mapping["include"])
+	merged, marks, err := loader.loadIncludesWithMarks(mapping["include"])
 	if err != nil {
-		return nil, sourceIncludeError(fmt.Errorf("GitLab include in %q: %w", path, err))
+		return nil, sourceIncludeError(withSource(fmt.Errorf("GitLab include in %q: %w", path, err), path, mappingValue(bodyNode, "include")))
 	}
 	delete(mapping, "include")
-	for key, mark := range sourceMarks(bodyNode, inputs, loader.variables, path) {
-		loader.origins[key] = mark
+	bodyMarks := sourceMarkTree(bodyNode, inputs, loader.variables, path)
+	delete(bodyMarks.children, "include")
+	deepMergeWithMarks(merged, mapping, marks, bodyMarks)
+	loader.sourceTree = marks
+	loader.origins = sourceTreeMarks(marks)
+	if loader.capture != nil {
+		*loader.capture = append(*loader.capture, markedSource{config: merged, tree: marks})
 	}
-	deepMerge(merged, mapping)
 	return merged, nil
+}
+
+// loadIncludesWithMarks mirrors the include grouping performed by loadInclude,
+// so that intermediate deletions and replacements have the same precedence.
+func (loader *sourceLoader) loadIncludesWithMarks(value any) (map[string]any, *sourceTree, error) {
+	includes, err := includeList(value)
+	if err != nil {
+		return nil, nil, err
+	}
+	merged := make(map[string]any)
+	marks := &sourceTree{children: make(map[string]*sourceTree)}
+	for _, include := range includes {
+		var captured []markedSource
+		previous := loader.capture
+		loader.capture = &captured
+		child, err := loader.loadInclude(include)
+		loader.capture = previous
+		if err != nil {
+			return nil, nil, err
+		}
+		group := make(map[string]any)
+		groupMarks := &sourceTree{children: make(map[string]*sourceTree)}
+		for _, item := range captured {
+			deepMergeWithMarks(group, item.config, groupMarks, item.tree)
+		}
+		deepMergeWithMarks(merged, child, marks, groupMarks)
+	}
+	return merged, marks, nil
+}
+
+func cloneSourceTree(tree *sourceTree) *sourceTree {
+	if tree == nil {
+		return nil
+	}
+	copy := &sourceTree{mark: tree.mark, ambiguous: tree.ambiguous}
+	if tree.children != nil {
+		copy.children = make(map[string]*sourceTree, len(tree.children))
+		for key, child := range tree.children {
+			copy.children[key] = cloneSourceTree(child)
+		}
+	}
+	return copy
+}
+
+func deepMergeWithMarks(destination, source map[string]any, dst, src *sourceTree) {
+	deepMergeWithMarksAt(destination, source, dst, src, "")
+}
+
+func deepMergeWithMarksAt(destination, source map[string]any, dst, src *sourceTree, parent string) {
+	if dst.children == nil {
+		dst.children = make(map[string]*sourceTree)
+	}
+	for key, value := range source {
+		var incoming *sourceTree
+		if src != nil {
+			incoming = src.children[key]
+		}
+		if sourceMap, ok := value.(map[string]any); ok {
+			target, exists := destination[key].(map[string]any)
+			if !exists {
+				target = make(map[string]any)
+				destination[key] = target
+				delete(dst.children, key)
+			}
+			child := dst.children[key]
+			if child == nil {
+				child = &sourceTree{}
+				dst.children[key] = child
+			}
+			if exists && len(target) > 0 && len(sourceMap) > 0 &&
+				(incoming == nil || child.mark != incoming.mark) {
+				child.ambiguous = true
+			}
+			child.mark = sourceMark{}
+			if incoming != nil {
+				child.mark = incoming.mark
+				child.ambiguous = child.ambiguous || incoming.ambiguous
+			}
+			deepMergeWithMarksAt(target, sourceMap, child, incoming, key)
+			continue
+		}
+		if value == nil && !(key == "services" && parent != "variables") {
+			delete(destination, key)
+			delete(dst.children, key)
+			continue
+		}
+		destination[key] = value
+		if incoming == nil {
+			delete(dst.children, key)
+		} else {
+			dst.children[key] = cloneSourceTree(incoming)
+		}
+	}
 }
 
 func within(root, path string) bool {

@@ -446,28 +446,78 @@ func estimatedValueSize(value any, depth int) int {
 }
 
 func interpolateInputs(value any, inputs map[string]any, variables map[string]string) (any, error) {
-	budget := 0
-	return interpolateInputsBounded(value, inputs, variables, &budget)
+	return interpolateInputsWithNode(value, nil, inputs, variables)
 }
 
-func interpolateInputsBounded(value any, inputs map[string]any, variables map[string]string, budget *int) (any, error) {
+func interpolateInputsWithNode(value any, node *yaml.Node, inputs map[string]any, variables map[string]string) (any, error) {
+	budget := 0
+	nodes := make(map[*yaml.Node]map[string]inputMappingNode)
+	return interpolateInputsAtNode(value, node, inputs, variables, &budget, nodes)
+}
+
+type inputMappingNode struct {
+	key, value *yaml.Node
+}
+
+// inputMappingNodes follows the same merge precedence as decodeYAMLNodeWithBudget.
+func inputMappingNodes(node *yaml.Node, cache map[*yaml.Node]map[string]inputMappingNode) map[string]inputMappingNode {
+	node = resolveYAMLAlias(node)
+	if node == nil || node.Kind != yaml.MappingNode {
+		return nil
+	}
+	if entries, ok := cache[node]; ok {
+		return entries
+	}
+	entries := make(map[string]inputMappingNode)
+	cache[node] = entries
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		key, value := node.Content[i], node.Content[i+1]
+		if key.Tag == "!!merge" {
+			merge := resolveYAMLAlias(value)
+			if merge == nil {
+				continue
+			}
+			sources := []*yaml.Node{merge}
+			if merge.Kind == yaml.SequenceNode {
+				sources = merge.Content
+			}
+			for _, source := range sources {
+				for name, entry := range inputMappingNodes(source, cache) {
+					if _, exists := entries[name]; !exists {
+						entries[name] = entry
+					}
+				}
+			}
+		} else {
+			entries[key.Value] = inputMappingNode{key: key, value: value}
+		}
+	}
+	return entries
+}
+
+func interpolateInputsAtNode(value any, node *yaml.Node, inputs map[string]any, variables map[string]string, budget *int, nodes map[*yaml.Node]map[string]inputMappingNode) (any, error) {
+	node = resolveYAMLAlias(node)
 	switch current := value.(type) {
 	case string:
 		interpolated, err := interpolateInputString(current, inputs, variables)
 		if err != nil {
-			return nil, err
+			return nil, atYAMLNode(err, node)
 		}
 		if strings.Contains(current, "$[[") {
 			*budget += estimatedValueSize(interpolated, 0)
 			if *budget > maxInterpolatedSize {
-				return nil, errors.New("input interpolation exceeds the 8 MiB per-source limit")
+				return nil, atYAMLNode(errors.New("input interpolation exceeds the 8 MiB per-source limit"), node)
 			}
 		}
 		return interpolated, nil
 	case []any:
 		result := make([]any, 0, len(current))
-		for _, child := range current {
-			interpolated, err := interpolateInputsBounded(child, inputs, variables, budget)
+		for i, child := range current {
+			var childNode *yaml.Node
+			if node != nil && node.Kind == yaml.SequenceNode && i < len(node.Content) {
+				childNode = node.Content[i]
+			}
+			interpolated, err := interpolateInputsAtNode(child, childNode, inputs, variables, budget, nodes)
 			if err != nil {
 				return nil, err
 			}
@@ -481,25 +531,38 @@ func interpolateInputsBounded(value any, inputs map[string]any, variables map[st
 		return result, nil
 	case map[string]any:
 		result := make(map[string]any, len(current))
+		entries := inputMappingNodes(node, nodes)
 		for key, child := range current {
+			entry := entries[key]
+			if key == matrixKeyOrderKey && entry.value == nil && node != nil && node.Kind == yaml.MappingNode {
+				// The decoder's synthetic matrix order contains copies of these keys.
+				order := &yaml.Node{Kind: yaml.SequenceNode}
+				for i := 0; i+1 < len(node.Content); i += 2 {
+					keyNode := node.Content[i]
+					if keyNode.Kind == yaml.ScalarNode && keyNode.Tag == "!!str" {
+						order.Content = append(order.Content, keyNode)
+					}
+				}
+				entry.value = order
+			}
 			interpolatedKey, err := interpolateInputString(key, inputs, variables)
 			if err != nil {
-				return nil, err
+				return nil, atYAMLNode(err, entry.key)
 			}
 			finalKey, ok := interpolatedKey.(string)
 			if !ok {
-				return nil, errors.New("input interpolation in mapping keys must produce strings")
+				return nil, atYAMLNode(errors.New("input interpolation in mapping keys must produce strings"), entry.key)
 			}
 			if _, duplicate := result[finalKey]; duplicate {
-				return nil, fmt.Errorf("input interpolation produces duplicate mapping key %q", finalKey)
+				return nil, atYAMLNode(fmt.Errorf("input interpolation produces duplicate mapping key %q", finalKey), entry.key)
 			}
 			if strings.Contains(key, "$[[") {
 				*budget += len(finalKey)
 				if *budget > maxInterpolatedSize {
-					return nil, errors.New("input interpolation exceeds the 8 MiB per-source limit")
+					return nil, atYAMLNode(errors.New("input interpolation exceeds the 8 MiB per-source limit"), entry.key)
 				}
 			}
-			interpolated, err := interpolateInputsBounded(child, inputs, variables, budget)
+			interpolated, err := interpolateInputsAtNode(child, entry.value, inputs, variables, budget, nodes)
 			if err != nil {
 				return nil, err
 			}

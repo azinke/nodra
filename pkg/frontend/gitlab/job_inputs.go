@@ -28,22 +28,22 @@ func validateProvidedInputs(value any) (map[string]any, error) {
 
 func resolveJobInputs(job map[string]any, overrides map[string]any) (map[string]any, error) {
 	if raw, exists := job["inputs"]; exists && configMap(raw) == nil {
-		return nil, errors.New("job inputs must be a mapping")
+		return nil, atKeyword("inputs", errors.New("job inputs must be a mapping"))
 	}
 	definitions, err := parseInputDefinitions(job["inputs"])
 	if err != nil {
-		return nil, err
+		return nil, atKeyword("inputs", err)
 	}
 	values := make(map[string]any, len(definitions))
 	for name, definition := range definitions {
 		if len(definition.rules) > 0 {
-			return nil, fmt.Errorf("job input %q does not support rules", name)
+			return nil, atKeyword("inputs", fmt.Errorf("job input %q does not support rules", name))
 		}
 		if !definition.hasDefault {
-			return nil, fmt.Errorf("job input %q must have a default value", name)
+			return nil, atKeyword("inputs", fmt.Errorf("job input %q must have a default value", name))
 		}
 		if _, err := validateTypedJobInput(definition, definition.defaultVal); err != nil {
-			return nil, err
+			return nil, atKeyword("inputs", err)
 		}
 		value := definition.defaultVal
 		if override, exists := overrides[name]; exists {
@@ -71,7 +71,7 @@ func resolveJobInputs(job map[string]any, overrides map[string]any) (map[string]
 			key == "artifacts" || key == "cache" || key == "image" || key == "services"
 		interpolated, err := interpolateJobInputValue(value, values, allowed, &budget)
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", key, err)
+			return nil, atKeyword(key, fmt.Errorf("%s: %w", key, err))
 		}
 		result[key] = interpolated
 	}

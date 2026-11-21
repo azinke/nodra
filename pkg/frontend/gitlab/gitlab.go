@@ -112,15 +112,21 @@ func (frontend Frontend) Load(ctx context.Context, request engine.LoadRequest) (
 	}
 	config, err := loader.load(path, request.Inputs)
 	if err != nil {
+		code := "gitlab.config.invalid"
 		var unsupported *unsupportedTopLevelKeywordError
 		if errors.As(err, &unsupported) {
-			return invalid("gitlab.keyword.unsupported", unsupported.Error(), ""), nil
+			code = "gitlab.keyword.unsupported"
+		} else {
+			var configErr configError
+			if !errors.As(err, &configErr) {
+				return engine.LoadResult{}, err
+			}
 		}
-		var sourceErr configError
-		if errors.As(err, &sourceErr) {
-			return invalid("gitlab.config.invalid", err.Error(), ""), nil
+		item := diagnosticFromError(code, err, "")
+		if unsupported != nil {
+			item.Message = unsupported.Error()
 		}
-		return engine.LoadResult{}, err
+		return engine.LoadResult{Diagnostics: []workflow.Diagnostic{item}}, nil
 	}
 	if err := ctx.Err(); err != nil {
 		return engine.LoadResult{}, err
@@ -165,9 +171,12 @@ func (frontend Frontend) Load(ctx context.Context, request engine.LoadRequest) (
 	return engine.LoadResult{Workflow: graph, Diagnostics: diagnostics, Sources: sources, ChildLoader: compiler.deferred}, nil
 }
 
-func attachSourceMarks(diagnostics []workflow.Diagnostic, origins map[string]sourceMark, root string) {
+func attachSourceMarks(diagnostics []workflow.Diagnostic, origins map[string]sourceMark, root string, unlocated map[string]bool) {
 	for index := range diagnostics {
 		diagnostic := &diagnostics[index]
+		if diagnostic.Source != "" || unlocated[diagnosticLocationKey(*diagnostic)] {
+			continue
+		}
 		key := diagnostic.JobID
 		if key == "" {
 			switch {
@@ -188,7 +197,6 @@ func attachSourceMarks(diagnostics []workflow.Diagnostic, origins map[string]sou
 		mark, exists := origins[key]
 		if !exists {
 			diagnostic.Source = root
-			diagnostic.Line = 1
 			continue
 		}
 		diagnostic.Source = mark.file
@@ -266,6 +274,15 @@ func invalid(code, message, jobID string) engine.LoadResult {
 
 func diagnostic(code, message, jobID string) workflow.Diagnostic {
 	return workflow.Diagnostic{Severity: workflow.SeverityError, Code: code, Message: message, JobID: jobID}
+}
+
+func diagnosticFromError(code string, err error, jobID string) workflow.Diagnostic {
+	result := diagnostic(code, err.Error(), jobID)
+	var located *sourceError
+	if errors.As(err, &located) {
+		result.Source, result.Line, result.Column = located.mark.file, located.mark.line, located.mark.column
+	}
+	return result
 }
 
 func warning(code, message, jobID string) workflow.Diagnostic {

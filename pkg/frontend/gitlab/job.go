@@ -22,18 +22,18 @@ const (
 func lowerCommand(job map[string]any, environment map[string]string, shell string) (workflow.Command, error) {
 	script, err := flattenNestedStringList(job["script"], "script", maxNestedScriptDepth)
 	if err != nil {
-		return workflow.Command{}, err
+		return workflow.Command{}, atKeyword("script", err)
 	}
 	if len(script) == 0 {
-		return workflow.Command{}, errors.New("job requires a non-empty script")
+		return workflow.Command{}, atKeyword("script", errors.New("job requires a non-empty script"))
 	}
 	before, err := flattenNestedStringList(job["before_script"], "before_script", maxNestedScriptDepth)
 	if err != nil {
-		return workflow.Command{}, err
+		return workflow.Command{}, atKeyword("before_script", err)
 	}
 	after, err := flattenNestedStringList(job["after_script"], "after_script", maxNestedScriptDepth)
 	if err != nil {
-		return workflow.Command{}, err
+		return workflow.Command{}, atKeyword("after_script", err)
 	}
 	main := append(before, script...)
 	body := strings.Join(main, "\n")
@@ -49,7 +49,7 @@ func lowerCommand(job map[string]any, environment map[string]string, shell strin
 	}
 	image, entrypoint, err := imageValue(job["image"], environment)
 	if err != nil {
-		return workflow.Command{}, err
+		return workflow.Command{}, atKeyword("image", err)
 	}
 	return workflow.Command{
 		Path: shell, Args: args, Env: environment, Image: image, ImageEntrypoint: entrypoint,

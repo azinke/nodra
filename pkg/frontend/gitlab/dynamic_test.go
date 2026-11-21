@@ -2,12 +2,48 @@ package gitlab_test
 
 import (
 	"context"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/azinke/nodra/pkg/engine"
 	"github.com/azinke/nodra/pkg/workflow"
 )
+
+func TestDynamicChildMergedKeywordLocation(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, ".gitlab-ci.yml", `generate:
+  script: echo generate
+  artifacts:
+    paths: [child.yml]
+bridge:
+  needs: [generate]
+  trigger:
+    include:
+      - local: first.yml
+      - artifact: child.yml
+        job: generate
+`)
+	write(t, root, "first.yml", "job:\n  tags: true\n  script: echo ok\n")
+	result := loadWithRequest(t, root, engine.LoadRequest{RunID: strings.Repeat("a", 32)})
+	if result.ChildLoader == nil {
+		t.Fatalf("missing child loader: %#v", result.Diagnostics)
+	}
+	bridge, ok := result.Workflow.Job("bridge")
+	if !ok || bridge.Trigger == nil || bridge.Trigger.Source == nil {
+		t.Fatalf("missing deferred trigger: %#v", result.Diagnostics)
+	}
+	child, err := result.ChildLoader.LoadChild(context.Background(), *bridge.Trigger.Source, bridge.Trigger.RunID, []engine.ChildSourceFile{
+		{Source: bridge.Trigger.Source.Artifacts[0], Data: []byte("job:\n  retry: 1\n")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(child.Diagnostics) != 1 || child.Diagnostics[0].Source != filepath.Join(root, "first.yml") ||
+		child.Diagnostics[0].Line != 2 || child.Diagnostics[0].Column != 3 {
+		t.Fatalf("child diagnostics: %#v", child.Diagnostics)
+	}
+}
 
 func TestDynamicChildDefersCompilationAndChecksAncestorArtifacts(t *testing.T) {
 	root := t.TempDir()

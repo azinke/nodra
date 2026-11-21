@@ -23,6 +23,10 @@ Use xref:nodra-plan.1.adoc[NODRA-PLAN(1)] to examine selected jobs and dependenc
 Default text output reports validation status, job count, source identities
 and digests, and any workflow name or variable metadata. Use `--format json`
 for the structured result in the common envelope.
+Diagnostics identify the source file and, when available, the line and column.
+GitLab keyword locations follow includes and inheritance where provenance is
+available. Some diagnostics identify only a job or file when the precise
+location cannot be determined; ambiguous locations are omitted.
 
 == OPTIONS
 

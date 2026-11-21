@@ -15,6 +15,23 @@ import (
 	"github.com/azinke/nodra/pkg/workflow"
 )
 
+func TestFormatDiagnosticSourceLocation(t *testing.T) {
+	tests := []struct {
+		diagnostic workflow.Diagnostic
+		want       string
+	}{
+		{workflow.Diagnostic{Severity: workflow.SeverityError, Code: "invalid", Message: "bad"}, "error [invalid]: bad\n"},
+		{workflow.Diagnostic{Severity: workflow.SeverityError, Code: "invalid", JobID: "job", Message: "bad", Source: "ci.yml", Line: 4, Column: 3}, "error [invalid] (job) ci.yml:4:3: bad\n"},
+		{workflow.Diagnostic{Severity: workflow.SeverityError, Message: "bad", Source: "ci.yml", Line: 4}, "error ci.yml:4: bad\n"},
+		{workflow.Diagnostic{Severity: workflow.SeverityError, Message: "bad", Source: "ci.yml"}, "error ci.yml: bad\n"},
+	}
+	for _, test := range tests {
+		if got := formatDiagnostic(test.diagnostic); got != test.want {
+			t.Errorf("formatDiagnostic(%+v) = %q, want %q", test.diagnostic, got, test.want)
+		}
+	}
+}
+
 func TestJSONOutputIsOneDocumentAndKeepsJobBytesOffStdout(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	reporter, err := New(Options{Stdout: &stdout, Stderr: &stderr, Format: "json", Terminal: true})

@@ -15,6 +15,25 @@ const maxKeywordItems = 100
 
 var stepNamePattern = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
 
+type keywordError struct {
+	keyword string
+	err     error
+}
+
+func (err *keywordError) Error() string { return err.err.Error() }
+func (err *keywordError) Unwrap() error { return err.err }
+
+func atKeyword(keyword string, err error) error {
+	if err == nil {
+		return nil
+	}
+	var located *keywordError
+	if errors.As(err, &located) {
+		return err
+	}
+	return &keywordError{keyword: keyword, err: err}
+}
+
 // lowerKeywords keeps unavailable hosted capabilities in the workflow so that
 // planning cannot accidentally turn a deployment or publication into a script.
 func lowerKeywords(name string, raw map[string]any, env map[string]string, definitions map[string]variable, shell string, metadata *lowerMetadata, forwarding triggerVariables) (workflow.Job, []workflow.Diagnostic, error) {
@@ -25,7 +44,7 @@ func lowerKeywords(name string, raw map[string]any, env map[string]string, defin
 	var warnings []workflow.Diagnostic
 	if _, trigger := raw["trigger"]; trigger {
 		if _, exists := raw["dependencies"]; exists {
-			return job, warnings, errors.New("trigger dependencies require unsupported cross-pipeline artifact transfer")
+			return job, warnings, atKeyword("dependencies", errors.New("trigger dependencies require unsupported cross-pipeline artifact transfer"))
 		}
 		for _, key := range []string{
 			"script", "before_script", "after_script", "image", "services", "tags", "retry", "timeout",
@@ -33,7 +52,7 @@ func lowerKeywords(name string, raw map[string]any, env map[string]string, defin
 			"release", "pages", "publish", "id_tokens", "identity", "dast_configuration",
 		} {
 			if _, exists := raw[key]; exists {
-				return job, warnings, fmt.Errorf("trigger cannot be combined with %s; operational execution is not supported for local control jobs", key)
+				return job, warnings, atKeyword(key, fmt.Errorf("trigger cannot be combined with %s; operational execution is not supported for local control jobs", key))
 			}
 		}
 	}
@@ -45,19 +64,19 @@ func lowerKeywords(name string, raw map[string]any, env map[string]string, defin
 	if value, exists := raw["tags"]; exists {
 		job.Tags, err = runnerTags(value, env)
 		if err != nil {
-			return job, warnings, err
+			return job, warnings, atKeyword("tags", err)
 		}
 	}
 	if value, exists := raw["coverage"]; exists {
 		job.Coverage, err = coveragePattern(value)
 		if err != nil {
-			return job, warnings, err
+			return job, warnings, atKeyword("coverage", err)
 		}
 	}
 	if value, exists := raw["environment"]; exists {
 		job.Environment, err = environmentValue(value, env)
 		if err != nil {
-			return job, warnings, err
+			return job, warnings, atKeyword("environment", err)
 		}
 		if job.Environment != nil {
 			env["CI_ENVIRONMENT_NAME"] = job.Environment.Name
@@ -77,14 +96,14 @@ func lowerKeywords(name string, raw map[string]any, env map[string]string, defin
 	if value, exists := raw["hooks"]; exists {
 		job.Hooks, err = hooksValue(value, env, shell)
 		if err != nil {
-			return job, warnings, err
+			return job, warnings, atKeyword("hooks", err)
 		}
 	}
 	if value, exists := raw["secrets"]; exists {
 		var providers []string
 		job.Secrets, providers, err = secretsValue(value)
 		if err != nil {
-			return job, warnings, err
+			return job, warnings, atKeyword("secrets", err)
 		}
 		for _, provider := range providers {
 			unavailable("secrets:"+provider, "a configured "+provider+" secret provider")
@@ -94,14 +113,14 @@ func lowerKeywords(name string, raw map[string]any, env map[string]string, defin
 		var pagesWarnings []workflow.Diagnostic
 		job.Pages, pagesWarnings, err = pagesValue(name, raw, env)
 		if err != nil {
-			return job, warnings, err
+			return job, warnings, atKeyword("pages", err)
 		}
 		warnings = append(warnings, pagesWarnings...)
 	}
 	for _, keyword := range []string{"release", "id_tokens", "identity", "dast_configuration"} {
 		if value, exists := raw[keyword]; exists {
 			if err := validateUnavailableKeyword(keyword, value); err != nil {
-				return job, warnings, err
+				return job, warnings, atKeyword(keyword, err)
 			}
 			unavailable(keyword, "the GitLab "+keyword+" service")
 		}
@@ -109,30 +128,33 @@ func lowerKeywords(name string, raw map[string]any, env map[string]string, defin
 	if value, exists := raw["run"]; exists {
 		for _, key := range []string{"script", "before_script", "after_script", "trigger"} {
 			if _, mixed := raw[key]; mixed {
-				return job, warnings, fmt.Errorf("run cannot be combined with %s (including inherited defaults)", key)
+				return job, warnings, atKeyword(key, fmt.Errorf("run cannot be combined with %s (including inherited defaults)", key))
 			}
 		}
 		var references bool
 		job.Steps, references, err = runSteps(value, env, raw["image"], shell)
 		if err != nil {
-			return job, warnings, err
+			return job, warnings, atKeyword("run", err)
 		}
 		if references {
 			unavailable("run:step", "a predefined or remote step runner")
 		}
 		job.Action.Env = env
 		job.Action.Image, job.Action.ImageEntrypoint, err = imageValue(raw["image"], env)
+		err = atKeyword("image", err)
 	} else if value, exists := raw["trigger"]; exists {
 		if _, err := parseTrigger(value); err != nil {
-			return job, warnings, err
+			return job, warnings, atKeyword("trigger", err)
 		}
 		if metadata.trigger == nil {
-			return job, warnings, errors.New("trigger requires the child-pipeline source loader")
+			return job, warnings, atKeyword("trigger", errors.New("trigger requires the child-pipeline source loader"))
 		}
 		job.Trigger, err = metadata.trigger(name, value, env, forwarding.YAML, forwarding.Pipeline)
+		err = atKeyword("trigger", err)
 		job.Action.Env = env
 		if err == nil {
 			job.Action.Image, job.Action.ImageEntrypoint, err = imageValue(raw["image"], env)
+			err = atKeyword("image", err)
 		}
 	} else {
 		job.Action, err = lowerCommand(raw, env, shell)
@@ -150,7 +172,7 @@ func lowerKeywords(name string, raw map[string]any, env map[string]string, defin
 			warnings = append(warnings, warning("gitlab.services.alias", message, name))
 		}
 	}
-	return job, warnings, err
+	return job, warnings, atKeyword("services", err)
 }
 
 func boundedStrings(value any, field string, maximum int) ([]string, error) {

@@ -46,13 +46,15 @@ type pipelineCompiler struct {
 func (compiler *pipelineCompiler) compile(config map[string]any, variables map[string]string, invocation engine.InvocationContext, origin string, frame *pipelineFrame) (workflow.Workflow, []workflow.Diagnostic, error) {
 	value, err := resolveReferences(config)
 	if err != nil {
-		return workflow.Workflow{}, invalid("gitlab.reference.invalid", err.Error(), "").Diagnostics, nil
+		return workflow.Workflow{}, []workflow.Diagnostic{diagnosticFromError("gitlab.reference.invalid", err, "")}, nil
 	}
 	config = value.(map[string]any)
 	compiler.frames = append(compiler.frames, frame)
 	defer func() { compiler.frames = compiler.frames[:len(compiler.frames)-1] }()
 	origins := compiler.loader.origins
 	var metadata lowerMetadata
+	metadata.origins = origins
+	metadata.sourceTree = compiler.loader.sourceTree
 	locate := func(jobID string) sourceMark {
 		mark := origins[jobID]
 		if mark.file == "" {
@@ -78,7 +80,7 @@ func (compiler *pipelineCompiler) compile(config map[string]any, variables map[s
 	diagnostics = append(metadata.warnings, diagnostics...)
 	frame.jobs, frame.baseIDs = jobs, metadata.baseIDs
 	diagnostics = append(diagnostics, checkChildSources(jobs)...)
-	attachSourceMarks(diagnostics, origins, origin)
+	attachSourceMarks(diagnostics, origins, origin, metadata.unlocated)
 	if !hasDiagnosticErrors(diagnostics) {
 		// Located at their consumers in descendant sources, not here.
 		diagnostics = append(diagnostics, frame.checkReferences(jobs, metadata.baseIDs)...)
@@ -91,7 +93,7 @@ func (compiler *pipelineCompiler) compile(config map[string]any, variables map[s
 	}
 	if len(jobs) == 0 {
 		diagnostics = append(diagnostics, diagnostic("gitlab.jobs.empty", "configuration does not define any runnable jobs", ""))
-		attachSourceMarks(diagnostics, origins, origin)
+		attachSourceMarks(diagnostics, origins, origin, metadata.unlocated)
 		return workflow.Workflow{}, diagnostics, nil
 	}
 	graph, err := workflow.NewWithPolicies(jobs, metadata.name, metadata.variables, metadata.policies)
@@ -101,7 +103,7 @@ func (compiler *pipelineCompiler) compile(config map[string]any, variables map[s
 			return workflow.Workflow{}, diagnostics, err
 		}
 		items := validation.Diagnostics()
-		attachSourceMarks(items, origins, origin)
+		attachSourceMarks(items, origins, origin, nil)
 		return workflow.Workflow{}, append(diagnostics, items...), nil
 	}
 	return graph, diagnostics, nil
@@ -174,13 +176,14 @@ func (compiler *pipelineCompiler) loadChild(trigger string, raw any, environment
 	}
 	childVariables := gitLabVariables(forwarded, invocation)
 	childVariables["CI_PROJECT_DIR"] = workflow.WorkspacePlaceholder
-	previousOrigins, previousVariables, previousInvocation := compiler.loader.origins, compiler.loader.variables, compiler.loader.invocation
+	previousOrigins, previousTree, previousVariables, previousInvocation := compiler.loader.origins, compiler.loader.sourceTree, compiler.loader.variables, compiler.loader.invocation
 	compiler.loader.origins = make(map[string]sourceMark)
+	compiler.loader.sourceTree = nil
 	compiler.loader.variables = withPipelineDefaults(gitLabVariables(forwarded, invocation), compiler.predefined)
 	compiler.loader.variables["CI_PROJECT_DIR"] = compiler.root
 	compiler.loader.invocation = invocation
 	defer func() {
-		compiler.loader.origins, compiler.loader.variables, compiler.loader.invocation = previousOrigins, previousVariables, previousInvocation
+		compiler.loader.origins, compiler.loader.sourceTree, compiler.loader.variables, compiler.loader.invocation = previousOrigins, previousTree, previousVariables, previousInvocation
 	}()
 	if artifacts := childSourceArtifacts(spec.Includes); len(artifacts) > 0 {
 		if compiler.deferred == nil {

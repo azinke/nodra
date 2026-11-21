@@ -142,7 +142,7 @@ func jobPolicy(
 	if raw, exists := job["when"]; exists {
 		text, ok := raw.(string)
 		if !ok {
-			return result, errors.New("when must be a string")
+			return result, atKeyword("when", errors.New("when must be a string"))
 		}
 		when, jobWhen = text, text
 	}
@@ -150,7 +150,7 @@ func jobPolicy(
 		var err error
 		allowFailure, allowFailureExitCodes, err = allowFailurePolicy(raw)
 		if err != nil {
-			return result, err
+			return result, atKeyword("allow_failure", err)
 		}
 		jobAllowFailureSet = true
 	}
@@ -162,7 +162,7 @@ func jobPolicy(
 	if raw, exists := job["interruptible"]; exists {
 		value, ok := raw.(bool)
 		if !ok {
-			return result, errors.New("interruptible must be a boolean")
+			return result, atKeyword("interruptible", errors.New("interruptible must be a boolean"))
 		}
 		interruptible = value
 	}
@@ -178,20 +178,20 @@ func jobPolicy(
 		return result, nil
 	}
 	if startInSet {
-		return result, errors.New("start_in must be defined in a matching rule when a job uses rules")
+		return result, atKeyword("start_in", errors.New("start_in must be defined in a matching rule when a job uses rules"))
 	}
 	rules, ok := rulesValue.([]any)
 	if !ok {
-		return result, errors.New("rules must be a list")
+		return result, atKeyword("rules", errors.New("rules must be a list"))
 	}
 	if err := validateRuleDefinitions(rules, false); err != nil {
-		return result, err
+		return result, atKeyword("rules", err)
 	}
 	for _, rawRule := range rules {
 		rule := configMap(rawRule)
 		matched, err := evaluateRuleConditions(rule, env, workspace, invocation, index, globChecks)
 		if err != nil {
-			return result, err
+			return result, atKeyword("rules", err)
 		}
 		if !matched {
 			continue
@@ -200,7 +200,7 @@ func jobPolicy(
 		if raw, exists := rule["when"]; exists {
 			value, ok := raw.(string)
 			if !ok {
-				return result, errors.New("rules:when must be a string")
+				return result, atKeyword("rules", errors.New("rules:when must be a string"))
 			}
 			when, ruleWhenSet = value, true
 		}
@@ -212,7 +212,7 @@ func jobPolicy(
 		}
 		ruleVariables, err := variables(rule["variables"], ruleScope)
 		if err != nil {
-			return result, err
+			return result, atKeyword("rules", err)
 		}
 		ruleNeeds, needsSet := rule["needs"]
 		startIn, startInSet := rule["start_in"]

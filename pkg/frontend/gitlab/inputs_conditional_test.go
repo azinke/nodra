@@ -1,6 +1,8 @@
 package gitlab
 
 import (
+	"errors"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -18,6 +20,102 @@ func inputDefinitionsForTest(t *testing.T, text string) map[string]inputDefiniti
 		t.Fatal(err)
 	}
 	return definitions
+}
+
+func TestInputInterpolationYAMLLocations(t *testing.T) {
+	tests := []struct {
+		name, source, target, message string
+		inputs                        map[string]any
+		line, column                  int
+	}{
+		{"nested array value", "job:\n  script:\n    - echo ok\n    - '$[[ inputs.missing ]]'\n", "", `input "missing" is not defined`, nil, 4, 7},
+		{"nested mapping key", "job:\n  variables:\n    '$[[ inputs.missing ]]': value\n", "", `input "missing" is not defined`, nil, 3, 5},
+		{"matrix mapping key", "job:\n  parallel:\n    matrix:\n      - '$[[ inputs.missing ]]': [value]\n", "", `input "missing" is not defined`, nil, 4, 9},
+		{"non-string key", "job:\n  '$[[ inputs.list ]]': value\n", "", "mapping keys must produce strings", map[string]any{"list": []any{"x"}}, 2, 3},
+		{"alias value", "anchor: &item\n  - '$[[ inputs.missing ]]'\ntarget: *item\n", "target", `input "missing" is not defined`, nil, 2, 5},
+		{"merged value", "defaults: &defaults\n  field: '$[[ inputs.missing ]]'\ntarget:\n  <<: *defaults\n", "target", `input "missing" is not defined`, nil, 2, 10},
+		{"merged key", "defaults: &defaults\n  '$[[ inputs.missing ]]': value\ntarget:\n  <<: *defaults\n", "target", `input "missing" is not defined`, nil, 2, 3},
+		{"override before merge", "defaults: &defaults\n  field: ok\ntarget:\n  field: '$[[ inputs.missing ]]'\n  <<: *defaults\n", "target", `input "missing" is not defined`, nil, 4, 10},
+		{"first merge wins", "a: &a {field: '$[[ inputs.missing ]]'}\nb: &b {field: ok}\ntarget:\n  <<: [*a, *b]\n", "target", `input "missing" is not defined`, nil, 1, 15},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			node, _, err := parseSourceDocuments([]byte(tt.source))
+			if err != nil {
+				t.Fatal(err)
+			}
+			value, err := decodeYAMLNode(node, make(map[*yaml.Node]bool))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tt.target != "" {
+				value = value.(map[string]any)[tt.target]
+				node = mappingValue(node, tt.target)
+			}
+			_, err = interpolateInputsWithNode(value, node, tt.inputs, nil)
+			var located *yamlNodeError
+			if !errors.As(err, &located) || !strings.Contains(err.Error(), tt.message) || located.line != tt.line || located.column != tt.column {
+				t.Fatalf("error = %v, location = %#v; want %d:%d containing %q", err, located, tt.line, tt.column, tt.message)
+			}
+		})
+	}
+}
+
+func TestInputInterpolationWithNodePreservesBehavior(t *testing.T) {
+	const source = "job:\n  '$[[ inputs.key ]]':\n    - '$[[ inputs.list ]]'\n    - !reference [.template, script]\n"
+	node, _, err := parseSourceDocuments([]byte(source))
+	if err != nil {
+		t.Fatal(err)
+	}
+	value, err := decodeYAMLNode(node, make(map[*yaml.Node]bool))
+	if err != nil {
+		t.Fatal(err)
+	}
+	inputs := map[string]any{"key": "script", "list": []any{"first", "second"}}
+	want, err := interpolateInputs(value, inputs, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := interpolateInputsWithNode(value, node, inputs, nil)
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %#v, error %v; want %#v", got, err, want)
+	}
+}
+
+func TestInputInterpolationBudgetLocation(t *testing.T) {
+	const source = "items:\n  - '$[[ inputs.big ]]'\n  - '$[[ inputs.big ]]'\n"
+	node, _, err := parseSourceDocuments([]byte(source))
+	if err != nil {
+		t.Fatal(err)
+	}
+	value, err := decodeYAMLNode(node, make(map[*yaml.Node]bool))
+	if err != nil {
+		t.Fatal(err)
+	}
+	budget := maxInterpolatedSize - 1
+	_, err = interpolateInputsAtNode(value, node, map[string]any{"big": "xx"}, nil, &budget, make(map[*yaml.Node]map[string]inputMappingNode))
+	var located *yamlNodeError
+	if !errors.As(err, &located) || located.line != 2 || located.column != 5 || !strings.Contains(err.Error(), "8 MiB") {
+		t.Fatalf("error = %v, location = %#v", err, located)
+	}
+}
+
+func TestInputInterpolationDuplicateKeyLocation(t *testing.T) {
+	const source = "job:\n  '$[[ inputs.key ]]': first\n  script: second\n"
+	node, _, err := parseSourceDocuments([]byte(source))
+	if err != nil {
+		t.Fatal(err)
+	}
+	value, err := decodeYAMLNode(node, make(map[*yaml.Node]bool))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = interpolateInputsWithNode(value, node, map[string]any{"key": "script"}, nil)
+	var located *yamlNodeError
+	if !errors.As(err, &located) || !strings.Contains(err.Error(), "duplicate mapping key") ||
+		(located.line != 2 && located.line != 3) || located.column != 3 {
+		t.Fatalf("error = %v, location = %#v", err, located)
+	}
 }
 
 func TestConditionalInputsFirstMatchTypedConditionsAndValidation(t *testing.T) {

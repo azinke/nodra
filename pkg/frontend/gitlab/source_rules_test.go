@@ -854,8 +854,185 @@ func TestDiagnosticsRetainIncludedSourceMarks(t *testing.T) {
 	}
 	diagnostic := result.Diagnostics[0]
 	if diagnostic.JobID != "bad" || diagnostic.Source != filepath.Join(root, ".ci/job.yml") ||
-		diagnostic.Line != 1 || diagnostic.Column != 1 {
+		diagnostic.Line != 2 || diagnostic.Column != 3 {
 		t.Fatalf("diagnostic source mark = %#v", diagnostic)
+	}
+}
+
+func TestJobKeywordDiagnosticProvenance(t *testing.T) {
+	tests := []struct {
+		name, included, root, source string
+		line, column                 int
+	}{
+		{
+			name:     "merged job retains included field",
+			included: "job:\n  tags: true\n  script: echo ok\n",
+			root:     "include: child.yml\njob:\n  retry: 1\n",
+			source:   "child.yml", line: 2, column: 3,
+		},
+		{
+			name:     "inherited unknown keyword",
+			included: ".base:\n  misspelled: true\n  script: echo ok\n",
+			root:     "include: child.yml\njob:\n  extends: .base\n",
+			source:   "child.yml", line: 2, column: 3,
+		},
+		{
+			name:     "inherited script",
+			included: ".base:\n  script: 42\n",
+			root:     "include: child.yml\njob:\n  extends: .base\n",
+			source:   "child.yml", line: 2, column: 3,
+		},
+		{
+			name:     "override wins",
+			included: ".base:\n  tags: [valid]\n  script: echo ok\n",
+			root:     "include: child.yml\njob:\n  extends: .base\n  tags: true\n",
+			source:   ".gitlab-ci.yml", line: 4, column: 3,
+		},
+		{
+			name:     "inherited rules",
+			included: ".base:\n  rules: invalid\n  script: echo ok\n",
+			root:     "include: child.yml\njob:\n  extends: .base\n",
+			source:   "child.yml", line: 2, column: 3,
+		},
+		{
+			name:     "inherited job input expression",
+			included: ".base:\n  script: 'echo ${{ job.inputs.missing }}'\n",
+			root:     "include: child.yml\njob:\n  extends: .base\n",
+			source:   "child.yml", line: 2, column: 3,
+		},
+		{
+			name:     "later parent overrides earlier parent",
+			included: ".first:\n  script: echo ok\n.second:\n  script: 42\n",
+			root:     "include: child.yml\njob:\n  extends: [.first, .second]\n",
+			source:   "child.yml", line: 4, column: 3,
+		},
+		{
+			name:     "yaml merge inherits keyword",
+			included: ".base: &base\n  script: 42\njob:\n  <<: *base\n",
+			root:     "include: child.yml\n",
+			source:   "child.yml", line: 2, column: 3,
+		},
+		{
+			name:     "default keyword",
+			included: "default:\n  tags: true\n",
+			root:     "include: child.yml\njob:\n  script: echo ok\n",
+			source:   "child.yml", line: 2, column: 3,
+		},
+		{
+			name:     "expanded matrix job",
+			included: ".base:\n  tags: true\n  script: echo ok\n",
+			root:     "include: child.yml\njob:\n  extends: .base\n  parallel:\n    matrix: [{OS: [linux]}]\n",
+			source:   "child.yml", line: 2, column: 3,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			root := t.TempDir()
+			write(t, root, ".gitlab-ci.yml", test.root)
+			write(t, root, "child.yml", test.included)
+			result := load(t, root, ".gitlab-ci.yml")
+			if len(result.Diagnostics) != 1 {
+				t.Fatalf("diagnostics: %#v", result.Diagnostics)
+			}
+			d := result.Diagnostics[0]
+			if d.Source != filepath.Join(root, test.source) || d.Line != test.line || d.Column != test.column {
+				t.Fatalf("diagnostic = %#v, want %s:%d:%d", d, test.source, test.line, test.column)
+			}
+		})
+	}
+}
+
+func TestDiagnosticsDoNotInventLineNumbers(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, ".gitlab-ci.yml", "stages: [build]\n")
+	result := load(t, root, ".gitlab-ci.yml")
+	if len(result.Diagnostics) != 1 || result.Diagnostics[0].Line != 0 || result.Diagnostics[0].Column != 0 {
+		t.Fatalf("diagnostics: %#v", result.Diagnostics)
+	}
+}
+
+func TestMergedMappingDiagnosticDoesNotGuessSource(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, ".gitlab-ci.yml", "include: child.yml\njob:\n  variables:\n    GOOD: ok\n")
+	write(t, root, "child.yml", "job:\n  variables:\n    BAD: []\n  script: echo ok\n")
+	result := load(t, root, ".gitlab-ci.yml")
+	if len(result.Diagnostics) != 1 {
+		t.Fatalf("diagnostics: %#v", result.Diagnostics)
+	}
+	d := result.Diagnostics[0]
+	if !strings.Contains(d.Message, `variable "BAD"`) || d.Source != "" || d.Line != 0 || d.Column != 0 {
+		t.Fatalf("ambiguous diagnostic = %#v", d)
+	}
+}
+
+func TestInheritedExtendsErrorLocation(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, ".gitlab-ci.yml", "include: child.yml\njob:\n  extends: .base\n")
+	write(t, root, "child.yml", ".base:\n  extends: .missing\n")
+	result := load(t, root, ".gitlab-ci.yml")
+	if len(result.Diagnostics) != 1 {
+		t.Fatalf("diagnostics: %#v", result.Diagnostics)
+	}
+	d := result.Diagnostics[0]
+	if d.Source != filepath.Join(root, "child.yml") || d.Line != 2 || d.Column != 3 {
+		t.Fatalf("extends diagnostic = %#v", d)
+	}
+}
+
+func TestUnknownTopLevelKeywordLocation(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, ".gitlab-ci.yml", "include: child.yml\njob:\n  script: echo ok\n")
+	write(t, root, "child.yml", "\nunknown_keyword: true\n")
+	result := load(t, root, ".gitlab-ci.yml")
+	if len(result.Diagnostics) != 1 {
+		t.Fatalf("diagnostics: %#v", result.Diagnostics)
+	}
+	d := result.Diagnostics[0]
+	if d.Code != "gitlab.keyword.unknown" || d.Source != filepath.Join(root, "child.yml") || d.Line != 2 || d.Column != 1 {
+		t.Fatalf("top-level diagnostic = %#v", d)
+	}
+}
+
+func TestYAMLSourceErrorLocations(t *testing.T) {
+	tests := []struct {
+		name, content, message string
+		line, column           int
+	}{
+		{"duplicate key", "job:\n  script: echo first\n  script: echo second\n", "duplicate YAML key", 3, 3},
+		{"unsupported tag", "job:\n  script: !unknown echo\n", "YAML tag", 2, 11},
+		{"non-string key", "job:\n  42: value\n", "mapping keys", 2, 3},
+		{"invalid merge", "job:\n  <<: 42\n", "YAML merge value", 2, 3},
+		{"invalid syntax", "job:\n  script: [one, two\n", "yaml:", 1, 0},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			root := t.TempDir()
+			write(t, root, ".gitlab-ci.yml", "include: .ci/job.yml\n")
+			write(t, root, ".ci/job.yml", test.content)
+			result := load(t, root, ".gitlab-ci.yml")
+			if len(result.Diagnostics) != 1 {
+				t.Fatalf("diagnostics: %#v", result.Diagnostics)
+			}
+			d := result.Diagnostics[0]
+			if d.Source != filepath.Join(root, ".ci/job.yml") || d.Line != test.line ||
+				d.Column != test.column || !strings.Contains(d.Message, test.message) {
+				t.Fatalf("diagnostic = %#v, want %s at %d:%d", d, test.message, test.line, test.column)
+			}
+		})
+	}
+}
+
+func TestReferenceErrorLocation(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, ".gitlab-ci.yml", "include: child.yml\n")
+	write(t, root, "child.yml", "job:\n  script: !reference [.missing, script]\n")
+	result := load(t, root, ".gitlab-ci.yml")
+	if len(result.Diagnostics) != 1 {
+		t.Fatalf("diagnostics: %#v", result.Diagnostics)
+	}
+	d := result.Diagnostics[0]
+	if d.Code != "gitlab.reference.invalid" || d.Source != filepath.Join(root, "child.yml") || d.Line != 2 || d.Column != 11 {
+		t.Fatalf("reference diagnostic = %#v", d)
 	}
 }
 

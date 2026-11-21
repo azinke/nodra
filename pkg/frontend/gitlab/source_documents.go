@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"regexp"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -17,10 +19,31 @@ const (
 )
 
 type referenceValue struct {
-	path   []string
-	source string
-	line   int
+	path         []string
+	source       string
+	line, column int
 }
+
+type yamlNodeError struct {
+	line, column int
+	err          error
+}
+
+func (err *yamlNodeError) Error() string { return err.err.Error() }
+func (err *yamlNodeError) Unwrap() error { return err.err }
+
+func atYAMLNode(err error, node *yaml.Node) error {
+	if err == nil || node == nil {
+		return err
+	}
+	var located *yamlNodeError
+	if errors.As(err, &located) {
+		return err
+	}
+	return &yamlNodeError{line: node.Line, column: node.Column, err: err}
+}
+
+var yamlErrorLine = regexp.MustCompile(`(?:^| )line ([0-9]+):`)
 
 func parseSourceDocuments(data []byte) (*yaml.Node, map[string]inputDefinition, error) {
 	decoder := yaml.NewDecoder(strings.NewReader(string(data)))
@@ -32,10 +55,16 @@ func parseSourceDocuments(data []byte) (*yaml.Node, map[string]inputDefinition, 
 			break
 		}
 		if err != nil {
+			if match := yamlErrorLine.FindStringSubmatch(err.Error()); len(match) == 2 {
+				line, parseErr := strconv.Atoi(match[1])
+				if parseErr == nil {
+					err = &yamlNodeError{line: line, err: err}
+				}
+			}
 			return nil, nil, err
 		}
 		if len(document.Content) != 1 || document.Content[0].Kind != yaml.MappingNode {
-			return nil, nil, errors.New("document must contain one mapping")
+			return nil, nil, atYAMLNode(errors.New("document must contain one mapping"), &document)
 		}
 		if err := validateYAMLNode(document.Content[0], make(map[*yaml.Node]bool)); err != nil {
 			return nil, nil, err
@@ -53,7 +82,7 @@ func parseSourceDocuments(data []byte) (*yaml.Node, map[string]inputDefinition, 
 				return nil, nil, err
 			}
 			if len(root.Content) != 2 {
-				return nil, nil, errors.New("a spec header with a body must be separated from it by ---")
+				return nil, nil, atYAMLNode(errors.New("a spec header with a body must be separated from it by ---"), root)
 			}
 			return &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}, definitions, nil
 		}
@@ -64,12 +93,12 @@ func parseSourceDocuments(data []byte) (*yaml.Node, map[string]inputDefinition, 
 	}
 	header := documents[0].Content[0]
 	if !hasRootKey(header, "spec") {
-		return nil, nil, errors.New("multiple YAML documents are supported only for a spec header and body")
+		return nil, nil, atYAMLNode(errors.New("multiple YAML documents are supported only for a spec header and body"), header)
 	}
 	for i := 0; i+1 < len(header.Content); i += 2 {
 		key := header.Content[i].Value
 		if key != "spec" {
-			return nil, nil, fmt.Errorf("spec header keyword %q is not supported", key)
+			return nil, nil, atYAMLNode(fmt.Errorf("spec header keyword %q is not supported", key), header.Content[i])
 		}
 	}
 	definitions, err := parseSpecHeader(header)
@@ -79,8 +108,9 @@ func parseSourceDocuments(data []byte) (*yaml.Node, map[string]inputDefinition, 
 	return documents[1].Content[0], definitions, nil
 }
 
-func parseSpecHeader(header *yaml.Node) (map[string]inputDefinition, error) {
+func parseSpecHeader(header *yaml.Node) (definitions map[string]inputDefinition, resultErr error) {
 	specNode := mappingValue(header, "spec")
+	defer func() { resultErr = atYAMLNode(resultErr, specNode) }()
 	if specNode == nil || specNode.Kind != yaml.MappingNode {
 		return nil, errors.New("spec header must contain a mapping")
 	}
@@ -125,10 +155,11 @@ func hasRootKey(node *yaml.Node, name string) bool {
 	return false
 }
 
-func validateYAMLNode(node *yaml.Node, visited map[*yaml.Node]bool) error {
+func validateYAMLNode(node *yaml.Node, visited map[*yaml.Node]bool) (resultErr error) {
 	if node == nil || visited[node] {
 		return nil
 	}
+	defer func() { resultErr = atYAMLNode(resultErr, node) }()
 	visited[node] = true
 	if node.Tag == "!reference" {
 		if node.Kind != yaml.SequenceNode {
@@ -136,7 +167,7 @@ func validateYAMLNode(node *yaml.Node, visited map[*yaml.Node]bool) error {
 		}
 		for _, part := range node.Content {
 			if part.Kind != yaml.ScalarNode || part.Tag != "!!str" {
-				return errors.New("YAML !reference path entries must be strings")
+				return atYAMLNode(errors.New("YAML !reference path entries must be strings"), part)
 			}
 		}
 		return nil
@@ -158,10 +189,10 @@ func validateYAMLNode(node *yaml.Node, visited map[*yaml.Node]bool) error {
 				continue
 			}
 			if key.Kind != yaml.ScalarNode || key.Tag != "!!str" {
-				return errors.New("mapping keys must be strings")
+				return atYAMLNode(errors.New("mapping keys must be strings"), key)
 			}
 			if seen[key.Value] {
-				return fmt.Errorf("duplicate YAML key %q", key.Value)
+				return atYAMLNode(fmt.Errorf("duplicate YAML key %q", key.Value), key)
 			}
 			seen[key.Value] = true
 			if err := validateYAMLNode(value, visited); err != nil {
@@ -206,10 +237,11 @@ type yamlDecodeBudget struct {
 	aliasBytes int
 }
 
-func decodeYAMLNodeWithBudget(node *yaml.Node, active map[*yaml.Node]bool, source string, budget *yamlDecodeBudget, aliasExpansion bool) (any, error) {
+func decodeYAMLNodeWithBudget(node *yaml.Node, active map[*yaml.Node]bool, source string, budget *yamlDecodeBudget, aliasExpansion bool) (result any, resultErr error) {
 	if node == nil {
 		return nil, nil
 	}
+	defer func() { resultErr = atYAMLNode(resultErr, node) }()
 	budget.nodes++
 	if budget.nodes > maxYAMLDecodedNodes {
 		return nil, fmt.Errorf("YAML alias expansion exceeds %d decoded nodes", maxYAMLDecodedNodes)
@@ -237,7 +269,7 @@ func decodeYAMLNodeWithBudget(node *yaml.Node, active map[*yaml.Node]bool, sourc
 		if len(path) == 0 {
 			return nil, errors.New("YAML !reference path must not be empty")
 		}
-		return referenceValue{path: path, source: source, line: node.Line}, nil
+		return referenceValue{path: path, source: source, line: node.Line, column: node.Column}, nil
 	}
 	if node.Kind == yaml.ScalarNode {
 		var value any
@@ -389,12 +421,14 @@ func resolveReferences(value any) (any, error) {
 		case referenceValue:
 			key := strings.Join(child.path, "\x00")
 			if visiting[key] {
-				return nil, fmt.Errorf("YAML !reference cycle at %s:%d: %s", sourceLocation(child.source), child.line, strings.Join(child.path, "."))
+				err := fmt.Errorf("YAML !reference cycle at %s:%d: %s", sourceLocation(child.source), child.line, strings.Join(child.path, "."))
+				return nil, &sourceError{mark: sourceMark{file: child.source, line: child.line, column: child.column}, err: err}
 			}
 			visiting[key] = true
 			target, err := lookup(child.path)
 			if err != nil {
-				return nil, fmt.Errorf("%w (at %s:%d)", err, sourceLocation(child.source), child.line)
+				err = fmt.Errorf("%w (at %s:%d)", err, sourceLocation(child.source), child.line)
+				return nil, &sourceError{mark: sourceMark{file: child.source, line: child.line, column: child.column}, err: err}
 			}
 			expanded++
 			if expanded > maxReferenceValues {
@@ -457,25 +491,86 @@ func sourceLocation(source string) string {
 	return source
 }
 
-func sourceMarks(root *yaml.Node, inputs map[string]any, variables map[string]string, source string) map[string]sourceMark {
-	marks := make(map[string]sourceMark)
-	if root == nil || root.Kind != yaml.MappingNode {
-		return marks
+// sourceMarkTree follows the decoder's YAML merge semantics before renaming
+// interpolated keys, so aliases and explicit overrides retain their real marks.
+func sourceMarkTree(root *yaml.Node, inputs map[string]any, variables map[string]string, source string) *sourceTree {
+	var build func(*yaml.Node) *sourceTree
+	nodes := make(map[*yaml.Node]map[string]inputMappingNode)
+	build = func(node *yaml.Node) *sourceTree {
+		node = resolveYAMLAlias(node)
+		result := &sourceTree{}
+		if node == nil || node.Kind != yaml.MappingNode {
+			return result
+		}
+		result.children = make(map[string]*sourceTree)
+		for name, entry := range inputMappingNodes(node, nodes) {
+			key := entry.key
+			if key == nil || key.Kind != yaml.ScalarNode || key.Tag != "!!str" {
+				continue
+			}
+			child := build(entry.value)
+			child.mark = sourceMark{file: source, line: key.Line, column: key.Column}
+			result.children[name] = child
+		}
+		return result
 	}
-	for i := 0; i+1 < len(root.Content); i += 2 {
-		key := root.Content[i]
-		if key.Kind != yaml.ScalarNode || key.Tag != "!!str" {
-			continue
+	var interpolateKeys func(*sourceTree)
+	interpolateKeys = func(tree *sourceTree) {
+		if tree == nil || tree.children == nil {
+			return
 		}
-		interpolated, err := interpolateInputString(key.Value, inputs, variables)
-		if err != nil {
-			continue
+		children := make(map[string]*sourceTree, len(tree.children))
+		for key, child := range tree.children {
+			interpolateKeys(child)
+			final, err := interpolateInputString(key, inputs, variables)
+			name, ok := final.(string)
+			if err == nil && ok {
+				children[name] = child
+			}
 		}
-		name, ok := interpolated.(string)
-		if !ok {
-			continue
+		tree.children = children
+	}
+	tree := build(root)
+	interpolateKeys(tree)
+	return tree
+}
+
+func sourceTreeMarks(tree *sourceTree, path ...string) map[string]sourceMark {
+	for _, key := range path {
+		if tree == nil {
+			return nil
 		}
-		marks[name] = sourceMark{file: source, line: key.Line, column: key.Column}
+		tree = tree.children[key]
+	}
+	marks := make(map[string]sourceMark)
+	if tree != nil {
+		for key, child := range tree.children {
+			if child != nil && child.mark.file != "" {
+				marks[key] = child.mark
+			}
+		}
+	}
+	return marks
+}
+
+func sourceKeywordMarks(tree *sourceTree, path ...string) map[string]sourceMark {
+	for _, key := range path {
+		if tree == nil {
+			return nil
+		}
+		tree = tree.children[key]
+	}
+	marks := make(map[string]sourceMark)
+	if tree != nil {
+		for key, child := range tree.children {
+			if child != nil {
+				if child.ambiguous {
+					marks[key] = sourceMark{}
+				} else if child.mark.file != "" {
+					marks[key] = child.mark
+				}
+			}
+		}
 	}
 	return marks
 }

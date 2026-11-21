@@ -586,6 +586,15 @@ func formatDiagnostic(diagnostic workflow.Diagnostic) string {
 	if diagnostic.JobID != "" {
 		prefix += " (" + diagnostic.JobID + ")"
 	}
+	if diagnostic.Source != "" {
+		prefix += " " + diagnostic.Source
+		if diagnostic.Line > 0 {
+			prefix += fmt.Sprintf(":%d", diagnostic.Line)
+			if diagnostic.Column > 0 {
+				prefix += fmt.Sprintf(":%d", diagnostic.Column)
+			}
+		}
+	}
 	return prefix + ": " + diagnostic.Message + "\n"
 }
 

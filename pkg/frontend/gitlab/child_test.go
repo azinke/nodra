@@ -1,6 +1,7 @@
 package gitlab_test
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -78,12 +79,38 @@ func TestLocalChildPipelineRejectsCyclesAndPreservesSourceDiagnostics(t *testing
 		found := false
 		for _, diagnostic := range result.Diagnostics {
 			if strings.Contains(diagnostic.Message, "misspelled") {
-				found = strings.HasSuffix(diagnostic.Source, "child.yml") && diagnostic.Line == 2
+				found = strings.HasSuffix(diagnostic.Source, "child.yml") && diagnostic.Line == 4 && diagnostic.Column == 3
 			}
 		}
 		if !found || result.Workflow.Len() != 0 {
 			t.Fatalf("child source diagnostics lost: %#v", result.Diagnostics)
 		}
+	})
+	t.Run("malformed child", func(t *testing.T) {
+		root := t.TempDir()
+		write(t, root, ".gitlab-ci.yml", "parent:\n  trigger:\n    include: child.yml\n    strategy: mirror\n")
+		write(t, root, "child.yml", "child:\n  script: echo first\n  script: echo second\n")
+		result := load(t, root, ".gitlab-ci.yml")
+		if len(result.Diagnostics) != 1 {
+			t.Fatalf("diagnostics: %#v", result.Diagnostics)
+		}
+		d := result.Diagnostics[0]
+		if d.Source != filepath.Join(root, "child.yml") || d.Line != 3 || d.Column != 3 {
+			t.Fatalf("child source location lost: %#v", d)
+		}
+	})
+	t.Run("merged child keyword", func(t *testing.T) {
+		root := t.TempDir()
+		write(t, root, ".gitlab-ci.yml", "parent:\n  trigger:\n    include: [first.yml, second.yml]\n    strategy: mirror\n")
+		write(t, root, "first.yml", "job:\n  tags: true\n  script: echo ok\n")
+		write(t, root, "second.yml", "job:\n  retry: 1\n")
+		result := load(t, root, ".gitlab-ci.yml")
+		for _, d := range result.Diagnostics {
+			if d.Source == filepath.Join(root, "first.yml") && d.Line == 2 && d.Column == 3 {
+				return
+			}
+		}
+		t.Fatalf("child keyword location lost: %#v", result.Diagnostics)
 	})
 }
 

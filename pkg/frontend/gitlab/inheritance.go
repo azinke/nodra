@@ -68,9 +68,14 @@ func inheritedNames(value any, key string) (map[string]bool, bool) {
 type jobResolution struct {
 	config       map[string]any
 	extendsDepth int
+	marks        *sourceTree
 }
 
 func resolveJob(name string, jobs map[string]map[string]any, cache map[string]jobResolution, visiting map[string]bool, depth int) (jobResolution, error) {
+	return resolveJobWithMarks(name, jobs, cache, visiting, depth, nil)
+}
+
+func resolveJobWithMarks(name string, jobs map[string]map[string]any, cache map[string]jobResolution, visiting map[string]bool, depth int, marks *sourceTree) (jobResolution, error) {
 	if visiting[name] {
 		return jobResolution{}, fmt.Errorf("job %q has an extends cycle", name)
 	}
@@ -83,6 +88,7 @@ func resolveJob(name string, jobs map[string]map[string]any, cache map[string]jo
 			return jobResolution{}, fmt.Errorf("job %q exceeds extends depth %d", name, maxExtendsDepth)
 		}
 		value.config = cloneMap(value.config)
+		value.marks = cloneSourceTree(value.marks)
 		return value, nil
 	}
 	source, exists := jobs[name]
@@ -95,26 +101,85 @@ func resolveJob(name string, jobs map[string]map[string]any, cache map[string]jo
 	visiting[name] = true
 	defer delete(visiting, name)
 	result := make(map[string]any)
+	resultMarks := &sourceTree{}
 	extendsDepth := 0
 	if parentValue, ok := source["extends"]; ok {
 		parents, err := stringList(parentValue, "extends")
 		if err != nil {
-			return jobResolution{}, err
+			return jobResolution{}, inheritanceSourceError(err, marks, name)
 		}
 		for _, parent := range parents {
-			inherited, err := resolveJob(parent, jobs, cache, visiting, depth+1)
+			inherited, err := resolveJobWithMarks(parent, jobs, cache, visiting, depth+1, marks)
 			if err != nil {
-				return jobResolution{}, err
+				return jobResolution{}, inheritanceSourceError(err, marks, name)
 			}
 			extendsDepth = max(extendsDepth, inherited.extendsDepth+1)
-			deepMerge(result, inherited.config)
+			deepMergeWithMarks(result, inherited.config, resultMarks, inherited.marks)
 		}
 	}
 	child := cloneMap(source)
 	delete(child, "extends")
-	deepMerge(result, child)
-	cache[name] = jobResolution{config: cloneMap(result), extendsDepth: extendsDepth}
-	return jobResolution{config: result, extendsDepth: extendsDepth}, nil
+	var childMarks *sourceTree
+	if marks != nil {
+		childMarks = marks.children[name]
+	}
+	deepMergeWithMarks(result, child, resultMarks, childMarks)
+	cache[name] = jobResolution{config: cloneMap(result), extendsDepth: extendsDepth, marks: cloneSourceTree(resultMarks)}
+	return jobResolution{config: result, extendsDepth: extendsDepth, marks: resultMarks}, nil
+}
+
+func inheritanceSourceError(err error, tree *sourceTree, name string) error {
+	var located *sourceError
+	if errors.As(err, &located) {
+		return err
+	}
+	if mark, ok := sourceTreeMarks(tree, name)["extends"]; ok {
+		return &sourceError{mark: mark, err: err}
+	}
+	return err
+}
+
+func resolvedJobSourceMarks(jobs map[string]map[string]any, tree *sourceTree) (map[string]map[string]sourceMark, error) {
+	result := make(map[string]map[string]sourceMark, len(jobs))
+	cache := make(map[string]jobResolution, len(jobs))
+	for name := range jobs {
+		if len(name) > 0 && name[0] == '.' {
+			continue
+		}
+		job, err := resolveJobWithMarks(name, jobs, cache, make(map[string]bool), 0, tree)
+		if err != nil {
+			return nil, err
+		}
+		result[name] = sourceTreeMarks(job.marks)
+	}
+	return result, nil
+}
+
+func applyDefaultsWithSourceMarks(job, defaults map[string]any, inheritValue any, jobMarks, defaultMarks map[string]sourceMark) map[string]sourceMark {
+	if jobMarks == nil {
+		jobMarks = make(map[string]sourceMark)
+	}
+	probe := make(map[string]any, len(job))
+	for key, value := range job {
+		probe[key] = value
+	}
+	marker := &struct{}{}
+	probeDefaults := make(map[string]any, len(defaults))
+	for key := range defaults {
+		probeDefaults[key] = marker
+	}
+	applyDefaults(probe, probeDefaults, inheritValue)
+	applyDefaults(job, defaults, inheritValue)
+	for key := range defaults {
+		if value, ok := probe[key].(*struct{}); ok && value == marker {
+			if mark, ok := defaultMarks[key]; ok {
+				jobMarks[key] = mark
+			} else {
+				delete(jobMarks, key)
+			}
+		}
+	}
+	return jobMarks
 }
 
 func applyDefaults(job, defaults map[string]any, inheritValue any) {

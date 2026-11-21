@@ -73,7 +73,7 @@ func isTopLevelKeyword(config map[string]any, key string) bool {
 	}
 }
 
-func validateTopLevelKeywords(config map[string]any) []workflow.Diagnostic {
+func validateTopLevelKeywords(config map[string]any, origins map[string]sourceMark) []workflow.Diagnostic {
 	for key := range config {
 		if isTopLevelKeyword(config, key) {
 			if key == "$schema" {
@@ -92,7 +92,11 @@ func validateTopLevelKeywords(config map[string]any) []workflow.Diagnostic {
 		if strings.HasPrefix(key, ".") || configMap(config[key]) != nil {
 			continue
 		}
-		return []workflow.Diagnostic{diagnostic("gitlab.keyword.unknown", fmt.Sprintf("unknown top-level GitLab keyword %q", key), "")}
+		item := diagnostic("gitlab.keyword.unknown", fmt.Sprintf("unknown top-level GitLab keyword %q", key), "")
+		if mark, ok := origins[key]; ok {
+			item.Source, item.Line, item.Column = mark.file, mark.line, mark.column
+		}
+		return []workflow.Diagnostic{item}
 	}
 	return nil
 }
@@ -100,6 +104,7 @@ func validateTopLevelKeywords(config map[string]any) []workflow.Diagnostic {
 type resolvedJobs struct {
 	raw      map[string]map[string]any
 	resolved map[string]map[string]any
+	marks    map[string]map[string]sourceMark
 	names    []string
 }
 
@@ -110,7 +115,7 @@ type workflowLowering struct {
 	policies           workflow.Policies
 }
 
-func resolveJobs(config map[string]any) (*resolvedJobs, []workflow.Diagnostic) {
+func resolveJobs(config map[string]any, metadata *lowerMetadata) (*resolvedJobs, []workflow.Diagnostic) {
 	rawJobs := make(map[string]map[string]any)
 	for name, value := range config {
 		if strings.Contains(name, "${{") {
@@ -133,25 +138,29 @@ func resolveJobs(config map[string]any) (*resolvedJobs, []workflow.Diagnostic) {
 	}
 
 	resolved := make(map[string]map[string]any, len(rawJobs))
+	marks := make(map[string]map[string]sourceMark, len(rawJobs))
 	resolutionCache := make(map[string]jobResolution, len(rawJobs))
 	for name := range rawJobs {
 		if strings.HasPrefix(name, ".") {
 			continue
 		}
-		job, err := resolveJob(name, rawJobs, resolutionCache, make(map[string]bool), 0)
+		job, err := resolveJobWithMarks(name, rawJobs, resolutionCache, make(map[string]bool), 0, metadata.sourceTree)
 		if err != nil {
-			return nil, []workflow.Diagnostic{diagnostic("gitlab.extends.invalid", err.Error(), name)}
+			return nil, []workflow.Diagnostic{diagnosticFromError("gitlab.extends.invalid", err, name)}
 		}
+		jobMarks := sourceKeywordMarks(job.marks)
 		for key := range job.config {
 			if !jobKeywords[key] && !knownUnsupportedJobKeywords[key] {
-				return nil, []workflow.Diagnostic{diagnostic("gitlab.keyword.unknown", fmt.Sprintf("unknown keyword %q in job %q", key, name), name)}
+				item := diagnostic("gitlab.keyword.unknown", fmt.Sprintf("unknown keyword %q in job %q", key, name), name)
+				return nil, []workflow.Diagnostic{metadata.markKeywordDiagnostic(item, jobMarks, key)}
 			}
 			if knownUnsupportedJobKeywords[key] {
-				return nil, []workflow.Diagnostic{diagnostic("gitlab.keyword.unsupported", fmt.Sprintf("job keyword %q is not supported in this milestone", key), name)}
+				item := diagnostic("gitlab.keyword.unsupported", fmt.Sprintf("job keyword %q is not supported in this milestone", key), name)
+				return nil, []workflow.Diagnostic{metadata.markKeywordDiagnostic(item, jobMarks, key)}
 			}
 		}
 		if _, err := parseServices(job.config["services"]); err != nil {
-			return nil, []workflow.Diagnostic{diagnostic("gitlab.job.invalid", err.Error(), name)}
+			return nil, []workflow.Diagnostic{metadata.markKeywordDiagnostic(diagnostic("gitlab.job.invalid", err.Error(), name), jobMarks, "services")}
 		}
 		if err := matrixPlacementError(name); err != nil {
 			return nil, []workflow.Diagnostic{diagnostic("gitlab.matrix.invalid", err.Error(), name)}
@@ -160,6 +169,7 @@ func resolveJobs(config map[string]any) (*resolvedJobs, []workflow.Diagnostic) {
 			return nil, []workflow.Diagnostic{diagnostic("gitlab.matrix.invalid", err.Error(), name)}
 		}
 		resolved[name] = job.config
+		marks[name] = jobMarks
 	}
 	names := make([]string, 0, len(rawJobs))
 	for name := range rawJobs {
@@ -167,7 +177,7 @@ func resolveJobs(config map[string]any) (*resolvedJobs, []workflow.Diagnostic) {
 	}
 	sort.Strings(names)
 
-	return &resolvedJobs{raw: rawJobs, resolved: resolved, names: names}, nil
+	return &resolvedJobs{raw: rawJobs, resolved: resolved, marks: marks, names: names}, nil
 }
 
 func lowerWorkflow(
@@ -260,6 +270,10 @@ func lowerWorkflow(
 }
 
 type lowerMetadata struct {
+	origins    map[string]sourceMark
+	sourceTree *sourceTree
+	jobMarks   map[string]map[string]sourceMark
+	unlocated  map[string]bool
 	name       string
 	baseIDs    map[string]string
 	variables  []workflow.VariableDefinition
@@ -273,6 +287,39 @@ type lowerMetadata struct {
 	upstream func(consumer string, reference need) (workflow.UpstreamProducer, error)
 }
 
+func diagnosticLocationKey(item workflow.Diagnostic) string {
+	return item.Code + "\x00" + item.JobID
+}
+
+func (metadata *lowerMetadata) markKeywordDiagnostic(item workflow.Diagnostic, marks map[string]sourceMark, keyword string) workflow.Diagnostic {
+	if item.Source == "" {
+		if mark, ok := marks[keyword]; ok {
+			if mark.file == "" {
+				if metadata.unlocated == nil {
+					metadata.unlocated = make(map[string]bool)
+				}
+				metadata.unlocated[diagnosticLocationKey(item)] = true
+			} else {
+				item.Source, item.Line, item.Column = mark.file, mark.line, mark.column
+			}
+		}
+	}
+	return item
+}
+
+func (metadata *lowerMetadata) jobDiagnostic(code, jobID, keyword string, err error) workflow.Diagnostic {
+	item := diagnosticFromError(code, err, jobID)
+	var keywordErr *keywordError
+	if errors.As(err, &keywordErr) {
+		keyword = keywordErr.keyword
+	}
+	name := jobID
+	if base := metadata.baseIDs[jobID]; base != "" {
+		name = base
+	}
+	return metadata.markKeywordDiagnostic(item, metadata.jobMarks[name], keyword)
+}
+
 func lower(
 	config map[string]any,
 	workspace string,
@@ -284,11 +331,15 @@ func lower(
 	shell string,
 	metadata *lowerMetadata,
 ) ([]workflow.Job, []workflow.Diagnostic) {
-	if diagnostics := validateTopLevelKeywords(config); len(diagnostics) > 0 {
+	if diagnostics := validateTopLevelKeywords(config, metadata.origins); len(diagnostics) > 0 {
 		return nil, diagnostics
 	}
 
 	defaults := configMap(config["default"])
+	defaultMarks := sourceKeywordMarks(metadata.sourceTree, "default")
+	if defaultMarks == nil {
+		defaultMarks = make(map[string]sourceMark)
+	}
 	if config["default"] != nil && defaults == nil {
 		return nil, []workflow.Diagnostic{diagnostic("gitlab.default.invalid", "default must be a mapping", "")}
 	}
@@ -299,22 +350,28 @@ func lower(
 		return nil, []workflow.Diagnostic{diagnostic("gitlab.services.invalid", err.Error(), "")}
 	}
 	if _, err := parseServices(defaults["services"]); err != nil {
-		return nil, []workflow.Diagnostic{diagnostic("gitlab.default.invalid", err.Error(), "")}
+		return nil, []workflow.Diagnostic{metadata.markKeywordDiagnostic(diagnostic("gitlab.default.invalid", err.Error(), ""), defaultMarks, "services")}
 	}
 	for _, key := range []string{"image", "before_script", "after_script", "retry", "timeout", "interruptible", "cache", "services"} {
 		if value, ok := config[key]; ok && isTopLevelKeyword(config, key) {
 			if existing, exists := defaults[key]; !exists || key == "services" && existing == nil {
 				defaults[key] = value
+				if mark, exists := metadata.origins[key]; exists {
+					defaultMarks[key] = mark
+				} else {
+					delete(defaultMarks, key)
+				}
 			}
 		}
 	}
 	for key := range defaults {
 		if !hasKey(defaultKeywords, key) {
-			return nil, []workflow.Diagnostic{diagnostic("gitlab.keyword.default", fmt.Sprintf("default keyword %q is not supported", key), "")}
+			item := diagnostic("gitlab.keyword.default", fmt.Sprintf("default keyword %q is not supported", key), "")
+			return nil, []workflow.Diagnostic{metadata.markKeywordDiagnostic(item, defaultMarks, key)}
 		}
 	}
 	if _, err := variables(defaults["variables"], jobScope); err != nil {
-		return nil, []workflow.Diagnostic{diagnostic("gitlab.variables.invalid", err.Error(), "")}
+		return nil, []workflow.Diagnostic{metadata.markKeywordDiagnostic(diagnostic("gitlab.variables.invalid", err.Error(), ""), defaultMarks, "variables")}
 	}
 	globalVariables, err := variables(config["variables"], globalScope)
 	if err != nil {
@@ -344,11 +401,12 @@ func lower(
 		return nil, []workflow.Diagnostic{diagnostic("gitlab.workflow.invalid", err.Error(), "")}
 	}
 
-	jobSet, diagnostics := resolveJobs(config)
+	jobSet, diagnostics := resolveJobs(config, metadata)
 	if len(diagnostics) > 0 {
 		return nil, diagnostics
 	}
 	rawJobs, resolved, names := jobSet.raw, jobSet.resolved, jobSet.names
+	metadata.jobMarks = jobSet.marks
 	for name := range metadata.jobInputs {
 		if _, exists := resolved[name]; !exists {
 			return nil, []workflow.Diagnostic{diagnostic("gitlab.inputs.invalid", fmt.Sprintf("unknown job %q in job input overrides", name), name)}
@@ -385,19 +443,19 @@ func lower(
 		}
 		resolvedJob := resolved[name]
 		if err := validateInheritance(resolvedJob["inherit"]); err != nil {
-			return nil, []workflow.Diagnostic{diagnostic("gitlab.inherit.invalid", err.Error(), name)}
+			return nil, []workflow.Diagnostic{metadata.jobDiagnostic("gitlab.inherit.invalid", name, "inherit", err)}
 		}
-		applyDefaults(resolvedJob, defaults, resolvedJob["inherit"])
+		metadata.jobMarks[name] = applyDefaultsWithSourceMarks(resolvedJob, defaults, resolvedJob["inherit"], metadata.jobMarks[name], defaultMarks)
 		resolvedJob, err = resolveJobInputs(resolvedJob, metadata.jobInputs[name])
 		if err != nil {
-			return nil, []workflow.Diagnostic{diagnostic("gitlab.inputs.invalid", err.Error(), name)}
+			return nil, []workflow.Diagnostic{metadata.jobDiagnostic("gitlab.inputs.invalid", name, "", err)}
 		}
 		resolved[name] = resolvedJob
 
 		// Parse and expand matrix for this job
 		expansions, err := expandMatrixJobs(name, resolvedJob, workflowVariables)
 		if err != nil {
-			return nil, []workflow.Diagnostic{diagnostic("gitlab.parallel.invalid", err.Error(), name)}
+			return nil, []workflow.Diagnostic{metadata.jobDiagnostic("gitlab.parallel.invalid", name, "parallel", err)}
 		}
 
 		// Record every expansion, including rule-excluded ones, so exact needs
@@ -421,14 +479,14 @@ func lower(
 			jobID := expansion.ID
 			jobVariables, err := variables(resolvedJob["variables"], jobScope)
 			if err != nil {
-				return nil, []workflow.Diagnostic{diagnostic("gitlab.variables.invalid", err.Error(), jobID)}
+				return nil, []workflow.Diagnostic{metadata.jobDiagnostic("gitlab.variables.invalid", jobID, "variables", err)}
 			}
 			description := ""
 			if raw, exists := resolvedJob["description"]; exists {
 				var ok bool
 				description, ok = raw.(string)
 				if !ok || utf8.RuneCountInString(description) > 128 {
-					return nil, []workflow.Diagnostic{diagnostic("gitlab.job.invalid", "description must be a string of at most 128 characters", jobID)}
+					return nil, []workflow.Diagnostic{metadata.jobDiagnostic("gitlab.job.invalid", jobID, "description", errors.New("description must be a string of at most 128 characters"))}
 				}
 				if strings.TrimSpace(description) == "" {
 					description = ""
@@ -480,7 +538,7 @@ func lower(
 				stage = value
 			}
 			if _, ok := stageIndex[stage]; !ok {
-				return nil, []workflow.Diagnostic{diagnostic("gitlab.stage.unknown", fmt.Sprintf("job uses undefined stage %q", stage), jobID)}
+				return nil, []workflow.Diagnostic{metadata.jobDiagnostic("gitlab.stage.unknown", jobID, "stage", fmt.Errorf("job uses undefined stage %q", stage))}
 			}
 			if _, exists := jobDefinitions["CI_JOB_NAME"]; !exists {
 				jobDefinitions["CI_JOB_NAME"] = variable{value: jobID, expand: false}
@@ -507,7 +565,7 @@ func lower(
 			env := rawVariables(jobDefinitions)
 			policy, err := jobPolicy(resolvedJob, env, workspace, invocation, repositoryIndex, globChecks)
 			if err != nil {
-				return nil, []workflow.Diagnostic{diagnostic("gitlab.rules.invalid", err.Error(), jobID)}
+				return nil, []workflow.Diagnostic{metadata.jobDiagnostic("gitlab.rules.invalid", jobID, "", err)}
 			}
 			if !policy.included || policy.when == "never" {
 				continue
@@ -533,7 +591,7 @@ func lower(
 				}
 				environment, err := environmentValue(raw, preliminary)
 				if err != nil {
-					return nil, []workflow.Diagnostic{diagnostic("gitlab.job.invalid", err.Error(), jobID)}
+					return nil, []workflow.Diagnostic{metadata.jobDiagnostic("gitlab.job.invalid", jobID, "environment", err)}
 				}
 				// The keyword is authoritative for these bindings, matching
 				// lowerKeywords; only the slug may be supplied explicitly.
@@ -578,7 +636,7 @@ func lower(
 			if raw, exists := resolvedJob["resource_group"]; exists {
 				resourceGroup, err = resourceGroupValue(raw, env)
 				if err != nil {
-					return nil, []workflow.Diagnostic{diagnostic("gitlab.resource_group.invalid", err.Error(), jobID)}
+					return nil, []workflow.Diagnostic{metadata.jobDiagnostic("gitlab.resource_group.invalid", jobID, "resource_group", err)}
 				}
 			}
 			forwarding := triggerVariables{}
@@ -601,7 +659,7 @@ func lower(
 			extras, keywordWarnings, err := lowerKeywords(jobID, keywords, env, jobDefinitions, shell, metadata, forwarding)
 			metadata.warnings = append(metadata.warnings, keywordWarnings...)
 			if err != nil {
-				return nil, []workflow.Diagnostic{diagnostic("gitlab.job.invalid", err.Error(), jobID)}
+				return nil, []workflow.Diagnostic{metadata.jobDiagnostic("gitlab.job.invalid", jobID, "", err)}
 			}
 			command := extras.Action
 			if _, exists := command.Env["CI_JOB_NAME"]; !exists {
@@ -628,7 +686,7 @@ func lower(
 			}
 			artifacts, artifactWarnings, err := artifactOutput(resolvedJob["artifacts"], env)
 			if err != nil {
-				return nil, []workflow.Diagnostic{diagnostic("gitlab.artifacts.invalid", err.Error(), jobID)}
+				return nil, []workflow.Diagnostic{metadata.jobDiagnostic("gitlab.artifacts.invalid", jobID, "artifacts", err)}
 			}
 			for _, message := range artifactWarnings {
 				metadata.warnings = append(metadata.warnings, warning("gitlab.artifacts.ignored", message, jobID))
@@ -638,19 +696,19 @@ func lower(
 			}
 			caches, err := cacheSpecs(resolvedJob["cache"], env, files)
 			if err != nil {
-				return nil, []workflow.Diagnostic{diagnostic("gitlab.cache.invalid", err.Error(), jobID)}
+				return nil, []workflow.Diagnostic{metadata.jobDiagnostic("gitlab.cache.invalid", jobID, "cache", err)}
 			}
 			retries := 0
 			var retry *workflow.RetryPolicy
 			if rawRetry, exists := resolvedJob["retry"]; exists {
 				retries, retry, err = retryPolicy(rawRetry)
 				if err != nil {
-					return nil, []workflow.Diagnostic{diagnostic("gitlab.retry.invalid", err.Error(), jobID)}
+					return nil, []workflow.Diagnostic{metadata.jobDiagnostic("gitlab.retry.invalid", jobID, "retry", err)}
 				}
 			}
 			timeout, err := timeoutValue(resolvedJob["timeout"])
 			if err != nil {
-				return nil, []workflow.Diagnostic{diagnostic("gitlab.timeout.invalid", err.Error(), jobID)}
+				return nil, []workflow.Diagnostic{metadata.jobDiagnostic("gitlab.timeout.invalid", jobID, "timeout", err)}
 			}
 			command.Timeout = timeout
 			if extras.Trigger != nil {
@@ -690,6 +748,24 @@ func lower(
 		suppliedVariables: suppliedVariables,
 	}
 	if diagnostics := linker.link(); len(diagnostics) > 0 {
+		for i := range diagnostics {
+			item := &diagnostics[i]
+			keyword := ""
+			switch {
+			case strings.HasPrefix(item.Code, "gitlab.needs."):
+				keyword = "needs"
+				if jobRules[item.JobID].needsSet {
+					keyword = "rules"
+				}
+			case strings.HasPrefix(item.Code, "gitlab.dependencies."):
+				keyword = "dependencies"
+			}
+			name := baseIDs[item.JobID]
+			if name == "" {
+				name = item.JobID
+			}
+			*item = metadata.markKeywordDiagnostic(*item, metadata.jobMarks[name], keyword)
+		}
 		return nil, diagnostics
 	}
 	metadata.policies = workflowPolicies

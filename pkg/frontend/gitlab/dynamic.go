@@ -118,6 +118,7 @@ func (loader *childLoader) LoadChild(ctx context.Context, source workflow.ChildS
 		loader.filesRead, loader.bytesRead = sources.filesRead, sources.bytesRead
 	}()
 	config := make(map[string]any)
+	marks := &sourceTree{}
 	fileIndex := 0
 	for _, raw := range entry.spec.Includes {
 		include := configMap(raw)
@@ -136,11 +137,13 @@ func (loader *childLoader) LoadChild(ctx context.Context, source workflow.ChildS
 		if err != nil {
 			return engine.LoadResult{}, fmt.Errorf("load dynamic child configuration: %w", err)
 		}
-		deepMerge(config, child)
+		deepMergeWithMarks(config, child, marks, sources.sourceTree)
 	}
 	if fileIndex != len(files) {
 		return engine.LoadResult{}, errors.New("unexpected dynamic child source files")
 	}
+	sources.sourceTree = marks
+	sources.origins = sourceTreeMarks(marks)
 	frames := make([]*pipelineFrame, len(entry.frames))
 	for index, frame := range entry.frames {
 		copy := *frame

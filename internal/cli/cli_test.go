@@ -97,6 +97,94 @@ test:
 	}
 }
 
+func TestGitLabValidationReportsSourceLocations(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, ".gitlab-ci.yml")
+	if err := os.WriteFile(path, []byte("job:\n  script: echo first\n  script: echo second\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, format := range []string{"text", "json"} {
+		t.Run(format, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			code := Execute(context.Background(), []string{
+				"validate", "--frontend", "gitlab", "--file", ".gitlab-ci.yml", "--format", format,
+			}, Options{Dir: dir, UserConfig: filepath.Join(dir, "user.yaml"), Stdout: &stdout, Stderr: &stderr})
+			if code == 0 {
+				t.Fatal("invalid configuration succeeded")
+			}
+			if format == "text" {
+				if !strings.Contains(stderr.String(), path+":3:3") || !strings.Contains(stderr.String(), "duplicate YAML key") {
+					t.Fatalf("stderr = %q", stderr.String())
+				}
+			} else {
+				var outcome struct {
+					Diagnostics []workflow.Diagnostic `json:"diagnostics"`
+				}
+				if err := json.Unmarshal(stdout.Bytes(), &outcome); err != nil {
+					t.Fatalf("invalid JSON %q: %v", stdout.String(), err)
+				}
+				if len(outcome.Diagnostics) != 1 || outcome.Diagnostics[0].Source != path ||
+					outcome.Diagnostics[0].Line != 3 || outcome.Diagnostics[0].Column != 3 {
+					t.Fatalf("diagnostics = %#v", outcome.Diagnostics)
+				}
+			}
+		})
+	}
+}
+
+func TestGitLabValidationReportsInheritedKeywordLocation(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "included.yml")
+	if err := os.WriteFile(path, []byte(".base:\n  tags: true\n  script: echo ok\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".gitlab-ci.yml"), []byte("include: included.yml\njob:\n  extends: .base\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, format := range []string{"text", "json"} {
+		t.Run(format, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			code := Execute(context.Background(), []string{
+				"validate", "--frontend", "gitlab", "--file", ".gitlab-ci.yml", "--format", format,
+			}, Options{Dir: dir, UserConfig: filepath.Join(dir, "user.yaml"), Stdout: &stdout, Stderr: &stderr})
+			if code == 0 {
+				t.Fatal("invalid configuration succeeded")
+			}
+			if format == "text" {
+				if !strings.Contains(stderr.String(), path+":2:3") {
+					t.Fatalf("stderr = %q", stderr.String())
+				}
+			} else {
+				var outcome struct {
+					Diagnostics []workflow.Diagnostic `json:"diagnostics"`
+				}
+				if err := json.Unmarshal(stdout.Bytes(), &outcome); err != nil {
+					t.Fatalf("invalid JSON %q: %v", stdout.String(), err)
+				}
+				if len(outcome.Diagnostics) != 1 || outcome.Diagnostics[0].Source != path ||
+					outcome.Diagnostics[0].Line != 2 || outcome.Diagnostics[0].Column != 3 {
+					t.Fatalf("diagnostics = %#v", outcome.Diagnostics)
+				}
+			}
+		})
+	}
+}
+
+func TestGitLabValidationReportsInterpolationLocation(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, ".gitlab-ci.yml")
+	if err := os.WriteFile(path, []byte("job:\n  script:\n    - 'echo $[[ inputs.missing ]]'\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	code := Execute(context.Background(), []string{
+		"validate", "--frontend", "gitlab", "--file", ".gitlab-ci.yml",
+	}, Options{Dir: dir, UserConfig: filepath.Join(dir, "user.yaml"), Stdout: &stdout, Stderr: &stderr})
+	if code == 0 || !strings.Contains(stderr.String(), path+":3:7") || !strings.Contains(stderr.String(), "not defined") {
+		t.Fatalf("code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+}
+
 func TestGitLabRunExposesRunIDAsPipelineID(t *testing.T) {
 	dir := t.TempDir()
 	config := "job:\n  script: echo \"pipeline=$CI_PIPELINE_ID\"\n"

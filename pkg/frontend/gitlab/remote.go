@@ -79,19 +79,13 @@ func (loader *sourceLoader) loadPipelineIncludes(value any, originIdentity strin
 }
 
 func (loader *sourceLoader) loadIncludes(value any) (map[string]any, error) {
-	includes, err := includeList(value)
+	config, marks, err := loader.loadIncludesWithMarks(value)
 	if err != nil {
 		return nil, err
 	}
-	merged := make(map[string]any)
-	for _, include := range includes {
-		child, err := loader.loadInclude(include)
-		if err != nil {
-			return nil, err
-		}
-		deepMerge(merged, child)
-	}
-	return merged, nil
+	loader.sourceTree = marks
+	loader.origins = sourceTreeMarks(marks)
+	return config, nil
 }
 
 func (loader *sourceLoader) loadInclude(value any) (map[string]any, error) {
