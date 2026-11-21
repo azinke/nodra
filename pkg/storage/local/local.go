@@ -467,6 +467,12 @@ func (writer *writer) commit(record storage.Record, mode recordWriteMode, expiry
 		}
 		_, writeErr := file.Write(encoded)
 		err = errors.Join(writeErr, file.Sync(), file.Close())
+		indexed := false
+		if err == nil && record.Kind == "logs" {
+			// The index is derived: if indexing fails, the published record
+			// changes the directory stamp and lookups rebuild or report it.
+			indexed = store.indexLogLocked(record.ID) == nil
+		}
 		if err == nil {
 			now := store.now()
 			if !record.Expires.IsZero() && !now.Before(record.Expires) {
@@ -480,6 +486,11 @@ func (writer *writer) commit(record storage.Record, mode recordWriteMode, expiry
 		}
 		if err != nil {
 			return errors.Join(err, store.root.Remove(name))
+		}
+		if indexed {
+			// Restamping certifies the index, so it requires the new entry. The
+			// record is published; a stale stamp only causes a rebuild.
+			_ = store.restampLogIndexLocked()
 		}
 		return nil
 	})
@@ -601,6 +612,20 @@ func (store *Store) Lookup(kind, prefix string, now time.Time) (record storage.R
 				return storage.ErrNotFound
 			}
 			return nil
+		}
+		if kind == "logs" {
+			directory, err := store.open(filepath.Join("records", kind), os.O_RDONLY, true)
+			if errors.Is(err, os.ErrNotExist) {
+				return storage.ErrNotFound
+			}
+			if err != nil {
+				return err
+			}
+			if err := directory.Close(); err != nil {
+				return err
+			}
+			record, err = store.lookupLogLocked(prefix, now)
+			return err
 		}
 		entries, err := store.entries(filepath.Join("records", kind))
 		if errors.Is(err, os.ErrNotExist) {

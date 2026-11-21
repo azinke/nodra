@@ -394,6 +394,12 @@ func interpolateInputString(value string, inputs map[string]any, variables map[s
 		if len(expression) >= maxInputExpression {
 			return nil, fmt.Errorf("input interpolation expression exceeds %d bytes", maxInputExpression-1)
 		}
+		if isMatrixExpression(expression) {
+			// Matrix expressions are resolved per expanded job when needs are lowered.
+			result.WriteString(value[start : end+2])
+			value = value[end+2:]
+			continue
+		}
 		name, selectors, functions, err := parseInputExpression(expression)
 		if err != nil {
 			return nil, err
@@ -466,10 +472,6 @@ func parseInputExpression(expression string) (string, []inputSelector, []string,
 	input := strings.TrimSpace(parts[0])
 	rest, ok := strings.CutPrefix(input, "inputs.")
 	if !ok {
-		// Provide helpful error for matrix expressions, which are runtime-evaluated not compile-time
-		if strings.HasPrefix(input, "matrix.") {
-			return "", nil, nil, fmt.Errorf("matrix expressions (e.g., %q) are not supported: matrix is runtime-evaluated, but job expansion is compile-time. Use job names (e.g., needs: job) or selectors (e.g., needs: - job[ruby-2.7]) instead", expression)
-		}
 		return "", nil, nil, fmt.Errorf("unsupported interpolation expression %q", expression)
 	}
 	nameEnd := strings.IndexAny(rest, ".[")

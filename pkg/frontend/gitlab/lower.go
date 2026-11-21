@@ -24,7 +24,7 @@ var (
 	)
 	topLevelExtensions               = set("retry", "timeout")
 	defaultKeywords                  = set("image", "before_script", "after_script", "retry", "timeout", "variables", "interruptible", "cache", "artifacts", "tags", "hooks", "id_tokens", "services")
-	needKeywords                     = set("job", "optional", "artifacts", "pipeline")
+	needKeywords                     = set("job", "optional", "artifacts", "pipeline", "parallel")
 	knownUnsupportedTopLevelKeywords = set("spec")
 	topLevelSpecialJobs              = set()
 	jobKeywords                      = set(
@@ -179,6 +179,10 @@ func lower(
 	rawJobs := make(map[string]map[string]any)
 	for name, value := range config {
 		if isTopLevelKeyword(config, name) {
+			// Hidden keys are only templates; jobs are checked once resolved.
+			if err := validateMatrixExpressionPlacement(value); err != nil {
+				return nil, []workflow.Diagnostic{diagnostic("gitlab.matrix.invalid", err.Error(), "")}
+			}
 			continue
 		}
 		job := configMap(value)
@@ -211,6 +215,12 @@ func lower(
 		}
 		if _, err := parseServices(job.config["services"]); err != nil {
 			return nil, []workflow.Diagnostic{diagnostic("gitlab.job.invalid", err.Error(), name)}
+		}
+		if err := matrixPlacementError(name); err != nil {
+			return nil, []workflow.Diagnostic{diagnostic("gitlab.matrix.invalid", err.Error(), name)}
+		}
+		if err := validateMatrixExpressionPlacement(job.config); err != nil {
+			return nil, []workflow.Diagnostic{diagnostic("gitlab.matrix.invalid", err.Error(), name)}
 		}
 		resolved[name] = job.config
 	}
@@ -641,64 +651,75 @@ func lower(
 					upstream = append(upstream, need)
 					continue
 				}
-				// Check if this need references a matrix job
-				selector := parseMatrixSelector(need.job)
-				exactJob := baseIDs[need.job]
-				if _, exists := rawJobs[need.job]; exists || exactJob != "" {
-					selector = nil
-				}
-
-				// Find matching included jobs
 				matchedJobs := make([]string, 0)
 				baseNeedJob := need.job
-				if selector != nil {
-					baseNeedJob = selector.Job
-				} else if exactJob != "" {
-					baseNeedJob = exactJob
-				}
-
-				// First, verify the base job exists in rawJobs
-				if _, exists := rawJobs[baseNeedJob]; !exists {
-					if need.optional {
+				if need.matrix != nil {
+					var code string
+					matchedJobs, code, err = matrixNeedJobs(job.ID, need, rawJobs, matrixJobs, matrixEntries, included, baseIDs)
+					if err != nil {
+						return nil, []workflow.Diagnostic{diagnostic(code, err.Error(), job.ID)}
+					}
+					if len(matchedJobs) == 0 {
 						continue
 					}
-					return nil, []workflow.Diagnostic{diagnostic("gitlab.needs.missing", fmt.Sprintf("needed job %q does not exist", baseNeedJob), job.ID)}
-				}
-
-				// Find all included jobs that match
-				for _, candidate := range included {
-					// Check if this candidate matches the base job
-					candidateBase := baseIDs[candidate.ID]
-
-					if candidateBase != baseNeedJob {
-						continue
+				} else {
+					// Check if this need references a matrix job
+					selector := parseMatrixSelector(need.job)
+					exactJob := baseIDs[need.job]
+					if _, exists := rawJobs[need.job]; exists || exactJob != "" {
+						selector = nil
 					}
 
-					// If we have a selector, check if it matches
+					// Find matching included jobs
 					if selector != nil {
-						if matrixConfig, hasMatrix := matrixJobs[baseNeedJob]; hasMatrix {
-							if selector.Matches(matrixEntries[candidate.ID], matrixConfig) {
-								matchedJobs = append(matchedJobs, candidate.ID)
+						baseNeedJob = selector.Job
+					} else if exactJob != "" {
+						baseNeedJob = exactJob
+					}
+
+					// First, verify the base job exists in rawJobs
+					if _, exists := rawJobs[baseNeedJob]; !exists {
+						if need.optional {
+							continue
+						}
+						return nil, []workflow.Diagnostic{diagnostic("gitlab.needs.missing", fmt.Sprintf("needed job %q does not exist", baseNeedJob), job.ID)}
+					}
+
+					// Find all included jobs that match
+					for _, candidate := range included {
+						// Check if this candidate matches the base job
+						candidateBase := baseIDs[candidate.ID]
+
+						if candidateBase != baseNeedJob {
+							continue
+						}
+
+						// If we have a selector, check if it matches
+						if selector != nil {
+							if matrixConfig, hasMatrix := matrixJobs[baseNeedJob]; hasMatrix {
+								if selector.Matches(matrixEntries[candidate.ID], matrixConfig) {
+									matchedJobs = append(matchedJobs, candidate.ID)
+								}
+							} else {
+								// Not a matrix job, just check exact match
+								if candidate.ID == need.job {
+									matchedJobs = append(matchedJobs, candidate.ID)
+								}
 							}
 						} else {
-							// Not a matrix job, just check exact match
-							if candidate.ID == need.job {
+							// No selector - add all matching jobs (usually just one for non-matrix)
+							if candidate.ID == need.job || exactJob == "" {
 								matchedJobs = append(matchedJobs, candidate.ID)
 							}
 						}
-					} else {
-						// No selector - add all matching jobs (usually just one for non-matrix)
-						if candidate.ID == need.job || exactJob == "" {
-							matchedJobs = append(matchedJobs, candidate.ID)
-						}
 					}
-				}
 
-				if len(matchedJobs) == 0 {
-					if !need.optional {
-						return nil, []workflow.Diagnostic{diagnostic("gitlab.needs.excluded", fmt.Sprintf("needed job %q is excluded by its rules or matches no matrix entries; mark the need optional to continue", need.job), job.ID)}
+					if len(matchedJobs) == 0 {
+						if !need.optional {
+							return nil, []workflow.Diagnostic{diagnostic("gitlab.needs.excluded", fmt.Sprintf("needed job %q is excluded by its rules or matches no matrix entries; mark the need optional to continue", need.job), job.ID)}
+						}
+						continue
 					}
-					continue
 				}
 
 				// Add dependencies for each matched job
@@ -801,6 +822,8 @@ type need struct {
 	// pipeline is the unexpanded needs:pipeline value of a reference to a
 	// job of another pipeline; empty for jobs of the current pipeline.
 	pipeline string
+	// matrix is the unresolved needs:parallel:matrix selection, if any.
+	matrix [][]needMatrixAxis
 }
 
 func needs(value any) ([]need, bool, error) {
@@ -818,12 +841,6 @@ func needs(value any) ([]need, bool, error) {
 	for _, item := range items {
 		switch value := item.(type) {
 		case string:
-			// Reject matrix expressions in needs (e.g., "$[[ matrix.ruby ]]")
-			// Matrix expressions require runtime evaluation and are not supported in needs at compile-time
-			// Use selector syntax instead: "job[ruby-2.7]" or plain "job" for all matrix entries
-			if strings.Contains(value, "$[[") && strings.Contains(value, "]]") {
-				return nil, false, fmt.Errorf("matrix expressions in needs are not supported (found %q); use selector syntax instead, e.g., \"job[value]\" or plain \"job\" for all entries", value)
-			}
 			result = append(result, need{job: value, artifacts: true})
 		case map[string]any:
 			for key := range value {
@@ -838,10 +855,6 @@ func needs(value any) ([]need, bool, error) {
 			name, ok := value["job"].(string)
 			if !ok || name == "" {
 				return nil, false, errors.New("needs mapping requires a job name")
-			}
-			// Also check the job name in mappings
-			if strings.Contains(name, "$[[") && strings.Contains(name, "]]") {
-				return nil, false, fmt.Errorf("matrix expressions in needs are not supported (found %q in needs job); use selector syntax instead, e.g., \"job[value]\" or plain \"job\" for all entries", name)
 			}
 			optional := false
 			if raw, exists := value["optional"]; exists {
@@ -862,7 +875,16 @@ func needs(value any) ([]need, bool, error) {
 			if pipeline != "" && !artifacts {
 				return nil, false, errors.New("needs:pipeline:job downloads artifacts; needs:artifacts: false is not supported with it")
 			}
-			result = append(result, need{job: name, optional: optional, artifacts: artifacts, pipeline: pipeline})
+			var matrix [][]needMatrixAxis
+			if raw, exists := value["parallel"]; exists {
+				if pipeline != "" {
+					return nil, false, errors.New("needs:parallel cannot be combined with needs:pipeline")
+				}
+				if matrix, err = needsParallelMatrix(raw); err != nil {
+					return nil, false, err
+				}
+			}
+			result = append(result, need{job: name, optional: optional, artifacts: artifacts, pipeline: pipeline, matrix: matrix})
 		default:
 			return nil, false, errors.New("needs entries must be job names or mappings")
 		}

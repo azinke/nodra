@@ -65,8 +65,9 @@ propagation, `untracked`, archives, and configured artifact expiry remain unsupp
 The implemented storage slice provides `pkg/storage` blob/record contracts and
 `pkg/storage/local`, wired to a CLI log recorder after engine redaction. Attempt
 IDs are distinct from content digests; each retry has its own record. Log records
-expire 30 days after completion, with automatic cleanup when the CLI opens the
-private store and explicit `nod log prune` or `nod storage prune`. Pruning also removes other expired
+expire 30 days after completion, with automatic cleanup when most CLI commands
+open the private store and explicit `nod log prune` or `nod storage prune`.
+`nod log show` checks expiry without performing cleanup. Pruning also removes other expired
 records and unreferenced content; it is not limited to logs. The terminal clears
 successful job windows and retains failed job tails, with full output in the F2
 viewer or `nod log show ID`. Redacted display
@@ -161,7 +162,8 @@ Orphan blobs and records with missing content are reported separately rather
 than hiding all other statistics.
 Per-kind unique bytes can overlap when kinds share blob content; the store-wide
 unique blob total counts each present blob once. These are stored byte counts,
-not filesystem allocation estimates. `storage stats` does not run expiration
+not filesystem allocation estimates; lookup indexes and lock files are excluded.
+`storage stats` does not run expiration
 cleanup, though opening a store can perform a legacy blob-layout migration.
 
 `nod storage prune` removes expired records of every kind and collects
@@ -169,6 +171,8 @@ unreferenced blobs and abandoned temporary files. This is the same expiration
 cleanup already performed automatically when most CLI commands open the store;
 there is no background cleanup service. `nod log prune` remains a compatibility
 alias and has the same global expiration behavior.
+`nod log show` skips this global cleanup so reading one log does not incur work
+proportional to the number of stored records.
 
 `--older-than 4w` additionally selects live records whose creation time is
 strictly older than the cutoff. Positive Go durations are accepted along with
@@ -245,6 +249,22 @@ ambiguous IDs fail explicitly; ambiguity reports matching full IDs. `--format js
 streams one result containing `data.record` and sanitized `data.content`, without
 buffering the complete log in memory. Stored terminal escapes are removed on replay.
 
+Full log IDs resolve directly to their record files. Short log prefixes seek in
+the private, versioned B-tree index `store/log-index-v1.db`, then inspect only
+matching records for expiry and ambiguity. Record and blob formats are unchanged;
+record files remain authoritative and the index is a derived cache. After each
+index update, nod sets the modification time of `store/records/logs` to a unique
+sentinel in 1990 and records it in the index. Any other change to that directory
+(for example by an older nod version) sets a current time, so one `stat`
+detects a stale index regardless of timestamp resolution. A missing, stale,
+interrupted, or corrupt index is rebuilt from record names in one atomic
+transaction by the next short-prefix lookup or log publication. Do not rely on
+that directory's modification time. Publication
+persists the index entry before publishing the record; missing candidates left
+by interrupted publication are ignored and removed during pruning. Unsafe index
+paths or permissions are reported, not hidden by a directory-scan fallback.
+Handles are closed before paging, so a pager does not lock the index.
+
 The CLI records output only after the engine's secret-redaction stage. Stdout and
 stderr are sanitized independently before merging, so fragmented escape sequences
 cannot hide the other stream. CRLF is normalized to one newline. Redaction
@@ -281,7 +301,8 @@ are not yet supported.
 
 Logs expire *30 days after the attempt finishes*; run snapshots are retained
 for 30 days after run start. Expired records cannot be read;
-cleanup runs automatically before `run`, `runs`, `log show`, and stored `graph` queries. `nod log prune` also
+cleanup runs automatically before `run`, `runs`, and stored `graph` queries.
+`log show` rejects expired logs without cleaning up the store. `nod log prune` also
 performs cleanup explicitly. This is lazy expiration, not a background daemon:
 active leases protect long-running attempts. Owner-only permissions are enforced
 on Unix, and owner-restricted ACLs on Windows. Unsafe storage paths are rejected.

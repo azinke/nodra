@@ -1096,42 +1096,167 @@ test-job:
 	}
 }
 
-func TestMatrixExpressionInNeedsIsRejected(t *testing.T) {
-	// Matrix expressions in needs (e.g., "$[[ matrix.ruby ]]") are not supported at compile-time
-	// They should be explicitly rejected with a helpful error message
-	root := t.TempDir()
-	write(t, root, ".gitlab-ci.yml", `stages:
-  - test
-
+func TestNeedsParallelMatrix(t *testing.T) {
+	const build = `stages: [build, test]
 build:
+  stage: build
+  script: echo build
+  parallel:
+    matrix:
+      - PLATFORM: [linux, macos]
+        VERSION: ["16", "18"]
+`
+	for _, test := range []struct {
+		name  string
+		needs string
+		want  map[string][]string
+	}{
+		{"static values", `[{job: build, parallel: {matrix: [{PLATFORM: linux, VERSION: ["16", "18"]}]}}]`, map[string][]string{
+			"verify: [linux]": {"build: [linux, 16]", "build: [linux, 18]"},
+			"verify: [macos]": {"build: [linux, 16]", "build: [linux, 18]"},
+		}},
+		{"matrix expression subset", `[{job: build, parallel: {matrix: [{PLATFORM: ['$[[ matrix.PLATFORM ]]'], VERSION: ["18"]}]}}]`, map[string][]string{
+			"verify: [linux]": {"build: [linux, 18]"},
+			"verify: [macos]": {"build: [macos, 18]"},
+		}},
+		{"anchored need", `[*need]`, map[string][]string{
+			"verify: [linux]": {"build: [linux, 16]"},
+			"verify: [macos]": {"build: [macos, 16]"},
+		}},
+		{"referenced needs", `!reference [.shared, needs]`, map[string][]string{
+			"verify: [linux]": {"build: [linux, 16]"},
+			"verify: [macos]": {"build: [macos, 16]"},
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			root := t.TempDir()
+			write(t, root, ".gitlab-ci.yml", build+`.shared:
+  need: &need
+    job: build
+    parallel:
+      matrix:
+        - PLATFORM: ['$[[ matrix.PLATFORM ]]']
+          VERSION: ["16"]
+  needs: [*need]
+verify:
   stage: test
-  script: echo "Building"
+  script: echo verify
+  parallel:
+    matrix:
+      - PLATFORM: [linux, macos]
+  needs: `+test.needs+"\n")
+			result := load(t, root, ".gitlab-ci.yml")
+			if len(result.Diagnostics) != 0 {
+				t.Fatal(result.Diagnostics)
+			}
+			for id, want := range test.want {
+				job, ok := result.Workflow.Job(id)
+				if !ok || len(job.Dependencies) != len(want) {
+					t.Fatalf("%s dependencies = %#v, want %v", id, job.Dependencies, want)
+				}
+				for i := range want {
+					if job.Dependencies[i].JobID != want[i] {
+						t.Errorf("%s dependency %d = %q, want %q", id, i, job.Dependencies[i].JobID, want[i])
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestNeedsParallelMatrixOptionalStillValidatesAxisOrder(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, ".gitlab-ci.yml", `stages: [build, test]
+build:
+  stage: build
+  script: echo build
+  parallel:
+    matrix:
+      - OS: [same]
+        ARCH: [same]
+test:
+  stage: test
+  script: echo test
+  needs:
+    - job: build
+      optional: true
+      parallel:
+        matrix:
+          - ARCH: [same]
+            OS: [same]
+`)
+	result := load(t, root, ".gitlab-ci.yml")
+	if len(result.Diagnostics) == 0 || !strings.Contains(result.Diagnostics[0].Message, "names and order") {
+		t.Fatalf("diagnostics = %v, want matrix axis order error", result.Diagnostics)
+	}
+}
+
+func TestNeedsParallelMatrixUnquotedIntegerValues(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, ".gitlab-ci.yml", `stages: [build, test]
+build:
+  stage: build
+  script: echo build
+  parallel:
+    matrix:
+      - VERSION: [16, 18]
+test:
+  stage: test
+  script: echo test
+  needs:
+    - job: build
+      parallel:
+        matrix:
+          - VERSION: [18]
+`)
+	result := load(t, root, ".gitlab-ci.yml")
+	if len(result.Diagnostics) != 0 {
+		t.Fatal(result.Diagnostics)
+	}
+	job, ok := result.Workflow.Job("test")
+	if !ok || len(job.Dependencies) != 1 || job.Dependencies[0].JobID != "build: [18]" {
+		t.Fatalf("test dependencies = %#v, want build: [18]", job.Dependencies)
+	}
+}
+
+func TestMatrixExpressionErrors(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		job  string
+		want string
+	}{
+		{"outside needs:parallel:matrix", `  parallel: {matrix: [{ruby: ["2.7"]}]}
+  needs: ['$[[ matrix.ruby ]]']`, "only supported in needs:parallel:matrix"},
+		{"in variables", `  parallel: {matrix: [{ruby: ["2.7"]}]}
+  variables: {RUBY: '$[[ matrix.ruby ]]'}`, "only supported in needs:parallel:matrix"},
+		{"job without matrix", `  needs: [{job: build, parallel: {matrix: [{ruby: ['$[[ matrix.ruby ]]']}]}}]`, "requires the job to use parallel:matrix"},
+		{"unknown identifier", `  parallel: {matrix: [{os: [linux]}]}
+  needs: [{job: build, parallel: {matrix: [{ruby: ['$[[ matrix.ruby ]]']}]}}]`, "not defined in the job's parallel:matrix"},
+		{"missing combination", `  needs: [{job: build, parallel: {matrix: [{ruby: ["3.3"]}]}}]`, "needed job \"build: [3.3]\" does not exist"},
+		{"optional need still validates expressions", `  needs: [{job: absent, optional: true, parallel: {matrix: [{X: ['$[[ matrix.X ]]']}]}}]`, "requires the job to use parallel:matrix"},
+		{"numeric parallel producer", `  needs: [{job: numbered, parallel: {matrix: [{"": "0"}]}}]
+numbered:
+  stage: build
+  script: echo numbered
+  parallel: 2`, "requires needed job \"numbered\" to use parallel:matrix"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			root := t.TempDir()
+			write(t, root, ".gitlab-ci.yml", `stages: [build, test]
+build:
+  stage: build
+  script: echo build
   parallel:
     matrix:
       - ruby: ["2.7", "3.0"]
-
 test:
   stage: test
-  script: echo "Testing"
-  needs:
-    - $[[ matrix.ruby ]]
-`)
-	result := load(t, root, ".gitlab-ci.yml")
-
-	// Should have a diagnostic error about matrix expressions
-	if len(result.Diagnostics) == 0 {
-		t.Fatal("expected diagnostic for matrix expression in needs, got none")
-	}
-
-	// Check that the error message mentions matrix expressions
-	found := false
-	for _, diag := range result.Diagnostics {
-		if strings.Contains(diag.Message, "matrix expressions") || strings.Contains(diag.Message, "not supported") {
-			found = true
-			break
-		}
-	}
-	if !found {
-		t.Fatalf("expected diagnostic about matrix expressions, got: %v", result.Diagnostics)
+  script: echo test
+`+test.job+"\n")
+			result := load(t, root, ".gitlab-ci.yml")
+			if len(result.Diagnostics) == 0 || !strings.Contains(result.Diagnostics[0].Message, test.want) {
+				t.Fatalf("diagnostics = %v, want %q", result.Diagnostics, test.want)
+			}
+		})
 	}
 }

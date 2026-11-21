@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -85,6 +86,10 @@ func TestRunPersistsDistinctAttemptIDsAndReplaysLogs(t *testing.T) {
 			t.Fatalf("JSON replay: %d %q %q", code, stdout, stderr)
 		}
 	}
+	code, stdout, stderr = logInvocation(t, dir, "log", "prune")
+	if code != 0 {
+		t.Fatalf("prune: %d %q %q", code, stdout, stderr)
+	}
 	blobs, err := filepath.Glob(filepath.Join(dir, "state", "store", "blobs", "*", "*"))
 	if err != nil || len(blobs) != 3 {
 		t.Fatalf("expected one deduplicated log blob, one run snapshot, and one retry key: %v %v", blobs, err)
@@ -116,13 +121,103 @@ func TestLogShowReportsMissingInvalidAndExpiredLogs(t *testing.T) {
 		t.Fatal(err)
 	}
 	expireStoredRecord(t, filepath.Join(dir, "state"), record, time.Now().Add(-time.Hour))
-	code, stdout, _ := logInvocation(t, dir, "log", "show", id[:8], "--format", "json")
-	if code != 2 {
-		t.Fatalf("expired log available: %d %s", code, stdout)
+	for _, prefix := range []string{id[:8], id} {
+		code, stdout, _ := logInvocation(t, dir, "log", "show", prefix, "--format", "json")
+		if code != 2 {
+			t.Fatalf("expired log available: %d %s", code, stdout)
+		}
 	}
 	blobs, err := filepath.Glob(filepath.Join(dir, "state", "store", "blobs", "*", "*"))
+	if err != nil || len(blobs) != 1 {
+		t.Fatalf("log show should not reclaim content: %v %v", blobs, err)
+	}
+	code, stdout, _ := logInvocation(t, dir, "log", "prune", "--format", "json")
+	if code != 0 {
+		t.Fatalf("prune: %d %s", code, stdout)
+	}
+	blobs, err = filepath.Glob(filepath.Join(dir, "state", "store", "blobs", "*", "*"))
 	if err != nil || len(blobs) != 0 {
-		t.Fatalf("automatic expiration did not reclaim content: %v %v", blobs, err)
+		t.Fatalf("explicit prune did not reclaim content: %v %v", blobs, err)
+	}
+}
+
+func TestLogShowDoesNotScanUnrelatedRecords(t *testing.T) {
+	dir := t.TempDir()
+	store, err := storelocal.Open(filepath.Join(dir, "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, err := storage.Publish(store, testLogRecord(), strings.NewReader("retained\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(dir, "state", "store", "records")
+	if err := os.Mkdir(filepath.Join(root, "artifacts"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, kind := range []string{"logs", "artifacts"} {
+		if err := os.WriteFile(filepath.Join(root, kind, strings.Repeat("b", 64)+".json"), []byte("corrupt"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, prefix := range []string{record.ID[:2], record.ID[:8], record.ID} {
+		code, stdout, stderr := logInvocation(t, dir, "log", "show", prefix)
+		if code != 0 || stdout != "retained\n" || stderr != "" {
+			t.Fatalf("lookup %q scanned unrelated records: %d %q %q", prefix, code, stdout, stderr)
+		}
+	}
+}
+
+func testLogRecord() storage.Record {
+	return storage.Record{
+		Version: 1, Kind: "logs", ID: strings.Repeat("a", 64),
+		Created: time.Now(), Expires: time.Now().Add(logs.Retention),
+	}
+}
+
+func BenchmarkLogShow(b *testing.B) {
+	for _, count := range []int{1, 1000, 10000} {
+		b.Run(fmt.Sprint(count), func(b *testing.B) {
+			dir := b.TempDir()
+			root := filepath.Join(dir, "state")
+			store, err := storelocal.Open(root)
+			if err != nil {
+				b.Fatal(err)
+			}
+			target := testLogRecord()
+			for i := 0; i < count; i++ {
+				record := target
+				if i != 0 {
+					record.ID = fmt.Sprintf("b%063x", i)
+				}
+				if _, err := storage.Publish(store, record, strings.NewReader("small log\n")); err != nil {
+					b.Fatal(err)
+				}
+			}
+			if err := store.Close(); err != nil {
+				b.Fatal(err)
+			}
+			for _, prefix := range []string{target.ID[:2], target.ID[:8], target.ID} {
+				b.Run(fmt.Sprintf("prefix-%d", len(prefix)), func(b *testing.B) {
+					args := []string{"--storage-root", root, "log", "show", prefix, "--non-interactive"}
+					options := Options{
+						Dir: dir, UserConfig: filepath.Join(dir, "user.yaml"),
+						Stdout: io.Discard, Stderr: io.Discard,
+						LookupEnv: func(string) (string, bool) { return "", false },
+					}
+					b.ReportAllocs()
+					b.ResetTimer()
+					for i := 0; i < b.N; i++ {
+						if code := Execute(context.Background(), args, options); code != 0 {
+							b.Fatalf("log show exited with %d", code)
+						}
+					}
+				})
+			}
+		})
 	}
 }
 

@@ -59,7 +59,7 @@ func (app *application) logCommand() *cobra.Command {
 			}
 			page := effective.Settings.Format == "text" && !effective.Settings.NonInteractive &&
 				ui.IsTerminal(app.options.Stdout) && ui.IsTerminal(app.options.Stdin)
-			store, err := app.openLogStore(effective.Settings.StorageRoot)
+			store, err := storelocal.Open(effective.Settings.StorageRoot)
 			if err != nil {
 				return app.failure(err, false)
 			}

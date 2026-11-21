@@ -488,6 +488,7 @@ func (store *Store) collectLocked(now time.Time, result *storage.PruneResult) er
 		return err
 	}
 	retained := make(map[string]bool)
+	var retainedLogs [][]byte
 	for _, kind := range kinds {
 		if !validKind(kind.Name()) {
 			return fmt.Errorf("unexpected storage namespace %q", kind.Name())
@@ -503,8 +504,14 @@ func (store *Store) collectLocked(now time.Time, result *storage.PruneResult) er
 				return err
 			}
 			retained[record.Blob] = true
+			if record.Kind == "logs" {
+				retainedLogs = append(retainedLogs, []byte(record.ID))
+			}
 		}
 	}
+	// The log index is derived; a failed sync leaves it stale, and the next
+	// prefix lookup rebuilds it or reports the problem.
+	_ = store.syncLogIndexLocked(retainedLogs)
 
 	shards, err := store.entries("blobs")
 	if err != nil {

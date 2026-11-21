@@ -35,7 +35,9 @@ Opening the store may initialize its directories or migrate a legacy blob layout
 === prune
 
 Removes expired records across all kinds and collects unreferenced content.
-Store access also performs expired-record cleanup. `--older-than DURATION`
+Most CLI store access also performs expired-record cleanup, but `log show`
+does not: it rejects expired logs without reclaiming their disk space.
+`--older-than DURATION`
 additionally removes live records older than the duration (for example `4w`,
 `30d`, or `72h`); this destructive operation requires confirmation, or `--yes`
 in non-interactive mode. Repeat `--kind log|run|artifact|cache|pages` to limit

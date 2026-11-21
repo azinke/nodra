@@ -126,6 +126,8 @@ Parallel jobs use GitLab-style names: `job 1/3` for numbered jobs and
 Values appear in the order their variables are declared. Each `parallel:matrix`
 list item expands independently, and the generated job set is the union of
 those expansions.
+Numeric scalar values, including unquoted YAML integers, are converted to
+strings for generated job names and `needs:parallel:matrix` matching.
 Each matrix value is exported under its declared variable name (for example,
 `COMPONENT` and `MODE`). The existing `CI++_++MATRIX++_*++` and `matrix.++*++`
 aliases remain available, along with one-based `CI++_++NODE++_++INDEX` and
@@ -133,9 +135,17 @@ aliases remain available, along with one-based `CI++_++NODE++_++INDEX` and
 Plain `needs: job` matches all expanded instances. Quote an exact expanded job
 name in `needs` to select one instance; the existing axis-value selector syntax
 (e.g., `job++[++ruby-2.7++]++`) also remains supported.
-Matrix expressions (e.g., `$++[[++ matrix.ruby ++]]++`) in `needs` are not
-implemented; GitLab evaluates them at compile time, and Nodra currently supports
-its documented selector syntax and plain job-name fanout instead.
+`needs:parallel:matrix` selects the instances named by each listed combination
+(`+job: [value1, value2]+`), as GitLab does, so its variables must be listed
+in the order the needed job declares them. Each instance must exist and not be
+excluded by rules unless the need is `optional`; the needed job must use
+`parallel:matrix`. Its values can use matrix expressions
+(`$++[[++ matrix.NAME ++]]++`), which are replaced at compile time with the
+needing job's own `parallel:matrix` value for `NAME`, so each instance can
+depend on its matching instance (for example,
+`PLATFORM: ++[++'$++[[++ matrix.PLATFORM ++]]++'++]++`). Matrix expressions are
+rejected anywhere else, in jobs without `parallel:matrix`, and for names that
+job's matrix does not define.
 
 Eligibility and graph::
 Ordered first-match job `rules` with `if`, `exists`, `changes`, `needs`, `when`, boolean `allow++_++failure`, `variables`, `start++_++in`, and `interruptible`; `rules:needs` replaces job-level needs (including with `++[]++`). Workflow rules also support targeted `auto++_++cancel` overrides. `needs` lists, `optional`, `needs: ++[]++`, and `needs:artifacts` remain supported, along with implicit prior-stage barriers. `rules:if` supports variables, parentheses, `!`, `&&`, `++||++`, `==`, `!=`, `=~`, and `!~`.

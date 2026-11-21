@@ -259,6 +259,10 @@ func valueToString(val any) string {
 	switch v := val.(type) {
 	case string:
 		return v
+	case int, int8, int16, int32, int64:
+		return fmt.Sprint(v)
+	case uint, uint8, uint16, uint32, uint64:
+		return fmt.Sprint(v)
 	case float64:
 		// GitLab CI converts numeric values to strings without decimals when possible
 		if v == float64(int(v)) {

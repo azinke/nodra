@@ -31,6 +31,12 @@ Child job attempt IDs are accepted. Each retry has a distinct attempt ID.
 Text output on an interactive terminal uses a pager; redirected output streams
 the log. `--interactive` selects a scrollable full-log viewer instead.
 This does not require the original workflow file.
+Reading a log does not prune storage or scan unrelated log records. Full IDs
+address records directly; short prefixes use a persistent ordered index and
+inspect only matching candidates. The index is rebuilt automatically when it is
+missing or out of date, for example after an older version wrote logs. Expired
+logs remain unavailable;
+their disk space is reclaimed by run-time cleanup or explicit pruning.
 
 === prune
 
