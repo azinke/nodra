@@ -1,14 +1,18 @@
 package ui
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
+	"unicode"
 	"unicode/utf8"
 
+	"github.com/azinke/nodra/internal/termsafe"
 	"github.com/azinke/nodra/pkg/engine"
 	"github.com/azinke/nodra/pkg/workflow"
 )
@@ -126,6 +130,37 @@ func TestGroupedViewerShowsOnlySelectedJob(t *testing.T) {
 	}
 }
 
+func TestViewerRedrawsAfterDirectTerminalOutput(t *testing.T) {
+	v := testLogViewer(t)
+	var stderr bytes.Buffer
+	reporter := &Reporter{
+		tty: true, viewer: v, format: "text",
+		options: Options{Stderr: &stderr, WindowLines: 12},
+		jobs:    make(map[string]*jobView),
+	}
+	ctx := context.Background()
+	id := engine.JobIdentity{RunID: "r", JobID: "build", Attempt: 1}
+	if err := reporter.Emit(ctx, engine.Event{Type: engine.EventJobStarted, RunID: id.RunID, JobID: id.JobID, Attempt: id.Attempt}); err != nil {
+		t.Fatal(err)
+	}
+	output, err := reporter.Output(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(output.Stdout, "failed output\n"); err != nil {
+		t.Fatal(err)
+	}
+	viewerKeys(v, "\x1bOQ")
+	reporter.render()
+	stderr.Reset()
+	if err := reporter.Emit(ctx, engine.Event{Type: engine.EventJobAttemptFinished, RunID: id.RunID, JobID: id.JobID, Attempt: id.Attempt, Status: engine.StatusFailed}); err != nil {
+		t.Fatal(err)
+	}
+	if got := stderr.String(); !strings.Contains(got, "failed output") || !strings.Contains(got, "\x1b[H\x1b[2J") {
+		t.Fatalf("viewer was not restored after direct output: %q", got)
+	}
+}
+
 func viewerKeys(v *logViewer, keys string) {
 	for _, b := range []byte(keys) {
 		v.key(b)
@@ -224,6 +259,278 @@ func TestViewerLongLinesSanitizationAndBounds(t *testing.T) {
 	if err != nil || len(lines) != 1 || len(lines[0]) > 1 {
 		t.Fatalf("small screen = %q, %v", lines, err)
 	}
+}
+
+func TestViewerIndexIncrementalPagesAndSplitSequences(t *testing.T) {
+	v := testLogViewer(t)
+	var input strings.Builder
+	for i := 0; i < 390; i++ {
+		fmt.Fprintf(&input, "line %03d\r\n", i)
+	}
+	input.WriteString("\x1b]title\nhidden\x07part\xe2\x82\xac\x1b[31mred\x1b[0m")
+	data := []byte(input.String())
+	written := 0
+	for _, end := range []int{1, 1200, len(data) - 10, len(data) - 5, len(data) - 1, len(data)} {
+		if _, err := v.Write(data[written:end]); err != nil {
+			t.Fatal(err)
+		}
+		written = end
+		for _, start := range []int{0, 126, 128, 255, 388} {
+			v.follow = false
+			v.top = start
+			lines, err := v.Lines(18, 5)
+			if err != nil {
+				t.Fatal(err)
+			}
+			expected := referenceViewerLines(data[:end], 18)
+			top := min(start, max(0, len(expected)-4))
+			want := expected[top:min(len(expected), top+4)]
+			if !reflect.DeepEqual(lines[1:], want) || v.total != len(expected) {
+				t.Fatalf("bytes %d, start %d: lines %q total %d, want %q total %d",
+					end, start, lines[1:], v.total, want, len(expected))
+			}
+		}
+		if v.index.offset != int64(end) {
+			t.Fatalf("indexed %d bytes, want %d", v.index.offset, end)
+		}
+	}
+	if len(v.index.checkpoints) < 4 {
+		t.Fatalf("missing sparse checkpoints: %d", len(v.index.checkpoints))
+	}
+}
+
+func TestViewerIndexSingleRowWithPartialCheckpoint(t *testing.T) {
+	v := testLogViewer(t)
+	if _, err := io.WriteString(v, strings.Repeat("x\n", viewerIndexInterval-1)+"unfinished"); err != nil {
+		t.Fatal(err)
+	}
+	lines, err := v.Lines(40, 1)
+	if err != nil || len(lines) != 1 || v.total != viewerIndexInterval {
+		t.Fatalf("single row = %q, total %d, error %v", lines, v.total, err)
+	}
+}
+
+func TestViewerIndexPagesAcrossLongHistoricalLine(t *testing.T) {
+	v := testLogViewer(t)
+	var input strings.Builder
+	for i := 0; i < 200; i++ {
+		fmt.Fprintf(&input, "before %03d\n", i)
+	}
+	input.WriteString(strings.Repeat("x", viewerIndexLongLine*2) + "\r\n")
+	for i := 0; i < 200; i++ {
+		fmt.Fprintf(&input, "after %03d\n", i)
+	}
+	data := []byte(input.String())
+	if _, err := v.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	expected := referenceViewerLines(data, 20)
+	for _, start := range []int{199, 200, 201, 202, 260} {
+		v.follow = false
+		v.top = start
+		lines, err := v.Lines(20, 5)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := expected[start : start+4]; !reflect.DeepEqual(lines[1:], want) {
+			t.Fatalf("start %d: lines %q, want %q", start, lines[1:], want)
+		}
+	}
+	if checkpoint := v.index.checkpoint(201); checkpoint.line != 201 {
+		t.Fatalf("missing checkpoint after long line: %#v", checkpoint)
+	}
+}
+
+func TestViewerIndexBoundsHistoricalScanByBytes(t *testing.T) {
+	v := testLogViewer(t)
+	line := strings.Repeat("x", 8191) + "\n"
+	data := []byte(strings.Repeat(line, 320))
+	if _, err := v.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	v.follow = false
+	v.top = 100
+	lines, err := v.Lines(20, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected := referenceViewerLines(data, 20)
+	if want := expected[100:104]; !reflect.DeepEqual(lines[1:], want) {
+		t.Fatalf("lines %q, want %q", lines[1:], want)
+	}
+	checkpoint := v.index.checkpoint(100)
+	if distance := int64(100*len(line)) - checkpoint.offset; distance > viewerIndexLongLine {
+		t.Fatalf("historical page starts %d bytes after checkpoint", distance)
+	}
+}
+
+func TestViewerIndexSkipsControlOnlyHistoricalLine(t *testing.T) {
+	v := testLogViewer(t)
+	data := []byte(strings.Repeat("\x1b[0m", 2*viewerIndexLongLine) + "\n" +
+		strings.Repeat("after\n", 300))
+	if _, err := v.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	v.follow = false
+	lines, err := v.Lines(20, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"", "after", "after", "after"}; !reflect.DeepEqual(lines[1:], want) {
+		t.Fatalf("lines %q, want %q", lines[1:], want)
+	}
+	checkpoint := v.index.checkpoint(1)
+	if checkpoint.line != 1 || !checkpoint.empty {
+		t.Fatalf("missing empty-line checkpoint: %#v", checkpoint)
+	}
+}
+
+func TestViewerIndexBlankCRLFAcrossCheckpoints(t *testing.T) {
+	v := testLogViewer(t)
+	data := []byte(strings.Repeat("\r\n", 257) + "partial")
+	if _, err := v.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	expected := referenceViewerLines(data, 20)
+	for _, start := range []int{0, 126, 127, 128, 254, 255, 256} {
+		v.follow = false
+		v.top = start
+		lines, err := v.Lines(20, 5)
+		if err != nil {
+			t.Fatal(err)
+		}
+		top := min(start, len(expected)-4)
+		if want := expected[top : top+4]; !reflect.DeepEqual(lines[1:], want) {
+			t.Fatalf("start %d: lines %q, want %q", start, lines[1:], want)
+		}
+	}
+}
+
+func referenceViewerLines(data []byte, width int) []string {
+	var lines []string
+	var line strings.Builder
+	hasData, clipped := false, false
+	for _, r := range string(termsafe.Clean(data)) {
+		if r == '\n' {
+			lines = append(lines, line.String())
+			line.Reset()
+			hasData, clipped = false, false
+			continue
+		}
+		hasData = true
+		if r == '\t' {
+			r = ' '
+		}
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			continue
+		}
+		if !clipped && line.Len()+utf8.RuneLen(r) <= width {
+			line.WriteRune(r)
+		} else {
+			clipped = true
+		}
+	}
+	if hasData {
+		lines = append(lines, line.String())
+	}
+	return lines
+}
+
+func TestViewerJobFileCacheIsBoundedAndReopensEvictedFiles(t *testing.T) {
+	v := testLogViewer(t)
+	for i := 0; i < maxOpenViewerJobFiles+3; i++ {
+		if err := v.writeJob(fmt.Sprint(i), []byte("first\n")); err != nil {
+			t.Fatal(err)
+		}
+		if len(v.jobFiles) > maxOpenViewerJobFiles {
+			t.Fatalf("too many open job spools: %d", len(v.jobFiles))
+		}
+	}
+	if err := v.writeJob("0", []byte("second\n")); err != nil {
+		t.Fatal(err)
+	}
+	reopened := v.jobFiles[len(v.jobFiles)-1].file
+	if err := v.writeJob("0", []byte("third\n")); err != nil {
+		t.Fatal(err)
+	}
+	if v.jobFiles[len(v.jobFiles)-1].file != reopened {
+		t.Fatal("recent job spool was reopened instead of reused")
+	}
+	v.jobSource = func() (string, string) { return "0", "job" }
+	lines, err := v.Lines(80, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(lines[1:], []string{"first", "second", "third"}) {
+		t.Fatalf("reopened spool lost output: %q", lines)
+	}
+	if err := v.jobFiles[len(v.jobFiles)-1].file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.writeJob("0", []byte("third")); err == nil {
+		t.Fatal("writing to a failed cached spool succeeded")
+	}
+	// The close error is also reported when the viewer is closed.
+	if err := v.Close(); err == nil {
+		t.Fatal("closing a failed cached spool succeeded")
+	}
+}
+
+func BenchmarkViewerIncremental(b *testing.B) {
+	line := strings.Repeat("x", 63) + "\n"
+	for _, megabytes := range []int{1, 8} {
+		b.Run(fmt.Sprintf("%dMiB", megabytes), func(b *testing.B) {
+			file, err := os.CreateTemp(b.TempDir(), "viewer-*")
+			if err != nil {
+				b.Fatal(err)
+			}
+			v := &logViewer{file: file, path: file.Name(), follow: true}
+			b.Cleanup(func() {
+				if err := v.Close(); err != nil {
+					b.Error(err)
+				}
+			})
+			if _, err := io.WriteString(v, strings.Repeat(line, megabytes*(1<<20)/len(line))); err != nil {
+				b.Fatal(err)
+			}
+			if _, err := v.Lines(80, 24); err != nil {
+				b.Fatal(err)
+			}
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if _, err := io.WriteString(v, "next\n"); err != nil {
+					b.Fatal(err)
+				}
+				if _, err := v.Lines(80, 24); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+	b.Run("8MiB-partial-line", func(b *testing.B) {
+		file, err := os.CreateTemp(b.TempDir(), "viewer-*")
+		if err != nil {
+			b.Fatal(err)
+		}
+		v := &logViewer{file: file, path: file.Name(), follow: true}
+		b.Cleanup(func() {
+			if err := v.Close(); err != nil {
+				b.Error(err)
+			}
+		})
+		if _, err := io.WriteString(v, strings.Repeat("x", 8<<20)); err != nil {
+			b.Fatal(err)
+		}
+		if _, err := v.Lines(80, 24); err != nil {
+			b.Fatal(err)
+		}
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if _, err := v.Lines(80, 24); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }
 
 func TestViewerCloseRemovesSpool(t *testing.T) {

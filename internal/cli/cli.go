@@ -751,7 +751,7 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 	}
 	recorder.SetRunContext(s.Workspace, workflowName)
 	recorder.SetRetryContext(s.Frontend, identity, fingerprint, retryOf)
-	files, err := transfer.New(store, storeScope(s), artifact.Limits{Files: s.ArtifactMaxFiles, FileBytes: s.ArtifactMaxFileSize, TotalBytes: s.ArtifactMaxTotalSize})
+	files, err := transfer.NewWithPagesLimit(store, storeScope(s), artifact.Limits{Files: s.ArtifactMaxFiles, FileBytes: s.ArtifactMaxFileSize, TotalBytes: s.ArtifactMaxTotalSize}, s.PagesMaxSiteSize)
 	if err != nil {
 		return app.failure(errors.Join(err, recorder.Close(), releaseRun(), store.Close()), false)
 	}

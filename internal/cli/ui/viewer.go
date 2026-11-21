@@ -22,6 +22,9 @@ type logViewer struct {
 	file        *os.File
 	path        string
 	jobPaths    map[string]string
+	jobFiles    []viewerJobFile
+	index       viewerIndex
+	jobIndexes  map[string]*viewerIndex
 	jobSource   func() (string, string)
 	fd          int
 	state       *term.State
@@ -38,6 +41,13 @@ type logViewer struct {
 	onKey       func(string)
 	onOpen      func()
 }
+
+type viewerJobFile struct {
+	key  string
+	file *os.File
+}
+
+const maxOpenViewerJobFiles = 16
 
 func newLogViewer(input io.Reader) (*logViewer, error) {
 	file, ok := input.(interface{ Fd() uintptr })
@@ -71,7 +81,11 @@ func (v *logViewer) Write(p []byte) (int, error) {
 	if v.closed {
 		return 0, os.ErrClosed
 	}
-	return v.file.Write(p)
+	n, err := v.file.Write(p)
+	if n > 0 {
+		v.revision++
+	}
+	return n, err
 }
 
 func (v *logViewer) writeJob(key string, p []byte) error {
@@ -80,6 +94,26 @@ func (v *logViewer) writeJob(key string, p []byte) error {
 	}
 	if v.jobPaths == nil {
 		v.jobPaths = make(map[string]string)
+	}
+	for i, cached := range v.jobFiles {
+		if cached.key == key {
+			copy(v.jobFiles[i:], v.jobFiles[i+1:])
+			v.jobFiles[len(v.jobFiles)-1] = cached
+			if err := writeFull(cached.file, p); err != nil {
+				return err
+			}
+			if len(p) > 0 {
+				v.revision++
+			}
+			return nil
+		}
+	}
+	if len(v.jobFiles) == maxOpenViewerJobFiles {
+		oldest := v.jobFiles[0]
+		v.jobFiles = v.jobFiles[1:]
+		if err := oldest.file.Close(); err != nil {
+			return fmt.Errorf("close viewer job spool: %w", err)
+		}
 	}
 	path := v.jobPaths[key]
 	var file *os.File
@@ -96,7 +130,12 @@ func (v *logViewer) writeJob(key string, p []byte) error {
 	if err != nil {
 		return err
 	}
-	return errors.Join(writeFull(file, p), file.Close())
+	v.jobFiles = append(v.jobFiles, viewerJobFile{key: key, file: file})
+	err = writeFull(file, p)
+	if err == nil && len(p) > 0 {
+		v.revision++
+	}
+	return err
 }
 
 func (v *logViewer) Active() bool { return v.active }
@@ -238,6 +277,7 @@ func (v *logViewer) Lines(width, height int) ([]string, error) {
 	rows := height - 1
 	v.page = max(1, rows)
 	file := v.file
+	index := &v.index
 	title := "Full output"
 	if v.jobSource != nil {
 		key, name := v.jobSource()
@@ -256,36 +296,71 @@ func (v *logViewer) Lines(width, height int) ([]string, error) {
 			return nil, err
 		}
 		defer file.Close()
+		if v.jobIndexes == nil {
+			v.jobIndexes = make(map[string]*viewerIndex)
+		}
+		index = v.jobIndexes[key]
+		if index == nil {
+			index = &viewerIndex{}
+			v.jobIndexes[key] = index
+		}
 	}
 	info, err := file.Stat()
 	if err != nil {
 		return nil, err
 	}
-	reader := bufio.NewReader(&filteredViewerReader{reader: bufio.NewReader(io.NewSectionReader(file, 0, info.Size()))})
+	if err := index.update(file, info.Size()); err != nil {
+		return nil, err
+	}
+	total := index.total()
+	last := max(0, total-rows)
+	if v.follow {
+		v.top = last
+	} else if v.top > last {
+		v.top = last
+	}
+	checkpoint := index.checkpoint(v.top)
+	section := io.NewSectionReader(file, 0, info.Size())
+	raw := bufio.NewReader(section)
+	filtered := &filteredViewerReader{reader: raw}
+	reader := bufio.NewReader(filtered)
+	seek := func(checkpoint viewerCheckpoint) error {
+		if _, err := section.Seek(checkpoint.offset, io.SeekStart); err != nil {
+			return err
+		}
+		raw.Reset(section)
+		filtered.filter = checkpoint.filter
+		reader.Reset(filtered)
+		return nil
+	}
+	if err := seek(checkpoint); err != nil {
+		return nil, err
+	}
 	selected := make([]string, 0, rows)
 	var line strings.Builder
-	total, ringStart := 0, 0
+	position := checkpoint.line
 	hasData, clipped := false, false
+	var next viewerCheckpoint
 	emit := func() {
-		text := line.String()
-		if rows > 0 {
-			if v.follow {
-				if len(selected) < rows {
-					selected = append(selected, text)
-				} else {
-					selected[ringStart] = text
-					ringStart = (ringStart + 1) % rows
-				}
-			} else if total >= v.top && total < v.top+rows {
-				selected = append(selected, text)
-			}
+		if position >= v.top && len(selected) < rows {
+			selected = append(selected, line.String())
 		}
-		total++
+		position++
 		line.Reset()
 		hasData = false
 		clipped = false
 	}
-	for {
+	for len(selected) < rows && position < total {
+		if !hasData && !clipped {
+			next = index.checkpoint(position + 1)
+			if next.line == position+1 && next.empty {
+				emit()
+				if err := seek(next); err != nil {
+					return nil, err
+				}
+				continue
+			}
+		}
 		r, _, readErr := reader.ReadRune()
 		if readErr != nil {
 			if !errors.Is(readErr, io.EOF) {
@@ -298,6 +373,9 @@ func (v *logViewer) Lines(width, height int) ([]string, error) {
 			continue
 		}
 		hasData = true
+		if position < v.top {
+			continue
+		}
 		if r == '\t' {
 			r = ' '
 		}
@@ -306,25 +384,24 @@ func (v *logViewer) Lines(width, height int) ([]string, error) {
 		}
 		if !clipped && line.Len()+utf8.RuneLen(r) <= width {
 			line.WriteRune(r)
-		} else {
+		} else if !clipped {
 			clipped = true
+			if len(selected) == rows-1 || position+1 >= total {
+				emit()
+				break
+			}
+			if next.line == position+1 {
+				emit()
+				if err := seek(next); err != nil {
+					return nil, err
+				}
+			}
 		}
 	}
 	if hasData {
 		emit()
 	}
 	v.total = total
-	last := max(0, total-rows)
-	if v.follow {
-		v.top = last
-		if ringStart != 0 {
-			selected = append(selected[ringStart:], selected[:ringStart]...)
-		}
-	} else if v.top > last {
-		// Resize may move the last page above the previous viewport.
-		v.top = last
-		return v.Lines(width, height)
-	}
 	header := fmt.Sprintf("%s  %d-%d/%d  ↑↓ PgUp/PgDn Home/End  F2/Esc/q close", title, min(total, v.top+1), min(total, v.top+rows), total)
 	header = viewerClip(header, width)
 	return append([]string{header}, selected...), nil
@@ -351,6 +428,9 @@ func (v *logViewer) Close() error {
 		restore = term.Restore(v.fd, v.state)
 	}
 	result := errors.Join(restore, v.file.Close(), os.Remove(v.path))
+	for _, cached := range v.jobFiles {
+		result = errors.Join(result, cached.file.Close())
+	}
 	for _, path := range v.jobPaths {
 		result = errors.Join(result, os.Remove(path))
 	}

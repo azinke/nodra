@@ -85,7 +85,7 @@ func childWorkspaceBindings(ctx context.Context, s settings.Settings, projects m
 			binding.Sources = sources
 		}
 		if store != nil {
-			binding.Files, err = transfer.New(store, binding.Scope, artifact.Limits{Files: s.ArtifactMaxFiles, FileBytes: s.ArtifactMaxFileSize, TotalBytes: s.ArtifactMaxTotalSize})
+			binding.Files, err = transfer.NewWithPagesLimit(store, binding.Scope, artifact.Limits{Files: s.ArtifactMaxFiles, FileBytes: s.ArtifactMaxFileSize, TotalBytes: s.ArtifactMaxTotalSize}, s.PagesMaxSiteSize)
 			if err != nil {
 				return nil, err
 			}

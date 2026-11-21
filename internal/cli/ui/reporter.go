@@ -56,21 +56,30 @@ type Reporter struct {
 	viewing          bool
 	runID            string
 
-	mu            sync.Mutex
-	err           error
-	closed        bool
-	finished      bool
-	finishErr     error
-	renderedLines int
-	spinner       int
-	jobs          map[string]*jobView
-	jobLogs       map[string][]string
-	savedLogs     map[string]bool
-	stop          chan struct{}
-	done          chan struct{}
-	stopOnce      sync.Once
-	closeOnce     sync.Once
-	restore       func() error
+	mu             sync.Mutex
+	err            error
+	closed         bool
+	finished       bool
+	finishErr      error
+	renderedLines  int
+	windowFrame    []string
+	windowWidth    int
+	windowHeight   int
+	viewerFrame    []string
+	viewerWidth    int
+	viewerRows     int
+	viewerRevision uint64
+	viewerRendered bool
+	pendingRender  bool
+	spinner        int
+	jobs           map[string]*jobView
+	jobLogs        map[string][]string
+	savedLogs      map[string]bool
+	stop           chan struct{}
+	done           chan struct{}
+	stopOnce       sync.Once
+	closeOnce      sync.Once
+	restore        func() error
 }
 
 type jobView struct {
@@ -323,7 +332,20 @@ func (reporter *Reporter) Finish(outcome Outcome) error {
 		reporter.clearWindow()
 	}
 	reporter.breakVerboseLine()
-	for _, diagnostic := range outcome.Diagnostics {
+	displayed := reporter.summaryWarnings(outcome.Data)
+	skip := make([]bool, len(outcome.Diagnostics))
+	// Match from the end so identical warnings from earlier attempts remain visible.
+	for i := len(outcome.Diagnostics) - 1; i >= 0; i-- {
+		diagnostic := outcome.Diagnostics[i]
+		if displayed[diagnostic] > 0 {
+			displayed[diagnostic]--
+			skip[i] = true
+		}
+	}
+	for i, diagnostic := range outcome.Diagnostics {
+		if skip[i] {
+			continue
+		}
 		if err := reporter.writeSeverity(diagnostic.Severity, formatDiagnostic(diagnostic)); err != nil {
 			reporter.recordError(err)
 		}
@@ -339,6 +361,29 @@ func (reporter *Reporter) Finish(outcome Outcome) error {
 	reporter.restoreTerminal()
 	reporter.finishErr = reporter.err
 	return reporter.finishErr
+}
+
+// summaryWarnings counts root-run diagnostics that the final job summary displays.
+func (reporter *Reporter) summaryWarnings(data any) map[workflow.Diagnostic]int {
+	displayed := make(map[workflow.Diagnostic]int)
+	run, ok := runResult(data)
+	if !ok || reporter.graph == nil || reporter.graph.runID != run.ID {
+		return displayed
+	}
+	for _, result := range run.Jobs {
+		job := reporter.graph.jobs[result.JobID]
+		if job == nil || result.Status != engine.StatusFailed || len(result.Attempts) == 0 ||
+			job.attempt != result.Attempts[len(result.Attempts)-1].Number {
+			continue
+		}
+		for _, warning := range job.warnings {
+			displayed[workflow.Diagnostic{
+				Severity: workflow.SeverityWarning, Code: "run.warning",
+				JobID: job.id, Message: warning,
+			}]++
+		}
+	}
+	return displayed
 }
 
 // Close stops the animation timer and returns any output error retained by the reporter.
@@ -394,7 +439,7 @@ func (reporter *Reporter) animate() {
 					}
 				}
 				reporter.spinner = (reporter.spinner + 1) % len(spinnerFrames)
-				if reporter.hasActiveJobs() || reporter.viewer != nil {
+				if reporter.pendingRender || reporter.hasActiveJobs() || reporter.viewer != nil {
 					reporter.render()
 				}
 			}
@@ -506,6 +551,9 @@ func (reporter *Reporter) writeTextData(data any) error {
 	if extraction, ok := data.(ArtifactExtraction); ok {
 		return reporter.writeArtifactExtraction(extraction)
 	}
+	if list, ok := data.(ArtifactList); ok {
+		return reporter.writeArtifactList(list)
+	}
 	if extraction, ok := data.(CacheExtraction); ok {
 		return reporter.writeCacheExtraction(extraction)
 	}
@@ -598,25 +646,36 @@ func hasAllowedFailure(jobs []engine.JobRunResult) bool {
 }
 
 func formatDiagnostic(diagnostic workflow.Diagnostic) string {
-	severity := "warning"
+	prefix := ""
 	if diagnostic.Severity == workflow.SeverityError {
-		severity = "error"
+		prefix = "error"
 	}
-	prefix := severity
 	if diagnostic.Code != "" {
-		prefix += " [" + diagnostic.Code + "]"
+		if prefix != "" {
+			prefix += " "
+		}
+		prefix += "[" + diagnostic.Code + "]"
 	}
 	if diagnostic.JobID != "" {
-		prefix += " (" + diagnostic.JobID + ")"
+		if prefix != "" {
+			prefix += " "
+		}
+		prefix += "(" + diagnostic.JobID + ")"
 	}
 	if diagnostic.Source != "" {
-		prefix += " " + diagnostic.Source
+		if prefix != "" {
+			prefix += " "
+		}
+		prefix += diagnostic.Source
 		if diagnostic.Line > 0 {
 			prefix += fmt.Sprintf(":%d", diagnostic.Line)
 			if diagnostic.Column > 0 {
 				prefix += fmt.Sprintf(":%d", diagnostic.Column)
 			}
 		}
+	}
+	if prefix == "" {
+		return diagnostic.Message + "\n"
 	}
 	return prefix + ": " + diagnostic.Message + "\n"
 }
@@ -634,6 +693,7 @@ func (reporter *Reporter) render() {
 	if reporter.err != nil {
 		return
 	}
+	reporter.pendingRender = false
 	if reporter.viewer != nil {
 		active := reporter.viewer.Active()
 		if active != reporter.viewing {
@@ -644,12 +704,42 @@ func (reporter *Reporter) render() {
 			}
 			reporter.recordError(writeFull(reporter.options.Stderr, []byte(control)))
 			reporter.viewing = active
+			reporter.viewerRendered = false
 		}
 		if active {
-			lines, err := reporter.viewer.Lines(reporter.terminalWidth()-1, reporter.windowLines())
+			width, height := reporter.terminalWidth()-1, reporter.viewerHeight()
+			if reporter.viewerRendered && reporter.viewerRevision == reporter.viewer.revision &&
+				reporter.viewerWidth == width && reporter.viewerRows == height {
+				return
+			}
+			lines, err := reporter.viewer.Lines(width, height)
 			reporter.recordError(err)
 			if err == nil {
-				reporter.recordError(writeFull(reporter.options.Stderr, []byte("\x1b[H\x1b[2J"+strings.Join(lines, "\r\n"))))
+				var output strings.Builder
+				if !reporter.viewerRendered || reporter.viewerWidth != width || reporter.viewerRows != height {
+					output.WriteString("\x1b[H\x1b[2J")
+					output.WriteString(strings.Join(lines, "\r\n"))
+				} else {
+					for i := 0; i < max(len(lines), len(reporter.viewerFrame)); i++ {
+						if i < len(lines) && i < len(reporter.viewerFrame) && lines[i] == reporter.viewerFrame[i] {
+							continue
+						}
+						fmt.Fprintf(&output, "\x1b[%d;1H", i+1)
+						if i < len(lines) {
+							output.WriteString(lines[i])
+						}
+						output.WriteString("\x1b[K")
+					}
+				}
+				if output.Len() > 0 {
+					reporter.recordError(writeFull(reporter.options.Stderr, []byte(output.String())))
+				}
+				if reporter.err == nil {
+					reporter.viewerFrame = lines
+					reporter.viewerWidth, reporter.viewerRows = width, height
+					reporter.viewerRevision = reporter.viewer.revision
+					reporter.viewerRendered = true
+				}
 			}
 			return
 		}
@@ -659,14 +749,40 @@ func (reporter *Reporter) render() {
 	if len(lines) > limit {
 		lines = lines[len(lines)-limit:]
 	}
-	reporter.clearWindow()
-	for _, line := range lines {
-		line = truncateLine(line, reporter.terminalWidth()-1)
-		if err := writeFull(reporter.options.Stderr, []byte(line+"\n")); err != nil {
-			reporter.recordError(err)
+	width := reporter.terminalWidth()
+	for i := range lines {
+		lines[i] = truncateLine(lines[i], width-1)
+	}
+	if len(lines) != reporter.renderedLines || reporter.windowWidth != width || reporter.windowHeight != limit {
+		reporter.clearWindow()
+		if reporter.err != nil {
 			return
 		}
-		reporter.renderedLines++
+		var output strings.Builder
+		for _, line := range lines {
+			output.WriteString(line)
+			output.WriteByte('\n')
+		}
+		if output.Len() > 0 {
+			reporter.recordError(writeFull(reporter.options.Stderr, []byte(output.String())))
+		}
+	} else {
+		var output strings.Builder
+		for i, line := range lines {
+			if line == reporter.windowFrame[i] {
+				continue
+			}
+			distance := len(lines) - i
+			fmt.Fprintf(&output, "\x1b[%dA\r%s\x1b[K\x1b[%dB\r", distance, line, distance)
+		}
+		if output.Len() > 0 {
+			reporter.recordError(writeFull(reporter.options.Stderr, []byte(output.String())))
+		}
+	}
+	if reporter.err == nil {
+		reporter.renderedLines = len(lines)
+		reporter.windowFrame = lines
+		reporter.windowWidth, reporter.windowHeight = width, limit
 	}
 }
 
@@ -682,6 +798,9 @@ func (reporter *Reporter) closeViewer() {
 }
 
 func (reporter *Reporter) clearWindow() {
+	if reporter.viewing {
+		reporter.viewerRendered = false
+	}
 	if !reporter.tty || reporter.renderedLines == 0 {
 		return
 	}
@@ -697,9 +816,25 @@ func (reporter *Reporter) clearWindow() {
 		reporter.recordError(err)
 	}
 	reporter.renderedLines = 0
+	reporter.windowFrame = nil
 }
 
 func (reporter *Reporter) displayLines() []string {
+	if reporter.graph != nil && !reporter.finished {
+		var lines []string
+		if reporter.runID != "" {
+			lines = append(lines, "Run "+shortID(reporter.runID))
+		}
+		lines = append(lines, reporter.graph.runLines(reporter, false)...)
+		if reporter.viewer != nil {
+			if len(reporter.graph.groups) > 0 {
+				lines = append(lines, "F2  Selected job output")
+			} else {
+				lines = append(lines, "F2  Full output")
+			}
+		}
+		return lines
+	}
 	type orderedJob struct {
 		key string
 		job *jobView
@@ -724,20 +859,6 @@ func (reporter *Reporter) displayLines() []string {
 		return jobs[i].job.order < jobs[j].job.order
 	})
 	var lines []string
-	if reporter.graph != nil && !reporter.finished {
-		if reporter.runID != "" {
-			lines = append(lines, "Run "+shortID(reporter.runID))
-		}
-		lines = append(lines, reporter.graph.runLines(reporter, false)...)
-		if reporter.viewer != nil {
-			if len(reporter.graph.groups) > 0 {
-				lines = append(lines, "F2  Selected job output")
-			} else {
-				lines = append(lines, "F2  Full output")
-			}
-		}
-		return lines
-	}
 	for _, item := range jobs {
 		job := item.job
 		allowed := reporter.graph != nil && reporter.graph.allowed(job.identity)
@@ -832,6 +953,15 @@ func (reporter *Reporter) windowLines() int {
 		}
 	}
 	return limit
+}
+
+func (reporter *Reporter) viewerHeight() int {
+	if file, ok := reporter.options.Stderr.(interface{ Fd() uintptr }); ok {
+		if _, height, err := term.GetSize(int(file.Fd())); err == nil && height > 0 {
+			return height
+		}
+	}
+	return reporter.windowLines()
 }
 
 func truncateLine(line string, maxBytes int) string {
@@ -940,7 +1070,7 @@ func (writer *streamWriter) Write(data []byte) (int, error) {
 			reporter.recordError(err)
 		}
 		if reporter.err == nil && !reporter.options.Quiet {
-			reporter.render()
+			reporter.pendingRender = true
 		}
 	} else {
 		if err := writer.writeSanitized(data, false); err != nil {

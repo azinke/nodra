@@ -1076,10 +1076,14 @@ func TestSourceResolutionRejectsSymlinkEscape(t *testing.T) {
 	if err := os.Symlink(outside, filepath.Join(root, "linked.yml")); err != nil {
 		t.Skipf("symlinks are unavailable: %v", err)
 	}
-	write(t, root, ".gitlab-ci.yml", "include: linked.yml\n")
-	result := load(t, root, ".gitlab-ci.yml")
-	if len(result.Diagnostics) != 1 || !strings.Contains(result.Diagnostics[0].Message, "escapes the workspace") {
-		t.Fatalf("symlink escape diagnostics: %#v", result.Diagnostics)
+	for _, local := range []string{"linked.yml", "/linked.yml"} {
+		t.Run(local, func(t *testing.T) {
+			write(t, root, ".gitlab-ci.yml", "include: "+local+"\n")
+			result := load(t, root, ".gitlab-ci.yml")
+			if len(result.Diagnostics) != 1 || !strings.Contains(result.Diagnostics[0].Message, "escapes the workspace") {
+				t.Fatalf("symlink escape diagnostics: %#v", result.Diagnostics)
+			}
+		})
 	}
 }
 

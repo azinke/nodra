@@ -51,7 +51,7 @@ func TestRemoteIncludeKindsInputsAndContexts(t *testing.T) {
 			source.Data = []byte("template-job: {script: echo template}\n")
 		case request.File == "parent.yml":
 			source.Repository = &RepositoryContext{Host: "gitlab.test", Project: request.Project, Ref: testCommit}
-			source.Data = []byte("include:\n - child.yml\n - project: other/project\n   file: other.yml\n   ref: pinned\nparent-job: {script: echo parent}\n")
+			source.Data = []byte("include:\n - /child.yml\n - project: other/project\n   file: other.yml\n   ref: pinned\nparent-job: {script: echo parent}\n")
 		case request.File == "child.yml":
 			if request.Host != "gitlab.test" || request.Project != "group/project" || request.Ref != testCommit {
 				t.Fatalf("nested local lost repository context: %#v", request)

@@ -52,6 +52,7 @@ pages: false
 artifact_max_files: 10000
 artifact_max_file_size: 1GiB
 artifact_max_total_size: 1GiB
+pages_max_site_size: 256MiB
 environment:
   TOOL_HOME: /opt/tools
 ----
@@ -72,7 +73,7 @@ Environment variables are `NOD++_++WORKSPACE`, `NOD++_++FRONTEND`, `NOD++_++FILE
 `NOD++_++ISOLATION`, `NOD++_++WORKSPACE++_++SEED`, `NOD++_++KEEP++_++FAILED++_++WORKSPACES`,
 `NOD++_++NO++_++GIT++_++CONTEXT`, `NOD++_++PAGES`, `NOD++_++SCRATCH++_++ROOT`, `NOD++_++SECRET++_++PROVIDER`,
 `NOD++_++ARTIFACT++_++MAX++_++FILES`, `NOD++_++ARTIFACT++_++MAX++_++FILE++_++SIZE`, and
-`NOD++_++ARTIFACT++_++MAX++_++TOTAL++_++SIZE`.
+`NOD++_++ARTIFACT++_++MAX++_++TOTAL++_++SIZE`, and `NOD++_++PAGES++_++MAX++_++SITE++_++SIZE`.
 
 `artifact++_++max++_++files`, `artifact++_++max++_++file++_++size`, and
 `artifact++_++max++_++total++_++size` bound the artifacts one job attempt publishes
@@ -82,6 +83,14 @@ or use a `B`, `KiB`, `MiB`, `GiB`, or `TiB` suffix, for example
 hard ceilings of 50000 files, 1 GiB per file, and 4 GiB in total. Limits apply
 when artifacts are published; stored artifacts stay readable after a limit is
 lowered. Project configuration may set them.
+
+`pages++_++max++_++site++_++size` limits the uncompressed size of one published
+Pages site (default: 256 MiB; maximum: 4 GiB). It is independent of artifact
+limits, though a site can only contain files that were published as artifacts.
+Increasing it also increases the maximum memory used to serve a site.
+For example, set it with `nod config set pages++_++max++_++site++_++size 512MiB`
+or `NOD++_++PAGES++_++MAX++_++SITE++_++SIZE=512MiB`. Project configuration may
+also set this value.
 
 `no++_++git++_++context: true` (or `--no-git-context`) stops the GitLab frontend from
 defaulting the pipeline source to `push` and deriving commit variables from local

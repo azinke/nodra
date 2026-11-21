@@ -776,60 +776,137 @@ func (graph *runGraph) runLines(reporter *Reporter, final bool) []string {
 	if len(graph.groups) > 0 {
 		return graph.groupedLines(reporter, final, true)
 	}
+	tails := make(map[graphJobKey]*jobView, len(reporter.jobs))
+	for _, view := range reporter.jobs {
+		key := graphJobKey{view.identity.RunID, view.identity.JobID}
+		if tail := tails[key]; tail == nil || view.identity.Attempt > tail.identity.Attempt {
+			tails[key] = view
+		}
+	}
+	tailFor := func(job *graphJob) *jobView {
+		return tails[graphJobKey{job.run.runID, job.id}]
+	}
+
+	start, end := 0, int(^uint(0)>>1)
+	if !final {
+		total, active := 0, -1
+		graph.eachRunRow(func(job *graphJob, _ *nestedJob) bool {
+			if active < 0 && job.status == string(engine.StatusRunning) {
+				active = total
+			}
+			total += 1 + jobTailCount(tailFor(job))
+			return true
+		})
+		limit := max(1, reporter.windowLines()-2)
+		if total > limit {
+			start = min(max(0, active), total-limit)
+			end = start + limit
+		}
+	}
+
 	width := graph.nameWidth()
 	var lines []string
-	active := -1
-	for _, row := range graph.expandedRows() {
-		job := row.job
-		if job == nil {
-			continue
+	position := 0
+	graph.eachRunRow(func(job *graphJob, nested *nestedJob) bool {
+		tail := tailFor(job)
+		count := 1
+		if !final {
+			count += jobTailCount(tail)
 		}
-		if !final && active < 0 && job.status == string(engine.StatusRunning) {
-			active = len(lines)
+		if !final && position+count <= start {
+			position += count
+			return true
 		}
-		if row.nested != nil {
-			lines = append(lines, graph.nestedLine(reporter, *row.nested, final, true))
-			for _, text := range graph.jobOutput(reporter, job, final) {
-				lines = append(lines, strings.Repeat(" ", len([]rune(row.nested.prefix)))+text)
+		if position >= start && position < end {
+			if nested != nil {
+				lines = append(lines, graph.nestedLine(reporter, *nested, final, true))
+			} else {
+				line := reporter.jobIcon(job.status, job.allowFailure) + "  " +
+					fmt.Sprintf("%-*s  %s", width, safeInline(job.id), graph.jobState(job))
+				if job.description != "" {
+					line += " · " + safeInline(job.description)
+				}
+				lines = append(lines, line)
 			}
-			continue
 		}
-		line := reporter.jobIcon(job.status, job.allowFailure) + "  " +
-			fmt.Sprintf("%-*s  %s", width, safeInline(job.id), graph.jobState(job))
-		if job.description != "" {
-			line += " · " + safeInline(job.description)
+		position++
+		if position < end {
+			indent := ""
+			if nested != nil {
+				indent = strings.Repeat(" ", len([]rune(nested.prefix)))
+			}
+			for _, text := range graph.jobOutputWithTail(reporter, job, final, tail) {
+				if position >= start && position < end {
+					lines = append(lines, indent+text)
+				}
+				position++
+			}
 		}
-		lines = append(lines, line)
-		lines = append(lines, graph.jobOutput(reporter, job, final)...)
-	}
-	if !final {
-		limit := max(1, reporter.windowLines()-2)
-		if len(lines) > limit {
-			start := min(max(0, active), len(lines)-limit)
-			lines = lines[start : start+limit]
-		}
-	}
+		return position < end
+	})
 	return lines
 }
 
+type graphJobKey struct {
+	runID string
+	jobID string
+}
+
+// eachRunRow visits jobs in the same order as expandedRows without allocating it.
+func (graph *runGraph) eachRunRow(visit func(*graphJob, *nestedJob) bool) {
+	for _, row := range graph.rows {
+		if row.job == nil {
+			continue
+		}
+		if !visit(row.job, nil) {
+			return
+		}
+		for i := range row.job.descendants {
+			nested := &row.job.descendants[i]
+			if !visit(nested.job, nested) {
+				return
+			}
+		}
+	}
+}
+
+func jobTailCount(tail *jobView) int {
+	if tail == nil {
+		return 0
+	}
+	count := len(tail.lines)
+	if len(tail.current) > 0 {
+		count++
+	}
+	return min(count, jobTailLines)
+}
+
 func (graph *runGraph) jobOutput(reporter *Reporter, job *graphJob, final bool) []string {
-	var lines []string
+	var tail *jobView
 	if !final || job.status == string(engine.StatusFailed) {
-		var tail *jobView
 		for _, view := range reporter.jobs {
 			if view.identity.RunID == job.run.runID && view.identity.JobID == job.id &&
 				(tail == nil || view.identity.Attempt > tail.identity.Attempt) {
 				tail = view
 			}
 		}
-		if tail != nil {
-			output := append([]string(nil), tail.lines...)
-			if len(tail.current) > 0 {
-				output = append(output, tail.currentLine())
-			}
-			for _, text := range output[max(0, len(output)-jobTailLines):] {
-				lines = append(lines, "   "+text)
-			}
+	}
+	return graph.jobOutputWithTail(reporter, job, final, tail)
+}
+
+func (graph *runGraph) jobOutputWithTail(reporter *Reporter, job *graphJob, final bool, tail *jobView) []string {
+	var lines []string
+	if tail != nil && (!final || job.status == string(engine.StatusFailed)) {
+		count := jobTailCount(tail)
+		hasCurrent := len(tail.current) > 0
+		if hasCurrent {
+			count--
+		}
+		for _, text := range tail.lines[len(tail.lines)-count:] {
+			lines = append(lines, "   "+text)
+		}
+		if hasCurrent {
+			lines = append(lines, "   "+tail.currentLine())
 		}
 	}
 	if final && job.status == string(engine.StatusFailed) {

@@ -272,6 +272,117 @@ func TestReporterViewerPTYIntegration(t *testing.T) {
 	}
 }
 
+func TestReporterViewerUsesTerminalHeightOnResize(t *testing.T) {
+	_, slave := viewerPTY(t)
+	stderr := &sizedWriter{file: slave}
+	reporter, err := New(Options{Stdin: slave, Stderr: stderr, Terminal: true, NoColor: true, WindowLines: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := reporter.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+
+	reporter.mu.Lock()
+	defer reporter.mu.Unlock()
+	for i := 0; i < 200; i++ {
+		if _, err := fmt.Fprintf(reporter.viewer, "line %03d\n", i); err != nil {
+			t.Fatal(err)
+		}
+	}
+	viewerKeys(reporter.viewer, "\x1bOQ\x1b[H")
+	for _, height := range []int{24, 8, 130, 1} {
+		if err := unix.IoctlSetWinsize(int(slave.Fd()), unix.TIOCSWINSZ, &unix.Winsize{Col: 80, Row: uint16(height)}); err != nil {
+			t.Fatal(err)
+		}
+		stderr.Reset()
+		reporter.render()
+		if reporter.err != nil {
+			t.Fatal(reporter.err)
+		}
+		screen := stderr.String()
+		start := strings.LastIndex(screen, "\x1b[H\x1b[2J")
+		if start < 0 {
+			t.Fatalf("height %d: missing viewer render: %q", height, screen)
+		}
+		lines := strings.Split(screen[start+len("\x1b[H\x1b[2J"):], "\r\n")
+		if len(lines) != height {
+			t.Fatalf("height %d: rendered %d lines", height, len(lines))
+		}
+		if height > 1 && (lines[1] != "line 000" || lines[height-1] != fmt.Sprintf("line %03d", height-2)) {
+			t.Fatalf("height %d: unexpected output lines: %q", height, lines)
+		}
+	}
+	if err := unix.IoctlSetWinsize(int(slave.Fd()), unix.TIOCSWINSZ, &unix.Winsize{Col: 80, Row: 24}); err != nil {
+		t.Fatal(err)
+	}
+	reporter.render()
+	viewerKeys(reporter.viewer, "\x1b[6~")
+	reporter.render()
+	if reporter.viewer.top != 23 {
+		t.Fatalf("page down moved to line %d, want 23", reporter.viewer.top)
+	}
+	if got := reporter.windowLines(); got != 5 {
+		t.Fatalf("compact window height = %d, want 5", got)
+	}
+}
+
+func TestReporterViewerRedrawsOnlyChangedRows(t *testing.T) {
+	_, slave := viewerPTY(t)
+	if err := unix.IoctlSetWinsize(int(slave.Fd()), unix.TIOCSWINSZ, &unix.Winsize{Col: 80, Row: 4}); err != nil {
+		t.Fatal(err)
+	}
+	stderr := &sizedWriter{file: slave}
+	reporter, err := New(Options{Stdin: slave, Stderr: stderr, Terminal: true, NoColor: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := reporter.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	reporter.mu.Lock()
+	defer reporter.mu.Unlock()
+	if _, err := io.WriteString(reporter.viewer, "first\n"); err != nil {
+		t.Fatal(err)
+	}
+	viewerKeys(reporter.viewer, "\x1bOQ")
+	reporter.render()
+	stderr.Reset()
+	reporter.render()
+	if stderr.Len() != 0 {
+		t.Fatalf("unchanged viewer was redrawn: %q", stderr.String())
+	}
+	if _, err := io.WriteString(reporter.viewer, "second\n"); err != nil {
+		t.Fatal(err)
+	}
+	reporter.render()
+	if got := stderr.String(); !strings.Contains(got, "second") || strings.Contains(got, "\x1b[2J") || strings.Contains(got, "first") {
+		t.Fatalf("viewer did not update only changed rows: %q", got)
+	}
+	if _, err := io.WriteString(reporter.viewer, "third\nfourth\n"); err != nil {
+		t.Fatal(err)
+	}
+	reporter.render()
+	stderr.Reset()
+	viewerKeys(reporter.viewer, "\x1b[H")
+	reporter.render()
+	if !strings.Contains(stderr.String(), "first") || reporter.viewer.top != 0 {
+		t.Fatalf("viewer navigation did not update the page: %q", stderr.String())
+	}
+	viewerKeys(reporter.viewer, "q")
+	reporter.render()
+	viewerKeys(reporter.viewer, "\x1bOQ")
+	stderr.Reset()
+	reporter.render()
+	if !strings.Contains(stderr.String(), "\x1b[H\x1b[2J") {
+		t.Fatalf("reopened viewer was not fully redrawn: %q", stderr.String())
+	}
+}
+
 func TestReporterStageGroupsPTYNavigation(t *testing.T) {
 	master, slave := viewerPTY(t)
 	reporter, err := New(Options{Stdin: slave, Stderr: &sizedWriter{file: slave}, Terminal: true, NoColor: true})

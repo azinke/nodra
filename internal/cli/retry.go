@@ -61,6 +61,7 @@ type retryFingerprintInput struct {
 		ArtifactMaxFiles     int
 		ArtifactMaxFileSize  int64
 		ArtifactMaxTotalSize int64
+		PagesMaxSiteSize     int64
 	}
 }
 
@@ -154,6 +155,7 @@ func executionFingerprint(
 	input.Settings.ArtifactMaxFiles = s.ArtifactMaxFiles
 	input.Settings.ArtifactMaxFileSize = s.ArtifactMaxFileSize
 	input.Settings.ArtifactMaxTotalSize = s.ArtifactMaxTotalSize
+	input.Settings.PagesMaxSiteSize = s.PagesMaxSiteSize
 	encoded, err := json.Marshal(input)
 	if err != nil {
 		return "", fmt.Errorf("encode retry validation data: %w", err)

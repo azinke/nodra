@@ -538,6 +538,9 @@ are rejected, rather than accepted and ignored.
 
 Local paths/globs, conditional `include:rules`, and per-occurrence
 `include:inputs` are supported. Includes merge in order and the root wins.
+Local includes are relative to the configured workspace root, with or without a
+leading `/`, including in nested files. Set `--workspace` to the repository
+root for GitLab project-root paths; the root is not discovered from Git.
 Anchors, aliases, map merge keys, hidden templates and `extends` deep merges
 remain supported; arrays are replaced. Alias expansion is bounded to 100,000
 decoded nodes and 8 MiB of repeated scalar/key data. `!reference` runs before

@@ -723,6 +723,44 @@ job:
 	}
 }
 
+func TestWorkspaceRootLocalIncludes(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, ".gitlab-ci.yml", `include:
+  - local: /.ci/parent.yml
+  - local: /jobs/*.yml
+`)
+	write(t, root, ".ci/parent.yml", "include: /.ci/nested.yml\nparent: {script: echo parent}\n")
+	write(t, root, ".ci/nested.yml", "nested: {script: echo nested}\n")
+	write(t, root, "jobs/a.yml", "glob_a: {script: echo a}\n")
+	write(t, root, "jobs/b.yml", "glob_b: {script: echo b}\n")
+
+	result := load(t, root, ".gitlab-ci.yml")
+	if len(result.Diagnostics) != 0 {
+		t.Fatalf("load diagnostics: %#v", result.Diagnostics)
+	}
+	for _, name := range []string{"parent", "nested", "glob_a", "glob_b"} {
+		if _, ok := result.Workflow.Job(name); !ok {
+			t.Errorf("job %q missing", name)
+		}
+	}
+	if len(result.Sources) != 5 {
+		t.Fatalf("source manifest = %#v, want root and four included files", result.Sources)
+	}
+}
+
+func TestWorkspaceRootLocalIncludesRejectInvalidPaths(t *testing.T) {
+	for _, local := range []string{"/", "//.ci/job.yml", "/../outside.yml", "/../*.yml"} {
+		t.Run(local, func(t *testing.T) {
+			root := t.TempDir()
+			write(t, root, ".gitlab-ci.yml", fmt.Sprintf("include: {local: %q}\n", local))
+			result := load(t, root, ".gitlab-ci.yml")
+			if len(result.Diagnostics) != 1 || result.Diagnostics[0].Code != "gitlab.config.invalid" {
+				t.Fatalf("invalid include %q diagnostics: %#v", local, result.Diagnostics)
+			}
+		})
+	}
+}
+
 func TestLoadCancellationAndMissingFile(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()

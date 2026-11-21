@@ -16,6 +16,7 @@ func (loader *sourceLoader) includeMatches(local string, childInputs map[string]
 		return nil, nil, errors.New("include:local must be a workspace path, not a URL")
 	}
 	local = filepath.ToSlash(filepath.FromSlash(local))
+	local = strings.TrimPrefix(local, "/")
 	if err := pathglob.Validate(local); err != nil {
 		return nil, nil, err
 	}

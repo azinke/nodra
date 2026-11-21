@@ -20,10 +20,11 @@ import (
 
 // Files stores artifacts and caches under one scope of an expiring store.
 type Files struct {
-	store  storage.ExpiringStore
-	caches *storage.Cache
-	scope  string
-	limits artifact.Limits
+	store            storage.ExpiringStore
+	caches           *storage.Cache
+	scope            string
+	limits           artifact.Limits
+	pagesMaxSiteSize int64
 }
 
 var (
@@ -34,17 +35,25 @@ var (
 // New returns a FileStore partitioning its records by scope and publishing
 // artifacts within limits.
 func New(store storage.ExpiringStore, scope string, limits artifact.Limits) (*Files, error) {
+	return NewWithPagesLimit(store, scope, limits, pages.MaxSiteBytes)
+}
+
+// NewWithPagesLimit returns a FileStore with a configurable Pages site limit.
+func NewWithPagesLimit(store storage.ExpiringStore, scope string, limits artifact.Limits, pagesMaxSiteSize int64) (*Files, error) {
 	if store == nil || scope == "" {
 		return nil, errors.New("file transfer requires a store and a scope")
 	}
 	if err := limits.Validate(); err != nil {
 		return nil, err
 	}
+	if pagesMaxSiteSize < 1 || pagesMaxSiteSize > pages.MaxSiteBytesCeiling {
+		return nil, fmt.Errorf("Pages site size limit must be between 1 and %d bytes", pages.MaxSiteBytesCeiling)
+	}
 	caches, err := storage.NewCache(store)
 	if err != nil {
 		return nil, fmt.Errorf("open cache: %w", err)
 	}
-	return &Files{store: store, caches: caches, scope: scope, limits: limits}, nil
+	return &Files{store: store, caches: caches, scope: scope, limits: limits, pagesMaxSiteSize: pagesMaxSiteSize}, nil
 }
 
 func (files *Files) RestoreArtifacts(ctx context.Context, producer engine.JobIdentity, root string) error {
@@ -145,7 +154,7 @@ func (files *Files) PublishPages(ctx context.Context, job engine.JobIdentity, sp
 	if err != nil {
 		return fmt.Errorf("load artifacts: %w", err)
 	}
-	_, err = pages.Publish(ctx, files.store, files.scope, stored, spec)
+	_, err = pages.PublishWithLimit(ctx, files.store, files.scope, stored, spec, files.pagesMaxSiteSize)
 	return err
 }
 

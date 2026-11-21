@@ -415,3 +415,12 @@ func TestPublishRejectsSitesBeyondTheSiteLimit(t *testing.T) {
 		t.Fatalf("oversized site error = %v", err)
 	}
 }
+
+func TestPublishUsesConfiguredSiteLimit(t *testing.T) {
+	source := oversizedSnapshot{snapshot{identity: artifact.Identity{RunID: "run", JobID: "pages", Attempt: 1},
+		files: map[string]string{"public/a.bin": "a", "public/b.bin": "b"}}}
+	_, err := PublishWithLimit(context.Background(), openStore(t), "a", source, workflow.Pages{Publish: "public"}, MaxSiteBytes+2)
+	if err != nil {
+		t.Fatalf("publish site within configured limit: %v", err)
+	}
+}

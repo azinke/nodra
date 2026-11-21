@@ -63,7 +63,7 @@ func TestArtifactLimitWarningAppearsUnderFailedJob(t *testing.T) {
 	warningAt := strings.Index(stdout, "! warning: publish artifacts: artifact limit exceeded")
 	if code != 1 || jobAt < 0 || warningAt <= jobAt ||
 		!strings.Contains(stdout, "exceeds the total limit of 20 bytes") ||
-		!strings.Contains(stderr, "warning [run.warning] (build): publish artifacts: artifact limit exceeded") {
+		strings.Contains(stderr, "[run.warning] (build): publish artifacts: artifact limit exceeded") {
 		t.Fatalf("run: code=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}
 }
@@ -123,6 +123,56 @@ func TestArtifactExtractRestoresPathsAndRejectsConflicts(t *testing.T) {
 	}
 	if data, err := os.ReadFile(target); err != nil || string(data) != "out/nested/result.txt\n" {
 		t.Fatalf("forced extraction did not restore content: %q, %v", data, err)
+	}
+}
+
+func TestArtifactListAndLSAlias(t *testing.T) {
+	dir := t.TempDir()
+	runArtifactJob(t, dir, false)
+	code, stdout, stderr := logInvocation(t, dir, "artifact", "list", "--format", "json")
+	if code != 0 || stderr != "" {
+		t.Fatalf("list without artifacts: %d %q %q", code, stdout, stderr)
+	}
+	var result struct {
+		Data ui.ArtifactList `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &result); err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Data.Artifacts) != 0 {
+		t.Fatalf("listed unpublished artifacts: %+v", result.Data.Artifacts)
+	}
+	code, stdout, stderr = logInvocation(t, dir, "artifact", "list")
+	if code != 0 || stderr != "" || stdout != "No retained job artifacts\n" {
+		t.Fatalf("empty text list: %d %q %q", code, stdout, stderr)
+	}
+
+	run := runArtifactJob(t, dir, true)
+	code, want, stderr := logInvocation(t, dir, "artifact", "list", "--format", "json")
+	if code != 0 || stderr != "" {
+		t.Fatalf("list: %d %q %q", code, want, stderr)
+	}
+	if err := json.Unmarshal([]byte(want), &result); err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Data.Artifacts) != 1 {
+		t.Fatalf("unexpected artifact list: %+v", result.Data.Artifacts)
+	}
+	item := result.Data.Artifacts[0]
+	if item.ID != run.Jobs[0].Attempts[0].ID || item.Job != "build" || item.RunID != run.ID ||
+		item.Attempt != 1 || item.Files != 2 || item.Bytes <= 0 {
+		t.Fatalf("incorrect artifact summary: %+v", item)
+	}
+	code, stdout, stderr = logInvocation(t, dir, "artifact", "list")
+	if code != 0 || stderr != "" || !strings.Contains(stdout, item.ID+"  build #1  2 file(s),") {
+		t.Fatalf("text list: %d %q %q", code, stdout, stderr)
+	}
+	code, got, stderr := logInvocation(t, dir, "artifact", "ls", "--format", "json")
+	if code != 0 || stderr != "" || got != want {
+		t.Fatalf("artifact ls differs from list: code=%d stdout=%s stderr=%s; want %s", code, got, stderr, want)
+	}
+	if doc := document(t, got, code); doc["command"] != "nod artifact list" {
+		t.Fatalf("alias changed canonical command reporting: %v", doc)
 	}
 }
 

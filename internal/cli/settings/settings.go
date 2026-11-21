@@ -16,6 +16,7 @@ import (
 
 	"github.com/azinke/nodra/internal/configpath"
 	"github.com/azinke/nodra/pkg/artifact"
+	"github.com/azinke/nodra/pkg/pages"
 )
 
 // Settings contains only non-secret settings supported by schema version 1.
@@ -47,6 +48,7 @@ type Settings struct {
 	ArtifactMaxFiles     int               `json:"artifact_max_files"`
 	ArtifactMaxFileSize  int64             `json:"artifact_max_file_size"`
 	ArtifactMaxTotalSize int64             `json:"artifact_max_total_size"`
+	PagesMaxSiteSize     int64             `json:"pages_max_site_size"`
 	GracePeriod          time.Duration     `json:"grace_period"`
 	Environment          map[string]string `json:"environment"`
 	SecretProvider       string            `json:"secret_provider"`
@@ -129,6 +131,8 @@ func (e Effective) UserSettingResult(key string) (bool, any, bool) {
 		value = s.ArtifactMaxFileSize
 	case "artifact_max_total_size":
 		value = s.ArtifactMaxTotalSize
+	case "pages_max_site_size":
+		value = s.PagesMaxSiteSize
 	case "grace_period":
 		value = s.GracePeriod.String()
 	case "secret_provider":
@@ -189,6 +193,7 @@ var fields = []struct{ key, env string }{
 	{"artifact_max_files", "NOD_ARTIFACT_MAX_FILES"},
 	{"artifact_max_file_size", "NOD_ARTIFACT_MAX_FILE_SIZE"},
 	{"artifact_max_total_size", "NOD_ARTIFACT_MAX_TOTAL_SIZE"},
+	{"pages_max_site_size", "NOD_PAGES_MAX_SITE_SIZE"},
 	{"grace_period", "NOD_GRACE_PERIOD"},
 	{"secret_provider", "NOD_SECRET_PROVIDER"},
 }
@@ -335,7 +340,8 @@ func load(opts Options, candidate *candidateUserConfig) (Effective, error) {
 			Format: "text", StorageRoot: storage, GracePeriod: 2 * time.Second,
 			Isolation: "isolated", WorkspaceSeed: "copy",
 			ArtifactMaxFiles: limits.Files, ArtifactMaxFileSize: limits.FileBytes, ArtifactMaxTotalSize: limits.TotalBytes,
-			Environment: make(map[string]string), SecretProvider: "keyring",
+			PagesMaxSiteSize: pages.MaxSiteBytes,
+			Environment:      make(map[string]string), SecretProvider: "keyring",
 			SecretEnv: make(map[string]string), SecretGrants: make(map[string]string),
 		},
 		Sources: map[string]string{"version": "default"},
@@ -716,6 +722,12 @@ func assign(s *Settings, key, value, dir string) error {
 		} else {
 			s.ArtifactMaxTotalSize = size
 		}
+	case "pages_max_site_size":
+		size, err := parseByteSize(value)
+		if err != nil || size > pages.MaxSiteBytesCeiling {
+			return invalidf("%s must be a positive size of at most %s, in bytes or with a KiB, MiB or GiB suffix", key, formatByteSize(pages.MaxSiteBytesCeiling))
+		}
+		s.PagesMaxSiteSize = size
 	case "grace_period":
 		duration, err := time.ParseDuration(value)
 		if err != nil || duration <= 0 {

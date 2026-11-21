@@ -31,10 +31,12 @@ const (
 	// MaxSiteBytes bounds the files of one site, independently of artifact
 	// limits, because served sites are held in memory.
 	MaxSiteBytes = 256 << 20
+	// MaxSiteBytesCeiling is the largest supported site limit.
+	MaxSiteBytesCeiling = artifact.MaxTotalBytes
 	// MaxArchiveBytes bounds a stored archive: the site size limit, its
 	// worst-case deflate expansion and zip framing for the maximum number of
 	// files with maximum-length names.
-	MaxArchiveBytes = MaxSiteBytes + MaxSiteBytes/256 + artifact.MaxFiles*(2*4096+256)
+	MaxArchiveBytes = MaxSiteBytesCeiling + MaxSiteBytesCeiling/256 + artifact.MaxFiles*(2*4096+256)
 	metadataVersion = 1
 )
 
@@ -100,8 +102,17 @@ func clock(store any) time.Time {
 // site root, as a new deployment of scope. When the store supports it, the
 // deployments it replaces are expired at once; see also Superseded.
 func Publish(ctx context.Context, store storage.Store, scope string, source artifact.Snapshot, spec workflow.Pages) (Deployment, error) {
+	return PublishWithLimit(ctx, store, scope, source, spec, MaxSiteBytes)
+}
+
+// PublishWithLimit publishes a site using maxSiteBytes as its uncompressed
+// size limit. The limit must be within the supported site-size range.
+func PublishWithLimit(ctx context.Context, store storage.Store, scope string, source artifact.Snapshot, spec workflow.Pages, maxSiteBytes int64) (Deployment, error) {
 	if ctx == nil || store == nil || source == nil || strings.TrimSpace(scope) == "" {
 		return Deployment{}, errors.New("pages publication requires context, store, scope and source")
+	}
+	if maxSiteBytes < 1 || maxSiteBytes > MaxSiteBytesCeiling {
+		return Deployment{}, fmt.Errorf("Pages site size limit must be between 1 and %d bytes", MaxSiteBytesCeiling)
 	}
 	if !workflow.ValidPagesPublish(spec.Publish) || !workflow.ValidPagesPathPrefix(spec.PathPrefix) || spec.ExpireIn < 0 {
 		return Deployment{}, errors.New("invalid pages specification")
@@ -119,8 +130,8 @@ func Publish(ctx context.Context, store storage.Store, scope string, source arti
 	var size int64
 	for _, name := range names {
 		n, _ := source.Size(name)
-		if size += n; size > MaxSiteBytes {
-			return Deployment{}, fmt.Errorf("pages directory %q exceeds the site limit of %d bytes", spec.Publish, MaxSiteBytes)
+		if size += n; size > maxSiteBytes {
+			return Deployment{}, fmt.Errorf("pages directory %q exceeds the site limit of %d bytes", spec.Publish, maxSiteBytes)
 		}
 	}
 	sort.Strings(names)
@@ -423,7 +434,7 @@ func decode(record storage.Record, scope string) (Deployment, error) {
 	if record.Kind != Kind || decoder.Decode(&meta) != nil || meta.Version != metadataVersion ||
 		len(meta.ScopeDigest) != 64 || !workflow.ValidPagesPathPrefix(meta.PathPrefix) ||
 		!workflow.ValidPagesPublish(meta.Publish) || meta.Files < 1 || meta.Files > artifact.MaxFiles ||
-		meta.Bytes < 0 || meta.Bytes > MaxSiteBytes || meta.Attempt < 1 {
+		meta.Bytes < 0 || meta.Bytes > MaxSiteBytesCeiling || meta.Attempt < 1 {
 		return Deployment{}, fmt.Errorf("invalid pages deployment record %s", record.ID)
 	}
 	if scope != "" && meta.ScopeDigest != ScopeDigest(scope) {
@@ -614,7 +625,7 @@ func Open(ctx context.Context, store storage.Store, deployment Deployment) (*Sit
 		name := file.Name
 		if !fs.ValidPath(name) || name == "." || strings.ContainsRune(name, '\\') || files[name] != nil ||
 			file.Mode().IsDir() || (file.Method != zip.Store && file.Method != zip.Deflate) ||
-			file.UncompressedSize64 > artifact.MaxFileBytes || total+file.UncompressedSize64 > MaxSiteBytes {
+			file.UncompressedSize64 > artifact.MaxFileBytes || total+file.UncompressedSize64 > MaxSiteBytesCeiling {
 			return nil, fmt.Errorf("invalid pages archive entry %q", name)
 		}
 		total += file.UncompressedSize64

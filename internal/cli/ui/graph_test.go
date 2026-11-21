@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -491,6 +492,163 @@ func TestRunWindowKeepsActiveWorkVisibleAboveManyPendingJobs(t *testing.T) {
 	}
 }
 
+// referenceRunLines formats the whole run before applying the live viewport.
+func referenceRunLines(graph *runGraph, reporter *Reporter, final bool) []string {
+	width := graph.nameWidth()
+	var lines []string
+	active := -1
+	for _, row := range graph.expandedRows() {
+		job := row.job
+		if job == nil {
+			continue
+		}
+		if !final && active < 0 && job.status == string(engine.StatusRunning) {
+			active = len(lines)
+		}
+		if row.nested != nil {
+			lines = append(lines, graph.nestedLine(reporter, *row.nested, final, true))
+		} else {
+			line := reporter.jobIcon(job.status, job.allowFailure) + "  " +
+				fmt.Sprintf("%-*s  %s", width, safeInline(job.id), graph.jobState(job))
+			if job.description != "" {
+				line += " · " + safeInline(job.description)
+			}
+			lines = append(lines, line)
+		}
+		var tail *jobView
+		if !final || job.status == string(engine.StatusFailed) {
+			for _, view := range reporter.jobs {
+				if view.identity.RunID == job.run.runID && view.identity.JobID == job.id &&
+					(tail == nil || view.identity.Attempt > tail.identity.Attempt) {
+					tail = view
+				}
+			}
+		}
+		var output []string
+		if tail != nil {
+			output = append(output, tail.lines...)
+			if len(tail.current) > 0 {
+				output = append(output, tail.currentLine())
+			}
+			output = output[max(0, len(output)-jobTailLines):]
+		}
+		if final && job.status == string(engine.StatusFailed) {
+			for _, warning := range job.warnings {
+				output = append(output, reporter.severityIcon(workflow.SeverityWarning)+" warning: "+safeInline(warning))
+			}
+		}
+		if final && job.status != string(engine.StatusSuccess) {
+			for _, id := range reporter.jobLogs[logKey(job.run.runID, job.id)] {
+				output = append(output, "log: nod log show "+shortID(id))
+			}
+		}
+		indent := "   "
+		if row.nested != nil {
+			indent = strings.Repeat(" ", len([]rune(row.nested.prefix))) + indent
+		}
+		for _, text := range output {
+			lines = append(lines, indent+text)
+		}
+	}
+	if !final {
+		limit := max(1, reporter.windowLines()-2)
+		if len(lines) > limit {
+			start := min(max(0, active), len(lines)-limit)
+			lines = lines[start : start+limit]
+		}
+	}
+	return lines
+}
+
+func TestRunLinesMatchesFullRenderAndClipping(t *testing.T) {
+	grandchild := &engine.PlanSnapshot{Jobs: []engine.JobSnapshot{{ID: "same"}}}
+	child := &engine.PlanSnapshot{Jobs: []engine.JobSnapshot{
+		{ID: "same", Child: grandchild}, {ID: "child-last"},
+	}}
+	graph := graphForPlan(engine.PlanSnapshot{Jobs: []engine.JobSnapshot{
+		{ID: "same", Description: "parent\x1b[31m"},
+		{ID: "trigger", Child: child, Dependencies: []workflow.Dependency{{JobID: "same"}}},
+		{ID: "last"},
+	}})
+	graph.runID = "parent"
+	childGraph := graph.jobs["trigger"].child
+	childGraph.runID = "child"
+	childGraph.jobs["same"].child.runID = "grandchild"
+	childGraph.jobs["same"].warnings = []string{"warning\x1b[31m"}
+	reporter := &Reporter{
+		jobs: map[string]*jobView{
+			"parent-old": {identity: engine.JobIdentity{RunID: "parent", JobID: "same", Attempt: 1}, lines: []string{"old"}},
+			"parent-new": {identity: engine.JobIdentity{RunID: "parent", JobID: "same", Attempt: 3}, lines: []string{"one", "two", "three", "four", "five", "six"}, current: []byte("partial"), lineTruncated: true},
+			"child":      {identity: engine.JobIdentity{RunID: "child", JobID: "same", Attempt: 2}, lines: []string{"child output"}},
+			"grandchild": {identity: engine.JobIdentity{RunID: "grandchild", JobID: "same", Attempt: 1}, current: []byte("grandchild output")},
+			"last":       {identity: engine.JobIdentity{RunID: "parent", JobID: "last", Attempt: 1}, lines: []string{"last output"}},
+			"unrelated":  {identity: engine.JobIdentity{RunID: "other", JobID: "same", Attempt: 9}, lines: []string{"wrong run"}},
+		},
+		jobLogs: map[string][]string{
+			logKey("child", "same"):  {"first-log-id", "second-log-id"},
+			logKey("parent", "last"): {"last-log-id"},
+		},
+	}
+	jobs := []*graphJob{graph.jobs["same"], graph.jobs["trigger"], childGraph.jobs["same"],
+		childGraph.jobs["same"].child.jobs["same"], childGraph.jobs["child-last"], graph.jobs["last"]}
+	for _, active := range []int{-1, 0, 2, 3, 5} {
+		for _, job := range jobs {
+			job.status = string(engine.StatusPending)
+		}
+		childGraph.jobs["same"].status = string(engine.StatusFailed)
+		graph.jobs["last"].status = string(engine.StatusFailed)
+		if active >= 0 {
+			jobs[active].status = string(engine.StatusRunning)
+		}
+		for _, color := range []bool{false, true} {
+			reporter.color = color
+			for _, height := range []int{0, 3, 5, 8, 12, 100} {
+				reporter.options.WindowLines = height
+				for _, final := range []bool{false, true} {
+					got := graph.runLines(reporter, final)
+					want := referenceRunLines(graph, reporter, final)
+					if !reflect.DeepEqual(got, want) {
+						t.Fatalf("active=%d color=%t height=%d final=%t\ngot:  %q\nwant: %q", active, color, height, final, got, want)
+					}
+				}
+			}
+		}
+	}
+	if got := graphForPlan(engine.PlanSnapshot{}).runLines(reporter, false); got != nil {
+		t.Fatalf("empty run = %q, want nil", got)
+	}
+}
+
+func BenchmarkRunLinesLargeWorkflow(b *testing.B) {
+	const size = 1000
+	jobs := make([]workflow.Job, 0, size)
+	reporter := &Reporter{options: Options{WindowLines: 12}, jobs: make(map[string]*jobView)}
+	for i := 0; i < size; i++ {
+		id := fmt.Sprintf("job-%04d", i)
+		jobs = append(jobs, workflow.Job{ID: id})
+		reporter.jobs[id] = &jobView{identity: engine.JobIdentity{JobID: id, Attempt: 1}, lines: []string{"output"}}
+	}
+	graph := graphForJobs(jobs)
+	graph.cacheDescendants()
+	graph.jobs["job-0999"].status = string(engine.StatusRunning)
+	for _, bench := range []struct {
+		name string
+		run  func(*runGraph, *Reporter, bool) []string
+	}{
+		{"visible", (*runGraph).runLines},
+		{"full-render-reference", referenceRunLines},
+	} {
+		b.Run(bench.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				if len(bench.run(graph, reporter, false)) == 0 {
+					b.Fatal("empty run")
+				}
+			}
+		})
+	}
+}
+
 func TestSuccessfulJobClearsOnlyItsOutputWhileOtherJobsRun(t *testing.T) {
 	reporter, err := newReporter(Options{Terminal: true, NoColor: true}, func(io.Writer) (bool, func() error, error) {
 		return true, nil, nil
@@ -789,7 +947,7 @@ func TestRunSummaryShowsFailedAttemptWarnings(t *testing.T) {
 					{JobID: "build", Status: engine.StatusFailed, Attempts: []engine.AttemptResult{{Number: 1}, {Number: 2}}},
 					{JobID: "other", Status: engine.StatusSuccess, Attempts: []engine.AttemptResult{{Number: 1}}},
 				}},
-				Diagnostics: []workflow.Diagnostic{{Severity: workflow.SeverityWarning, Code: "run.warning", JobID: "build", Message: message}},
+				Diagnostics: []workflow.Diagnostic{{Severity: workflow.SeverityWarning, Code: "run.warning", JobID: "build", Message: message + "\x1b[31m"}},
 			}); err != nil {
 				t.Fatal(err)
 			}
@@ -800,10 +958,144 @@ func TestRunSummaryShowsFailedAttemptWarnings(t *testing.T) {
 				strings.Contains(summary, "\x1b") {
 				t.Fatalf("unexpected summary:\n%s", summary)
 			}
-			if !strings.Contains(stderr.String(), "warning [run.warning] (build): "+message) {
-				t.Fatalf("original diagnostic missing: %q", stderr.String())
+			if strings.Contains(stderr.String(), "[run.warning] (build): "+message) {
+				t.Fatalf("diagnostic duplicated the summary warning: %q", stderr.String())
 			}
 		})
+	}
+}
+
+func TestRunSummaryDeduplicatesOnlyDisplayedWarnings(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	reporter, err := New(Options{Stdout: &stdout, Stderr: &stderr, Quiet: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reporter.Close()
+	if err := reporter.SetPlan(graphPlan(t, workflow.Job{ID: "build"}, workflow.Job{ID: "other"})); err != nil {
+		t.Fatal(err)
+	}
+	const repeated = "repeated warning"
+	for _, event := range []engine.Event{
+		{Type: engine.EventRunStarted, RunID: "run"},
+		{Type: engine.EventJobStarted, RunID: "run", JobID: "build", Attempt: 1},
+		{Type: engine.EventWarning, RunID: "run", JobID: "build", Attempt: 1, Message: repeated},
+		{Type: engine.EventWarning, RunID: "run", JobID: "build", Attempt: 1, Message: "earlier warning"},
+		{Type: engine.EventJobAttemptFinished, RunID: "run", JobID: "build", Attempt: 1, Status: engine.StatusFailed},
+		{Type: engine.EventJobStarted, RunID: "run", JobID: "build", Attempt: 2},
+		{Type: engine.EventWarning, RunID: "run", JobID: "build", Attempt: 2, Message: repeated},
+		{Type: engine.EventJobFinished, RunID: "run", JobID: "build", Attempt: 2, Status: engine.StatusFailed},
+		{Type: engine.EventJobStarted, RunID: "run", JobID: "other", Attempt: 1},
+		{Type: engine.EventWarning, RunID: "run", JobID: "other", Attempt: 1, Message: "successful warning"},
+		{Type: engine.EventJobFinished, RunID: "run", JobID: "other", Attempt: 1, Status: engine.StatusSuccess},
+	} {
+		if err := reporter.Emit(context.Background(), event); err != nil {
+			t.Fatal(err)
+		}
+	}
+	warning := func(job, message string) workflow.Diagnostic {
+		return workflow.Diagnostic{Severity: workflow.SeverityWarning, Code: "run.warning", JobID: job, Message: message}
+	}
+	diagnostics := []workflow.Diagnostic{
+		warning("build", repeated),
+		warning("build", "earlier warning"),
+		warning("build", repeated),
+		warning("other", "successful warning"),
+		warning("build", "warning without event"),
+		warning("", "run-wide warning"),
+		{Severity: workflow.SeverityWarning, Code: "plan.warning", JobID: "build", Message: repeated},
+	}
+	if err := reporter.Finish(Outcome{
+		Data: engine.RunResult{ID: "run", Outcome: engine.OutcomeFailed, Jobs: []engine.JobRunResult{
+			{JobID: "build", Status: engine.StatusFailed, Attempts: []engine.AttemptResult{{Number: 1}, {Number: 2}}},
+			{JobID: "other", Status: engine.StatusSuccess, Attempts: []engine.AttemptResult{{Number: 1}}},
+		}},
+		Diagnostics: diagnostics,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(stdout.String(), "! warning: "+repeated) != 1 ||
+		strings.Count(stderr.String(), "[run.warning] (build): "+repeated) != 1 {
+		t.Fatalf("repeated warnings: stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
+	for _, message := range []string{"earlier warning", "successful warning", "warning without event", "run-wide warning", "[plan.warning] (build): " + repeated} {
+		if !strings.Contains(stderr.String(), message) {
+			t.Errorf("missing diagnostic %q in %q", message, stderr.String())
+		}
+	}
+}
+
+func TestRunWarningWithoutSummaryRemainsDiagnostic(t *testing.T) {
+	for _, withGraph := range []bool{false, true} {
+		t.Run(fmt.Sprintf("graph=%v", withGraph), func(t *testing.T) {
+			var stderr bytes.Buffer
+			reporter, err := New(Options{Stderr: &stderr})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reporter.Close()
+			if withGraph {
+				if err := reporter.SetPlan(graphPlan(t, workflow.Job{ID: "build"})); err != nil {
+					t.Fatal(err)
+				}
+			}
+			diagnostic := workflow.Diagnostic{Severity: workflow.SeverityWarning, Code: "run.warning", JobID: "build", Message: "warning"}
+			if err := reporter.Finish(Outcome{
+				Data: engine.RunResult{ID: "run", Jobs: []engine.JobRunResult{
+					{JobID: "build", Status: engine.StatusFailed, Attempts: []engine.AttemptResult{{Number: 1}}},
+				}},
+				Diagnostics: []workflow.Diagnostic{diagnostic},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(stderr.String(), "[run.warning] (build): warning") {
+				t.Fatalf("warning lost without a matching summary event: %q", stderr.String())
+			}
+		})
+	}
+}
+
+func TestChildWarningDoesNotSuppressParentDiagnostic(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	reporter, err := New(Options{Stdout: &stdout, Stderr: &stderr})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reporter.Close()
+	reporter.graph = graphForPlan(engine.PlanSnapshot{Jobs: []engine.JobSnapshot{
+		{ID: "same"},
+		{ID: "trigger", Child: &engine.PlanSnapshot{Jobs: []engine.JobSnapshot{{ID: "same"}}}},
+	}})
+	for _, event := range []engine.Event{
+		{Type: engine.EventRunStarted, RunID: "parent"},
+		{Type: engine.EventJobStarted, RunID: "parent", JobID: "same", Attempt: 1},
+		{Type: engine.EventJobFinished, RunID: "parent", JobID: "same", Attempt: 1, Status: engine.StatusFailed},
+		{Type: engine.EventRunStarted, RunID: "child", ParentRunID: "parent", ParentJobID: "trigger"},
+		{Type: engine.EventJobStarted, RunID: "child", ParentRunID: "parent", ParentJobID: "trigger", JobID: "same", Attempt: 1},
+		{Type: engine.EventWarning, RunID: "child", ParentRunID: "parent", ParentJobID: "trigger", JobID: "same", Attempt: 1, Message: "warning"},
+		{Type: engine.EventJobFinished, RunID: "child", ParentRunID: "parent", ParentJobID: "trigger", JobID: "same", Attempt: 1, Status: engine.StatusFailed},
+	} {
+		if err := reporter.Emit(context.Background(), event); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := reporter.Finish(Outcome{
+		Data: engine.RunResult{
+			ID: "parent",
+			Jobs: []engine.JobRunResult{
+				{JobID: "same", Status: engine.StatusFailed, Attempts: []engine.AttemptResult{{Number: 1}}},
+				{JobID: "trigger", Status: engine.StatusFailed},
+			},
+			Children: []engine.RunResult{{ID: "child", ParentRunID: "parent", ParentJobID: "trigger",
+				Jobs: []engine.JobRunResult{{JobID: "same", Status: engine.StatusFailed, Attempts: []engine.AttemptResult{{Number: 1}}}}}},
+		},
+		Diagnostics: []workflow.Diagnostic{{Severity: workflow.SeverityWarning, Code: "run.warning", JobID: "same", Message: "warning"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(stdout.String(), "! warning: warning") ||
+		!strings.Contains(stderr.String(), "[run.warning] (same): warning") {
+		t.Fatalf("child warning confused with parent diagnostic: stdout=%q stderr=%q", stdout.String(), stderr.String())
 	}
 }
 

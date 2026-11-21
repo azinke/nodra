@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/azinke/nodra/pkg/engine"
 	"github.com/azinke/nodra/pkg/workflow"
@@ -20,6 +21,8 @@ func TestFormatDiagnosticSourceLocation(t *testing.T) {
 		diagnostic workflow.Diagnostic
 		want       string
 	}{
+		{workflow.Diagnostic{Severity: workflow.SeverityWarning, Code: "run.warning", JobID: "job", Message: "warn"}, "[run.warning] (job): warn\n"},
+		{workflow.Diagnostic{Severity: workflow.SeverityWarning, JobID: "job", Source: "ci.yml", Line: 4, Message: "warn"}, "(job) ci.yml:4: warn\n"},
 		{workflow.Diagnostic{Severity: workflow.SeverityError, Code: "invalid", Message: "bad"}, "error [invalid]: bad\n"},
 		{workflow.Diagnostic{Severity: workflow.SeverityError, Code: "invalid", JobID: "job", Message: "bad", Source: "ci.yml", Line: 4, Column: 3}, "error [invalid] (job) ci.yml:4:3: bad\n"},
 		{workflow.Diagnostic{Severity: workflow.SeverityError, Message: "bad", Source: "ci.yml", Line: 4}, "error ci.yml:4: bad\n"},
@@ -68,7 +71,7 @@ func TestTextSeverityMarkers(t *testing.T) {
 			if err := reporter.Close(); err != nil {
 				t.Fatal(err)
 			}
-			want := test.warning + " warning [run.warning] (build): limit reached\n" +
+			want := test.warning + " [run.warning] (build): limit reached\n" +
 				test.err + " error: invalid\n" + test.err + " error: failed\n"
 			if got := stderr.String(); got != want {
 				t.Fatalf("stderr = %q, want %q", got, want)
@@ -122,6 +125,34 @@ func TestJSONOutputIsOneDocumentAndKeepsJobBytesOffStdout(t *testing.T) {
 	}
 	if strings.Contains(stderr.String(), "\x1b") {
 		t.Fatalf("JSON mode emitted terminal control sequences: %q", stderr.String())
+	}
+}
+
+func TestJSONRunWarningsRemainInDiagnostics(t *testing.T) {
+	var stdout bytes.Buffer
+	reporter, err := New(Options{Stdout: &stdout, Format: "json"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reporter.Close()
+	diagnostic := workflow.Diagnostic{Severity: workflow.SeverityWarning, Code: "run.warning", JobID: "build", Message: "warning"}
+	outcome := Outcome{
+		Data:        engine.RunResult{ID: "run", Diagnostics: []workflow.Diagnostic{diagnostic}},
+		Diagnostics: []workflow.Diagnostic{diagnostic},
+	}
+	if err := reporter.Finish(outcome); err != nil {
+		t.Fatal(err)
+	}
+	var decoded struct {
+		Data        engine.RunResult      `json:"data"`
+		Diagnostics []workflow.Diagnostic `json:"diagnostics"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if len(decoded.Diagnostics) != 1 || decoded.Diagnostics[0] != diagnostic ||
+		len(decoded.Data.Diagnostics) != 1 || decoded.Data.Diagnostics[0] != diagnostic {
+		t.Fatalf("JSON diagnostics changed: %#v", decoded)
 	}
 }
 
@@ -426,6 +457,98 @@ func TestTTYWindowAndFailureTailAreBoundedAndSanitized(t *testing.T) {
 	if !strings.Contains(stderr.String(), "\x1b[1A\r\x1b[2K") {
 		t.Fatalf("TTY window was not cleared between renders: %q", stderr.String())
 	}
+}
+
+func TestTTYCoalescesOutputAndUpdatesOnlyChangedRows(t *testing.T) {
+	var stderr bytes.Buffer
+	reporter := &Reporter{
+		options: Options{Stderr: &stderr, WindowLines: 12},
+		tty:     true,
+		jobs:    make(map[string]*jobView),
+	}
+	ctx := context.Background()
+	id := engine.JobIdentity{RunID: "r", JobID: "build", Attempt: 1}
+	if err := reporter.Emit(ctx, engine.Event{Type: engine.EventJobStarted, RunID: id.RunID, JobID: id.JobID, Attempt: id.Attempt}); err != nil {
+		t.Fatal(err)
+	}
+	output, err := reporter.Output(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stderr.Reset()
+	for i := 0; i < 100; i++ {
+		if _, err := io.WriteString(output.Stdout, "x"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if stderr.Len() != 0 || !reporter.pendingRender {
+		t.Fatalf("writes were not coalesced: %q", stderr.String())
+	}
+	reporter.render()
+	if !strings.Contains(stderr.String(), "  "+strings.Repeat("x", 74)+"...") {
+		t.Fatalf("coalesced output missing: %q", stderr.String())
+	}
+	stderr.Reset()
+	if _, err := io.WriteString(output.Stdout, "\nshort"); err != nil {
+		t.Fatal(err)
+	}
+	reporter.render()
+	stderr.Reset()
+	if _, err := io.WriteString(output.Stdout, "er"); err != nil {
+		t.Fatal(err)
+	}
+	reporter.render()
+	if got := stderr.String(); !strings.Contains(got, "shorter\x1b[K") || strings.Contains(got, "\x1b[2K") || strings.Contains(got, "build") {
+		t.Fatalf("changed row was not updated in place: %q", got)
+	}
+	stderr.Reset()
+	reporter.render()
+	if stderr.Len() != 0 {
+		t.Fatalf("unchanged frame was redrawn: %q", stderr.String())
+	}
+	reporter.jobs[jobKey(id)].current = []byte("short")
+	reporter.render()
+	if got := stderr.String(); !strings.Contains(got, "short\x1b[K") {
+		t.Fatalf("shorter row did not clear its previous suffix: %q", got)
+	}
+}
+
+func TestTTYCoalescedOutputReachesTerminalOnTick(t *testing.T) {
+	var stderr bytes.Buffer
+	reporter, err := newReporter(Options{Stderr: &stderr, Terminal: true, NoColor: true}, func(io.Writer) (bool, func() error, error) {
+		return true, nil, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := reporter.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	ctx := context.Background()
+	id := engine.JobIdentity{RunID: "r", JobID: "build", Attempt: 1}
+	if err := reporter.Emit(ctx, engine.Event{Type: engine.EventJobStarted, RunID: id.RunID, JobID: id.JobID, Attempt: id.Attempt}); err != nil {
+		t.Fatal(err)
+	}
+	output, err := reporter.Output(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(output.Stdout, "live output"); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		reporter.mu.Lock()
+		visible := strings.Contains(stderr.String(), "live output")
+		reporter.mu.Unlock()
+		if visible {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("coalesced output was not rendered by the animation tick")
 }
 
 func TestConcurrentWritesAndCloseLifecycle(t *testing.T) {

@@ -219,6 +219,28 @@ func TestGitLabPagesRunWithoutSiteWarnsOnce(t *testing.T) {
 	}
 }
 
+func TestGitLabPagesDeploymentWarningAppearsOnce(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "windows" {
+		t.Skip("artifact workspace capture requires Linux or Windows")
+	}
+	dir, _ := capabilityFixture(t, map[string]string{
+		".gitlab-ci.yml": `deploy-pages:
+  script:
+    - printf 'ordinary artifact\n' > report.txt
+  pages: true
+  artifacts:
+    paths: [report.txt]
+`,
+	})
+	code, stdout, stderr := logInvocation(t, dir, "run", "--frontend", "gitlab", "--file", ".gitlab-ci.yml",
+		"--no-git-context", "--pages", "--env", "PATH="+os.Getenv("PATH"))
+	if code != 1 || !strings.Contains(stdout, "deploy-pages") ||
+		strings.Count(stdout, "! warning: deploy Pages:") != 1 ||
+		strings.Contains(stderr, "[run.warning] (deploy-pages): deploy Pages:") {
+		t.Fatalf("run: code=%d stdout=%s stderr=%s", code, stdout, stderr)
+	}
+}
+
 func TestLocalPagesVariables(t *testing.T) {
 	tests := []struct {
 		value string

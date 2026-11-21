@@ -5,13 +5,15 @@
 
 == NAME
 
-nodra-artifact - extract and prune stored job-attempt artifacts.
+nodra-artifact - list, extract and prune stored job-attempt artifacts.
 
 == SYNOPSIS
 
 [source,text]
 ----
 nod artifact extract ATTEMPT-ID --output DIR [OPTIONS]
+nod artifact list
+nod artifact ls
 nod artifact prune [OPTIONS]
 ----
 
@@ -30,6 +32,13 @@ are preserved; no ZIP archive is involved. Existing files are rejected unless
 `--force` is supplied. Missing, expired, or corrupt artifacts fail explicitly.
 Attempt logs retain their artifact scope, so extraction works from another
 workspace without loading the original workflow, including child-pipeline jobs.
+
+=== list (alias: ls)
+
+Lists retained artifacts for the current workspace, newest job attempts first.
+Each row includes the attempt ID for use with `artifact extract`, job, attempt
+number, file count, and total uncompressed size. Artifacts that have expired or
+were not published are omitted.
 
 === prune
 
@@ -63,6 +72,13 @@ Extract a retained attempt's artifacts:
 [source,sh]
 ----
 nod artifact extract 1a2b3c4d --output ./artifacts
+----
+
+List retained artifacts in the current workspace:
+
+[source,sh]
+----
+nod artifact list
 ----
 
 Explicitly replace existing destination files:
