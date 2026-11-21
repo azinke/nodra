@@ -12,6 +12,8 @@ import (
 // of the current pipeline's ancestry so that needs:pipeline:job references
 // resolve to ancestor pipelines.
 type pipelineFrame struct {
+	jobs    []workflow.Job
+	baseIDs map[string]string
 	// runID is the engine run identity; empty when the caller supplied none.
 	runID string
 	// pipelineID is the CI_PIPELINE_ID exposed to the pipeline's jobs.

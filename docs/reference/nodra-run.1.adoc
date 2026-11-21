@@ -137,6 +137,37 @@ Set the maximum number of parallel jobs; `0` uses the available processor count
 `--approve` _JOB_::
 Explicitly approve a manual job by name; may be repeated.
 
+`--require-clean`::
+Before loading or executing the workflow, require a Git working tree with a
+committed `HEAD` and no staged, unstaged, or untracked non-ignored files.
+Checks cover the entire repository, including submodule changes, even when
+the workspace is a subdirectory. Every explicitly mapped
+`--project-workspace` checkout is checked as well.
++
+Ignored files are allowed. This is a preflight check, not a checkout or a
+read-only workspace: normal isolation and workspace-seed behavior remain
+unchanged, and jobs can generate files. It does not require a branch, so a
+clean detached `HEAD` is accepted. It works with either frontend and with
+`--mr`; omission preserves normal working-tree runs.
+
+`--supersession-ref` _REF_::
+Override the ref used for local new-commit coordination. Defaults to explicit
+GitLab context and then the checkout's ref. Resource-group scope still uses
+the canonical source project, not this ref.
+Outside Git, a context-only `--ref` without a commit remains available to rules
+and scripts but does not enable new-commit notifications. Explicit supersession
+options still require a complete ref/commit identity.
+
+`--supersession-commit` _COMMIT_::
+Override the commit used for local new-commit coordination. In Git it must
+resolve to a local commit object; outside Git, provide both ref and a full
+Git object ID. A pinned non-HEAD commit without a ref uses a detached scope.
+
+`--no-supersession`::
+Do not notify older runs of a newer commit in this invocation or its children.
+The invocation still honors its own new-commit cancellation policy and
+resource groups.
+
 `--retry`::
 Retry failed and manual jobs from the latest retained run matching this
 workspace, frontend, and workflow file. Successful jobs are reused, including

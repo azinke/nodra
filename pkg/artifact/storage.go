@@ -38,6 +38,7 @@ type entry struct {
 	Path       string         `json:"path"`
 	Size       int64          `json:"size"`
 	Executable bool           `json:"executable,omitempty"`
+	ReportOnly bool           `json:"report_only,omitempty"`
 	Record     storage.Record `json:"record"`
 }
 
@@ -48,9 +49,10 @@ type executableSnapshot interface {
 }
 
 type manifest struct {
-	Version        int     `json:"version"`
-	IdentityDigest string  `json:"identity_digest"`
-	Files          []entry `json:"files"`
+	Version        int      `json:"version"`
+	IdentityDigest string   `json:"identity_digest"`
+	Files          []entry  `json:"files"`
+	Metadata       Metadata `json:"metadata,omitempty"`
 }
 
 // Stored is an immutable indexed manifest backed exclusively by storage.Store.
@@ -86,14 +88,27 @@ func randomID() (string, error) {
 
 // Publish commits each bounded file and then the attempt manifest. Scope is
 // an explicit project namespace, not an authorization boundary. Failed
-// publications may leave records that expire after 24 hours and are reclaimed
-// by normal store pruning. An attempt can be published only once per scope.
+// publications may leave records reclaimed by normal store pruning. Publish
+// uses the local 24-hour default; PublishWorkspace accepts explicit retention
+// through Output. An attempt can be published only once per scope.
 func Publish(ctx context.Context, store storage.Store, scope string, snapshot Snapshot) (Stored, error) {
 	if ctx == nil || store == nil || snapshot == nil {
 		return Stored{}, errors.New("artifact publication requires context, store and snapshot")
 	}
 	modes, _ := snapshot.(executableSnapshot)
-	return publish(ctx, store, scope, snapshot.Identity(), snapshot.Paths(), CeilingLimits(), func(path string, destination io.Writer, limit int64) (int64, [32]byte, bool, error) {
+	metadata := Metadata{}
+	if stored, ok := snapshot.(interface{ Metadata() Metadata }); ok {
+		metadata = stored.Metadata()
+	}
+	reportOnly := make(map[string]bool)
+	if source, ok := snapshot.(interface{ Downloadable(string) bool }); ok {
+		for _, name := range snapshot.Paths() {
+			if !source.Downloadable(name) {
+				reportOnly[name] = true
+			}
+		}
+	}
+	return publish(ctx, store, scope, snapshot.Identity(), snapshot.Paths(), CeilingLimits(), metadata, nil, reportOnly, func(path string, destination io.Writer, limit int64) (int64, [32]byte, bool, error) {
 		size, ok := snapshot.Size(path)
 		digest, hasDigest := snapshot.Digest(path)
 		if !ok || !hasDigest || size < 0 {
@@ -134,28 +149,56 @@ func PublishWorkspace(ctx context.Context, store storage.Store, scope, workspace
 			resultErr = errors.Join(resultErr, err)
 		}
 	}()
-	return publish(ctx, store, scope, id, paths, limits, func(path string, destination io.Writer, limit int64) (int64, [32]byte, bool, error) {
+	return publish(ctx, store, scope, id, paths, limits, output.metadata, output.expireIn, output.reportOnly, func(path string, destination io.Writer, limit int64) (int64, [32]byte, bool, error) {
 		return root.capture(ctx, path, destination, limit)
 	})
 }
 
-func publish(ctx context.Context, store storage.Store, scope string, id Identity, paths []string, limits Limits, copyFile func(string, io.Writer, int64) (int64, [32]byte, bool, error)) (Stored, error) {
+func publish(ctx context.Context, store storage.Store, scope string, id Identity, paths []string, limits Limits, metadata Metadata, expireIn *time.Duration, reportOnly map[string]bool, copyFile func(string, io.Writer, int64) (int64, [32]byte, bool, error)) (Stored, error) {
 	if ctx == nil || store == nil || !validScope(scope) || id.validate() != nil {
 		return Stored{}, errors.New("artifact publication requires a valid scope, identity, context and store")
 	}
 	if _, err := NewOutput(paths, OnSuccess); err != nil {
 		return Stored{}, err
 	}
+	if err := metadata.Validate(); err != nil {
+		return Stored{}, err
+	}
+	selected := make(map[string]bool, len(paths))
+	for _, name := range paths {
+		selected[name] = true
+	}
+	for _, report := range metadata.Reports {
+		for _, name := range report.Paths {
+			if err := validatePath(name); err != nil {
+				return Stored{}, err
+			}
+			if !selected[name] {
+				return Stored{}, errors.New("artifact report refers to an absent file")
+			}
+		}
+	}
 	if len(paths) > limits.Files {
 		return Stored{}, &LimitError{Kind: LimitFiles, Limit: int64(limits.Files),
 			Detail: fmt.Sprintf("%d files exceed the limit of %d files", len(paths), limits.Files)}
 	}
-	now := time.Now().UTC()
-	expires := now.Add(retention)
-	if err := checkManifestSize(scope, id, paths, now, expires); err != nil {
+	now := storeNow(store).UTC()
+	duration := retention
+	if expireIn != nil {
+		duration = *expireIn
+	}
+	if duration < 0 {
+		return Stored{}, errors.New("artifact expiration must be non-negative")
+	}
+	var expires time.Time
+	if duration > 0 {
+		expires = now.Add(duration)
+	}
+	retain := duration == 0
+	if err := checkManifestSize(scope, id, paths, now, expires, metadata); err != nil {
 		return Stored{}, err
 	}
-	m := manifest{Version: 1, IdentityDigest: manifestID(scope, id), Files: make([]entry, 0, len(paths))}
+	m := manifest{Version: 1, IdentityDigest: manifestID(scope, id), Files: make([]entry, 0, len(paths)), Metadata: metadata.Clone()}
 	var total int64
 	for _, path := range paths {
 		if err := ctx.Err(); err != nil {
@@ -190,7 +233,7 @@ func publish(ctx context.Context, store storage.Store, scope string, id Identity
 		}
 		var record storage.Record
 		if copyErr == nil {
-			record, copyErr = writer.Commit(storage.Record{Version: 1, Kind: fileKind, ID: fileID, Created: now, Expires: expires})
+			record, copyErr = writer.Commit(storage.Record{Version: 1, Kind: fileKind, ID: fileID, Created: now, Expires: expires, Retain: retain})
 			if copyErr == nil && record.Blob != hex.EncodeToString(digest[:]) {
 				copyErr = errors.New("storage returned an incorrect artifact digest")
 			}
@@ -199,7 +242,7 @@ func publish(ctx context.Context, store storage.Store, scope string, id Identity
 			return Stored{}, err
 		}
 		total += size
-		m.Files = append(m.Files, entry{Path: path, Size: size, Executable: executable, Record: record})
+		m.Files = append(m.Files, entry{Path: path, Size: size, Executable: executable, ReportOnly: reportOnly[path], Record: record})
 	}
 	data, err := json.Marshal(m)
 	if err != nil || len(data) > maxManifest {
@@ -208,7 +251,7 @@ func publish(ctx context.Context, store storage.Store, scope string, id Identity
 	if err := ctx.Err(); err != nil {
 		return Stored{}, err
 	}
-	_, err = storage.Publish(store, storage.Record{Version: 1, Kind: manifestKind, ID: m.IdentityDigest, Created: now, Expires: expires}, bytes.NewReader(data))
+	_, err = storage.Publish(store, storage.Record{Version: 1, Kind: manifestKind, ID: m.IdentityDigest, Created: now, Expires: expires, Retain: retain}, bytes.NewReader(data))
 	if err != nil {
 		return Stored{}, err
 	}
@@ -217,11 +260,11 @@ func publish(ctx context.Context, store storage.Store, scope string, id Identity
 
 // checkManifestSize rejects path lists whose manifest could exceed its size
 // limit before any file is stored, using the largest possible entries.
-func checkManifestSize(scope string, id Identity, paths []string, now, expires time.Time) error {
+func checkManifestSize(scope string, id Identity, paths []string, now, expires time.Time, metadata Metadata) error {
 	digest := strings.Repeat("f", 64)
-	m := manifest{Version: 1, IdentityDigest: manifestID(scope, id), Files: make([]entry, len(paths))}
+	m := manifest{Version: 1, IdentityDigest: manifestID(scope, id), Files: make([]entry, len(paths)), Metadata: metadata}
 	for i, path := range paths {
-		m.Files[i] = entry{Path: path, Size: MaxTotalBytes, Executable: true, Record: storage.Record{
+		m.Files[i] = entry{Path: path, Size: MaxTotalBytes, Executable: true, ReportOnly: true, Record: storage.Record{
 			Version: 1, Kind: fileKind, ID: digest, Blob: digest, Revision: digest, Created: now, Expires: expires,
 		}}
 	}
@@ -242,7 +285,7 @@ func Load(ctx context.Context, store storage.Store, scope string, id Identity) (
 		return Stored{}, err
 	}
 	digest := manifestID(scope, id)
-	record, err := store.Lookup(manifestKind, digest, time.Now())
+	record, err := store.Lookup(manifestKind, digest, storeNow(store))
 	if err != nil {
 		return Stored{}, err
 	}
@@ -259,6 +302,9 @@ func Load(ctx context.Context, store storage.Store, scope string, id Identity) (
 	var extra any
 	if decoder.Decode(&extra) != io.EOF || m.Version != 1 || m.IdentityDigest != digest {
 		return Stored{}, errors.New("invalid artifact manifest identity or encoding")
+	}
+	if err := m.Metadata.Validate(); err != nil {
+		return Stored{}, fmt.Errorf("invalid artifact metadata: %w", err)
 	}
 	paths := make([]string, 0, len(m.Files))
 	ids := make(map[string]bool, len(m.Files))
@@ -277,7 +323,25 @@ func Load(ctx context.Context, store storage.Store, scope string, id Identity) (
 	if _, err := NewOutput(paths, OnSuccess); err != nil {
 		return Stored{}, err
 	}
+	selected := make(map[string]bool, len(paths))
+	for _, name := range paths {
+		selected[name] = true
+	}
+	for _, report := range m.Metadata.Reports {
+		for _, name := range report.Paths {
+			if !selected[name] {
+				return Stored{}, errors.New("artifact report refers to an absent file")
+			}
+		}
+	}
 	return newStored(store, id, m), nil
+}
+
+func storeNow(store storage.Store) time.Time {
+	if clock, ok := store.(interface{ Now() time.Time }); ok {
+		return clock.Now()
+	}
+	return time.Now()
 }
 
 func newStored(store storage.Store, id Identity, m manifest) Stored {
@@ -301,6 +365,15 @@ func validDigest(value string) bool {
 }
 
 func (s Stored) Identity() Identity { return s.identity }
+
+func (s Stored) Metadata() Metadata { return s.manifest.Metadata.Clone() }
+
+// Downloadable reports whether name belongs to the downstream artifact archive.
+// Report-only files remain accessible through Paths, Copy and Extract.
+func (s Stored) Downloadable(name string) bool {
+	index, ok := s.byPath[name]
+	return ok && !s.manifest.Files[index].ReportOnly
+}
 
 func (s Stored) Size(name string) (int64, bool) {
 	index, ok := s.byPath[name]

@@ -24,6 +24,8 @@ type LoadRequest struct {
 	Predefined map[string]string
 	// Inputs supplies typed source inputs to frontends.
 	Inputs map[string]any
+	// JobInputs supplies explicitly typed per-job input overrides.
+	JobInputs map[string]map[string]any
 	// Context contains explicit repository and event data required by source
 	// frontends to evaluate repository-dependent conditions.
 	Context InvocationContext
@@ -51,4 +53,5 @@ type LoadResult struct {
 	Workflow    workflow.Workflow
 	Diagnostics []workflow.Diagnostic
 	Sources     []Source
+	ChildLoader ChildLoader
 }

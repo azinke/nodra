@@ -1,4 +1,4 @@
-= Building the Nodra manual
+= Nodra
 
 The AsciiDoc files in `docs/reference/` are the source for both the website
 and Unix manpages. Install Asciidoctor, then run these commands from the

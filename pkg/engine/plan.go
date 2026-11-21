@@ -30,6 +30,7 @@ type PlannedJob struct {
 	candidates    []string
 	overridden    bool
 	child         *Plan
+	childRequest  PlanRequest
 	job           workflow.Job
 	backend       string
 	grants        map[string]secret.Ref
@@ -58,11 +59,12 @@ type PlanResult struct {
 }
 
 type Plan struct {
-	identity  string
-	name      string
-	variables []workflow.VariableDefinition
-	policies  workflow.Policies
-	jobs      []PlannedJob
+	diagnostics []workflow.Diagnostic
+	identity    string
+	name        string
+	variables   []workflow.VariableDefinition
+	policies    workflow.Policies
+	jobs        []PlannedJob
 }
 
 func (plan *Plan) Name() string {
@@ -92,7 +94,7 @@ func (plan *Plan) Jobs() []PlannedJob {
 	}
 	jobs := make([]PlannedJob, len(plan.jobs))
 	for i, job := range plan.jobs {
-		jobs[i] = PlannedJob{job: cloneWorkflowJob(job.job), backend: job.backend, runner: job.runner, candidates: append([]string(nil), job.candidates...), overridden: job.overridden, child: job.child, grants: cloneGrants(job.grants), blockedReason: job.blockedReason}
+		jobs[i] = PlannedJob{job: cloneWorkflowJob(job.job), backend: job.backend, runner: job.runner, candidates: append([]string(nil), job.candidates...), overridden: job.overridden, child: job.child, childRequest: job.childRequest, grants: cloneGrants(job.grants), blockedReason: job.blockedReason}
 	}
 	return jobs
 }

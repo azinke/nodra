@@ -64,7 +64,6 @@ func TestTriggerRejectsIgnoredOperationalFields(t *testing.T) {
 		func(job *Job) { job.Action.Dir = "ignored" },
 		func(job *Job) { job.Tags = []string{"ignored"} },
 		func(job *Job) { job.Coverage = "[0-9]+" },
-		func(job *Job) { job.ResourceGroup = "ancestor" },
 	} {
 		job := Job{ID: "parent", Trigger: &Trigger{Workflow: &child}}
 		modify(&job)

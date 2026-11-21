@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"path/filepath"
 	"sort"
 	"strings"
 
@@ -17,6 +18,10 @@ const (
 )
 
 type pipelineCompiler struct {
+	projects    map[string]ProjectWorkspace
+	history     GitHistory
+	deferred    *childLoader
+	jobInputs   map[string]map[string]any
 	loader      *sourceLoader
 	files       fs.FS
 	shell       string
@@ -59,8 +64,9 @@ func (compiler *pipelineCompiler) compile(config map[string]any, variables map[s
 		return mark
 	}
 	metadata.predefined = compiler.predefined
-	metadata.trigger = func(name string, raw any, _ map[string]string, yamlVariables, pipelineVariables map[string]string) (*workflow.Trigger, error) {
-		return compiler.loadChild(name, raw, yamlVariables, pipelineVariables, invocation, locate(name).file)
+	metadata.jobInputs = compiler.jobInputs
+	metadata.trigger = func(name string, raw any, env map[string]string, yamlVariables, pipelineVariables map[string]string) (*workflow.Trigger, error) {
+		return compiler.loadChild(name, raw, env, yamlVariables, pipelineVariables, invocation, locate(name).file)
 	}
 	metadata.upstream = func(consumer string, reference need) (workflow.UpstreamProducer, error) {
 		return compiler.resolveUpstream(consumer, reference, locate(consumer))
@@ -70,6 +76,8 @@ func (compiler *pipelineCompiler) compile(config map[string]any, variables map[s
 		compiler.loader.repositoryIndex, &compiler.loader.globChecks, compiler.shell, &metadata,
 	)
 	diagnostics = append(metadata.warnings, diagnostics...)
+	frame.jobs, frame.baseIDs = jobs, metadata.baseIDs
+	diagnostics = append(diagnostics, checkChildSources(jobs)...)
 	attachSourceMarks(diagnostics, origins, origin)
 	if !hasDiagnosticErrors(diagnostics) {
 		// Located at their consumers in descendant sources, not here.
@@ -99,7 +107,7 @@ func (compiler *pipelineCompiler) compile(config map[string]any, variables map[s
 	return graph, diagnostics, nil
 }
 
-func (compiler *pipelineCompiler) loadChild(trigger string, raw any, yamlVariables, pipelineVariables map[string]string, invocation engine.InvocationContext, origin string) (*workflow.Trigger, error) {
+func (compiler *pipelineCompiler) loadChild(trigger string, raw any, environment, yamlVariables, pipelineVariables map[string]string, invocation engine.InvocationContext, origin string) (*workflow.Trigger, error) {
 	if err := compiler.loader.ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -107,8 +115,29 @@ func (compiler *pipelineCompiler) loadChild(trigger string, raw any, yamlVariabl
 	if err != nil {
 		return nil, err
 	}
+	parentJobInputs := compiler.jobInputs
+	compiler.jobInputs = nil
+	defer func() { compiler.jobInputs = parentJobInputs }()
 	if compiler.depth >= maxChildDepth || compiler.children >= maxChildPipelines {
 		return nil, errors.New("local child pipelines exceed the limit of 8 levels or 128 pipelines")
+	}
+	workspace := ""
+	if spec.Project != "" {
+		spec.Project, err = expandStringBounded(spec.Project, environment)
+		if err != nil {
+			return nil, err
+		}
+		spec.Branch, err = expandStringBounded(spec.Branch, environment)
+		if err != nil {
+			return nil, err
+		}
+		project, restore, err := compiler.useProject(spec.Project, spec.Branch)
+		if err != nil {
+			return nil, err
+		}
+		defer restore()
+		workspace = spec.Project
+		origin = filepath.Join(project.Directory, ".gitlab-ci.yml")
 	}
 	forwarded := make(map[string]string)
 	if spec.YAMLVariables {
@@ -124,6 +153,9 @@ func (compiler *pipelineCompiler) loadChild(trigger string, raw any, yamlVariabl
 	delete(forwarded, "CI_JOB_NAME")
 	delete(forwarded, "CI_JOB_STAGE")
 	forwarded["CI_PIPELINE_SOURCE"] = "parent_pipeline"
+	if workspace != "" {
+		forwarded["CI_PIPELINE_SOURCE"] = "pipeline"
+	}
 	var runID string
 	if compiler.pipelineIDs {
 		runID, err = engine.NewRunID()
@@ -135,7 +167,11 @@ func (compiler *pipelineCompiler) loadChild(trigger string, raw any, yamlVariabl
 			forwarded["CI_PIPELINE_ID"] = runID
 		}
 	}
-	invocation.Event = "parent_pipeline"
+	invocation.Event = forwarded["CI_PIPELINE_SOURCE"]
+	if workspace != "" {
+		invocation.Ref = compiler.projects[workspace].Predefined["CI_COMMIT_REF_NAME"]
+		invocation.ChangedPaths, invocation.ChangesByRef = nil, nil
+	}
 	childVariables := gitLabVariables(forwarded, invocation)
 	childVariables["CI_PROJECT_DIR"] = workflow.WorkspacePlaceholder
 	previousOrigins, previousVariables, previousInvocation := compiler.loader.origins, compiler.loader.variables, compiler.loader.invocation
@@ -146,7 +182,19 @@ func (compiler *pipelineCompiler) loadChild(trigger string, raw any, yamlVariabl
 	defer func() {
 		compiler.loader.origins, compiler.loader.variables, compiler.loader.invocation = previousOrigins, previousVariables, previousInvocation
 	}()
-	config, err := compiler.loader.loadPipelineIncludes(spec.Includes, origin)
+	if artifacts := childSourceArtifacts(spec.Includes); len(artifacts) > 0 {
+		if compiler.deferred == nil {
+			compiler.deferred = newChildLoader()
+		}
+		source := compiler.deferred.register(compiler, trigger, spec, forwarded, invocation, origin, artifacts)
+		return &workflow.Trigger{Source: &source, Strategy: spec.Strategy, RunID: runID, Workspace: workspace}, nil
+	}
+	var config map[string]any
+	if workspace != "" {
+		config, err = compiler.loader.load(origin, spec.Inputs)
+	} else {
+		config, err = compiler.loader.loadPipelineIncludes(spec.Includes, origin)
+	}
 	if err != nil {
 		var invalid configError
 		if !errors.As(err, &invalid) && compiler.sourceErr == nil {
@@ -181,7 +229,7 @@ func (compiler *pipelineCompiler) loadChild(trigger string, raw any, yamlVariabl
 		}
 		return nil, fmt.Errorf("local child pipeline is invalid: %s", subject)
 	}
-	return &workflow.Trigger{Workflow: &graph, Strategy: spec.Strategy, RunID: runID}, nil
+	return &workflow.Trigger{Workflow: &graph, Strategy: spec.Strategy, RunID: runID, Workspace: workspace}, nil
 }
 
 func hasDiagnosticErrors(diagnostics []workflow.Diagnostic) bool {

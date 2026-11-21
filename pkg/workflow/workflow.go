@@ -84,9 +84,14 @@ type Command struct {
 // Service describes an auxiliary container. Aliases are its effective
 // hostnames; Variables override the job environment for this service only.
 type Service struct {
-	Image     string            `json:"image"`
-	Aliases   []string          `json:"aliases,omitempty"`
-	Variables map[string]string `json:"variables,omitempty"`
+	Image      string            `json:"image"`
+	Aliases    []string          `json:"aliases,omitempty"`
+	Variables  map[string]string `json:"variables,omitempty"`
+	Command    []string          `json:"command,omitempty"`
+	Entrypoint []string          `json:"entrypoint,omitempty"`
+	PullPolicy []string          `json:"pull_policy,omitempty"`
+	Platform   string            `json:"platform,omitempty"`
+	User       string            `json:"user,omitempty"`
 }
 
 type Group struct {
@@ -107,6 +112,14 @@ type ArtifactSpec struct {
 	Exclude []string `json:"exclude,omitempty"`
 	// DotenvReports are uploaded independently of Paths and Exclude.
 	DotenvReports []string `json:"dotenv_reports,omitempty"`
+	// Reports preserve opaque report types and workspace-relative patterns.
+	Reports  []artifact.Report `json:"reports,omitempty"`
+	Name     string            `json:"name,omitempty"`
+	ExposeAs string            `json:"expose_as,omitempty"`
+	Access   string            `json:"access,omitempty"`
+	Public   *bool             `json:"public,omitempty"`
+	// ExpireIn is nil for the local default, or zero for never.
+	ExpireIn *time.Duration `json:"expire_in_ns,omitempty"`
 	// DotenvInputs are report patterns from selected artifact producers.
 	DotenvInputs []string `json:"dotenv_inputs,omitempty"`
 	// DotenvProtected names variables that imported reports must not replace.
@@ -212,8 +225,11 @@ type Step struct {
 }
 
 type Trigger struct {
-	Workflow *Workflow `json:"workflow,omitempty"`
-	Strategy string    `json:"strategy,omitempty"`
+	Workflow *Workflow    `json:"workflow,omitempty"`
+	Source   *ChildSource `json:"source,omitempty"`
+	// Workspace names a controller-authorized child workspace binding.
+	Workspace string `json:"workspace,omitempty"`
+	Strategy  string `json:"strategy,omitempty"`
 	// RunID pre-assigns the child run identity when a frontend exposes it to
 	// child jobs; empty lets the engine generate one. See ValidRunID.
 	RunID string `json:"run_id,omitempty"`
@@ -434,10 +450,10 @@ func validateJobs(jobs []Job) []Diagnostic {
 				if err := validatePatterns(spec.Paths, spec.Exclude); err != nil {
 					diagnostics = append(diagnostics, diagnostic("workflow.artifact.output", err.Error(), job.ID))
 				}
-			} else if len(spec.Exclude) != 0 {
+			} else if len(spec.Exclude) != 0 && len(spec.DotenvReports) == 0 && len(spec.Reports) == 0 {
 				diagnostics = append(diagnostics, diagnostic("workflow.artifact.output", "artifact exclusions require output paths", job.ID))
 			}
-			if len(spec.Paths) != 0 || len(spec.DotenvReports) != 0 {
+			if len(spec.Paths) != 0 || len(spec.DotenvReports) != 0 || len(spec.Reports) != 0 {
 				if !validWhen(spec.When) {
 					diagnostics = append(diagnostics, diagnostic("workflow.artifact.output", fmt.Sprintf("unsupported artifact output condition %q", spec.When), job.ID))
 				}
@@ -446,6 +462,20 @@ func validateJobs(jobs []Job) []Diagnostic {
 			}
 			if err := validatePatterns(spec.DotenvReports, nil); err != nil {
 				diagnostics = append(diagnostics, diagnostic("workflow.artifact.dotenv", err.Error(), job.ID))
+			}
+			if err := (artifact.Metadata{Name: spec.Name, ExposeAs: spec.ExposeAs, Access: spec.Access, Public: spec.Public, Reports: spec.Reports}).Validate(); err != nil {
+				diagnostics = append(diagnostics, diagnostic("workflow.artifact.metadata", err.Error(), job.ID))
+			}
+			if spec.ExpireIn != nil && *spec.ExpireIn < 0 {
+				diagnostics = append(diagnostics, diagnostic("workflow.artifact.expiration", "artifact expiration must be non-negative", job.ID))
+			}
+			for _, report := range spec.Reports {
+				if report.Type == "dotenv" {
+					diagnostics = append(diagnostics, diagnostic("workflow.artifact.report", "dotenv reports must use dotenv_reports", job.ID))
+				}
+				if err := validatePatterns(report.Paths, nil); err != nil {
+					diagnostics = append(diagnostics, diagnostic("workflow.artifact.report", err.Error(), job.ID))
+				}
 			}
 			if err := validatePatterns(spec.DotenvInputs, nil); err != nil {
 				diagnostics = append(diagnostics, diagnostic("workflow.artifact.dotenv", err.Error(), job.ID))
@@ -509,7 +539,7 @@ func validateJobs(jobs []Job) []Diagnostic {
 			for _, producer := range job.Artifacts.Producers {
 				source, exists := byID[producer]
 				if !exists || source.Artifacts == nil ||
-					len(source.Artifacts.Paths) == 0 && len(source.Artifacts.DotenvReports) == 0 {
+					len(source.Artifacts.Paths) == 0 && len(source.Artifacts.DotenvReports) == 0 && len(source.Artifacts.Reports) == 0 {
 					diagnostics = append(diagnostics, diagnostic("workflow.artifact.producer", fmt.Sprintf("artifact producer %q has no output", producer), job.ID))
 					continue
 				}
@@ -736,6 +766,18 @@ func validateServices(job Job) []Diagnostic {
 				invalid("service variables require nonempty names without '=' or NUL and NUL-free values")
 			}
 		}
+		for _, values := range [][]string{service.Command, service.Entrypoint, {service.Platform, service.User}} {
+			for _, value := range values {
+				if strings.ContainsRune(value, 0) {
+					invalid("service command, entrypoint, platform and user must be NUL-free")
+				}
+			}
+		}
+		for _, policy := range service.PullPolicy {
+			if policy != "always" && policy != "if-not-present" && policy != "never" {
+				invalid("service pull policy must be always, if-not-present or never")
+			}
+		}
 	}
 	return diagnostics
 }
@@ -782,6 +824,11 @@ func cloneJobGraph(job Job, seen map[*Workflow]*Workflow) Job {
 	}
 	if job.Trigger != nil {
 		trigger := *job.Trigger
+		if trigger.Source != nil {
+			source := *trigger.Source
+			source.Artifacts = append([]SourceArtifact(nil), source.Artifacts...)
+			trigger.Source = &source
+		}
 		if source := trigger.Workflow; source != nil {
 			snapshot, ok := seen[source]
 			if !ok {
@@ -802,6 +849,12 @@ func cloneJobGraph(job Job, seen map[*Workflow]*Workflow) Job {
 		spec.Paths = append([]string(nil), spec.Paths...)
 		spec.Exclude = append([]string(nil), spec.Exclude...)
 		spec.DotenvReports = append([]string(nil), spec.DotenvReports...)
+		metadata := (artifact.Metadata{Reports: spec.Reports, Public: spec.Public}).Clone()
+		spec.Reports, spec.Public = metadata.Reports, metadata.Public
+		if spec.ExpireIn != nil {
+			value := *spec.ExpireIn
+			spec.ExpireIn = &value
+		}
 		spec.DotenvInputs = append([]string(nil), spec.DotenvInputs...)
 		spec.DotenvProtected = append([]string(nil), spec.DotenvProtected...)
 		spec.Producers = append([]string(nil), spec.Producers...)
@@ -822,6 +875,9 @@ func cloneJobGraph(job Job, seen map[*Workflow]*Workflow) Job {
 		services := make([]Service, len(job.Services))
 		for index, service := range job.Services {
 			service.Aliases = append([]string(nil), service.Aliases...)
+			service.Command = append([]string(nil), service.Command...)
+			service.Entrypoint = append([]string(nil), service.Entrypoint...)
+			service.PullPolicy = append([]string(nil), service.PullPolicy...)
 			if service.Variables != nil {
 				variables := make(map[string]string, len(service.Variables))
 				for name, value := range service.Variables {
@@ -917,16 +973,24 @@ func validateExtensions(job Job) []Diagnostic {
 		}
 	}
 	if job.Trigger != nil {
-		if job.Trigger.Workflow == nil {
-			invalid("trigger requires an embedded workflow snapshot")
+		if (job.Trigger.Workflow == nil) == (job.Trigger.Source == nil) {
+			invalid("trigger requires exactly one embedded workflow or deferred source")
+		}
+		if job.Trigger.Source != nil {
+			if err := job.Trigger.Source.Validate(); err != nil {
+				invalid(err.Error())
+			}
+		}
+		if len(job.Trigger.Workspace) > 4096 || strings.ContainsRune(job.Trigger.Workspace, 0) {
+			invalid("trigger workspace binding must be bounded and NUL-free")
 		}
 		if len(job.Steps) != 0 || job.Action.Path != "" {
 			invalid("trigger cannot also execute a command or steps")
 		}
 		if len(job.Tags) > 0 || len(job.Secrets) > 0 || job.Artifacts != nil || len(job.Caches) > 0 || len(job.Services) > 0 ||
-			job.Hooks != nil || job.Environment != nil || job.Pages != nil || job.ResourceGroup != "" || job.Coverage != "" ||
+			job.Hooks != nil || job.Environment != nil || job.Pages != nil || job.Coverage != "" ||
 			len(job.Action.Args) > 0 || len(job.Action.Env) > 0 || job.Action.Image != "" || len(job.Action.ImageEntrypoint) > 0 || job.Action.Dir != "" {
-			invalid("trigger jobs cannot own runner tags, secrets, artifacts, caches, services, hooks, environments, Pages, resource groups, coverage, or command arguments/environment/image/directory; declare these on child jobs")
+			invalid("trigger jobs cannot own runner tags, secrets, artifacts, caches, services, hooks, environments, Pages, coverage, or command arguments/environment/image/directory; declare these on child jobs")
 		}
 		switch job.Trigger.Strategy {
 		case "", "mirror", "depend":

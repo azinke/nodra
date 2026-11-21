@@ -11,6 +11,7 @@ import (
 	"io"
 	"path"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
@@ -88,8 +89,11 @@ const (
 // Patterns and directory expansion are deliberately not part of this contract.
 // Capture does not evaluate the output condition.
 type Output struct {
-	paths []string
-	when  When
+	paths      []string
+	when       When
+	metadata   Metadata
+	expireIn   *time.Duration
+	reportOnly map[string]bool
 }
 
 func NewOutput(paths []string, when When) (Output, error) {

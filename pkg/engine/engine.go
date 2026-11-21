@@ -24,7 +24,9 @@ type EventSink interface {
 }
 
 type Options struct {
-	Runners map[string]RunnerProfile
+	ChildLoader     ChildLoader
+	ChildWorkspaces map[string]ChildWorkspace
+	Runners         map[string]RunnerProfile
 	// RunnerAllocator optionally coordinates runner capacity with other engines.
 	RunnerAllocator RunnerAllocator
 	Sources         SourcePreparer
@@ -53,18 +55,22 @@ type Engine interface {
 }
 
 type engine struct {
-	runnerNames []string
-	runnerMu    sync.Mutex
-	runnerWake  chan struct{}
-	runners     map[string]*runnerState
-	allocator   RunnerAllocator
-	sources     SourcePreparer
-	deployments DeploymentProvider
-	backends    map[string]Backend
-	events      EventSink
-	output      func(context.Context, JobIdentity) (JobOutput, error)
-	secrets     secret.Provider
-	files       *fileTransfer
+	childLoader     ChildLoader
+	childWorkspaces map[string]ChildWorkspace
+	artifactScope   string
+	runnerParent    *engine
+	runnerNames     []string
+	runnerMu        sync.Mutex
+	runnerWake      chan struct{}
+	runners         map[string]*runnerState
+	allocator       RunnerAllocator
+	sources         SourcePreparer
+	deployments     DeploymentProvider
+	backends        map[string]Backend
+	events          EventSink
+	output          func(context.Context, JobIdentity) (JobOutput, error)
+	secrets         secret.Provider
+	files           *fileTransfer
 }
 
 // New validates and copies backend bindings for an engine instance.
@@ -112,6 +118,7 @@ func New(options Options) (Engine, error) {
 	}
 	sort.Strings(runnerNames)
 	return &engine{
+		childLoader: options.ChildLoader, childWorkspaces: cloneChildWorkspaces(options.ChildWorkspaces),
 		runnerNames: runnerNames,
 		runnerWake:  make(chan struct{}),
 		runners:     runners, allocator: options.RunnerAllocator,
@@ -247,9 +254,30 @@ func (e *engine) Plan(ctx context.Context, request PlanRequest) (PlanResult, err
 			}
 		}
 		var child *Plan
+		childRequest := PlanRequest{Backend: request.Backend, WorkflowIdentity: request.WorkflowIdentity,
+			SecretGrants: append([]SecretGrant(nil), request.ChildSecretGrants[job.ID]...)}
+		if job.Trigger != nil && job.Trigger.Workspace != "" {
+			binding, exists := e.childWorkspaces[job.Trigger.Workspace]
+			if !exists || binding.Workspaces == nil {
+				diagnostics = append(diagnostics, errorDiagnostic("plan.trigger.workspace", "trigger requires an explicitly configured isolated child workspace", job.ID))
+			} else {
+				childRequest.WorkflowIdentity = binding.Identity
+			}
+		}
+		if job.Trigger != nil && job.Trigger.Source != nil {
+			if e.childLoader == nil {
+				diagnostics = append(diagnostics, errorDiagnostic("plan.trigger.loader", "deferred child workflow requires a child loader", job.ID))
+			}
+			if e.files.workspaces == nil {
+				diagnostics = append(diagnostics, errorDiagnostic("plan.trigger.isolation", "deferred child workflows require isolated workspaces and published artifacts", job.ID))
+			}
+		}
 		if job.Trigger != nil && job.Trigger.Workflow != nil {
-			childResult, err := e.Plan(ctx, PlanRequest{Workflow: *job.Trigger.Workflow, Backend: request.Backend, WorkflowIdentity: request.WorkflowIdentity,
-				SecretGrants: request.ChildSecretGrants[job.ID]})
+			childEngine, bindingErr := e.childEngine(job.Trigger.Workspace)
+			if bindingErr != nil {
+				continue
+			}
+			childResult, err := childEngine.Plan(ctx, childRequest.withWorkflow(*job.Trigger.Workflow))
 			if err != nil {
 				return PlanResult{}, err
 			}
@@ -262,7 +290,7 @@ func (e *engine) Plan(ctx context.Context, request PlanRequest) (PlanResult, err
 		}
 		planned = append(planned, PlannedJob{
 			job: cloneWorkflowJob(job), backend: backendName, runner: runnerName, candidates: candidates,
-			overridden: overridden, child: child, grants: cloneGrants(grants[job.ID]), blockedReason: blockedReason,
+			overridden: overridden, child: child, childRequest: childRequest, grants: cloneGrants(grants[job.ID]), blockedReason: blockedReason,
 		})
 	}
 	if hasErrors(diagnostics) {

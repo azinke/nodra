@@ -27,12 +27,18 @@ func (e *engine) Run(ctx context.Context, plan *Plan, options RunOptions) (RunRe
 		}
 	}
 	options.RunID = runID
+	if options.SuppressSupersession {
+		options.Supersession.NewCommit = false
+	}
 	setup, err := prepareRun(plan, options)
 	if err != nil {
 		return RunResult{}, err
 	}
+	setup.diagnostics = append(setup.diagnostics, plan.diagnostics...)
+	var knownIDs map[string]bool
 	if options.root == nil {
-		if err := checkTriggerRunIDs(plan, map[string]bool{runID: true}); err != nil {
+		knownIDs = map[string]bool{runID: true}
+		if err := checkTriggerRunIDs(plan, knownIDs); err != nil {
 			return RunResult{}, err
 		}
 		setup.diagnostics = append(setup.diagnostics, checkUpstreamRuns(plan, nil, runID, e.files.workspaces == nil)...)
@@ -45,7 +51,7 @@ func (e *engine) Run(ctx context.Context, plan *Plan, options RunOptions) (RunRe
 		if limit == 0 {
 			limit = runtime.GOMAXPROCS(0)
 		}
-		options.root = &rootExecution{slots: make(chan struct{}, limit)}
+		options.root = &rootExecution{slots: make(chan struct{}, limit), runIDs: knownIDs}
 		if options.Coordinator == nil {
 			options.Coordinator = NewCoordinator()
 		}
@@ -234,7 +240,7 @@ func (e *engine) recheckBackends(ctx context.Context, plan *Plan) ([]workflow.Di
 	return diagnostics, nil
 }
 
-func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, runID string, options RunOptions) (RunResult, error) {
+func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, runID string, options RunOptions) (returned RunResult, runErr error) {
 	registry := &redactions{}
 	limit := setup.limit
 	plannedByID := setup.plannedByID
@@ -304,9 +310,27 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	var firstErrMu sync.Mutex
+	var firstErr error
+	recordError := func(err error) {
+		if err == nil {
+			return
+		}
+		firstErrMu.Lock()
+		defer firstErrMu.Unlock()
+		if firstErr == nil {
+			firstErr = err
+			cancel()
+		}
+	}
+	releaseResource := func(lease *ResourceLease) {
+		if err := lease.Release(); err != nil {
+			recordError(fmt.Errorf("release resource group: %w", err))
+		}
+	}
 	superseded := make(chan struct{}, 1)
-	unregister := coordinator.registerRun(
-		options.CoordinationScope, options.Supersession.Ref, options.Supersession.Commit,
+	unregister, err := coordinator.registerRunContext(
+		runCtx, scope, options.Supersession.Ref, options.Supersession.Commit,
 		options.Supersession.NewCommit, policies.AutoCancel,
 		func() {
 			select {
@@ -314,8 +338,21 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 			default:
 			}
 		},
+		recordError,
 	)
-	defer unregister()
+	if err != nil {
+		result.Outcome = OutcomeFailed
+		return result, fmt.Errorf("register local run coordination: %w", err)
+	}
+	registrationOpen := true
+	defer func() {
+		if registrationOpen {
+			if err := unregister(); err != nil {
+				runErr = errors.Join(runErr, fmt.Errorf("unregister local run coordination: %w", err))
+				returned.Outcome = OutcomeFailed
+			}
+		}
+	}()
 
 	var sequence uint64
 	emit := func(event Event) error {
@@ -338,9 +375,18 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 		}
 		return nil
 	}
-	if err := emit(Event{Type: EventRunStarted}); err != nil {
+	snapshot := NewPlanSnapshot(plan)
+	if err := emit(Event{Type: EventRunStarted, Plan: &snapshot, ArtifactScope: e.artifactScope}); err != nil {
 		result.Outcome = OutcomeFailed
 		return result, err
+	}
+	for _, item := range plan.diagnostics {
+		if item.Severity == workflow.SeverityWarning {
+			if err := emit(Event{Type: EventWarning, JobID: item.JobID, Message: item.Message}); err != nil {
+				result.Outcome = OutcomeFailed
+				return result, err
+			}
+		}
 	}
 	executions := make(chan executionResult, limit)
 	grants := make(chan resourceGrant, len(plan.jobs))
@@ -388,19 +434,6 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 	pendingCanceled := false
 	startedNonInterruptible := false
 	interruptibleSuperseded := false
-	var firstErrMu sync.Mutex
-	var firstErr error
-	recordError := func(err error) {
-		if err == nil {
-			return
-		}
-		firstErrMu.Lock()
-		defer firstErrMu.Unlock()
-		if firstErr == nil {
-			firstErr = err
-			cancel()
-		}
-	}
 	// warn reports a non-fatal problem both as a run diagnostic and an event.
 	warn := func(jobID string, attempt int, message string) {
 		redacted, _ := registry.filter([]byte(message), true)
@@ -530,7 +563,7 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 		secrets, err := e.resolveSecrets(runCtx, planned, registry)
 		if err != nil {
 			slot.release()
-			lease.Release()
+			releaseResource(lease)
 			recordError(err)
 			finish(jobID, StatusFailed, 0, 0, workflow.FailureInfrastructure, false)
 			return
@@ -540,7 +573,7 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 			preparedOutput, err := e.output(runCtx, JobIdentity{RunID: runID, JobID: jobID, Attempt: attempt})
 			if err != nil {
 				slot.release()
-				lease.Release()
+				releaseResource(lease)
 				recordError(fmt.Errorf("prepare output for job %q: %w", jobID, err))
 				finish(jobID, StatusFailed, 0, 0, workflow.FailureOutput, false)
 				return
@@ -557,7 +590,7 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 			ManualConfirmation: planned.job.ManualConfirmation,
 		}); err != nil {
 			slot.release()
-			lease.Release()
+			releaseResource(lease)
 			recordError(err)
 			finish(jobID, StatusFailed, 0, 0, workflow.FailureInfrastructure, false)
 			return
@@ -662,7 +695,7 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 					waitCtx, cancelWait := context.WithCancel(runCtx)
 					waitingCancels[id] = cancelWait
 					var reserved *slotReservation
-					waiterID := coordinator.enqueueResource(scope, planned.job.ResourceGroup, func() bool {
+					waiterID := coordinator.enqueueResourceContext(waitCtx, scope, planned.job.ResourceGroup, func() bool {
 						reserved = slots.reserve()
 						if reserved == nil {
 							return false
@@ -675,9 +708,14 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 						case grants <- grant:
 						case <-waitCtx.Done():
 							grant.slot.release()
-							grant.lease.Release()
+							releaseResource(grant.lease)
 							pendingGrants.Add(-1)
 						}
+					}, func(err error) {
+						if waitCtx.Err() != nil && errors.Is(err, waitCtx.Err()) {
+							return
+						}
+						recordError(fmt.Errorf("acquire resource group for job %q: %w", id, err))
 					})
 					waitingResources[id] = waiterID
 					continue
@@ -707,7 +745,7 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 				delete(jobCancels, execution.jobID)
 			}
 			delete(waitingResources, execution.jobID)
-			execution.lease.Release()
+			releaseResource(execution.lease)
 			execution.slot.release()
 			// Only the latest attempt's artifacts count, as with GitLab retries.
 			delete(published, execution.jobID)
@@ -727,7 +765,7 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 			delete(waitingCancels, grant.jobID)
 			grant.waitCanceled()
 			if statuses[grant.jobID] != StatusPending || runCtx.Err() != nil || hasError() {
-				grant.lease.Release()
+				releaseResource(grant.lease)
 				grant.slot.release()
 				continue
 			}
@@ -771,6 +809,10 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 
 	if err := e.files.finish(ctx, runID); err != nil {
 		warn("", 0, fmt.Sprintf("release run workspaces: %v", err))
+	}
+	registrationOpen = false
+	if err := unregister(); err != nil {
+		recordError(fmt.Errorf("unregister local run coordination: %w", err))
 	}
 	result.Outcome = outcomeFor(result.Jobs, ctx.Err() != nil, getError() != nil)
 	if err := emit(Event{Type: EventRunFinished, Outcome: result.Outcome}); err != nil {

@@ -12,23 +12,23 @@ import (
 	"github.com/azinke/nodra/pkg/fsroot"
 )
 
-// Materialize writes every stored file into workspace, creating parent
+// Materialize writes downloadable stored files into workspace, creating parent
 // directories and replacing existing files, so later artifacts overwrite
 // earlier ones. Paths are resolved through os.Root and cannot escape the
 // workspace. Executable files are written with mode 0755, others with 0644.
 // A file whose copy fails is removed; files written earlier are kept.
 func Materialize(ctx context.Context, stored Stored, workspace string) (resultErr error) {
-	return materialize(ctx, stored, workspace, true)
+	return materialize(ctx, stored, workspace, true, true)
 }
 
 // Extract writes stored artifacts into an existing directory. Unless overwrite
 // is true, existing destinations are rejected before any files are written.
 // Files written before a copy error are kept, but the failing file is removed.
 func Extract(ctx context.Context, stored Stored, destination string, overwrite bool) error {
-	return materialize(ctx, stored, destination, overwrite)
+	return materialize(ctx, stored, destination, overwrite, false)
 }
 
-func materialize(ctx context.Context, stored Stored, workspace string, overwrite bool) (resultErr error) {
+func materialize(ctx context.Context, stored Stored, workspace string, overwrite, downloadableOnly bool) (resultErr error) {
 	if ctx == nil || stored.store == nil || workspace == "" {
 		return errors.New("artifact materialization requires context, stored artifacts and workspace")
 	}
@@ -42,6 +42,9 @@ func materialize(ctx context.Context, stored Stored, workspace string, overwrite
 	defer func() { resultErr = errors.Join(resultErr, root.Close()) }()
 	if !overwrite {
 		for _, file := range stored.manifest.Files {
+			if downloadableOnly && file.ReportOnly {
+				continue
+			}
 			if _, err := root.Lstat(filepath.FromSlash(file.Path)); err == nil {
 				return fmt.Errorf("artifact %q already exists: %w", file.Path, fs.ErrExist)
 			} else if !errors.Is(err, fs.ErrNotExist) {
@@ -54,6 +57,9 @@ func materialize(ctx context.Context, stored Stored, workspace string, overwrite
 		writeFile = fsroot.WriteFile
 	}
 	for _, file := range stored.manifest.Files {
+		if downloadableOnly && file.ReportOnly {
+			continue
+		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}

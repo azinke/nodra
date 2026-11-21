@@ -68,15 +68,32 @@ func (files *Files) PublishArtifacts(ctx context.Context, job engine.JobIdentity
 	if err != nil {
 		return false, fmt.Errorf("select: %w", err)
 	}
+	downloadable := make(map[string]bool, len(selected))
+	for _, name := range selected {
+		downloadable[name] = true
+	}
+	metadata := artifact.Metadata{Name: spec.Name, ExposeAs: spec.ExposeAs, Access: spec.Access, Public: spec.Public}
+	reportSpecs := append([]artifact.Report(nil), spec.Reports...)
 	if len(spec.DotenvReports) > 0 {
-		reports, err := pathglob.Select(ctx, root, spec.DotenvReports, nil, files.limits.Files)
+		reportSpecs = append(reportSpecs, artifact.Report{Type: "dotenv", Paths: spec.DotenvReports})
+	}
+	for _, report := range reportSpecs {
+		reports, err := pathglob.Select(ctx, root, report.Paths, nil, files.limits.Files)
 		if errors.Is(err, pathglob.ErrTooManyFiles) {
 			err := &artifact.LimitError{Kind: artifact.LimitFiles, Limit: int64(files.limits.Files),
-				Detail: fmt.Sprintf("more than %d dotenv reports match", files.limits.Files)}
+				Detail: fmt.Sprintf("more than %d %s reports match", files.limits.Files, report.Type)}
 			return false, fmt.Errorf("select: %w%s", err, limitHint(err))
 		}
 		if err != nil {
-			return false, fmt.Errorf("select dotenv reports: %w", err)
+			return false, fmt.Errorf("select %s reports: %w", report.Type, err)
+		}
+		if len(reports) > 0 {
+			metadata.Reports = append(metadata.Reports, artifact.Report{Type: report.Type, Paths: reports, Format: report.Format})
+		}
+		if report.Type == "dotenv" {
+			for _, name := range reports {
+				downloadable[name] = true
+			}
 		}
 		seen := make(map[string]bool, len(selected)+len(reports))
 		for _, name := range selected {
@@ -101,6 +118,20 @@ func (files *Files) PublishArtifacts(ctx context.Context, job engine.JobIdentity
 	output, err := artifact.NewOutput(selected, spec.When)
 	if err != nil {
 		return false, fmt.Errorf("select: %w", err)
+	}
+	output, err = output.WithMetadata(metadata, spec.ExpireIn)
+	if err != nil {
+		return false, fmt.Errorf("metadata: %w", err)
+	}
+	var reportOnly []string
+	for _, name := range selected {
+		if !downloadable[name] {
+			reportOnly = append(reportOnly, name)
+		}
+	}
+	output, err = output.WithReportOnly(reportOnly)
+	if err != nil {
+		return false, fmt.Errorf("report selection: %w", err)
 	}
 	if _, err := artifact.PublishWorkspace(ctx, files.store, files.scope, root, identity(job), output, files.limits); err != nil {
 		return false, fmt.Errorf("%w%s", err, limitHint(err))

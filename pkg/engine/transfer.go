@@ -23,13 +23,18 @@ type fileTransfer struct {
 
 func transfersFiles(job workflow.Job) bool {
 	return len(job.Caches) > 0 || job.Artifacts != nil &&
-		(len(job.Artifacts.Paths) > 0 || len(job.Artifacts.DotenvReports) > 0 ||
+		(len(job.Artifacts.Paths) > 0 || len(job.Artifacts.DotenvReports) > 0 || len(job.Artifacts.Reports) > 0 ||
 			len(job.Artifacts.DotenvInputs) > 0 || len(job.Artifacts.Producers) > 0 ||
 			len(job.Artifacts.Upstream) > 0)
 }
 
 // check rejects jobs whose artifacts, caches or Pages cannot be honored.
 func (transfer *fileTransfer) check(job workflow.Job) (workflow.Diagnostic, bool) {
+	if job.Trigger != nil && job.Trigger.Source != nil {
+		if _, ok := transfer.files.(ArtifactReader); !ok {
+			return errorDiagnostic("run.trigger.files", "deferred child workflows require an artifact-reading file store", job.ID), true
+		}
+	}
 	if transfer.workspaces != nil && transfer.files == nil && transfersFiles(job) {
 		return errorDiagnostic("run.files.store", "artifacts and caches require a file store", job.ID), true
 	}
@@ -281,7 +286,7 @@ func (transfer *fileTransfer) publish(ctx context.Context, identity JobIdentity,
 		return false, nil
 	}
 	includePaths := conditionMatches(spec.When, condition)
-	if !includePaths && len(spec.DotenvReports) == 0 {
+	if !includePaths && len(spec.DotenvReports) == 0 && len(spec.Reports) == 0 {
 		return false, nil
 	}
 	output := *spec

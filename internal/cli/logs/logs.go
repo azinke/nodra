@@ -45,6 +45,7 @@ type Recorder struct {
 	mu            sync.Mutex
 	jobs          map[string]*attempt
 	runPaths      map[string][]string
+	runScopes     map[string]string
 	ready         func(engine.JobIdentity)
 	plan          *engine.PlanSnapshot
 	artifactScope string
@@ -79,7 +80,7 @@ type stream struct {
 func New(store storage.Store, events engine.EventSink, output func(context.Context, engine.JobIdentity) (engine.JobOutput, error), ready func(engine.JobIdentity)) *Recorder {
 	return &Recorder{
 		store: store, events: events, output: output, ready: ready,
-		jobs: make(map[string]*attempt), runPaths: make(map[string][]string),
+		jobs: make(map[string]*attempt), runPaths: make(map[string][]string), runScopes: make(map[string]string),
 	}
 }
 
@@ -210,6 +211,9 @@ func (recorder *Recorder) Output(ctx context.Context, identity engine.JobIdentit
 	job := &attempt{identity: identity, writer: writer, created: time.Now().UTC()}
 	recorder.mu.Lock()
 	job.artifactScope = recorder.artifactScope
+	if scope := recorder.runScopes[identity.RunID]; scope != "" {
+		job.artifactScope = scope
+	}
 	recorder.jobs[identity.AttemptID()] = job
 	recorder.mu.Unlock()
 	return engine.JobOutput{
@@ -238,6 +242,10 @@ func (recorder *Recorder) Emit(ctx context.Context, event engine.Event) error {
 	identity := engine.JobIdentity{RunID: event.RunID, JobID: event.JobID, Attempt: event.Attempt}
 	recorder.mu.Lock()
 	if event.Type == engine.EventRunStarted {
+		if recorder.runScopes == nil {
+			recorder.runScopes = make(map[string]string)
+		}
+		recorder.runScopes[event.RunID] = event.ArtifactScope
 		if event.ParentRunID == "" {
 			if err := recorder.startRun(event.RunID); err != nil {
 				recorder.mu.Unlock()
@@ -246,6 +254,20 @@ func (recorder *Recorder) Emit(ctx context.Context, event engine.Event) error {
 		} else if parentPath, ok := recorder.runPaths[event.ParentRunID]; ok {
 			path := append([]string(nil), parentPath...)
 			recorder.runPaths[event.RunID] = append(path, event.ParentJobID)
+			if event.Plan != nil && recorder.run != nil {
+				if err := attachChildPlan(&recorder.run.Plan, recorder.runPaths[event.RunID], event.Plan); err != nil {
+					recorder.mu.Unlock()
+					return err
+				}
+				data, err := json.Marshal(recorder.run)
+				if err == nil {
+					recorder.record, err = recorder.store.Update(recorder.record, bytes.NewReader(data))
+				}
+				if err != nil {
+					recorder.mu.Unlock()
+					return fmt.Errorf("persist child plan: %w", err)
+				}
+			}
 		}
 	}
 	job := recorder.jobs[identity.AttemptID()]

@@ -4,6 +4,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/azinke/nodra/pkg/artifact"
 	"github.com/azinke/nodra/pkg/engine"
@@ -72,7 +73,6 @@ func TestArtifactsLowerPathsExcludeAndWhen(t *testing.T) {
     name: bundle
     expire_in: 1 week
     expose_as: Bundle
-    public: false
     access: developer
     untracked: false
     paths: ["$OUT/", ./bin/app, $CI_PROJECT_DIR/report.txt]
@@ -83,13 +83,84 @@ func TestArtifactsLowerPathsExcludeAndWhen(t *testing.T) {
 `, nil)
 	want := &workflow.ArtifactSpec{
 		Paths: []string{"dist/", "bin/app", "report.txt"}, Exclude: []string{"dist/**/*.tmp"}, When: artifact.Always,
+		Reports: []artifact.Report{{Type: "junit", Paths: []string{"report.xml"}}},
+		Name:    "bundle", ExposeAs: "Bundle", Access: "developer",
 	}
+	expireIn := 7 * 24 * time.Hour
+	want.ExpireIn = &expireIn
 	if got := jobs["build"].Artifacts; !reflect.DeepEqual(got, want) {
 		t.Fatalf("artifacts = %#v, want %#v", got, want)
 	}
-	if len(result.Diagnostics) != 1 || result.Diagnostics[0].Severity != workflow.SeverityWarning ||
-		result.Diagnostics[0].Code != "gitlab.artifacts.ignored" {
-		t.Fatalf("reports warning = %#v", result.Diagnostics)
+	if len(result.Diagnostics) != 0 {
+		t.Fatalf("report diagnostics = %#v", result.Diagnostics)
+	}
+	_, jobs = loadJobs(t, "job:\n  script: build\n  artifacts: {paths: [out], public: false}\n", nil)
+	if spec := jobs["job"].Artifacts; spec.Public == nil || *spec.Public || spec.Access != "" {
+		t.Fatalf("standalone public metadata was lost: %#v", spec)
+	}
+}
+
+func TestArtifactReportShapesAndRetention(t *testing.T) {
+	_, jobs := loadJobs(t, `stages: [build, deploy]
+build:
+  stage: build
+  variables: {OUT: reports, RETENTION: never}
+  script: build
+  artifacts:
+    name: "$CI_JOB_NAME-bundle"
+    expire_in: "$RETENTION"
+    exclude: ["reports/**"]
+    reports:
+      junit: ["$OUT/*.xml", $CI_PROJECT_DIR/extra.xml]
+      coverage_report: {coverage_format: jacoco, path: "$OUT/coverage.xml"}
+      sarif: [scan.sarif]
+      dotenv: [build.env]
+deploy:
+  stage: deploy
+  script: deploy
+`, nil)
+	spec := jobs["build"].Artifacts
+	want := []artifact.Report{
+		{Type: "coverage_report", Format: "jacoco", Paths: []string{"reports/coverage.xml"}},
+		{Type: "junit", Paths: []string{"reports/*.xml", "extra.xml"}},
+		{Type: "sarif", Paths: []string{"scan.sarif"}},
+	}
+	if spec == nil || !reflect.DeepEqual(spec.Reports, want) || spec.Name != "build-bundle" ||
+		spec.ExpireIn == nil || *spec.ExpireIn != 0 {
+		t.Fatalf("artifact report metadata = %#v", spec)
+	}
+	if !reflect.DeepEqual(producers(jobs["deploy"]), []string{"build"}) {
+		t.Fatalf("report producer not linked: %#v", jobs["deploy"].Artifacts)
+	}
+	_, jobs = loadJobs(t, "job:\n  script: build\n  artifacts: {paths: [out], expire_in: 1 year}\n", nil)
+	if got := jobs["job"].Artifacts.ExpireIn; got == nil || *got != 31_557_600*time.Second {
+		t.Fatalf("long artifact retention = %v", got)
+	}
+}
+
+func TestRejectsMalformedArtifactReportsAndMetadata(t *testing.T) {
+	for _, config := range []string{
+		"reports: bad", "reports: {junit: {path: test.xml}}",
+		"reports: {junit: [test.xml, 42]}", "reports: {junit: []}",
+		"reports: {unknown: test.xml}", "reports: {coverage_report: coverage.xml}",
+		"reports: {coverage_report: {coverage_format: invalid, path: cov.xml}}",
+		"reports: {coverage_report: {coverage_format: jacoco, path: [cov.xml]}}",
+		"reports: {coverage_report: {coverage_format: jacoco, path: cov.xml, typo: true}}",
+		"reports: {dotenv: {path: build.env}}", "expire_in: 0 seconds", "expire_in: -1 day",
+		"expire_in: true", "name: 3", "expose_as: false", "public: hidden", "access: owner",
+		"public: false, access: developer", "public: true, access: maintainer",
+	} {
+		t.Run(config, func(t *testing.T) {
+			root := t.TempDir()
+			write(t, root, ".gitlab-ci.yml", "job:\n  script: echo ok\n  artifacts: {"+config+"}\n")
+			result := load(t, root, ".gitlab-ci.yml")
+			for _, diagnostic := range result.Diagnostics {
+				if diagnostic.Severity == workflow.SeverityError {
+					return
+				}
+			}
+			t.Fatalf("malformed artifacts accepted: %s", config)
+		})
 	}
 }
 

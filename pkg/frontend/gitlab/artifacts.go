@@ -1,6 +1,7 @@
 package gitlab
 
 import (
+	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -27,11 +28,11 @@ const (
 var (
 	artifactKeywords = set("paths", "exclude", "when", "untracked", "reports", "name", "expire_in", "expose_as", "public", "access")
 	cacheKeywords    = set("key", "paths", "policy", "when", "fallback_keys", "untracked", "unprotect")
-	cacheKeyKeywords = set("files", "prefix")
+	cacheKeyKeywords = set("files", "files_commits", "prefix")
 )
 
-// artifactOutput lowers job artifacts:. Dotenv reports are retained for
-// downstream variable injection; other reports warn and are ignored.
+// artifactOutput lowers job artifacts, retaining opaque reports separately
+// from ordinary output selection and dotenv variable injection.
 func artifactOutput(value any, environment map[string]string) (*workflow.ArtifactSpec, []string, error) {
 	if value == nil {
 		return nil, nil, nil
@@ -48,34 +49,9 @@ func artifactOutput(value any, environment map[string]string) (*workflow.Artifac
 	if err := rejectUntracked(config["untracked"], "artifacts"); err != nil {
 		return nil, nil, err
 	}
-	var warnings []string
-	var dotenvReports []string
-	var err error
-	if reports, exists := config["reports"]; exists {
-		if reportMap := configMap(reports); reportMap != nil {
-			ignoredReports := len(reportMap) == 0
-			for reportType := range reportMap {
-				if reportType != "dotenv" {
-					ignoredReports = true
-					break
-				}
-			}
-			if ignoredReports {
-				warnings = append(warnings, "artifacts:reports other than dotenv are ignored")
-			}
-			if raw, exists := reportMap["dotenv"]; exists {
-				reportPath, ok := raw.(string)
-				if !ok {
-					return nil, nil, errors.New("artifacts:reports:dotenv must be a path string")
-				}
-				dotenvReports, err = workspacePatterns(reportPath, "artifacts:reports:dotenv", environment)
-				if err != nil {
-					return nil, nil, err
-				}
-			}
-		} else {
-			warnings = append(warnings, "artifacts:reports are GitLab UI integrations and are ignored")
-		}
+	spec, err := artifactMetadata(config, environment)
+	if err != nil {
+		return nil, nil, err
 	}
 	paths, err := workspacePatterns(config["paths"], "artifacts:paths", environment)
 	if err != nil {
@@ -89,12 +65,11 @@ func artifactOutput(value any, environment map[string]string) (*workflow.Artifac
 	if err != nil {
 		return nil, nil, err
 	}
-	if len(paths) == 0 && len(dotenvReports) == 0 {
-		return nil, warnings, nil
+	if len(paths) == 0 && len(spec.DotenvReports) == 0 && len(spec.Reports) == 0 {
+		return nil, nil, nil
 	}
-	return &workflow.ArtifactSpec{
-		Paths: paths, Exclude: exclude, DotenvReports: dotenvReports, When: when,
-	}, warnings, nil
+	spec.Paths, spec.Exclude, spec.When = paths, exclude, when
+	return spec, nil, nil
 }
 
 // linkArtifacts selects the artifact producers a job downloads using GitLab
@@ -286,8 +261,8 @@ func cacheSpec(config map[string]any, environment map[string]string, files fs.FS
 	return workflow.CacheSpec{Key: key, FallbackKeys: fallbackKeys, Paths: paths, Policy: policy, When: when}, nil
 }
 
-// cacheKey resolves cache:key. key:files hashes the listed files' contents
-// (GitLab uses their latest commit SHA, which a local run cannot rely on).
+// cacheKey resolves content-based files keys and source-history files_commits
+// keys. History is supplied by the caller, never by executing Git here.
 func cacheKey(value any, environment map[string]string, files fs.FS) (string, error) {
 	switch key := value.(type) {
 	case nil:
@@ -307,14 +282,26 @@ func cacheKey(value any, environment map[string]string, files fs.FS) (string, er
 				return "", fmt.Errorf("cache:key keyword %q is not supported", name)
 			}
 		}
-		names, err := stringList(key["files"], "cache:key:files")
+		field := "files"
+		if _, exists := key["files_commits"]; exists {
+			field = "files_commits"
+			if _, exists := key["files"]; exists {
+				return "", errors.New("cache:key cannot combine files and files_commits")
+			}
+		}
+		names, err := stringList(key[field], "cache:key:"+field)
 		if err != nil {
 			return "", err
 		}
 		if len(names) == 0 || len(names) > maxCacheKeyFiles {
-			return "", fmt.Errorf("cache:key:files must list between 1 and %d files", maxCacheKeyFiles)
+			return "", fmt.Errorf("cache:key:%s must list between 1 and %d files", field, maxCacheKeyFiles)
 		}
-		hash, err := hashCacheKeyFiles(files, names)
+		var hash string
+		if field == "files_commits" {
+			hash, err = hashCacheKeyCommits(files, names)
+		} else {
+			hash, err = hashCacheKeyFiles(files, names)
+		}
 		if err != nil {
 			return "", err
 		}
@@ -329,8 +316,43 @@ func cacheKey(value any, environment map[string]string, files fs.FS) (string, er
 		}
 		return validCacheKey(hash, environment)
 	default:
-		return "", errors.New("cache:key must be a string or a mapping with files")
+		return "", errors.New("cache:key must be a string or a mapping with files or files_commits")
 	}
+}
+
+func hashCacheKeyCommits(files fs.FS, names []string) (string, error) {
+	paths := make([]string, 0, len(names))
+	for _, name := range names {
+		clean := path.Clean(strings.TrimPrefix(name, workflow.WorkspacePlaceholder+"/"))
+		if !fs.ValidPath(clean) || clean == "." {
+			return "", fmt.Errorf("cache:key:files_commits entry %q must be a relative path inside the workspace", name)
+		}
+		paths = append(paths, clean)
+	}
+	history, ok := files.(interface {
+		cacheFileCommits([]string) ([]string, error)
+	})
+	if !ok {
+		return "", errors.New("cache:key:files_commits requires a source Git-history callback")
+	}
+	commits, err := history.cacheFileCommits(paths)
+	if err != nil {
+		return "", fmt.Errorf("cache:key:files_commits: %w", err)
+	}
+	if len(commits) == 0 {
+		return defaultCacheKey, nil
+	}
+	digest := sha1.New()
+	for _, commit := range commits {
+		if len(commit) != 40 && len(commit) != 64 {
+			return "", errors.New("cache:key:files_commits history returned an invalid commit SHA")
+		}
+		if _, err := hex.DecodeString(commit); err != nil {
+			return "", errors.New("cache:key:files_commits history returned an invalid commit SHA")
+		}
+		io.WriteString(digest, commit)
+	}
+	return hex.EncodeToString(digest.Sum(nil)), nil
 }
 
 // hashCacheKeyFiles returns a content digest of the existing regular files

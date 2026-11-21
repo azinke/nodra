@@ -2,10 +2,17 @@ package oci
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"net"
 	"os/exec"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/azinke/nodra/pkg/engine"
 	"github.com/azinke/nodra/pkg/workflow"
@@ -15,6 +22,8 @@ type serviceResources struct {
 	network    string
 	containers []string
 }
+
+const serviceWaitTimeout = 30 * time.Second
 
 func runtimeControlVariable(name string) bool {
 	name = strings.ToUpper(name)
@@ -32,6 +41,9 @@ func runtimeControlVariable(name string) bool {
 }
 
 func (backend *Backend) startServices(ctx context.Context, runtimePath string, job workflow.Job, runID, jobName, workspace string, output engine.JobOutput, resources *serviceResources) error {
+	for _, diagnostic := range serviceOptionDiagnostics(job) {
+		return errors.New(diagnostic.Message)
+	}
 	environment := cloneEnvironment(backend.environment)
 	forwarded := make(map[string]bool, len(environment)+len(job.Action.Env))
 	for name := range environment {
@@ -42,6 +54,11 @@ func (backend *Backend) startServices(ctx context.Context, runtimePath string, j
 	for name, value := range job.Action.Env {
 		setEnvironment(environment, name, value)
 		forwarded[name] = true
+	}
+	for _, service := range job.Services {
+		if err := backend.pullServiceImage(ctx, runtimePath, environment, service, output.Stderr); err != nil {
+			return err
+		}
 	}
 
 	resources.network = jobName + "-network"
@@ -72,11 +89,21 @@ func (backend *Backend) startServices(ctx context.Context, runtimePath string, j
 		for _, alias := range service.Aliases {
 			args = append(args, "--network-alias", alias)
 		}
-		if backend.offline {
+		if backend.offline || len(service.PullPolicy) > 0 {
 			args = append(args, "--pull=never")
 		}
-		if backend.platform != "" {
-			args = append(args, "--platform", backend.platform)
+		platform := backend.platform
+		if service.Platform != "" {
+			platform = service.Platform
+		}
+		if platform != "" {
+			args = append(args, "--platform", platform)
+		}
+		if service.User != "" {
+			args = append(args, "--user", service.User)
+		}
+		if len(service.Entrypoint) > 0 {
+			args = append(args, "--entrypoint", service.Entrypoint[0])
 		}
 		args = appendLimits(args, backend.serviceLimits)
 
@@ -98,6 +125,10 @@ func (backend *Backend) startServices(ctx context.Context, runtimePath string, j
 			args = append(args, "--env", name)
 		}
 		args = append(args, service.Image)
+		if len(service.Entrypoint) > 1 {
+			args = append(args, service.Entrypoint[1:]...)
+		}
+		args = append(args, service.Command...)
 		command := exec.CommandContext(ctx, runtimePath, args...)
 		configureRunCommand(command)
 		command.Env, command.Stderr = environmentList(backend.clientEnvironment(serviceEnvironment)), output.Stderr
@@ -105,5 +136,248 @@ func (backend *Backend) startServices(ctx context.Context, runtimePath string, j
 			return fmt.Errorf("start service %q: %w", service.Image, err)
 		}
 	}
-	return nil
+	return backend.waitServices(ctx, runtimePath, environment, job.Services, resources, output.Stderr, serviceWaitTimeout)
+}
+
+func serviceOptionDiagnostics(job workflow.Job) []workflow.Diagnostic {
+	var diagnostics []workflow.Diagnostic
+	for index, service := range job.Services {
+		add := func(message string) {
+			diagnostics = append(diagnostics, workflow.Diagnostic{
+				Severity: workflow.SeverityError, Code: "oci.services.options", JobID: job.ID,
+				Message: fmt.Sprintf("service %d: %s", index+1, message),
+			})
+		}
+		for _, values := range [][]string{service.Command, service.Entrypoint, {service.Platform, service.User}} {
+			for _, value := range values {
+				if strings.ContainsRune(value, 0) {
+					add("command, entrypoint, platform and user must be NUL-free")
+				}
+			}
+		}
+		for _, policy := range service.PullPolicy {
+			if policy != "always" && policy != "if-not-present" && policy != "never" {
+				add("pull policy must be always, if-not-present or never")
+			}
+		}
+		if service.Platform != "" {
+			parts := strings.Split(service.Platform, "/")
+			valid := len(parts) == 2 || len(parts) == 3
+			for _, part := range parts {
+				valid = valid && part != "" && !strings.HasPrefix(part, "-") && !strings.ContainsAny(part, "\x00\r\n\t ,")
+			}
+			if !valid {
+				add("platform must have the form os/architecture[/variant]")
+			}
+		}
+		if service.User != "" {
+			parts := strings.Split(service.User, ":")
+			valid := len(parts) <= 2
+			for _, part := range parts {
+				valid = valid && part != "" && !strings.HasPrefix(part, "-")
+				for _, character := range part {
+					valid = valid && (character >= 'a' && character <= 'z' || character >= 'A' && character <= 'Z' || character >= '0' && character <= '9' || strings.ContainsRune("_.-", character))
+				}
+			}
+			if !valid {
+				add("user must be a username or UID, optionally followed by :group or :GID")
+			}
+		}
+		variables := cloneEnvironment(job.Action.Env)
+		for name, value := range service.Variables {
+			variables[name] = value
+		}
+		if _, err := serviceTCPPorts(serviceInspection{}, variables); err != nil {
+			add(err.Error())
+		}
+	}
+	return diagnostics
+}
+
+func (backend *Backend) pullServiceImage(ctx context.Context, runtimePath string, environment map[string]string, service workflow.Service, stderr io.Writer) error {
+	if backend.offline || len(service.PullPolicy) == 0 {
+		return nil
+	}
+	var failures []error
+	for _, policy := range service.PullPolicy {
+		command := exec.CommandContext(ctx, runtimePath, "image", "inspect", service.Image)
+		configureRunCommand(command)
+		command.Env = environmentList(backend.clientEnvironment(environment))
+		present := command.Run() == nil
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if policy == "never" {
+			if present {
+				return nil
+			}
+			failures = append(failures, errors.New("image is not available locally (pull policy never)"))
+			continue
+		}
+		if policy == "if-not-present" && present {
+			return nil
+		}
+		args := []string{"pull"}
+		platform := backend.platform
+		if service.Platform != "" {
+			platform = service.Platform
+		}
+		if platform != "" {
+			args = append(args, "--platform", platform)
+		}
+		command = exec.CommandContext(ctx, runtimePath, append(args, service.Image)...)
+		configureRunCommand(command)
+		command.Env, command.Stderr = environmentList(backend.clientEnvironment(environment)), stderr
+		if err := command.Run(); err == nil {
+			return nil
+		} else {
+			failures = append(failures, fmt.Errorf("pull policy %s: %w", policy, err))
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+	}
+	return fmt.Errorf("pull service %q: %w", service.Image, errors.Join(failures...))
+}
+
+type serviceInspection struct {
+	ID     string `json:"Id"`
+	State  struct{ Pid int }
+	Config struct {
+		ExposedPorts map[string]json.RawMessage
+	}
+	NetworkSettings struct {
+		Networks map[string]struct {
+			IPAddress         string
+			GlobalIPv6Address string
+		}
+	}
+}
+
+// Like Runner, readiness means any of the first 20 exposed TCP ports accepts a
+// connection, not application health. No helper image is pulled for this check.
+func (backend *Backend) waitServices(ctx context.Context, runtimePath string, environment map[string]string, services []workflow.Service, resources *serviceResources, stderr io.Writer, timeout time.Duration) error {
+	return backend.waitServicesUsing(ctx, runtimePath, environment, services, resources, stderr, timeout, probeServiceNamespace)
+}
+
+type serviceProbe func(context.Context, string, []string, serviceInspection, string, []int) error
+
+func (backend *Backend) waitServicesUsing(ctx context.Context, runtimePath string, environment map[string]string, services []workflow.Service, resources *serviceResources, stderr io.Writer, timeout time.Duration, probe serviceProbe) error {
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	command := exec.CommandContext(waitCtx, runtimePath, append([]string{"inspect"}, resources.containers...)...)
+	configureRunCommand(command)
+	command.Env = environmentList(backend.clientEnvironment(environment))
+	data, err := command.Output()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if waitCtx.Err() != nil {
+		serviceWarning(stderr, "service readiness inspection timed out; continuing job")
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("inspect OCI services for readiness: %w", err)
+	}
+	var inspections []serviceInspection
+	if err := json.Unmarshal(data, &inspections); err != nil {
+		return fmt.Errorf("decode OCI service inspection: %w", err)
+	}
+	if len(inspections) != len(services) {
+		return errors.New("OCI service inspection returned an unexpected container count")
+	}
+	type check struct {
+		address string
+		ports   []int
+	}
+	checks := make([]check, len(inspections))
+	for index, inspection := range inspections {
+		variables := cloneEnvironment(environment)
+		for name, value := range services[index].Variables {
+			variables[name] = value
+		}
+		ports, err := serviceTCPPorts(inspection, variables)
+		if err != nil {
+			return err
+		}
+		address := inspection.NetworkSettings.Networks[resources.network].IPAddress
+		if address == "" {
+			address = inspection.NetworkSettings.Networks[resources.network].GlobalIPv6Address
+		}
+		checks[index] = check{address: address, ports: ports}
+	}
+	var group sync.WaitGroup
+	var warningMu sync.Mutex
+	for index, check := range checks {
+		group.Add(1)
+		go func(index int, address string, ports []int) {
+			defer group.Done()
+			probeErr := errors.New("no exposed TCP ports or service network address")
+			if len(ports) > 0 && address != "" {
+				probeErr = probe(waitCtx, runtimePath, environmentList(backend.clientEnvironment(environment)), inspections[index], address, ports)
+			}
+			if probeErr == nil {
+				return
+			}
+			if ctx.Err() == nil {
+				warningMu.Lock()
+				serviceWarning(stderr, fmt.Sprintf("service %d readiness unavailable or timed out (%v); continuing job", index+1, probeErr))
+				warningMu.Unlock()
+			}
+		}(index, check.address, check.ports)
+	}
+	group.Wait()
+	return ctx.Err()
+}
+
+func serviceWarning(stderr io.Writer, message string) {
+	if stderr != nil {
+		fmt.Fprintln(stderr, "WARNING:", message)
+	}
+}
+
+func serviceTCPPorts(inspection serviceInspection, variables map[string]string) ([]int, error) {
+	if value := variables["HEALTHCHECK_TCP_PORT"]; value != "" {
+		port, err := strconv.Atoi(value)
+		if err != nil || port < 1 || port > 65535 {
+			return nil, errors.New("service HEALTHCHECK_TCP_PORT must be a TCP port from 1 to 65535")
+		}
+		return []int{port}, nil
+	}
+	var ports []int
+	for key := range inspection.Config.ExposedPorts {
+		if !strings.HasSuffix(key, "/tcp") {
+			continue
+		}
+		port, err := strconv.Atoi(strings.TrimSuffix(key, "/tcp"))
+		if err != nil || port < 1 || port > 65535 {
+			return nil, errors.New("OCI service inspection contains an invalid TCP port")
+		}
+		ports = append(ports, port)
+	}
+	sort.Ints(ports)
+	if len(ports) > 20 {
+		ports = ports[:20]
+	}
+	return ports, nil
+}
+
+func waitServiceTCP(ctx context.Context, address string, ports []int) error {
+	for {
+		for _, port := range ports {
+			dialer := net.Dialer{Timeout: 100 * time.Millisecond}
+			connection, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(address, strconv.Itoa(port)))
+			if err == nil {
+				connection.Close()
+				return nil
+			}
+		}
+		timer := time.NewTimer(100 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
 }

@@ -386,6 +386,36 @@ necessary context using `--ref`, `--event`, `--env` and `--changed-path`;
 missing context is an error, not an assumed match or non-match. Unsupported
 selectors remain explicit errors.
 
+==== Local resource coordination
+
+Resource groups and runner admission are separate controls. The engine's
+`Coordinator` retains FIFO resource-group ordering and only grants a group when
+execution capacity is available. Its optional `ExternalCoordination` port adds
+nonblocking local acquisition before reserving that capacity; waiting groups
+do not consume runner slots. Embedders can supply the port without an engine
+dependency on a storage implementation.
+
+The CLI uses private same-user runner-state transactions for local group leases,
+in independent `resource-group:` pools that do not charge configured runner
+budgets. Names are scoped to the canonical local Git common directory, including
+linked worktrees, or the canonical workspace outside Git. Shared coordination
+currently requires Linux and the same state root; other platforms retain
+in-process coordination with an explicit CLI warning. Changing that root bypasses
+coordination. A crash or failed release conservatively retains a group lease
+because external jobs may survive; inspect and recover it with the existing
+`nod runners leases` and `nod runners recover` commands only after stopping the
+associated work.
+
+New-commit notifications use a private atomically published active-run registry
+and kernel owner locks. Separate invocations signal only older active runs in
+the same project/ref with a different commit when newer-commit notification is
+enabled; a fresh run ID or the same commit never supersedes a run. The older
+run's conservative, interruptible, or none policy remains authoritative.
+Local Git derives ref/commit context and explicit overrides select it; Git
+commit overrides must resolve to local commit objects. Owner locks make stale
+registrations safe to prune after process death. Registry polling is local
+only; no daemon, hosted coordination, Git polling, or network service is used.
+
 ==== Steps, coverage, secrets and source hooks
 
 Inline `run` steps execute in order with separate shells and per-step `env`:
@@ -472,12 +502,33 @@ waits and propagates the child outcome locally, with an explicit compatibility
 warning: GitLab's asynchronous trigger-creation semantics are not emulated.
 The engine owns child runs, and cancellation cleans up descendants.
 Recursion is bounded to 8 levels and 128 compiled child pipelines, also subject
-to the shared source-file and byte budgets. Remote project pipeline execution
-and dynamic artifact-generated child configurations are not implemented.
-Parent/child artifact forwarding is not implemented; ordinary child-internal
-artifact and cache transfer continues to use the existing engine contracts.
+to the shared source-file and byte budgets. Artifact-generated configurations
+use `trigger:include:++{++artifact: child.yml, job: generate}`. The producer must
+declare artifacts and finish before the trigger through `needs` or stage
+ordering. `validate` and `plan` retain the deferred source without executing
+the generator; the child is compiled and planned at run time from its final,
+successful published attempt. Missing, expired, malformed, or oversized
+configuration artifacts fail explicitly. Child plans are added to retained
+run graphs when resolved. Source loading uses the same include/input rules
+and budgets as static children.
+
+`trigger:project` (including string shorthand) executes a local checkout only
+when explicitly authorized with `--project-workspace PROJECT=PATH`. The
+checkout's `.gitlab-ci.yml`, files and Git history are used, with isolated
+workspaces and its own artifact/cache scope. `trigger:inputs` supplies that
+project's typed configuration inputs. An explicit `trigger:branch` must match
+the checkout's ref; nod never fetches or switches the checkout. Omitted
+branches use the explicitly mapped checkout. Runner restrictions use its
+canonical workflow file. Local nested children retain that project's source
+binding; secrets and approvals still require direct authorization. No GitLab
+pipeline API, project permissions, or hosted pipeline status is emulated.
+
+`needs:pipeline:job` can restore successful ancestor artifacts into children;
+see xref:nodra-frontends.7.adoc[NODRA-FRONTENDS(7)] for ordering and identity
+requirements. Ordinary child-internal artifact and cache transfer continues
+to use the same engine contracts.
 Trigger jobs retain dependency ordering but do not download implicit artifacts.
-Explicit artifact transfer or other unsupported execution fields on a trigger
+Explicit artifact downloads or other unsupported execution fields on a trigger
 are rejected, rather than accepted and ignored.
 
 ==== Remote source resolution
@@ -584,8 +635,12 @@ are passed only to the job container. Service-specific overrides and secret bind
 service jobs cannot set OCI-client control variables (such as `PATH`, `HOME`, `DOCKER_*`,
 `CONTAINER_*`, or `XDG_*`). Explicit OCI profiles also reject these variables in the
 job environment and secret destinations. Services
-require a job image and cannot be combined with inline steps or pre-source hooks. The job
-must wait for service readiness itself.
+require a job image and cannot be combined with inline steps or pre-source hooks.
+The CLI performs bounded TCP readiness checks when a verified local Linux
+network namespace is available; unsupported access and timeouts warn rather
+than fail the job. Scripts still need application-specific health checks.
+OCI library embedders must dispatch `oci.HandleServiceProbe(os.Args[1:])`
+before normal argument parsing and handle its returned exit code themselves.
 
 `--workspace` defaults to the invocation directory. Relative command directories
 resolve against the job's workspace; in isolated mode, command directories must stay

@@ -30,9 +30,9 @@ func workflowUsage(cmd *cobra.Command) string {
 		names []string
 	}{
 		{"Workflow flags", []string{"file", "frontend", "backend", "runners", "offline", "env"}},
-		{"GitLab flags", []string{"shell", "gitlab-url", "source-host", "gitlab-token-env", "gitlab-template-ref", "input", "ref", "event", "changed-path", "compare-to-changes", "no-git-context"}},
+		{"GitLab flags", []string{"shell", "gitlab-url", "source-host", "project-workspace", "gitlab-token-env", "gitlab-template-ref", "input", "job-input", "ref", "mr", "event", "changed-path", "compare-to-changes", "no-git-context"}},
 		{"Secret flags", []string{"secret-provider", "secret-env", "secret-grant", "child-secret-grant"}},
-		{"Run flags", []string{"verbose", "concurrency", "approve", "grace-period", "isolation", "workspace-seed", "keep-failed-workspaces"}},
+		{"Run flags", []string{"verbose", "concurrency", "approve", "require-clean", "grace-period", "isolation", "workspace-seed", "keep-failed-workspaces", "supersession-ref", "supersession-commit", "no-supersession"}},
 	}
 	var result strings.Builder
 	fmt.Fprintf(&result, "Usage:\n  %s\n", cmd.UseLine())

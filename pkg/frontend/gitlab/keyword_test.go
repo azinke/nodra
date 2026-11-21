@@ -352,11 +352,10 @@ func TestKeywordTriggerNormalizationAndCallback(t *testing.T) {
 		t.Fatalf("trigger callback failed: %v %#v", err, job)
 	}
 	for _, value := range []any{
-		"other/project",
-		map[string]any{"project": "other/project"},
+		map[string]any{"project": "other/project", "include": "child.yml"},
 		map[string]any{"include": "child.yml", "strategy": "unknown"},
 		map[string]any{"include": []any{}},
-		map[string]any{"include": map[string]any{"artifact": "child.yml", "job": "generate"}},
+		map[string]any{"include": map[string]any{"artifact": "child.yml"}},
 		map[string]any{"include": "child.yml", "forward": map[string]any{"yaml_variables": "yes"}},
 	} {
 		if _, err := parseTrigger(value); err == nil {
@@ -597,7 +596,7 @@ bridge:
 }
 
 func TestKeywordTriggerRejectsExplicitOperationalAndArtifactTransfers(t *testing.T) {
-	for _, keyword := range []string{"artifacts", "cache", "hooks", "secrets", "environment", "image", "tags", "retry", "timeout", "resource_group", "dependencies"} {
+	for _, keyword := range []string{"artifacts", "cache", "hooks", "secrets", "environment", "image", "tags", "retry", "timeout", "dependencies"} {
 		raw := map[string]any{"trigger": map[string]any{"include": "child.yml"}, keyword: nil}
 		_, _, err := lowerKeywords("bridge", raw, nil, nil, "/bin/sh", &lowerMetadata{}, triggerVariables{})
 		if err == nil || !strings.Contains(err.Error(), keyword) {

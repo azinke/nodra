@@ -51,7 +51,8 @@ type JobSnapshot struct {
 	Backend               string                      `json:"backend"`
 	Image                 string                      `json:"image,omitempty"`
 	// Child is the display-only plan of a trigger job's child workflow.
-	Child *PlanSnapshot `json:"child,omitempty"`
+	Child    *PlanSnapshot `json:"child,omitempty"`
+	Deferred bool          `json:"deferred,omitempty"`
 }
 
 // NewPlanSnapshot captures the display-safe fields of plan, including the
@@ -82,6 +83,7 @@ func NewPlanSnapshot(plan *Plan) PlanSnapshot {
 			childSnapshot := NewPlanSnapshot(child)
 			item.Child = &childSnapshot
 		}
+		item.Deferred = job.Trigger != nil && job.Trigger.Source != nil
 		snapshot.Jobs = append(snapshot.Jobs, item)
 	}
 	return snapshot

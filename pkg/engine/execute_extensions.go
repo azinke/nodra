@@ -24,16 +24,56 @@ func (e *engine) executeExtended(ctx context.Context, planned PlannedJob, invoca
 		childOptions.depth++
 		childOptions.parentRunID, childOptions.parentJobID = invocation.Identity.RunID, job.ID
 		childOptions.RunID = job.Trigger.RunID
+		if childOptions.RunID == "" && job.Trigger.Source != nil {
+			var err error
+			childOptions.RunID, err = NewRunID()
+			if err != nil {
+				return attemptRun{err: fmt.Errorf("create child run identity: %w", err)}, nil
+			}
+		}
 		childOptions.ApprovedManualJobs = nil
 		childOptions.Retry = nil
 		childOptions.Supersession = SupersessionContext{}
+		if job.Trigger.Workspace != "" {
+			binding := e.childWorkspaces[job.Trigger.Workspace]
+			childOptions.CoordinationScope, childOptions.Supersession = binding.CoordinationScope, binding.Supersession
+			if options.SuppressSupersession {
+				childOptions.Supersession.NewCommit = false
+			}
+		}
 		childCtx := ctx
 		if job.Action.Timeout > 0 {
 			var cancel context.CancelFunc
 			childCtx, cancel = context.WithTimeout(ctx, job.Action.Timeout)
 			defer cancel()
 		}
-		child, err := e.Run(childCtx, planned.child, childOptions)
+		failChild := func(err error) attemptRun {
+			if errors.Is(childCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil && onlyCancellation(err) {
+				return attemptRun{result: JobResult{FailureKind: workflow.FailureJobTimeout}}
+			}
+			if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return attemptRun{err: err}
+			}
+			return attemptRun{result: JobResult{FailureKind: workflow.FailureRunnerSystem}, warnings: []string{err.Error()}}
+		}
+		childPlan, err := e.loadChildPlan(childCtx, planned, childOptions.RunID, options)
+		if err != nil {
+			return failChild(err), nil
+		}
+		childEngine, err := e.childEngine(job.Trigger.Workspace)
+		if err != nil {
+			return failChild(err), nil
+		}
+		ancestors := make([]string, 0, len(options.upstream))
+		for id := range options.upstream {
+			ancestors = append(ancestors, id)
+		}
+		for _, item := range checkUpstreamRuns(childPlan, ancestors, childOptions.RunID, childEngine.files.workspaces == nil) {
+			if item.Severity == workflow.SeverityError {
+				return failChild(errors.New(item.Message)), nil
+			}
+		}
+		child, err := childEngine.Run(childCtx, childPlan, childOptions)
 		child.ParentRunID, child.ParentJobID = invocation.Identity.RunID, job.ID
 		run := attemptRun{err: err}
 		switch child.Outcome {

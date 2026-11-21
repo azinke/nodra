@@ -27,6 +27,13 @@ This does not by itself trust configuration sources.
 `--source-host` _HOST_::
 Explicitly trust an HTTPS configuration-source host; may be repeated.
 
+`--project-workspace` _PROJECT=PATH_::
+Explicitly trust a local checkout for `trigger:project`; may be repeated.
+Relative paths use the parent workspace. Jobs use the mapped project's
+`.gitlab-ci.yml` and isolated source snapshot, not the parent's files.
+An explicit `trigger:branch` must match that checkout; no fetch or checkout
+is performed. `trigger:inputs` supplies its declared pipeline inputs.
+
 `--gitlab-token-env` _NAME_::
 Name the environment variable containing the GitLab source credential.
 
@@ -57,6 +64,13 @@ Set a non-secret runtime variable as `NAME=VALUE`; may be repeated.
 `--input` _ASSIGNMENT_::
 Set a GitLab pipeline input as `NAME=YAML++_++VALUE`; may be repeated.
 
+`--job-input` _JOB/NAME=YAML++_++VALUE_::
+Override a GitLab job's declared typed input; may be repeated.
+Unknown jobs or inputs, invalid types, and duplicate assignments are errors.
+Overrides target the root pipeline only, not similarly named child jobs.
+Values participate in retry identity; changing them prevents reuse of
+results produced with different inputs.
+
 `--ref` _REF_::
 Set the GitLab ref used to evaluate context-dependent rules. Without it,
 the GitLab frontend uses the checked-out Git branch, or the single tag at a
@@ -64,6 +78,23 @@ detached `HEAD`, when available, unless `--no-git-context` is set.
 
 `--event` _SOURCE_::
 Set the GitLab event source used to evaluate context-dependent rules.
+
+`--mr` _TARGET++_++REF_::
+Simulate a detached GitLab merge-request pipeline using only local Git history.
+The source is the checked-out branch, or the branch supplied with `--ref`;
+the target must resolve to a local branch or remote-tracking branch.
+Full `refs/heads/...` and `refs/remotes/...` names disambiguate refs.
+Missing or ambiguous refs, detached sources without `--ref`, missing merge
+bases, and `--no-git-context` are errors. No hosted MR IDs, labels, or URLs
+are invented, and no Git objects are fetched.
++
+Branch names, source commit metadata, and the merge-base SHA are derived
+automatically. `rules:changes` sees committed source changes since the merge
+base plus staged, unstaged, and untracked (not ignored) working-tree paths,
+including deletions and both sides of renames. Target `compare++_++to` diffs
+are supplied automatically using the target tip rather than the merge base.
+`--env`, `--event`, `--changed-path`, and per-ref `--compare-to-changes`
+override automatic defaults. Without `--mr`, existing diff behavior is unchanged.
 
 `--changed-path` _PATH_::
 Supply a changed repository path for GitLab `rules:changes`; may be repeated.
@@ -77,6 +108,17 @@ Do not derive GitLab commit variables, such as `CI++_++COMMIT++_++SHA` and
 `CI++_++COMMIT++_++BRANCH`, from local Git metadata. Context-dependent rules then
 rely only on `--ref`, `--event`, and `--env`. Equivalent to the
 `no++_++git++_++context` setting (`NOD++_++NO++_++GIT++_++CONTEXT`).
+The opt-out also applies to mapped project children; checkout-ref verification
+for an explicit `trigger:branch` remains enabled.
++
+GitLab `cache:key:files++_++commits` independently uses the actual source
+checkout's local commit history, never an isolated job snapshot. Up to two
+relative file paths or patterns are supported; `files` and `files++_++commits`
+cannot be combined. Missing files and files without commits are ignored;
+when none have commits the key is `default` (with `prefix` when supplied).
+Uncommitted content does not change this history-based key. Missing Git
+history or shallow history needed for existing files is an explicit error.
+No history is fetched, and no Git command runs inside the engine.
 
 `--pages-url` _URL_::
 Set the local base URL exposed as GitLab's `CI++_++PAGES++_++URL`; the default

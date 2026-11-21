@@ -21,6 +21,9 @@ import (
 // TestMain pins SELinux detection off so argument assertions do not depend
 // on the host.
 func TestMain(m *testing.M) {
+	if handled, code := HandleServiceProbe(os.Args[1:]); handled {
+		os.Exit(code)
+	}
 	selinuxEnabled = func() bool { return false }
 	os.Exit(m.Run())
 }
@@ -194,6 +197,7 @@ func TestExplicitRunnerOptionsApplyOnlyToJobAndBoundServices(t *testing.T) {
 	fakeRuntime := filepath.Join(dir, "runtime")
 	script := `#!/bin/sh
 	printf '%s\n' '---' "$@" >> "$TRACE"
+	if [ "$1" = inspect ]; then printf '[{}]\n'; fi
 	`
 	if err := os.WriteFile(fakeRuntime, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
@@ -634,6 +638,18 @@ func serviceTestBackend(t *testing.T, mode string) (*Backend, string) {
 	for arg do printf ' <%%s>' "$arg" >> "$trace"; done
 	printf '\n' >> "$trace"
 	if [ "$mode" = require-env ] && [ "${CONTEXT_MARKER-unset}" != from-job ]; then exit 8; fi
+	if [ "$1" = inspect ]; then
+	  [ "$mode" = inspect-fail ] && exit 7
+	  [ "$mode" = readiness-timeout ] && exec /bin/sleep 10
+	  shift
+	  printf '['
+	  separator=''
+	  for arg do printf '%%s{}' "$separator"; separator=','; done
+	  printf ']\n'
+	fi
+	if [ "$1" = image ] && [ "$2" = inspect ]; then printf '[{"Config":{"Cmd":["image-command","image-argument"]}}]\n'; fi
+	if [ "$1" = pull ] && [ "$mode" = pull-fail ]; then exit 9; fi
+	if [ "$1" = network ] && [ "$2" = create ]; then printf '%%s\n' "$arg" > "$trace.network"; fi
 	if [ "$1" = network ] && [ "$2" = create ] && [ "$mode" = network-fail ]; then
 	  exit 3
 	fi
@@ -721,10 +737,10 @@ func TestServiceExecutionSharesNetworkAndCleansUp(t *testing.T) {
 		t.Fatalf("execute = %+v, %v", result, err)
 	}
 	calls, traceText := serviceCalls(t, trace)
-	if len(calls) != 6 {
+	if len(calls) != 7 {
 		t.Fatalf("runtime calls = %#v", calls)
 	}
-	networkCreate, serviceRun, jobRun := calls[0], calls[1], calls[2]
+	networkCreate, serviceRun, jobRun := calls[0], calls[1], calls[3]
 	if !reflect.DeepEqual(networkCreate[:2], []string{"network", "create"}) {
 		t.Fatalf("network creation = %#v", networkCreate)
 	}
@@ -742,10 +758,11 @@ func TestServiceExecutionSharesNetworkAndCleansUp(t *testing.T) {
 		!strings.Contains(strings.Join(serviceRun, " "), "--pull=never") {
 		t.Fatalf("service arguments = %#v", serviceRun)
 	}
-	if !reflect.DeepEqual(calls[3], []string{"rm", "--force", jobName}) ||
-		!reflect.DeepEqual(calls[4], []string{"rm", "--force", serviceName}) ||
-		!reflect.DeepEqual(calls[5], []string{"network", "rm", network}) {
-		t.Fatalf("cleanup calls = %#v", calls[3:])
+	if !reflect.DeepEqual(calls[2], []string{"inspect", serviceName}) ||
+		!reflect.DeepEqual(calls[4], []string{"rm", "--force", jobName}) ||
+		!reflect.DeepEqual(calls[5], []string{"rm", "--force", serviceName}) ||
+		!reflect.DeepEqual(calls[6], []string{"network", "rm", network}) {
+		t.Fatalf("cleanup calls = %#v", calls[2:])
 	}
 	if !strings.Contains(traceText, "service-env:from-job|service|unset\n") ||
 		!strings.Contains(traceText, "job-env:only-for-job\n") ||
@@ -770,17 +787,18 @@ func TestMultipleServicesUseTheSameAttemptNetwork(t *testing.T) {
 		t.Fatal(err)
 	}
 	calls, _ := serviceCalls(t, trace)
-	if len(calls) != 8 {
+	if len(calls) != 9 {
 		t.Fatalf("runtime calls = %#v", calls)
 	}
 	network := calls[0][len(calls[0])-1]
 	first, second := optionValue(calls[1], "--name"), optionValue(calls[2], "--name")
 	if optionValue(calls[1], "--network") != network || optionValue(calls[2], "--network") != network ||
-		optionValue(calls[3], "--network") != network ||
+		optionValue(calls[4], "--network") != network ||
 		optionValue(calls[1], "--network-alias") != "database" ||
 		optionValue(calls[2], "--network-alias") != "cache" ||
-		!reflect.DeepEqual(calls[5], []string{"rm", "--force", second}) ||
-		!reflect.DeepEqual(calls[6], []string{"rm", "--force", first}) {
+		!reflect.DeepEqual(calls[3], []string{"inspect", first, second}) ||
+		!reflect.DeepEqual(calls[6], []string{"rm", "--force", second}) ||
+		!reflect.DeepEqual(calls[7], []string{"rm", "--force", first}) {
 		t.Fatalf("service networking/cleanup = %#v", calls)
 	}
 }

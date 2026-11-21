@@ -69,10 +69,12 @@ type RunOptions struct {
 	Concurrency        int
 	Coordinator        *Coordinator
 	// CoordinationScope separates resource and supersession namespaces.
-	// Reusing a coordinator and scope is required for cross-run coordination.
-	CoordinationScope string
-	Supersession      SupersessionContext
-	Clock             Clock
+	// Reuse a coordinator for in-process coordination. An external coordinator
+	// uses a trusted project scope to coordinate separate instances/processes.
+	CoordinationScope    string
+	Supersession         SupersessionContext
+	SuppressSupersession bool
+	Clock                Clock
 }
 
 // RetryState seeds a new run with validated terminal results from an earlier
@@ -94,8 +96,10 @@ type RetryJob struct {
 }
 
 type SupersessionContext struct {
-	Ref       string
-	Commit    string
+	Ref    string
+	Commit string
+	// NewCommit enables notification of older runs on the same ref, but only
+	// when their actual commit differs. Run IDs are not commit identities.
 	NewCommit bool
 }
 
@@ -124,6 +128,8 @@ const (
 )
 
 type Event struct {
+	Plan               *PlanSnapshot
+	ArtifactScope      string
 	ParentRunID        string
 	ParentJobID        string
 	Sequence           uint64

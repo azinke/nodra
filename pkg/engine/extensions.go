@@ -67,6 +67,9 @@ type runnerState struct {
 }
 
 func (e *engine) acquireRunner(ctx context.Context, candidates []string, identity JobIdentity, root *rootExecution) (string, func(bool) error, error) {
+	if e.runnerParent != nil {
+		return e.runnerParent.acquireRunner(ctx, candidates, identity, root)
+	}
 	e.runnerMu.Lock()
 	try := func() (string, RunnerLease, bool, error) {
 		if root != nil {
@@ -288,8 +291,8 @@ func (e *engine) checkJob(ctx context.Context, backend Backend, job workflow.Job
 		}
 	}
 	if job.Trigger != nil {
-		if job.ResourceGroup != "" || job.Environment != nil || job.Pages != nil || (job.Hooks != nil && len(job.Hooks.PreGetSources) > 0) || len(job.Services) > 0 || transfersFiles(job) {
-			diagnostics = append(diagnostics, errorDiagnostic("plan.trigger.operation", "trigger jobs cannot own resource groups, environments, Pages, source hooks, services, caches or artifacts; declare these on child jobs", job.ID))
+		if job.Environment != nil || job.Pages != nil || (job.Hooks != nil && len(job.Hooks.PreGetSources) > 0) || len(job.Services) > 0 || transfersFiles(job) {
+			diagnostics = append(diagnostics, errorDiagnostic("plan.trigger.operation", "trigger jobs cannot own environments, Pages, source hooks, services, caches or artifacts; declare these on child jobs", job.ID))
 		}
 		return diagnostics, nil
 	}
@@ -333,6 +336,7 @@ type rootExecution struct {
 	slots    chan struct{}
 	mu       sync.Mutex
 	children int
+	runIDs   map[string]bool
 }
 
 func (root *rootExecution) acquire(ctx context.Context) (func(), error) {

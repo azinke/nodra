@@ -500,9 +500,9 @@ func TestClassifiesGitLabKeywordsByConfigLevel(t *testing.T) {
 			code: "gitlab.job.invalid",
 		},
 		{
-			name: "inputs job keyword",
-			yaml: "job:\n  inputs: {}\n  script: echo x\n",
-			code: "gitlab.keyword.unsupported",
+			name: "invalid inputs job keyword",
+			yaml: "job:\n  inputs: 42\n  script: echo x\n",
+			code: "gitlab.inputs.invalid",
 		},
 		{
 			name: "publish outside pages job",

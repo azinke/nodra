@@ -336,6 +336,7 @@ func (backend *Backend) check(ctx context.Context, job workflow.Job, workspace s
 			}
 		}
 	}
+	diagnostics = append(diagnostics, serviceOptionDiagnostics(job)...)
 	if strings.TrimSpace(job.Action.Path) == "" || strings.IndexByte(job.Action.Path, 0) >= 0 {
 		add("oci.command.path", "container entrypoint must be non-empty and contain no NUL bytes")
 	}

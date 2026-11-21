@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/azinke/nodra/pkg/artifact"
 	"github.com/azinke/nodra/pkg/engine"
@@ -85,6 +87,7 @@ func TestDotenvReportsPublishWithoutArtifactPaths(t *testing.T) {
 	if err != nil || !published {
 		t.Fatalf("publish dotenv report = %v, %v", published, err)
 	}
+
 	if err := files.RestoreArtifacts(ctx, identity, consumer); err != nil {
 		t.Fatal(err)
 	}
@@ -93,6 +96,54 @@ func TestDotenvReportsPublishWithoutArtifactPaths(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(consumer, "reports", "other.txt")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("unselected report file was transferred: %v", err)
+	}
+}
+
+func TestOpaqueReportsPreserveFilesMetadataAndRetention(t *testing.T) {
+	ctx := context.Background()
+	files := newFiles(t, "scope")
+	root := t.TempDir()
+	// Deliberately malformed contents: collecting reports must not parse them.
+	write(t, root, "reports/test.xml", "not XML", 0o644)
+	write(t, root, "reports/coverage.xml", "also not XML", 0o644)
+	write(t, root, "reports/ignored.txt", "ordinary excluded file", 0o644)
+	public := false
+	duration := 48 * time.Hour
+	spec := workflow.ArtifactSpec{
+		Paths: []string{"reports"}, Exclude: []string{"reports/**"},
+		Reports: []artifact.Report{
+			{Type: "junit", Paths: []string{"reports/test.xml", "reports/*.xml"}},
+			{Type: "coverage_report", Format: "jacoco", Paths: []string{"reports/coverage.xml"}},
+		},
+		Name: "bundle", ExposeAs: "Tests", Access: "maintainer", Public: &public, ExpireIn: &duration,
+	}
+	job := engine.JobIdentity{RunID: "run", JobID: "build", Attempt: 1}
+	published, err := files.PublishArtifacts(ctx, job, spec, root)
+	if err != nil || !published {
+		t.Fatalf("publish = %v, %v", published, err)
+	}
+	stored, err := artifact.Load(ctx, files.store, files.scope, identity(job))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := artifact.Metadata{Name: "bundle", ExposeAs: "Tests", Access: "maintainer", Public: &public,
+		Reports: []artifact.Report{
+			{Type: "junit", Paths: []string{"reports/coverage.xml", "reports/test.xml"}},
+			{Type: "coverage_report", Format: "jacoco", Paths: []string{"reports/coverage.xml"}},
+		}}
+	if !reflect.DeepEqual(stored.Metadata(), want) ||
+		!reflect.DeepEqual(stored.Paths(), []string{"reports/coverage.xml", "reports/test.xml"}) {
+		t.Fatalf("stored report metadata = %#v, paths = %v", stored.Metadata(), stored.Paths())
+	}
+	records, err := files.store.(*storagelocal.Store).List("artifacts", time.Now())
+	if err != nil || len(records) != 1 || records[0].Expires.Sub(records[0].Created) != duration {
+		t.Fatalf("retention = %+v, %v", records, err)
+	}
+	metadata := stored.Metadata()
+	metadata.Reports[0].Paths[0] = "changed"
+	*metadata.Public = true
+	if !reflect.DeepEqual(stored.Metadata(), want) {
+		t.Fatal("stored metadata is mutable")
 	}
 }
 

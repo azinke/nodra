@@ -3,7 +3,6 @@ package cli
 import (
 	"bytes"
 	"context"
-	"os"
 	"os/exec"
 	"regexp"
 	"strconv"
@@ -94,13 +93,7 @@ func newGitContextRequest(dir string, supplied map[string]string, invocation eng
 func gitContextVariables(ctx context.Context, request gitContextRequest) map[string]string {
 	ctx, cancel := context.WithTimeout(ctx, gitContextTimeout)
 	defer cancel()
-	env := make([]string, 0, len(os.Environ())+3)
-	for _, entry := range os.Environ() {
-		if name, _, _ := strings.Cut(entry, "="); !gitRepositoryEnv[name] {
-			env = append(env, entry)
-		}
-	}
-	env = append(env, "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0", "GIT_NO_LAZY_FETCH=1")
+	env := gitContextEnvironment()
 	git := func(args ...string) (string, bool) {
 		var stdout bytes.Buffer
 		command := exec.CommandContext(ctx, "git", append([]string{"-C", request.dir}, args...)...)

@@ -5,13 +5,13 @@
 
 == NAME
 
-nodra-development - Package guidance, validation, roadmap, decisions, risks, and open questions.
+nodra-development - Build, package organization, and validation guidance.
 
 == DESCRIPTION
 
 === Building the CLI
 
-From the repository root, with Go 1.24 or later:
+From the repository root, with the Go version required by `go.mod` or later:
 
 [source,sh]
 ----
@@ -28,37 +28,27 @@ go build -ldflags "-X github.com/azinke/nodra/internal/cli.buildVersion=v1.2.3" 
 
 Otherwise the CLI uses an available module version or reports `development`.
 
-=== Status and roadmap caveat
-
-The proposal preserves both implementation claims and phase-plan statements;
-they are not fully synchronized. Treat the implementation sequence as a
-planning record, not a verified release-status matrix. The keyring is described
-as the CLI default while its library/platform choice remains open; the module
-path and Go floor are stated even though the phase-one checklist records those
-decisions as resolved. Verify current code and CLI behavior before making
-external compatibility claims.
-
 === Package and module organization
 
-Start with one Go module and a few cohesive public package families under `pkg/`.
+The main project uses one Go module and cohesive public package families under `pkg/`.
 Do not put the library under `internal/`, which would prevent external Go consumers.
-The current module path is `github.com/azinke/nodra`; the product remains Nodra and the
-future binary is `nod`. Paths below are relative to that module. The module currently
-declares Go 1.24 as its minimum supported version.
+The module path is `github.com/azinke/nodra`, and the CLI binary is `nod`.
+Package paths are relative to that module.
 
 Add a sibling CI frontend or execution backend only when implementing it. Keep planner,
 scheduler, and lifecycle files together in `pkg/engine` until a real cohesion issue warrants
 a nested internal package. Put interfaces beside their consumers; avoid generic `utils`,
 `common`, and one-package-per-type layouts.
 
-Use a single `go.mod` initially, not a module per package. This keeps coordinated releases
+Use a single `go.mod`, not a module per package. This keeps coordinated releases
 and local development simple. Introduce nested modules only for independently released
 adapters or materially conflicting dependency/toolchain requirements, with their own tests
 and versions. Public packages define the supported API; private helpers stay internal.
 Before v1, document breaking changes; at v1, apply semantic versioning to exported contracts.
 
-=== Validation and acceptance criteria
+=== Validation
 
+Runtime changes should include contract tests and directly related documentation.
 Tests should verify the architecture, not just individual functions:
 
 * GitLab golden fixtures cover phase-specific variable availability, include/component
@@ -92,85 +82,6 @@ Release acceptance requires all applicable tests above passing, no silent execut
 unsupported syntax/capabilities, and offline fixtures requiring no live CI service.
 Use deterministic injected adapters; do not depend on a developer's real credentials.
 Measure cancellation against configured grace periods in backend integration tests.
-
-=== Implementation sequence and decision gates
-
-Estimates are rough engineering slices for one Go maintainer, not release commitments.
-All runtime features must ship with contract tests and directly related documentation.
-
-[arabic]
-. *Public library (1-2 weeks; no prerequisite).* The initial slice is implemented:
-module path, workflow models, policy truth tables, planning, execution lifecycle, and a
-fake-backend external consumer test. Exit: external Go plan/run passes.
-. *Local execution and CLI (1-2 weeks; after 1).* Implemented: cancellation, output routing,
-backend checks, neutral JSON loading through the public frontend port, `nod` commands,
-shared UI/reporting, and settings. Exit: custom workflows run; JSON stays clean.
-Platform limitations and currently available surfaces are documented in xref:nodra-cli.1.adoc[NODRA-CLI(1)].
-. *Secrets (implemented; after 2).* Keyring and explicit environment providers, keyring
-commands, engine-owned redaction, and per-job trust bindings are available, alongside
-non-secret runtime environment settings. See xref:nodra-cli.1.adoc[NODRA-CLI(1)] for usage.
-. *GitLab frontend (2-4 weeks; after 1).* Add the subset manifest, resolver, semantic passes,
-and lowering fixtures. Exit: supported YAML plans through the public API.
-. *Integrated release (1-2 weeks; after 2-4).* Wire GitLab into the CLI; add offline fixtures
-and compatibility docs. Exit: GitLab workflows run with correctly routed secrets.
-. *Further adapters (demand-led; after 5).* Implement a real second frontend/backend.
-Exit: contract tests pass without an engine fork.
-. *Managed storage (estimate after design; after 2).* Implement the local blob adapter,
-source cache integration, retention, and typed log/artifact transfer contracts in slices.
-Exit: applicable storage safety and concurrency tests pass; unsupported features fail closed.
-
-Phase 1 proves standalone library value before GitLab breadth. Phases 3 and 4 can proceed
-independently after their prerequisites. Never advertise unimplemented compatibility.
-
-==== Key decisions and alternatives
-
-* *Neutral workflow plus semantic lowering*, rather than a GitLab-shaped scheduler:
-enables custom workflows and other providers; costs explicit, fixture-backed translation.
-* *Public package families in one module*, rather than all-internal code or many modules:
-supports embedding with modest release overhead; split only when independence is real.
-* *Separate frontend/backend ports*, rather than a universal CI plugin:
-avoids conflating parsing with execution; whole-pipeline remote delegation remains separate.
-* *Typed events and injected streams*, rather than printing within modules:
-supports CLI and embedding; requires clear backpressure/error behavior.
-* *Keyring by default with explicit alternative providers*, rather than plaintext fallback:
-keeps local secrets protected but requires deliberate headless setup.
-* *Private local content-addressed blobs*, rather than an actual Git repository:
-shares immutable data without Git history or tooling; retention and access control remain
-explicit responsibilities. An external store can implement the same port later.
-* *Portable command actions first*, rather than arbitrary Go callbacks:
-keeps execution transferable; callback support would need a declared local-only capability.
-
-==== Risks and ownership
-
-[cols=",,",options="header",]
-|===
-|Risk |Mitigation |Owner
-|Lost provider semantics |Lowering fixtures; reject unsupported syntax |Frontend role
-|Premature public API |Consumer tests, small API, pre-v1 change notes |Library role
-|Headless keyring absent |Explicit environment provider; no implicit fallback |CLI role
-|Credential leakage |Redaction, least privilege, explicit trust limit |Runtime role
-|Stored data leakage or loss |Private root, explicit retention, atomic writes |Storage role
-|Workspace damage |Explicit ownership; no implicit cleanup |Backend role
-|Slow output consumers |Bounded delivery, cancellation, failure tests |Runtime role
-|===
-
-The initial maintainer owns these roles until contributors are assigned.
-
-==== Open questions
-
-[cols=",,",options="header",]
-|===
-|Decision |Owner |Deadline
-|Published module path and Go support floor |Maintainer |Resolved in phase 1 (`go.mod`)
-|GitLab version, subset, lowering truth tables |Frontend maintainer |Before phase 4
-|Keyring library and Linux session requirements |CLI maintainer |Before phase 3
-|Storage retention defaults, quotas, and cleanup UX |Storage maintainer |Before phase 7
-|Workspace defaults and cancellation grace period |Backend maintainer |Before phase 2
-|First additional CI frontend or execution backend |Maintainer/users |Before phase 6
-|===
-
-Record compatibility-changing decisions alongside their fixtures. Expand abstraction only
-when a concrete provider, backend, or embedding use case demonstrates the requirement.
 
 == SEE ALSO
 

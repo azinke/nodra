@@ -34,11 +34,9 @@ var (
 		"artifacts", "dependencies", "cache",
 		"only", "except", "environment", "tags", "trigger", "release",
 		"coverage", "dast_configuration", "secrets", "id_tokens", "identity",
-		"hooks", "pages", "run", "publish", "services",
+		"hooks", "pages", "run", "publish", "services", "inputs",
 	)
-	knownUnsupportedJobKeywords = set(
-		"inputs",
-	)
+	knownUnsupportedJobKeywords = set()
 )
 
 func set(names ...string) map[string]bool {
@@ -115,6 +113,9 @@ type workflowLowering struct {
 func resolveJobs(config map[string]any) (*resolvedJobs, []workflow.Diagnostic) {
 	rawJobs := make(map[string]map[string]any)
 	for name, value := range config {
+		if strings.Contains(name, "${{") {
+			return nil, []workflow.Diagnostic{diagnostic("gitlab.inputs.invalid", "job inputs cannot be used in job names", name)}
+		}
 		if isTopLevelKeyword(config, name) {
 			if err := validateMatrixExpressionPlacement(value); err != nil {
 				return nil, []workflow.Diagnostic{diagnostic("gitlab.matrix.invalid", err.Error(), "")}
@@ -265,6 +266,7 @@ type lowerMetadata struct {
 	policies   workflow.Policies
 	warnings   []workflow.Diagnostic
 	predefined map[string]string
+	jobInputs  map[string]map[string]any
 	trigger    func(name string, value any, environment, yamlVariables, pipelineVariables map[string]string) (*workflow.Trigger, error)
 	// upstream resolves a needs:pipeline:job reference of job consumer
 	// whose pipeline value is already expanded.
@@ -347,6 +349,11 @@ func lower(
 		return nil, diagnostics
 	}
 	rawJobs, resolved, names := jobSet.raw, jobSet.resolved, jobSet.names
+	for name := range metadata.jobInputs {
+		if _, exists := resolved[name]; !exists {
+			return nil, []workflow.Diagnostic{diagnostic("gitlab.inputs.invalid", fmt.Sprintf("unknown job %q in job input overrides", name), name)}
+		}
+	}
 
 	workflowState, diagnostics := lowerWorkflow(
 		config, globalVariables, supplied, suppliedVariables, workspace,
@@ -381,6 +388,11 @@ func lower(
 			return nil, []workflow.Diagnostic{diagnostic("gitlab.inherit.invalid", err.Error(), name)}
 		}
 		applyDefaults(resolvedJob, defaults, resolvedJob["inherit"])
+		resolvedJob, err = resolveJobInputs(resolvedJob, metadata.jobInputs[name])
+		if err != nil {
+			return nil, []workflow.Diagnostic{diagnostic("gitlab.inputs.invalid", err.Error(), name)}
+		}
+		resolved[name] = resolvedJob
 
 		// Parse and expand matrix for this job
 		expansions, err := expandMatrixJobs(name, resolvedJob, workflowVariables)

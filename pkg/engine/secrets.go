@@ -70,8 +70,13 @@ func (e *engine) checkChildGrants(request PlanRequest, jobs []workflow.Job) []wo
 	var diagnostics []workflow.Diagnostic
 	for _, id := range keys {
 		job, ok := byID[id]
-		if !ok || job.Trigger == nil || job.Trigger.Workflow == nil {
+		if !ok || job.Trigger == nil || job.Trigger.Workflow == nil && job.Trigger.Source == nil {
 			diagnostics = append(diagnostics, errorDiagnostic("plan.secret.child_unknown", "child secret grants require a known trigger job", id))
+			continue
+		}
+		if job.Trigger.Source != nil {
+			// The authorized names are checked against the child when its
+			// artifact-backed workflow becomes available, before execution.
 			continue
 		}
 		_, items := e.checkSecretGrants(PlanRequest{SecretGrants: request.ChildSecretGrants[id]}, job.Trigger.Workflow.Jobs(), nil)

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -25,6 +26,26 @@ const (
 type Frontend struct {
 	Shell    string
 	Resolver SourceResolver
+	Projects map[string]ProjectWorkspace
+	// GitHistory reads the latest commits touching paths in the actual source
+	// checkout. It must not depend on an isolated attempt workspace.
+	GitHistory GitHistory
+}
+
+// GitHistory returns latest commit SHAs for existing source files matching the
+// requested paths or patterns, omitting files without commits. Its root is the
+// actual source checkout, not an execution snapshot.
+type GitHistory func(context.Context, string, []string) ([]string, error)
+
+type historyFileSystem struct {
+	fs.FS
+	ctx     context.Context
+	root    string
+	history GitHistory
+}
+
+func (files historyFileSystem) cacheFileCommits(paths []string) ([]string, error) {
+	return files.history(files.ctx, files.root, paths)
 }
 
 func (frontend Frontend) Load(ctx context.Context, request engine.LoadRequest) (engine.LoadResult, error) {
@@ -111,10 +132,16 @@ func (frontend Frontend) Load(ctx context.Context, request engine.LoadRequest) (
 	if strings.TrimSpace(shell) == "" || strings.IndexByte(shell, 0) >= 0 {
 		return invalid("gitlab.shell.invalid", "shell executable must be non-empty and contain no NUL bytes", ""), nil
 	}
+	var files fs.FS = rootFS.FS()
+	if frontend.GitHistory != nil {
+		files = historyFileSystem{FS: files, ctx: ctx, root: root, history: frontend.GitHistory}
+	}
 	compiler := pipelineCompiler{
-		loader: &loader, files: rootFS.FS(), shell: shell, root: root,
+		loader: &loader, files: files, shell: shell, root: root,
 		active: make(map[string]bool), pipelineIDs: request.RunID != "", generatedIDs: generatedIDs,
 		predefined: request.Predefined,
+		projects:   frontend.Projects, history: frontend.GitHistory,
+		deferred: newChildLoader(), jobInputs: request.JobInputs,
 	}
 	frame := &pipelineFrame{runID: request.RunID, pipelineID: variables["CI_PIPELINE_ID"]}
 	graph, diagnostics, err := compiler.compile(config, jobVariables, request.Context, path, frame)
@@ -133,7 +160,9 @@ func (frontend Frontend) Load(ctx context.Context, request engine.LoadRequest) (
 		sources = append(sources, source)
 	}
 	sort.Slice(sources, func(i, j int) bool { return sources[i].Identity < sources[j].Identity })
-	return engine.LoadResult{Workflow: graph, Diagnostics: diagnostics, Sources: sources}, nil
+	compiler.deferred.filesRead, compiler.deferred.bytesRead = loader.filesRead, loader.bytesRead
+	compiler.deferred.children = compiler.children
+	return engine.LoadResult{Workflow: graph, Diagnostics: diagnostics, Sources: sources, ChildLoader: compiler.deferred}, nil
 }
 
 func attachSourceMarks(diagnostics []workflow.Diagnostic, origins map[string]sourceMark, root string) {

@@ -372,7 +372,14 @@ func (graph *runGraph) route(event engine.Event) *runGraph {
 		return nil
 	}
 	trigger := parent.jobs[event.ParentJobID]
-	if trigger == nil || trigger.child == nil {
+	if trigger == nil {
+		return nil
+	}
+	if event.Type == engine.EventRunStarted && event.Plan != nil {
+		trigger.child = graphForPlanTree(*event.Plan)
+		graph.cacheDescendants()
+	}
+	if trigger.child == nil {
 		return nil
 	}
 	if trigger.child.runID != event.RunID {

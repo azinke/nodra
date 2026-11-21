@@ -22,9 +22,11 @@ var serviceImagePattern = regexp.MustCompile(`^((?:` + serviceDomain + `(?::[0-9
 	`(?:@sha256:[A-Fa-f0-9]{64})?$`)
 
 type serviceDefinition struct {
-	name      string
-	alias     string
-	variables map[string]string
+	name                            string
+	alias                           string
+	variables                       map[string]string
+	command, entrypoint, pullPolicy []string
+	platform, user                  string
 }
 
 func parseServices(value any) ([]serviceDefinition, error) {
@@ -62,7 +64,10 @@ func parseServices(value any) ([]serviceDefinition, error) {
 			}
 			sort.Strings(keys)
 			for _, key := range keys {
-				if key != "name" && key != "alias" && key != "variables" {
+				if key == "kubernetes" {
+					return nil, errors.New("services:kubernetes requires the unavailable Kubernetes executor; OCI cannot apply Kubernetes options")
+				}
+				if key != "name" && key != "alias" && key != "variables" && key != "command" && key != "entrypoint" && key != "pull_policy" && key != "docker" {
 					return nil, fmt.Errorf("services:%s is not supported", key)
 				}
 			}
@@ -81,6 +86,43 @@ func parseServices(value any) ([]serviceDefinition, error) {
 				}
 			}
 			var err error
+			service.command, err = serviceStringList(entry["command"], "command", false)
+			if err != nil {
+				return nil, err
+			}
+			service.entrypoint, err = serviceStringList(entry["entrypoint"], "entrypoint", false)
+			if err != nil {
+				return nil, err
+			}
+			service.pullPolicy, err = serviceStringList(entry["pull_policy"], "pull_policy", true)
+			if err != nil {
+				return nil, err
+			}
+			for _, policy := range service.pullPolicy {
+				if policy != "always" && policy != "if-not-present" && policy != "never" {
+					return nil, errors.New("services:pull_policy must be always, if-not-present or never")
+				}
+			}
+			if raw := entry["docker"]; raw != nil {
+				options, ok := raw.(map[string]any)
+				if !ok {
+					return nil, errors.New("services:docker must be a mapping")
+				}
+				for key, raw := range options {
+					if key != "platform" && key != "user" {
+						return nil, fmt.Errorf("services:docker:%s is not supported", key)
+					}
+					value, ok := raw.(string)
+					if !ok || value == "" || strings.ContainsRune(value, 0) {
+						return nil, fmt.Errorf("services:docker:%s must be a nonempty, NUL-free string", key)
+					}
+					if key == "platform" {
+						service.platform = value
+					} else {
+						service.user = value
+					}
+				}
+			}
 			service.variables, err = parseServiceVariables(entry["variables"])
 			if err != nil {
 				return nil, fmt.Errorf("services entry %d: %w", index+1, err)
@@ -92,6 +134,38 @@ func parseServices(value any) ([]serviceDefinition, error) {
 			return nil, fmt.Errorf("services entry %d requires a nonempty, NUL-free image name", index+1)
 		}
 		result = append(result, service)
+	}
+	return result, nil
+}
+
+func serviceStringList(value any, key string, scalar bool) ([]string, error) {
+	if value == nil {
+		return nil, nil
+	}
+	if text, ok := value.(string); scalar && ok {
+		value = []any{text}
+	}
+	var entries []any
+	switch list := value.(type) {
+	case []any:
+		entries = list
+	case []string:
+		for _, text := range list {
+			entries = append(entries, text)
+		}
+	default:
+		return nil, fmt.Errorf("services:%s must be a string list", key)
+	}
+	if len(entries) > maxKeywordItems || (scalar && len(entries) == 0) {
+		return nil, fmt.Errorf("services:%s requires 1 to %d policies or at most %d arguments", key, maxKeywordItems, maxKeywordItems)
+	}
+	result := make([]string, 0, len(entries))
+	for _, raw := range entries {
+		text, ok := raw.(string)
+		if !ok || strings.ContainsRune(text, 0) {
+			return nil, fmt.Errorf("services:%s requires NUL-free strings", key)
+		}
+		result = append(result, text)
 	}
 	return result, nil
 }
@@ -166,7 +240,23 @@ func serviceValues(value any, env map[string]string, jobDefinitions map[string]v
 		}
 		aliases = append(aliases, explicitAliases...)
 
-		service := workflow.Service{Image: image}
+		service := workflow.Service{
+			Image: image, Command: definition.command, Entrypoint: definition.entrypoint,
+			PullPolicy: definition.pullPolicy,
+		}
+		service.Platform, err = expandServiceValue(definition.platform, env, jobDefinitions, nil, secretNames)
+		if err != nil {
+			return nil, nil, fmt.Errorf("services docker platform: %w", err)
+		}
+		service.User, err = expandServiceValue(definition.user, env, jobDefinitions, nil, secretNames)
+		if err != nil {
+			return nil, nil, fmt.Errorf("services docker user: %w", err)
+		}
+		for _, values := range [][]string{service.Command, service.Entrypoint, {service.Platform, service.User}} {
+			for _, value := range values {
+				total += len(value)
+			}
+		}
 		localAliases := make(map[string]bool)
 		invalidGenerated := false
 		for aliasIndex, alias := range aliases {

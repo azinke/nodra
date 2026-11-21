@@ -130,7 +130,15 @@ func (files *memoryFiles) PublishArtifacts(ctx context.Context, identity JobIden
 			selected[name] = data
 		}
 	}
-	if len(selected) == 0 {
+	reportsPublished := false
+	for _, report := range spec.Reports {
+		reports, err := readTree(ctx, root, report.Paths, nil)
+		if err != nil {
+			return false, err
+		}
+		reportsPublished = reportsPublished || len(reports) > 0
+	}
+	if len(selected) == 0 && !reportsPublished {
 		return false, nil
 	}
 	files.mu.Lock()

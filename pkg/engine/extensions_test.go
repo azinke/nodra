@@ -651,6 +651,34 @@ func TestNestedChildrenShareRootLimitAndResourceCoordinator(t *testing.T) {
 	}
 }
 
+func TestTriggerResourceGroupSerializesCompleteChildren(t *testing.T) {
+	var active, maximum atomic.Int32
+	backend := extensionBackend{execute: func(ctx context.Context, _ JobInvocation, _ JobOutput) (JobResult, error) {
+		count := active.Add(1)
+		for old := maximum.Load(); count > old && !maximum.CompareAndSwap(old, count); old = maximum.Load() {
+		}
+		defer active.Add(-1)
+		select {
+		case <-ctx.Done():
+			return JobResult{}, ctx.Err()
+		case <-time.After(10 * time.Millisecond):
+			return JobResult{}, nil
+		}
+	}}
+	runner := extensionEngine(t, backend, Options{})
+	child := newWorkflow(t, workflow.Job{ID: "child", Action: workflow.Command{Path: "run"}})
+	graph := newWorkflow(t,
+		workflow.Job{ID: "a", ResourceGroup: "pipeline", Trigger: &workflow.Trigger{Workflow: &child, Strategy: "mirror"}},
+		workflow.Job{ID: "b", ResourceGroup: "pipeline", Trigger: &workflow.Trigger{Workflow: &child, Strategy: "mirror"}},
+	)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	result, err := runner.Run(ctx, plan(t, runner, graph), RunOptions{Concurrency: 2})
+	if err != nil || result.Outcome != OutcomeSuccess || len(result.Children) != 2 || maximum.Load() != 1 {
+		t.Fatalf("trigger group did not hold through child completion: %#v %v maximum=%d", result, err, maximum.Load())
+	}
+}
+
 func TestCoverageRedactionChunkBoundariesAndLastAttempt(t *testing.T) {
 	var output bytes.Buffer
 	backend := extensionBackend{execute: func(_ context.Context, invocation JobInvocation, out JobOutput) (JobResult, error) {

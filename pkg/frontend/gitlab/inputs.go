@@ -30,7 +30,18 @@ type inputDefinition struct {
 	options     []any
 	regex       *regexp.Regexp
 	description string
+	rules       []inputRule
 }
+
+type inputRule struct {
+	condition  string
+	references []string
+	options    []any
+	defaultVal any
+	hasDefault bool
+}
+
+var conditionalInputPattern = regexp.MustCompile(`\$\[\[\s*inputs\.([A-Za-z0-9_-]+)\s*\]\]`)
 
 func parseInputDefinitions(value any) (map[string]inputDefinition, error) {
 	raw := configMap(value)
@@ -50,7 +61,7 @@ func parseInputDefinitions(value any) (map[string]inputDefinition, error) {
 			return nil, fmt.Errorf("input %q must be a mapping", name)
 		}
 		for key := range entry {
-			if key != "type" && key != "default" && key != "options" && key != "regex" && key != "description" {
+			if key != "type" && key != "default" && key != "options" && key != "regex" && key != "description" && key != "rules" {
 				return nil, fmt.Errorf("input %q keyword %q is not supported", name, key)
 			}
 		}
@@ -104,9 +115,101 @@ func parseInputDefinitions(value any) (map[string]inputDefinition, error) {
 				}
 			}
 		}
+		if rawRules, exists := entry["rules"]; exists {
+			if definition.hasDefault || definition.options != nil {
+				return nil, fmt.Errorf("input %q cannot combine rules with default or options", name)
+			}
+			rules, ok := rawRules.([]any)
+			if !ok || len(rules) == 0 || len(rules) > 100 {
+				return nil, fmt.Errorf("input %q rules must be a non-empty list of at most 100 rules", name)
+			}
+			for index, rawRule := range rules {
+				rule, err := parseInputRule(name, definition, rawRule, index == len(rules)-1)
+				if err != nil {
+					return nil, err
+				}
+				definition.rules = append(definition.rules, rule)
+			}
+		}
 		definitions[name] = definition
 	}
+	for name, definition := range definitions {
+		for _, rule := range definition.rules {
+			for _, reference := range rule.references {
+				if _, exists := definitions[reference]; !exists {
+					return nil, fmt.Errorf("input %q rule references unknown input %q", name, reference)
+				}
+			}
+		}
+	}
 	return definitions, nil
+}
+
+func parseInputRule(name string, definition inputDefinition, value any, last bool) (inputRule, error) {
+	entry := configMap(value)
+	if entry == nil {
+		return inputRule{}, fmt.Errorf("input %q rule must be a mapping", name)
+	}
+	for key := range entry {
+		if key != "if" && key != "default" && key != "options" {
+			return inputRule{}, fmt.Errorf("input %q rule keyword %q is not supported", name, key)
+		}
+	}
+	var rule inputRule
+	if rawCondition, exists := entry["if"]; exists {
+		condition, ok := rawCondition.(string)
+		if !ok || strings.TrimSpace(condition) == "" {
+			return rule, fmt.Errorf("input %q rule if must be a non-empty string", name)
+		}
+		rule.condition = conditionalInputPattern.ReplaceAllStringFunc(condition, func(match string) string {
+			reference := conditionalInputPattern.FindStringSubmatch(match)[1]
+			rule.references = append(rule.references, reference)
+			return fmt.Sprintf("$INPUT_%d", len(rule.references)-1)
+		})
+		if strings.Contains(rule.condition, "$[[") || len(rule.references) == 0 {
+			return rule, fmt.Errorf("input %q rule if must reference inputs with $[[ inputs.NAME ]]", name)
+		}
+		if err := validateExpression(rule.condition); err != nil {
+			return rule, fmt.Errorf("input %q rule: %w", name, err)
+		}
+		tokens, _ := tokenizeExpression(rule.condition)
+		for _, token := range tokens {
+			if token.kind == "variable" && !strings.HasPrefix(token.text, "INPUT_") {
+				return rule, fmt.Errorf("input %q rule cannot reference CI/CD variables", name)
+			}
+		}
+	} else if !last {
+		return rule, fmt.Errorf("input %q fallback rule must be last", name)
+	}
+	if options, exists := entry["options"]; exists {
+		var ok bool
+		rule.options, ok = options.([]any)
+		if !ok || len(rule.options) == 0 || len(rule.options) > 100 {
+			return rule, fmt.Errorf("input %q rule options must contain 1 to 100 values", name)
+		}
+		for _, option := range rule.options {
+			if !inputOptionMatchesType(definition.kind, option) {
+				return rule, fmt.Errorf("input %q rule options must match the declared %s type", name, definition.kind)
+			}
+			if definition.regex != nil && !definition.regex.MatchString(option.(string)) {
+				return rule, fmt.Errorf("input %q rule option does not match its declared regex", name)
+			}
+		}
+	}
+	rule.defaultVal, rule.hasDefault = entry["default"]
+	if rule.condition == "" && len(rule.options) == 0 {
+		return rule, fmt.Errorf("input %q fallback rule must define options", name)
+	}
+	if len(rule.options) > 0 && (!rule.hasDefault || rule.defaultVal == nil) {
+		return rule, fmt.Errorf("input %q rule options require a default listed in the options", name)
+	}
+	if rule.hasDefault && rule.defaultVal != nil {
+		definition.options = rule.options
+		if _, err := validateInputValue(definition, rule.defaultVal); err != nil {
+			return rule, err
+		}
+	}
+	return rule, nil
 }
 
 func resolveInputs(definitions map[string]inputDefinition, provided map[string]any) (map[string]any, error) {
@@ -116,7 +219,47 @@ func resolveInputs(definitions map[string]inputDefinition, provided map[string]a
 		}
 	}
 	values := make(map[string]any, len(definitions))
-	for name, definition := range definitions {
+	active := make(map[string]bool)
+	var resolve func(string) (any, error)
+	resolve = func(name string) (any, error) {
+		if value, exists := values[name]; exists {
+			return value, nil
+		}
+		if active[name] {
+			return nil, fmt.Errorf("conditional input dependency cycle at %q", name)
+		}
+		active[name] = true
+		defer delete(active, name)
+		definition := definitions[name]
+		if len(definition.rules) > 0 {
+			for _, rule := range definition.rules {
+				environment := make(map[string]string)
+				for index, reference := range rule.references {
+					value, err := resolve(reference)
+					if err != nil {
+						return nil, err
+					}
+					if _, array := value.([]any); array {
+						return nil, fmt.Errorf("input %q rule cannot compare array input %q", name, reference)
+					}
+					environment[fmt.Sprintf("INPUT_%d", index)] = fmt.Sprint(value)
+				}
+				matched := rule.condition == ""
+				if !matched {
+					var err error
+					matched, err = evaluateExpression(rule.condition, environment)
+					if err != nil {
+						return nil, fmt.Errorf("input %q rule: %w", name, err)
+					}
+				}
+				if matched {
+					definition.defaultVal = rule.defaultVal
+					definition.hasDefault = rule.hasDefault && rule.defaultVal != nil
+					definition.options = rule.options
+					break
+				}
+			}
+		}
 		value, exists := provided[name]
 		if !exists {
 			if !definition.hasDefault {
@@ -129,6 +272,12 @@ func resolveInputs(definitions map[string]inputDefinition, provided map[string]a
 			return nil, err
 		}
 		values[name] = converted
+		return converted, nil
+	}
+	for name := range definitions {
+		if _, err := resolve(name); err != nil {
+			return nil, err
+		}
 	}
 	return values, nil
 }

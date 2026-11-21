@@ -28,7 +28,7 @@ func lowerKeywords(name string, raw map[string]any, env map[string]string, defin
 			return job, warnings, errors.New("trigger dependencies require unsupported cross-pipeline artifact transfer")
 		}
 		for _, key := range []string{
-			"script", "before_script", "after_script", "image", "services", "tags", "retry", "timeout", "resource_group",
+			"script", "before_script", "after_script", "image", "services", "tags", "retry", "timeout",
 			"artifacts", "cache", "hooks", "secrets", "environment", "coverage",
 			"release", "pages", "publish", "id_tokens", "identity", "dast_configuration",
 		} {
@@ -621,6 +621,9 @@ func validateReleaseAssets(value any) error {
 
 type triggerDefinition struct {
 	Includes          []any
+	Project           string
+	Branch            string
+	Inputs            map[string]any
 	Strategy          string
 	YAMLVariables     bool
 	PipelineVariables bool
@@ -655,11 +658,30 @@ func expandForwardVariables(definitions map[string]variable, env map[string]stri
 func parseTrigger(value any) (triggerDefinition, error) {
 	result := triggerDefinition{YAMLVariables: true}
 	mapping := configMap(value)
+	if project, ok := value.(string); ok {
+		mapping = map[string]any{"project": project}
+	}
 	if mapping == nil {
-		return result, errors.New("trigger supports only a child-pipeline include mapping, not project triggers")
+		return result, errors.New("trigger must be a project string or a source mapping")
 	}
 	for key, raw := range mapping {
 		switch key {
+		case "project", "branch":
+			text, ok := raw.(string)
+			if !ok || strings.TrimSpace(text) == "" || len(text) > 4096 || strings.ContainsRune(text, 0) {
+				return result, fmt.Errorf("trigger:%s must be a bounded, nonempty string", key)
+			}
+			if key == "project" {
+				result.Project = text
+			} else {
+				result.Branch = text
+			}
+		case "inputs":
+			inputs := configMap(raw)
+			if inputs == nil {
+				return result, errors.New("trigger:inputs must be a mapping")
+			}
+			result.Inputs = cloneMap(inputs)
 		case "include":
 			switch list := raw.(type) {
 			case []any:
@@ -690,8 +712,20 @@ func parseTrigger(value any) (triggerDefinition, error) {
 				}
 			}
 		default:
-			return result, fmt.Errorf("trigger keyword %q requires unsupported multi-project or hosted trigger behavior", key)
+			return result, fmt.Errorf("trigger keyword %q is not supported", key)
 		}
+	}
+	if result.Project != "" {
+		if len(result.Includes) != 0 {
+			return result, errors.New("trigger:project cannot be combined with include")
+		}
+		return result, nil
+	}
+	if result.Branch != "" {
+		return result, errors.New("trigger:branch requires project")
+	}
+	if result.Inputs != nil {
+		return result, errors.New("child pipeline inputs belong to trigger:include:inputs; trigger:inputs requires project")
 	}
 	if len(result.Includes) == 0 || len(result.Includes) > maxKeywordItems {
 		return result, errors.New("trigger:include requires from 1 to 100 local includes")
@@ -706,10 +740,10 @@ func parseTrigger(value any) (triggerDefinition, error) {
 		}
 		source := ""
 		for key := range include {
-			if !set("local", "remote", "project", "template", "component", "file", "ref", "inputs", "rules", "integrity")[key] {
+			if !set("local", "remote", "project", "template", "component", "artifact", "job", "file", "ref", "inputs", "rules", "integrity")[key] {
 				return result, fmt.Errorf("trigger:include:%s is not a supported child source", key)
 			}
-			if set("local", "remote", "project", "template", "component")[key] {
+			if set("local", "remote", "project", "template", "component", "artifact")[key] {
 				if source != "" {
 					return result, errors.New("trigger:include entries require exactly one source kind")
 				}
@@ -719,6 +753,23 @@ func parseTrigger(value any) (triggerDefinition, error) {
 		path, ok := include[source].(string)
 		if !ok || strings.TrimSpace(path) == "" || len(path) > 4096 || strings.ContainsRune(path, 0) {
 			return result, errors.New("trigger:include requires a non-empty source path")
+		}
+		if source == "artifact" {
+			job, ok := include["job"].(string)
+			if !ok {
+				return result, errors.New("trigger:include:artifact requires a producer job")
+			}
+			artifact := workflow.ChildSource{Identity: "artifact", Artifacts: []workflow.SourceArtifact{{JobID: job, Path: path}}}
+			if err := artifact.Validate(); err != nil {
+				return result, err
+			}
+			for key := range include {
+				if key != "artifact" && key != "job" && key != "inputs" {
+					return result, fmt.Errorf("trigger:include:artifact cannot be combined with %s", key)
+				}
+			}
+		} else if _, exists := include["job"]; exists {
+			return result, errors.New("trigger:include:job requires artifact")
 		}
 		if file, exists := include["file"]; exists {
 			if source != "project" {

@@ -1,6 +1,7 @@
 package gitlab_test
 
 import (
+	"encoding/json"
 	"fmt"
 	"reflect"
 	"strings"
@@ -352,6 +353,8 @@ func TestServiceValuesCannotReferenceSecretBindings(t *testing.T) {
 		"alias":     `{name: postgres, alias: "$DB_SECRET"}`,
 		"variables": `{name: postgres, variables: {POSTGRES_PASSWORD: "$DB_SECRET"}}`,
 		"indirect":  `{name: postgres, variables: {POSTGRES_PASSWORD: "$REFERENCE"}}`,
+		"platform":  `{name: postgres, docker: {platform: "$DB_SECRET"}}`,
+		"user":      `{name: postgres, docker: {user: "$DB_SECRET"}}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			root := t.TempDir()
@@ -399,16 +402,17 @@ func TestRejectsInvalidServicesAndUnsupportedAttributes(t *testing.T) {
 		"variables type":      "job: {script: echo ok, services: [{name: redis, variables: [a]}]}\n",
 		"invalid variable":    "job: {script: echo ok, services: [{name: redis, variables: {BAD-NAME: x}}]}\n",
 		"variable mapping":    "job: {script: echo ok, services: [{name: redis, variables: {MODE: {value: x}}}]}\n",
-		"entrypoint":          "job: {script: echo ok, services: [{name: redis, entrypoint: []}]}\n",
-		"command":             "job: {script: echo ok, services: [{name: redis, command: [redis-server]}]}\n",
-		"pull policy":         "job: {script: echo ok, services: [{name: redis, pull_policy: never}]}\n",
-		"executor options":    "job: {script: echo ok, services: [{name: redis, docker: {user: root}}]}\n",
+		"entrypoint":          "job: {script: echo ok, services: [{name: redis, entrypoint: sh}]}\n",
+		"command":             "job: {script: echo ok, services: [{name: redis, command: [42]}]}\n",
+		"pull policy":         "job: {script: echo ok, services: [{name: redis, pull_policy: sometimes}]}\n",
+		"executor options":    "job: {script: echo ok, services: [{name: redis, kubernetes: {user: root}}]}\n",
 		"unknown attribute":   "job: {script: echo ok, services: [{name: redis, ports: [80]}]}\n",
-		"unused default":      "default: {services: [{name: redis, command: [run]}]}\njob: {script: echo ok, services: []}\n",
-		"unused global":       "services: [{name: redis, pull_policy: never}]\ndefault: {services: []}\njob: {script: echo ok}\n",
-		"excluded job":        "job: {script: echo ok, rules: [{when: never}], services: [{name: redis, entrypoint: []}]}\nother: {script: echo ok}\n",
+		"unused default":      "default: {services: [{name: redis, command: run}]}\njob: {script: echo ok, services: []}\n",
+		"unused global":       "services: [{name: redis, pull_policy: unknown}]\ndefault: {services: []}\njob: {script: echo ok}\n",
+		"excluded job":        "job: {script: echo ok, rules: [{when: never}], services: [{name: redis, entrypoint: sh}]}\nother: {script: echo ok}\n",
 		"trigger combination": "job: {trigger: {include: child.yml}, services: [redis]}\n",
 	}
+
 	for name, content := range tests {
 		t.Run(name, func(t *testing.T) {
 			root := t.TempDir()
@@ -418,5 +422,48 @@ func TestRejectsInvalidServicesAndUnsupportedAttributes(t *testing.T) {
 				t.Fatalf("accepted invalid services: %#v", result)
 			}
 		})
+	}
+}
+
+func TestServiceExecutionOptions(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, ".gitlab-ci.yml", `job:
+  image: alpine
+  script: echo ok
+  variables: {ARCH: arm64, USER: "1000:1001"}
+  services:
+    - name: redis
+      command: ["redis-server", "--requirepass", "$LITERAL"]
+      entrypoint: [""]
+      pull_policy: [always, if-not-present]
+      docker: {platform: "linux/$ARCH", user: "$USER"}
+`)
+	result := load(t, root, ".gitlab-ci.yml")
+	job, ok := result.Workflow.Job("job")
+	if len(result.Diagnostics) != 0 || !ok || len(job.Services) != 1 {
+		t.Fatalf("load = %#v", result)
+	}
+	want := workflow.Service{
+		Image: "redis", Aliases: []string{"redis"},
+		Command: []string{"redis-server", "--requirepass", "$LITERAL"}, Entrypoint: []string{""},
+		PullPolicy: []string{"always", "if-not-present"}, Platform: "linux/arm64", User: "1000:1001",
+	}
+	if !reflect.DeepEqual(job.Services[0], want) {
+		t.Fatalf("service = %#v, want %#v", job.Services[0], want)
+	}
+	encoded, err := json.Marshal(job.Services[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded workflow.Service
+	if err := json.Unmarshal(encoded, &decoded); err != nil || !reflect.DeepEqual(decoded, want) {
+		t.Fatalf("service JSON roundtrip = %#v, %v", decoded, err)
+	}
+	job.Services[0].Command[0] = "changed"
+	job.Services[0].Entrypoint[0] = "changed"
+	job.Services[0].PullPolicy[0] = "changed"
+	again, _ := result.Workflow.Job("job")
+	if !reflect.DeepEqual(again.Services[0], want) {
+		t.Fatalf("service options not cloned: %#v", again.Services[0])
 	}
 }

@@ -33,8 +33,12 @@ Limits are the `artifact++_++max++_++*` settings (default 10000 files, 1 GiB per
 total; at most 50000 files, 1 GiB per file, and 4 GiB total), not a store-wide disk quota.
 A local Pages site is held in memory when served, so one site is limited to 256 MiB of files
 regardless of the artifact limits.
-Failed publications may leave records that expire after 24 hours and are reclaimed by storage
-pruning. The storage root must be trusted and private; scopes partition records but are not
+Artifacts expire after 24 hours by default; `artifacts:expire++_++in` overrides
+this duration, and `never` creates non-expiring records protected from age-based
+pruning. Explicit removal remains possible. Files and their manifest share the
+same retention, and lookup and replay reject expired records even before pruning.
+Failed publications may leave records with the selected retention policy.
+The storage root must be trusted and private; scopes partition records but are not
 authorization boundaries. Identical artifacts share blobs across scopes, so anyone with direct
 blob-store access can test for known contents. A close error after publication may accompany
 a committed result. Callers must discard partial output on read errors. The neutral
@@ -51,14 +55,25 @@ the producer's own attempt outcome, not downstream `allow++_++failure` classific
 `on++_++success` after a clean exit, `on++_++failure` after a script failure, `always` for both, and
 nothing after a timeout, cancellation, or infrastructure error (as GitLab, `when: always` does
 not upload after a timeout). A producer that is skipped, manual, failed without a matching
-`when`, or selected no files publishes nothing and does not fail its consumers; a recorded
+`when` and without reports, or selected no files publishes nothing and does not fail its consumers; a recorded
 artifact that cannot be loaded or extracted fails the consumer attempt as a
 `runner++_++system++_++failure`.
 
-The GitLab loader lowers `artifacts:paths/exclude/when`, `dependencies`, `needs:artifacts`, and
+The GitLab loader lowers `artifacts:paths/exclude/when/expire++_++in`, `dependencies`, `needs:artifacts`, and
 job, `default:`, and legacy top-level `cache`. Same-stage downloads require `needs`; a
-`dependencies` entry must be an earlier-stage job or listed in `needs`. Reports, dotenv
-propagation, `untracked`, archives, and configured artifact expiry remain unsupported.
+`dependencies` entry must be an earlier-stage job or listed in `needs`. Reports
+upload after both success and script failure independently of ordinary paths and
+exclusions; non-dotenv contents remain opaque. Report types, concrete paths,
+coverage format, and useful name/exposure/access/public metadata are retained in
+the manifest. Access/public metadata does not enforce GitLab visibility on local
+files. Per-file archive membership distinguishes opaque report-only files from
+ordinary artifact selections: `Paths`, `Copy`, and explicit `Extract` expose all
+stored reports, but downstream `Materialize` restores only downloadable entries.
+Legacy manifest entries without this distinction remain downloadable.
+`Stored.Downloadable(name)` also lets artifact-backed configuration readers
+reject report-only files. Dotenv files remain downloadable for variable
+consumption. Dotenv reports inject variables into downloading jobs without overriding
+supplied pipeline variables. `untracked` and archives remain unsupported.
 
 === Local storage, lifecycle, and isolation
 
@@ -220,7 +235,7 @@ be evicted. Document defaults, size limits, retention, and cleanup commands befo
 persistence. Garbage collection removes only unreferenced blobs and expired managed records,
 under the same lock, and never deletes the configured root or user workspaces. Runs using
 ephemeral CI roots can remove those roots through the CI platform after `nod` exits. The CLI
-wires persisted logs, run snapshots, artifacts (24-hour retention), and job caches (7 days
+wires persisted logs, run snapshots, artifacts (24-hour default retention), and job caches (7 days
 after the first save of a key), scoped per workspace path.
 
 === Persisted logs and content storage
@@ -296,7 +311,7 @@ run. Both require the current plan and context to match, then create a new run t
 reuses successful job results and their original artifact identities. Failed and
 manual jobs run again; skipped jobs remain skipped, and manual approval is not
 inherited. Snapshots remain display records, not executable plans. Retries need
-the source artifacts, which expire after 24 hours, and child-pipeline retries
+the source artifacts within their retention window (24 hours by default), and child-pipeline retries
 are not yet supported.
 
 Logs expire *30 days after the attempt finishes*; run snapshots are retained
@@ -307,7 +322,8 @@ performs cleanup explicitly. This is lazy expiration, not a background daemon:
 active leases protect long-running attempts. Owner-only permissions are enforced
 on Unix, and owner-restricted ACLs on Windows. Unsafe storage paths are rejected.
 No automatic size quota is imposed within the retention window; ensure sufficient
-disk space. Artifact records have a 24-hour retention; job caches expire 7 days
+disk space. Artifact records have a 24-hour default retention, overridable by
+`artifacts:expire++_++in` including `never`; job caches expire 7 days
 after the first save of their key. Neither adds a background cleanup service.
 `nod inspect ATTEMPT-ID` lists the original workspace-relative paths and sizes in
 the retained artifact manifest for that attempt. These are not filesystem

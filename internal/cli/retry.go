@@ -38,6 +38,7 @@ type retryFingerprintInput struct {
 	BaseEnvironment  map[string]string
 	Predefined       map[string]string
 	Inputs           map[string]any
+	JobInputs        map[string]map[string]any
 	Context          engine.InvocationContext
 	Runners          *runnerConfig
 	Grants           []engine.SecretGrant
@@ -75,6 +76,7 @@ func executionFingerprint(
 	environment, predefined map[string]string,
 	baseEnvironment map[string]string,
 	inputs map[string]any,
+	jobInputs map[string]map[string]any,
 	invocation engine.InvocationContext,
 	runners *runnerConfig,
 	grants []engine.SecretGrant,
@@ -131,6 +133,7 @@ func executionFingerprint(
 		Sources: sources, Plan: engine.NewPlanSnapshot(plan),
 		ExecutionPlan: executionPlan,
 		Environment:   environment, Predefined: predefined, Inputs: inputs,
+		JobInputs:       jobInputs,
 		BaseEnvironment: baseEnvironment,
 		Context:         invocation, Runners: runners, Grants: grants, ChildGrants: childGrants,
 		SecretMappings: s.SecretEnv, Shell: shell,

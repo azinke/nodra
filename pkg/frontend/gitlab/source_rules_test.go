@@ -276,14 +276,14 @@ job:
 		{
 			name: "unsupported inherited service option",
 			config: `.base:
-  services: [{name: redis, command: [redis-server]}]
+  services: [{name: redis, kubernetes: {user: "1000"}}]
 .template:
   extends: .base
 job:
   extends: .template
   script: echo ok
 `,
-			code: "gitlab.job.invalid", message: `services:command`,
+			code: "gitlab.job.invalid", message: `services:kubernetes`,
 		},
 		{
 			name: "non-mapping parent",

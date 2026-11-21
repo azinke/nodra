@@ -113,7 +113,7 @@ Loading and merge::
 Local includes and opt-in remote sources; see source resolution below.
 
 Inputs::
-A separated `spec:inputs` header supports `string`, `number`, `boolean`, and `array` types, required/default values, options, regex, and descriptions (up to 20 inputs per file). `include:inputs` is scoped to that include occurrence. `$++[[++ inputs.name ++]]++` preserves a whole value's type and splices array inputs in lists; embedded interpolation produces strings. The supported functions are `expand++_++vars` and `truncate(offset, length)`. Input rules and component contexts remain unsupported. Job-level `inputs` is rejected: although the pinned editor schema has a job-keyword shape for it, the supported runtime input scopes here are only `spec:inputs` and `include:inputs`. This does not imply support for `trigger:inputs` or `run`-step inputs.
+A separated `spec:inputs` header supports `string`, `number`, `boolean`, and `array` types, required/default values, options, regex, and descriptions (up to 20 inputs per file). `include:inputs` is scoped to that include occurrence. `$++[[++ inputs.name ++]]++` preserves a whole value's type and splices array inputs in lists; embedded interpolation produces strings. The supported functions are `expand++_++vars` and `truncate(offset, length)`. Conditional input `rules` select the first matching condition's options/default, with an optional final fallback; conditions reference other inputs. Job-level `inputs` support typed, validated defaults and explicit `--job-input JOB/NAME=YAML++_++VALUE` overrides using `${{ job.inputs.NAME }}` in scripts, artifacts, cache, image, and services. No interactive input prompt is fabricated. Component contexts and `run`-step inputs remain unsupported.
 
 Defaults and variables::
 `default` keys `image`, `services`, `before++_++script`, `after++_++script`, `retry`, `timeout`, `interruptible`, `cache`, and `artifacts` (root `cache` and `services` are accepted as legacy global defaults); `inherit:default` and `inherit:variables` independently accept booleans or lists to select inherited defaults and top-level variables. Explicit job keywords and supplied pipeline variables are preserved. Root variables support `value`, `description`, `options`, and `expand`; job variables support `value` and `expand`. Scalar YAML values are converted to strings. `--env NAME=VALUE` supplies higher-precedence pipeline variables. `default:variables`, scalar `inherit` selectors, and rule variable `+{value: ...}+` mappings are Nodra extensions.
@@ -152,15 +152,25 @@ Ordered first-match job `rules` with `if`, `exists`, `changes`, `needs`, `when`,
 
 Artifacts and caches::
 `artifacts:paths`, `exclude`, and `when` (variables expanded; a leading
-`$CI++_++PROJECT++_++DIR/` or `./` is dropped); `name`, `expire++_++in`,
-`expose++_++as`, `public`, and `access` are accepted and ignored.
+`$CI++_++PROJECT++_++DIR/` or `./` is dropped). `name`, `expose++_++as`,
+`public`, and `access` are retained as metadata, not local visibility controls.
+As in GitLab, `public` and `access` cannot be combined in the same job.
+`expire++_++in` accepts positive Go or GitLab human-readable durations and
+`never`; omission uses the local 24-hour default.
 `reports:dotenv` automatically uploads its report and adds its variables to
 same-pipeline jobs that download artifacts; dotenv values override YAML-defined
-variables, but not supplied pipeline variables. Other report types are ignored
-with a warning, and `untracked: true` is rejected. Jobs download artifacts from
+variables, but not supplied pipeline variables. Other reports are collected
+as opaque files with type/path metadata, without parsing summaries or rendering
+GitLab/MR widgets. Opaque report-only files remain available for local inspection
+and extraction, but are not restored into downstream workspaces unless also
+selected by `artifacts:paths` (after exclusions and `when`). Report path strings and lists are supported; `coverage++_++report`
+requires `coverage++_++format` (`cobertura` or `jacoco`) and a path string.
+Malformed report mappings are rejected. Reports upload independently of
+`paths`, `exclude`, and `when`, on both successful and failed scripts; ordinary
+artifact paths still obey `when`. `untracked: true` is rejected. Jobs download artifacts from
 all earlier-stage jobs, or from `needs` entries unless `artifacts: false`,
 narrowed by `dependencies` (`++[]++` downloads none). Every such dependency that
-declares artifact paths or a dotenv report is a producer, including optional
+declares artifact paths or dotenv reports is a producer, including optional
 `needs` and the earlier stages of `when: on++_++failure` jobs; producers that
 are absent, skipped, or did not publish are omitted. Later stages overwrite
 earlier files. `needs:pipeline:job` (with optional `optional`) downloads
@@ -180,7 +190,7 @@ in its final attempt: otherwise, or when the artifacts cannot be restored, the
 consumer fails as a runner system failure before it runs. Jobs must run in
 isolated workspaces; a run whose jobs share one workspace is rejected before
 any job starts. Like other artifacts, ancestor artifacts can be restored only
-within 24 hours of their upload. These references add no ordering inside the
+while their configured retention permits (24 hours by default). These references add no ordering inside the
 child (a `needs` list of only such entries starts the job at once, like
 `needs: ++[]++`) and are downloaded before the child's own producers. They
 cannot be used in trigger jobs, with `artifacts: false`, or together with
@@ -194,7 +204,7 @@ Runtime policies::
 `when: on++_++success`, `on++_++failure`, `always`, `manual`, and paired `delayed`/`start++_++in`; boolean or `allow++_++failure:exit++_++codes`; retries from 0 to 2 with `script++_++failure`, `job++_++execution++_++timeout`, `always`, and/or `exit++_++codes`; positive Go-duration or GitLab-style human-readable `timeout` values. `manual++_++confirmation` text is retained and displayed beside manual jobs; approval remains explicit through `--approve`.
 
 Local coordination::
-`resource++_++group` uses FIFO keyed locks within a caller-owned engine `Coordinator` and `CoordinationScope`. One CLI run has its own coordinator and cannot exclude jobs in another CLI process. Runner resource pools are separate and can coordinate same-user CLI processes. Newer-run cancellation requires an embedder to reuse a coordinator/scope and explicitly supply ref/commit supersession context. No Git polling, daemon, or hosted pipeline coordinator is provided.
+`resource++_++group` retains FIFO keyed scheduling within an engine `Coordinator`; the CLI also excludes same-user processes through private local leases scoped to the canonical local Git common directory (or the canonical workspace outside Git). Group waiting does not consume runner admission or execution capacity. Runner resource pools remain separate. Newer-run cancellation requires the same project/ref and a different verified commit, never merely a different run ID or another invocation of the same commit; local Git supplies this context and explicit overrides can select it. The older run's `auto++_++cancel` policy still controls which jobs cancel. No daemon, hosted pipeline coordinator, remote Git service, or background Git polling is used. Failed cleanup or process death retains resource-group leases for inspection with `nod runners leases` and explicit recovery after external work stops; inactive supersession registrations are pruned automatically.
 
 Image execution::
 With the legacy backend, `image` names run as OCI containers using the first available `podman` or `docker` on the explicitly configured `PATH`. Explicit shell and OCI runner profiles select their executors and options independently; see xref:nodra-engine.7.adoc[NODRA-ENGINE(7)]. Each container is named, labeled `nod.run=++<++run ID++>++`, and force-removed after the attempt. The job's workspace (the attempt copy when isolated) is mounted read-write at `/workspace`; on hosts enforcing SELinux it is mounted with the shared `z` relabel option (`--volume`) so containers can access it, unless `--security-opt label=disable` is given. `--offline` disables image pulls.
@@ -209,7 +219,8 @@ directly rather than using the image's default entrypoint.
 
 Service containers::
 `services` accepts up to 100 image strings or mappings with `name`, optional
-`alias`, and optional `variables`, at the job, `default`, or deprecated root
+`alias`, `variables`, `command`, `entrypoint`, `pull++_++policy`, and `docker`,
+at the job, `default`, or deprecated root
 scope. A job's list replaces its inherited list; `services: ++[]++` disables it.
 `inherit:default` selects whether defaults apply. A null service list removes an
 extended list and then permits default inheritance; null list entries are skipped.
@@ -239,8 +250,21 @@ that service. Values are expanded once against the Runner-expanded job variables
 plus the raw variables of that service, with service values taking precedence.
 Unknown references become empty, `$$` produces a literal `$`, and expansion is
 not recursive. Values are retained in the workflow and plan JSON, not stored as
-secret bindings. `entrypoint`, `command`, `pull++_++policy`, `docker`,
-`kubernetes`, `ports`, and other service options are explicitly rejected.
+secret bindings. `command` and `entrypoint` are lists of literal, NUL-free
+strings; they are passed as arguments, not interpreted by a host shell.
+`entrypoint: [""]` clears the image entrypoint; an empty list keeps the default.
+Following Runner's Docker service configuration, a nonempty entrypoint override
+suppresses the image's default `CMD` when `command` is omitted. Trailing
+entrypoint arguments remain part of the invoked entrypoint; `[""]` without a
+command can therefore fail with no command specified.
+`pull++_++policy` accepts `always`, `if-not-present`, or `never`, as a string or
+ordered fallback list. Explicit policies resolve the image before starting the
+service; failures to pull can fall back, but container setup failures cannot.
+Offline mode overrides all policies with `never` and never pulls a helper image.
+`docker:platform` overrides the OCI profile platform and `docker:user` selects
+the service container user (including `uid:gid`); both support job-variable
+expansion. `kubernetes` diagnoses the unavailable Kubernetes executor rather than
+pretending to apply its options on OCI. `ports` and other options are rejected.
 
 OCI service jobs require a job image and cannot combine services with `run`
 steps or pre-source hooks; the local backend does not run services. The job and
@@ -253,9 +277,23 @@ names (case-insensitive): `PATH`, `HOME`, `TMPDIR`, `HTTP++_++PROXY`,
 `HTTPS++_++PROXY`, `ALL++_++PROXY`, `NO++_++PROXY`,
 `REGISTRY++_++AUTH++_++FILE`, `STORAGE++_++DRIVER`,
 `STORAGE++_++OPTS`, or names beginning `DOCKER++_++`, `CONTAINER++_++`,
-`CONTAINERS++_++`, `PODMAN++_++`, or `XDG++_++`. Service readiness is the
-script's responsibility: the runtime does not wait for a service health check
-before running `before++_++script` or `script`.
+`CONTAINERS++_++`, `PODMAN++_++`, or `XDG++_++`.
+Before the job script, OCI inspects services and waits up to 30 seconds in total
+for any of each service's first 20 exposed TCP ports to accept a connection.
+`HEALTHCHECK++_++TCP++_++PORT` in the service environment selects a single port.
+On Linux, Nodra verifies a local container PID against its cgroup container ID
+before entering its network namespace with a re-executed Nodra TCP probe.
+For a runtime named `podman`, the probe uses `podman unshare` for existing rootless
+namespace permissions. It does not add privileges, pull images, publish host
+ports, or require tools inside the service. Local rootful runtimes work when the
+Nodra process already has permission to enter the namespace. Rootless Docker,
+remote runtimes, non-Linux hosts, runtimes without identifiable container cgroups,
+or denied namespace access warn immediately; no host probe can falsely report
+the service ready and no 30-second unreachable-host delay is imposed.
+Missing ports/addresses and readiness timeouts warn and continue the normal job;
+runtime setup/inspection errors surface, and cancellation interrupts the wait
+with normal cleanup. This is TCP readiness, not application health or a
+Docker `HEALTHCHECK`; scripts must still check application-specific readiness.
 
 GitLab scripts default to `sh`. Use `--shell bash` (or an executable path) with
 `validate`, `plan`, or `run` to select another POSIX-style shell; the executable
@@ -283,7 +321,7 @@ as jobs; executable jobs must still use supported keywords after inheritance.
 |Local capabilities |Routing, selection, inline steps, child runs, hooks, secrets and coverage below.
 |Local capabilities (opt-in) |Pages deployment with `--pages`, served by `nod pages serve`.
 |Service-gated |Release publication, identity issuance/federation, DAST and external secrets.
-|Unsupported |Job `inputs`, other custom YAML tags and hosted retry categories.
+|Unsupported |Component contexts, `run`-step inputs, other custom YAML tags and hosted retry categories.
 |===
 
 The root `retry` and `timeout` keywords, `default:variables`, and rule
@@ -294,8 +332,11 @@ above. A mapping-valued `timeout`, or a
 the root extension forms remain available.
 
 The `spec` header is accepted only as a separated first YAML document containing
-`spec:inputs`; other header keys (including `spec:component`, `spec:include`,
-and conditional input rules) are rejected. Inputs are evaluated in the file
+`spec:inputs`; other header keys (including `spec:component` and `spec:include`)
+are rejected. Conditional `spec:inputs:rules` cannot be combined with top-level
+`default` or `options`. Rules with options require a default in that list, and a
+final unconditional fallback must define options. A matching `default: null`
+requires an explicit input value. Inputs are evaluated in the file
 that defines them. Values supplied with `--input NAME=YAML++_++VALUE` apply only
 to the root file; each `include:inputs` mapping applies only to that particular
 include occurrence. `--input` values are parsed as YAML, so quote string values
@@ -305,6 +346,14 @@ evaluation, then included sources are merged, `!reference` tags are resolved,
 and `extends`/defaults are applied. An input may be interpolated as an entire
 YAML value (preserving its type) or embedded in a string. Input expressions are
 limited to 1023 bytes and interpolated input values to less than 1 MB.
+Job inputs must declare valid defaults, cannot use conditional input rules,
+and reject unknown input names and incorrectly typed overrides without string
+coercion. Quote numeric-looking strings in `--job-input` values just as for
+`--input`. Job inputs are job-scoped and cannot configure names, stages, rules,
+or other pipeline-creation keywords. Literal input values are not interpolated
+again. Resolved commands are persisted in workflow snapshots; retry validation
+includes the explicit typed job input overrides, so changed overrides cannot
+reuse an incompatible execution snapshot.
 
 Workflow names are expanded using pipeline and matched workflow-rule variables,
 trimmed, and truncated to 255 characters after expansion. Job descriptions are
@@ -354,8 +403,11 @@ path associated with a `compare++_++to` ref. Include and rule glob comparisons u
 a per-load budget of at least one million, scaled to 100 comparisons per
 repository-index or explicit diff path, and capped at 10 million. A supplied
 empty set is distinct from missing context (`--changed-path=` or
-`--compare-to-changes REF=` supplies an empty set). Nodra does not guess a
-diff. `--ref` and `--event` populate
+`--compare-to-changes REF=` supplies an empty set). `--mr TARGET++_++REF` supplies
+the merge-base diff plus local working-tree changes and derives source/target
+branch variables from local Git; it never fetches history or invents hosted
+MR metadata. Explicit diff options retain precedence. Without `--mr`,
+Nodra does not guess a diff. `--ref` and `--event` populate
 `CI++_++COMMIT++_++REF++_++NAME` and `CI++_++PIPELINE++_++SOURCE` unless overridden by `--env`.
 `nod` generates the run ID before loading and exposes it as `CI++_++PIPELINE++_++ID`
 (32 lowercase hexadecimal characters, not GitLab's numeric ID) unless overridden by
@@ -410,7 +462,9 @@ references and legacy `only`/`except` refs, the same configuration can select di
 jobs depending on the checkout. `--ref` fixes the ref but still reads its local commit;
 pass the needed variables with `--env`, or disable derivation with `--no-git-context`,
 for selection that does not depend on the checkout.
-Merge-request, project, runner, server, and token variables still require `--env`.
+Hosted merge-request metadata, runner, server, and token variables still require
+`--env`. `--mr` derives local MR branch context; explicitly mapped projects
+derive project names and their own checkout context.
 
 The frontend rejects unsupported include rule keys and input forms.
 Hosted interactive manual gates and GitLab-hosted execution services are not
@@ -435,8 +489,10 @@ Manual jobs are not auto-approved and commands do not prompt. The
 output and JSON results; `nod run JOB --approve JOB` remains the explicit
 approval mechanism. `resource++_++group` keys are expanded for scheduling but are
 omitted from stored plan snapshots because they can contain supplied variable
-values. Resource locks are fair for queued jobs in the same coordinator scope,
-but do not coordinate across processes.
+values. Resource locks are fair for queued jobs in the same coordinator scope.
+On Linux, CLI runs sharing a private runner-state root coordinate groups across
+processes in the canonical source-project scope. A trigger's group remains held
+until its child finishes; reusing that group in a waiting descendant can deadlock.
 
 `workflow:auto++_++cancel` is opt-in; when present, omitted `on++_++new++_++commit` and
 `on++_++job++_++failure` values default to `conservative` and `none`, respectively.
@@ -446,9 +502,12 @@ must pass `RunOptions.Coordinator`,
 to activate new-commit behavior. `conservative` protects a run after any
 non-interruptible job starts; `interruptible` cancels interruptible running and
 pending jobs only. `on++_++job++_++failure: all` cancels remaining work after a final,
-non-allowed failure, not after a retryable or allowed failure. CLI invocations
-remain isolated, and there is no hosted pipeline coordinator or network
-service.
+non-allowed failure, not after a retryable or allowed failure. Linux CLI
+invocations derive verified local ref/commit context and notify older active
+runs only when their commit differs. Mapped project children use their own
+project scope. `--supersession-ref` and `--supersession-commit` override context;
+`--no-supersession` suppresses notifications from the invocation tree.
+There is no hosted pipeline coordinator or network service.
 
 OCI containers are *not a security sandbox*. They receive the job's
 workspace read-write (the caller's workspace itself in `shared` isolation mode) and run with the container runtime's configured privileges
