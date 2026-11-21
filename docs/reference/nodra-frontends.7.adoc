@@ -150,18 +150,10 @@ job's matrix does not define.
 Eligibility and graph::
 Ordered first-match job `rules` with `if`, `exists`, `changes`, `needs`, `when`, boolean `allow++_++failure`, `variables`, `start++_++in`, and `interruptible`; `rules:needs` replaces job-level needs (including with `++[]++`). Workflow rules also support targeted `auto++_++cancel` overrides. `needs` lists, `optional`, `needs: ++[]++`, and `needs:artifacts` remain supported, along with implicit prior-stage barriers. `rules:if` supports variables, parentheses, `!`, `&&`, `++||++`, `==`, `!=`, `=~`, and `!~`.
 
-Missing invocation-context variables required by include, workflow, job, or
-legacy `only/except:variables` conditions are reported as sorted, deduplicated
-names in diagnostic `missing++_++variables`. Go consumers can access the names
-with `Diagnostic.MissingVariables()`. Ordinary undefined variables and script
-references are not treated as missing context. After an indeterminate condition,
-later potentially reachable conditions are inspected without choosing
-a rule. The frontend does not fetch or load an include whose selection is
-unknown; consequently jobs and variables in that source cannot be reported.
-An unresolved include stops source merging, so job and workflow diagnostics
-may require another load. Unrelated source, validation, or diff-context errors
-can also prevent later analysis. If workflow rules are indeterminate, variables
-that any workflow rule might define are not reported as definitely missing.
+Undefined variables in include, workflow, job, and legacy
+`only/except:variables` conditions evaluate as unset. An unset variable is false
+in a bare condition and equals `null`, but is distinct from a defined empty
+string. Supply locally unavailable values with `--env` when needed.
 
 Artifacts and caches::
 `artifacts:paths`, `exclude`, and `when` (variables expanded; a leading
@@ -428,15 +420,14 @@ Nodra does not guess a diff. `--ref` and `--event` populate
 pipeline gets its own run ID as `CI++_++PIPELINE++_++ID`, unless a supplied value is
 forwarded with `pipeline++_++variables: true`. Library callers opt in
 through `LoadRequest.RunID`, and must pass the same value in `RunOptions.RunID`.
-References in `rules:if` to `CI++_++COMMIT++_*++`, `CI++_++PIPELINE++_*++`, `CI++_++MERGE++_++REQUEST++_*++`, or
-`CI++_++PROJECT++_*++` variables that are neither supplied with `--env` nor derived (see
-below) produce an error rather than being treated as an empty value. `CI++_++PROJECT++_++DIR` resolves to each job attempt's isolated workspace
+Variables in `rules:if` that are neither supplied with `--env` nor derived (see
+below) remain unset. `CI++_++PROJECT++_++DIR` resolves to each job attempt's isolated workspace
 (`/workspace` for image jobs) unless supplied with `--env`; load-time features such
 as `rules:exists` and `include:local` read the real project directory. `CI` and
 `GITLAB++_++CI` are `true`. `CI++_++COMMIT++_++REF++_++SLUG` is derived from a known
 `CI++_++COMMIT++_++REF++_++NAME` with GitLab's slug rules, and `CI++_++PIPELINE++_++NAME` is set
-from a non-empty `workflow:name`; otherwise both stay unset so `rules:if` still requires
-explicit context. `CI++_++JOB++_++NAME`, `CI++_++JOB++_++NAME++_++SLUG`, `CI++_++JOB++_++GROUP++_++NAME`
+from a non-empty `workflow:name`; otherwise both stay unset.
+`CI++_++JOB++_++NAME`, `CI++_++JOB++_++NAME++_++SLUG`, `CI++_++JOB++_++GROUP++_++NAME`
 (the job name without its parallel or matrix suffix), and `CI++_++JOB++_++STAGE` are provided for lowered
 jobs, and non-parallel jobs get `CI++_++NODE++_++TOTAL=1`. Like GitLab predefined variables,
 these derived values have the lowest precedence: YAML `variables` and `--env` override
@@ -450,9 +441,11 @@ GitLab jobs also receive local `CI++_++PAGES++_++URL` and
 Pages jobs with `pages:path++_++prefix` receive that prefix appended to the URL.
 YAML variables and `--env` can override either value.
 
-When the project directory is inside a Git repository, `nod` also derives commit
-context from local Git metadata, with the same lowest precedence, unless disabled
-with `--no-git-context` or the `no++_++git++_++context` setting. Without an explicit
+When the project directory is inside a Git repository, `nod` defaults
+`CI++_++PIPELINE++_++SOURCE` to `push` and derives commit context from local Git
+metadata, with the same lowest precedence, unless disabled with `--no-git-context`
+or the `no++_++git++_++context` setting. `--event`, `--env`, and `--mr` override
+the default pipeline source. Without an explicit
 ref, `HEAD` supplies the commit, and its checked-out branch, or the single tag pointing
 at a detached `HEAD`, supplies `CI++_++COMMIT++_++REF++_++NAME`. The ref is explicit when given
 by `--ref`, or by `CI++_++COMMIT++_++REF++_++NAME`, `CI++_++COMMIT++_++TAG`, or `CI++_++COMMIT++_++BRANCH`

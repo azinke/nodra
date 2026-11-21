@@ -55,7 +55,7 @@ func TestGitContextVariables(t *testing.T) {
 	}
 
 	expect("branch", derive(nil, engine.InvocationContext{}), map[string]string{
-		"CI_COMMIT_REF_NAME": "feature/x", "CI_COMMIT_BRANCH": "feature/x", "CI_COMMIT_SHA": sha,
+		"CI_PIPELINE_SOURCE": "push", "CI_COMMIT_REF_NAME": "feature/x", "CI_COMMIT_BRANCH": "feature/x", "CI_COMMIT_SHA": sha,
 		"CI_COMMIT_SHORT_SHA": sha[:8], "CI_COMMIT_BEFORE_SHA": "0000000000000000000000000000000000000000",
 		"CI_COMMIT_TITLE": "Title line", "CI_COMMIT_DESCRIPTION": "\nBody text",
 		"CI_COMMIT_MESSAGE": "Title line\n\nBody text\n", "CI_COMMIT_MESSAGE_IS_TRUNCATED": "false",
@@ -71,7 +71,7 @@ func TestGitContextVariables(t *testing.T) {
 		expect("unresolvable ref "+ref, derive(nil, engine.InvocationContext{Ref: ref}),
 			map[string]string{"CI_COMMIT_REF_NAME": ref}, "CI_COMMIT_SHA", "CI_COMMIT_BRANCH", "CI_COMMIT_TAG")
 	}
-	if got := derive(map[string]string{"CI_COMMIT_REF_NAME": ""}, engine.InvocationContext{}); len(got) != 0 {
+	if got := derive(map[string]string{"CI_COMMIT_REF_NAME": ""}, engine.InvocationContext{}); len(got) != 1 || got["CI_PIPELINE_SOURCE"] != "push" {
 		t.Errorf("empty explicit ref produced %#v", got)
 	}
 
@@ -102,6 +102,146 @@ func TestGitContextVariables(t *testing.T) {
 	expect("default branch", derive(nil, engine.InvocationContext{Ref: "missing"}), map[string]string{"CI_DEFAULT_BRANCH": "main"})
 	if got := gitContextVariables(ctx, newGitContextRequest(t.TempDir(), nil, engine.InvocationContext{})); len(got) != 0 {
 		t.Errorf("non-repository context = %#v", got)
+	}
+}
+
+func TestGitLabPipelineSourceDefaultsToPush(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is unavailable")
+	}
+	dir := t.TempDir()
+	t.Setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	if output, err := exec.Command("git", "-C", dir, "init", "--quiet").CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v %s", err, output)
+	}
+	config := `include:
+  - local: included.yml
+    rules:
+      - if: '$CI_PIPELINE_SOURCE == "EVENT_VALUE"'
+      - if: '$CI_PIPELINE_SOURCE == null'
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "EVENT_VALUE"'
+    - if: '$CI_PIPELINE_SOURCE == null'
+`
+	included := `job:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "EVENT_VALUE"'
+    - if: '$CI_PIPELINE_SOURCE == null'
+  script: echo "source=$CI_PIPELINE_SOURCE"
+`
+	for _, test := range []struct {
+		name, source string
+		args         []string
+		outsideGit   bool
+	}{
+		{name: "empty repository", source: "push"},
+		{name: "event override", source: "schedule", args: []string{"--event", "schedule"}},
+		{name: "environment override", source: "web", args: []string{"--event", "schedule", "--env", "CI_PIPELINE_SOURCE=web"}},
+		{name: "disabled", source: "schedule", args: []string{"--no-git-context"}},
+		{name: "outside Git", source: "schedule", outsideGit: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			workspace := dir
+			if test.outsideGit {
+				workspace = t.TempDir()
+			}
+			for name, content := range map[string]string{".gitlab-ci.yml": config, "included.yml": included} {
+				if err := os.WriteFile(filepath.Join(workspace, name), []byte(strings.ReplaceAll(content, "EVENT_VALUE", test.source)), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var stdout, stderr bytes.Buffer
+			args := append([]string{"validate", "--frontend", "gitlab", "--file", ".gitlab-ci.yml", "--format", "json"}, test.args...)
+			code := Execute(context.Background(), args, Options{
+				Dir: workspace, UserConfig: filepath.Join(t.TempDir(), "user.yaml"), Stdout: &stdout, Stderr: &stderr,
+				LookupEnv: func(string) (string, bool) { return "", false },
+			})
+			output := stdout.String() + stderr.String()
+			if code != 0 || !strings.Contains(output, `"jobs":1`) {
+				t.Fatalf("source %q: code=%d %s", test.source, code, output)
+			}
+			if test.name == "empty repository" {
+				if output, err := exec.Command("git", "-C", workspace, "-c", "user.name=Test", "-c", "user.email=test@example.test",
+					"commit", "--quiet", "--allow-empty", "-m", "initial").CombinedOutput(); err != nil {
+					t.Fatalf("git commit: %v %s", err, output)
+				}
+				stdout.Reset()
+				stderr.Reset()
+				code = Execute(context.Background(), []string{
+					"run", "--frontend", "gitlab", "--file", ".gitlab-ci.yml", "--shell", "sh",
+					"--storage-root", filepath.Join(workspace, "state"), "--format", "json",
+				}, Options{
+					Dir: workspace, UserConfig: filepath.Join(t.TempDir(), "user.yaml"), Stdout: &stdout, Stderr: &stderr,
+					LookupEnv: func(name string) (string, bool) {
+						if name == "PATH" {
+							return os.Getenv("PATH"), true
+						}
+						return "", false
+					},
+				})
+				if code != 0 || !strings.Contains(stderr.String(), "source=push") {
+					t.Fatalf("job source: code=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+				}
+			}
+		})
+	}
+}
+
+func TestGitLabWorkflowWithOptionalMergeRequestVariables(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is unavailable")
+	}
+	dir := t.TempDir()
+	t.Setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	git := func(args ...string) {
+		t.Helper()
+		if output, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, output)
+		}
+	}
+	git("init", "--quiet", "--initial-branch=main")
+	git("-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "--quiet", "--allow-empty", "-m", "initial")
+	git("tag", "v1")
+	config := `workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS && $CI_PIPELINE_SOURCE == "push"'
+      when: never
+    - if: '$CI_COMMIT_BRANCH'
+    - if: '$CI_COMMIT_TAG'
+job:
+  rules:
+    - when: always
+  script: echo ok
+`
+	if err := os.WriteFile(filepath.Join(dir, ".gitlab-ci.yml"), []byte(config), 0600); err != nil {
+		t.Fatal(err)
+	}
+	validate := func(extra ...string) (int, string) {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		args := append([]string{"validate", "--frontend", "gitlab", "--file", ".gitlab-ci.yml", "--format", "json"}, extra...)
+		code := Execute(context.Background(), args, Options{
+			Dir: dir, UserConfig: filepath.Join(t.TempDir(), "user.yaml"), Stdout: &stdout, Stderr: &stderr,
+			LookupEnv: func(string) (string, bool) { return "", false },
+		})
+		return code, stdout.String() + stderr.String()
+	}
+	if code, output := validate(); code != 0 || !strings.Contains(output, `"jobs":1`) {
+		t.Fatalf("branch without open MR: code=%d %s", code, output)
+	}
+	if code, output := validate("--env", "CI_OPEN_MERGE_REQUESTS=group/project!1"); code != 2 || !strings.Contains(output, "gitlab.workflow.excluded") {
+		t.Fatalf("branch with open MR: code=%d %s", code, output)
+	}
+	if code, output := validate("--event", "merge_request_event"); code != 0 || !strings.Contains(output, `"jobs":1`) {
+		t.Fatalf("merge request event: code=%d %s", code, output)
+	}
+	git("checkout", "--quiet", "--detach")
+	if code, output := validate(); code != 0 || !strings.Contains(output, `"jobs":1`) {
+		t.Fatalf("tag pipeline: code=%d %s", code, output)
 	}
 }
 
@@ -152,7 +292,7 @@ func TestNoGitContextDisablesDerivation(t *testing.T) {
 			t.Fatalf("git %v: %v %s", args, err, output)
 		}
 	}
-	config := "job:\n  rules:\n    - if: '$CI_COMMIT_BRANCH == \"topic\"'\n  script: echo ok\n"
+	config := "job:\n  rules:\n    - if: '$CI_COMMIT_BRANCH == \"topic\"'\n  script: echo ok\nfallback:\n  script: echo ok\n"
 	if err := os.WriteFile(filepath.Join(dir, ".gitlab-ci.yml"), []byte(config), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -165,7 +305,7 @@ func TestNoGitContextDisablesDerivation(t *testing.T) {
 		})
 		return code, stdout.String() + stderr.String()
 	}
-	if code, output := validate(nil); code != 0 {
+	if code, output := validate(nil); code != 0 || !strings.Contains(output, `"jobs":2`) {
 		t.Fatalf("Git-derived branch: code=%d %s", code, output)
 	}
 	for name, env := range map[string]map[string]string{"flag": nil, "environment": {"NOD_NO_GIT_CONTEXT": "true"}} {
@@ -173,7 +313,7 @@ func TestNoGitContextDisablesDerivation(t *testing.T) {
 		if env == nil {
 			extra = []string{"--no-git-context"}
 		}
-		if code, output := validate(env, extra...); code != 2 || !strings.Contains(output, "CI_COMMIT_BRANCH") {
+		if code, output := validate(env, extra...); code != 0 || !strings.Contains(output, `"jobs":1`) {
 			t.Errorf("%s: Git context was not disabled: code=%d %s", name, code, output)
 		}
 	}

@@ -324,12 +324,12 @@ func (reporter *Reporter) Finish(outcome Outcome) error {
 	}
 	reporter.breakVerboseLine()
 	for _, diagnostic := range outcome.Diagnostics {
-		if err := reporter.writeStderr([]byte(formatDiagnostic(diagnostic))); err != nil {
+		if err := reporter.writeSeverity(diagnostic.Severity, formatDiagnostic(diagnostic)); err != nil {
 			reporter.recordError(err)
 		}
 	}
 	if outcome.Error != "" {
-		if err := reporter.writeStderr([]byte("error: " + outcome.Error + "\n")); err != nil {
+		if err := reporter.writeSeverity(workflow.SeverityError, "error: "+outcome.Error+"\n"); err != nil {
 			reporter.recordError(err)
 		}
 	}
@@ -459,10 +459,28 @@ func (reporter *Reporter) breakVerboseLine() {
 }
 
 func (reporter *Reporter) writeStderr(data []byte) error {
+	return reporter.writeStderrClean(cleanBytes(data))
+}
+
+func (reporter *Reporter) writeSeverity(severity workflow.Severity, message string) error {
+	return reporter.writeStderrClean(append([]byte(reporter.severityIcon(severity)+" "), cleanBytes([]byte(message))...))
+}
+
+func (reporter *Reporter) severityIcon(severity workflow.Severity) string {
+	icon, color := "!", "1;38;5;214"
+	if severity == workflow.SeverityError {
+		icon, color = "✕", "31"
+	}
+	if reporter.color {
+		icon = "\x1b[" + color + "m" + icon + "\x1b[0m"
+	}
+	return icon
+}
+
+func (reporter *Reporter) writeStderrClean(data []byte) error {
 	if reporter.tty {
 		reporter.clearWindow()
 	}
-	data = cleanBytes(data)
 	if err := writeFull(reporter.options.Stderr, data); err != nil {
 		reporter.recordError(err)
 	}

@@ -44,6 +44,30 @@ func runArtifactJob(t *testing.T, dir string, publish bool) engine.RunResult {
 	return result.Data
 }
 
+func TestArtifactLimitWarningAppearsUnderFailedJob(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "windows" {
+		t.Skip("artifact workspace capture requires Linux or Windows")
+	}
+	dir := t.TempDir()
+	source := fmt.Sprintf(`{"version":1,"jobs":[{"id":"build","command":%s,"artifacts":{"paths":["bin/","out/"]}}]}`, testCommand(t, "artifacts"))
+	for name, content := range map[string]string{
+		"nod.workflow.json": source,
+		".nod.yaml":         "version: 1\nartifact_max_total_size: 20B\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	code, stdout, stderr := logInvocation(t, dir, "run")
+	jobAt := strings.Index(stdout, "build  Failed")
+	warningAt := strings.Index(stdout, "! warning: publish artifacts: artifact limit exceeded")
+	if code != 1 || jobAt < 0 || warningAt <= jobAt ||
+		!strings.Contains(stdout, "exceeds the total limit of 20 bytes") ||
+		!strings.Contains(stderr, "warning [run.warning] (build): publish artifacts: artifact limit exceeded") {
+		t.Fatalf("run: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+}
+
 func TestArtifactExtractRestoresPathsAndRejectsConflicts(t *testing.T) {
 	dir := t.TempDir()
 	run := runArtifactJob(t, dir, true)

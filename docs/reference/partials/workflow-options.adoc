@@ -77,7 +77,9 @@ the GitLab frontend uses the checked-out Git branch, or the single tag at a
 detached `HEAD`, when available, unless `--no-git-context` is set.
 
 `--event` _SOURCE_::
-Set the GitLab event source used to evaluate context-dependent rules.
+Set the GitLab event source used to evaluate context-dependent rules. It defaults
+to `push` inside a Git repository unless `--no-git-context` is set; `--mr`
+defaults it to `merge++_++request++_++event` instead.
 
 `--mr` _TARGET++_++REF_::
 Simulate a detached GitLab merge-request pipeline using only local Git history.
@@ -104,7 +106,8 @@ Supply a changed path for a GitLab `compare++_++to` ref as `REF=PATH`;
 may be repeated.
 
 `--no-git-context`::
-Do not derive GitLab commit variables, such as `CI++_++COMMIT++_++SHA` and
+Do not default the pipeline source to `push` or derive GitLab commit variables,
+such as `CI++_++COMMIT++_++SHA` and
 `CI++_++COMMIT++_++BRANCH`, from local Git metadata. Context-dependent rules then
 rely only on `--ref`, `--event`, and `--env`. Equivalent to the
 `no++_++git++_++context` setting (`NOD++_++NO++_++GIT++_++CONTEXT`).

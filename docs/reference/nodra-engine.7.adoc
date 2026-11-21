@@ -384,9 +384,10 @@ cannot be combined with the new executor or resource options.
 
 Legacy `only` and `except` support a bounded set of ref, event, variable and
 changed-path selectors. They cannot be combined with job `rules`. Supply the
-necessary context using `--ref`, `--event`, `--env` and `--changed-path`;
-missing context is an error, not an assumed match or non-match. Unsupported
-selectors remain explicit errors.
+necessary context using `--ref`, `--event`, `--env` and `--changed-path`.
+Undefined variables evaluate as unset; missing ref, event, or changed-path
+context required by a selector remains an error. Unsupported selectors remain
+explicit errors.
 
 ==== Local resource coordination
 

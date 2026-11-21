@@ -28,8 +28,7 @@ func pipelineDefaults(supplied, predefined map[string]string) map[string]string 
 	if _, exists := defaults["CI_PAGES_HOSTNAME"]; !exists {
 		defaults["CI_PAGES_HOSTNAME"] = "localhost"
 	}
-	// Derive the slug only from a known ref so rules that need ref context
-	// still fail closed when no ref is available.
+	// Derive the slug only from a known ref; otherwise it remains undefined.
 	ref, exists := supplied["CI_COMMIT_REF_NAME"]
 	if !exists {
 		ref, exists = predefined["CI_COMMIT_REF_NAME"]

@@ -49,7 +49,6 @@ func TestKeywordLegacyRejectsMissingContextAndUnsupportedForms(t *testing.T) {
 		{map[string]any{"only": []any{"branches"}}, "CI_COMMIT_BRANCH"},
 		{map[string]any{"only": []any{"merge_requests"}}, "event context"},
 		{map[string]any{"only": map[string]any{"changes": []any{"src/**"}}}, "changed-path context"},
-		{map[string]any{"only": map[string]any{"variables": []any{`$CI_COMMIT_BRANCH == "main"`}}}, "explicit invocation context"},
 		{map[string]any{"only": []any{"branches"}, "rules": []any{}}, "cannot be combined"},
 		{map[string]any{"except": []any{}, "rules": []any{}}, "cannot be combined"},
 		{map[string]any{"only": map[string]any{"kubernetes": "active"}}, "not supported"},

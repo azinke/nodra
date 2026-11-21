@@ -84,8 +84,8 @@ when artifacts are published; stored artifacts stay readable after a limit is
 lowered. Project configuration may set them.
 
 `no++_++git++_++context: true` (or `--no-git-context`) stops the GitLab frontend from
-deriving commit variables from local Git metadata, for reproducible rule
-evaluation independent of the checkout.
+defaulting the pipeline source to `push` and deriving commit variables from local
+Git metadata, for reproducible rule evaluation independent of the checkout.
 
 `config show` reports effective settings without field origins; use
 `config show --show-origin` to include origins. Neither runs a backend or

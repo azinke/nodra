@@ -126,9 +126,7 @@ func legacyMatch(definition map[string]any, env map[string]string, invocation en
 				if key == "refs" {
 					current, err = legacyRefMatch(text, env, invocation)
 				} else {
-					if err = requireContextVariables(text, env); err == nil {
-						current, err = evaluateExpression(text, env)
-					}
+					current, err = evaluateExpression(text, env)
 				}
 				if err != nil {
 					missingErrors = append(missingErrors, err)

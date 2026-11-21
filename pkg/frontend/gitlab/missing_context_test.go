@@ -1,151 +1,192 @@
 package gitlab_test
 
 import (
-	"encoding/json"
-	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/azinke/nodra/pkg/engine"
-	"github.com/azinke/nodra/pkg/workflow"
 )
 
-func TestMissingRuleContextAcrossJobs(t *testing.T) {
-	root := t.TempDir()
-	write(t, root, ".gitlab-ci.yml", `first:
-  script: echo "$CI_PROJECT_SCRIPT_ONLY"
-  rules:
-    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == "main"'
-    - if: '$CI_MERGE_REQUEST_IID'
-      changes: [somewhere]
-    - if: '$CI_PROJECT_PATH'
-    - when: always
-    - if: '$CI_COMMIT_UNREACHABLE'
-second:
-  script: echo ok
-  only:
-    variables: ['$CI_DEFAULT_BRANCH', '$CI_COMMIT_BRANCH']
-  except:
-    variables: ['$CI_OPEN_MERGE_REQUESTS']
-third:
-  script: echo ok
-  rules:
-    - if: '$CUSTOM_UNSET == null'
-    - if: '$CI_COMMIT_UNREACHABLE'
-`)
-	result := loadWithRequest(t, root, engine.LoadRequest{})
-	want := []string{"CI_COMMIT_BRANCH", "CI_DEFAULT_BRANCH", "CI_MERGE_REQUEST_IID", "CI_OPEN_MERGE_REQUESTS", "CI_PIPELINE_SOURCE", "CI_PROJECT_PATH"}
-	if len(result.Diagnostics) != 2 || !reflect.DeepEqual(result.Diagnostics[0].MissingVariables(), want) {
-		t.Fatalf("diagnostics = %#v, want missing %v", result.Diagnostics, want)
-	}
-	data, err := json.Marshal(result.Diagnostics[0])
-	if err != nil || !strings.Contains(string(data), `"missing_variables":["CI_COMMIT_BRANCH"`) {
-		t.Fatalf("diagnostic JSON = %s, %v", data, err)
-	}
-}
-
-func TestRuleFirstMatchAndPreviouslyAllowedUndefinedVariables(t *testing.T) {
-	root := t.TempDir()
-	write(t, root, ".gitlab-ci.yml", `job:
-  script: echo "$CI_PROJECT_SCRIPT_ONLY"
-  rules:
-    - if: '$CUSTOM_UNSET == null && $CI_COMMIT_BRANCH == ""'
-      variables: {CHOSEN: first}
-    - if: '$CI_PROJECT_PATH'
-      variables: {CHOSEN: second}
-`)
-	result := loadWithRequest(t, root, engine.LoadRequest{Variables: map[string]string{"CI_COMMIT_BRANCH": ""}})
-	job, ok := result.Workflow.Job("job")
-	if len(result.Diagnostics) != 0 || !ok || job.Action.Env["CHOSEN"] != "first" {
-		t.Fatalf("result = %#v; job = %#v", result.Diagnostics, job)
-	}
-}
-
-func TestMissingWorkflowContextScansKnownJobsWithoutSelectingRules(t *testing.T) {
+func TestWorkflowOpenMergeRequests(t *testing.T) {
 	root := t.TempDir()
 	write(t, root, ".gitlab-ci.yml", `workflow:
   rules:
-    - if: '$CI_PIPELINE_SOURCE == "push"'
-      variables: {CI_PROJECT_PATH: possibly_defined, SELECTOR: yes}
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      variables: {SELECTED: merge_request}
+    - if: '$CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS && $CI_PIPELINE_SOURCE == "push"'
+      when: never
     - if: '$CI_COMMIT_BRANCH'
-    - when: always
+      variables: {SELECTED: branch}
 job:
   script: echo ok
   rules:
-    - if: '$SELECTOR == "yes"'
-    - if: '$CI_PROJECT_PATH'
-    - if: '$CI_MERGE_REQUEST_IID'
     - when: always
-fixed:
-  script: echo ok
-  variables: {SELECTOR: yes}
-  rules:
-    - if: '$SELECTOR == "yes"'
-    - if: '$CI_COMMIT_UNREACHABLE'
 `)
-	result := loadWithRequest(t, root, engine.LoadRequest{})
-	want := []string{"CI_COMMIT_BRANCH", "CI_MERGE_REQUEST_IID", "CI_PIPELINE_SOURCE"}
-	if len(result.Diagnostics) != 2 || !reflect.DeepEqual(result.Diagnostics[0].MissingVariables(), want) {
-		t.Fatalf("diagnostics = %#v, want %v", result.Diagnostics, want)
+	tests := []struct {
+		name      string
+		variables map[string]string
+		selected  string
+		excluded  bool
+	}{
+		{"branch with undefined open merge requests", map[string]string{"CI_COMMIT_BRANCH": "main", "CI_PIPELINE_SOURCE": "push"}, "branch", false},
+		{"branch with empty open merge requests", map[string]string{"CI_COMMIT_BRANCH": "main", "CI_OPEN_MERGE_REQUESTS": "", "CI_PIPELINE_SOURCE": "push"}, "branch", false},
+		{"branch with open merge requests", map[string]string{"CI_COMMIT_BRANCH": "main", "CI_OPEN_MERGE_REQUESTS": "group/project!1", "CI_PIPELINE_SOURCE": "push"}, "", true},
+		{"merge request first match", map[string]string{"CI_PIPELINE_SOURCE": "merge_request_event", "CI_COMMIT_BRANCH": "main", "CI_OPEN_MERGE_REQUESTS": "group/project!1"}, "merge_request", false},
+		{"undefined branch", nil, "", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := loadWithRequest(t, root, engine.LoadRequest{Variables: tt.variables})
+			if tt.excluded {
+				if len(result.Diagnostics) != 1 || result.Diagnostics[0].Code != "gitlab.workflow.excluded" {
+					t.Fatalf("diagnostics = %#v", result.Diagnostics)
+				}
+				return
+			}
+			if len(result.Diagnostics) != 0 {
+				t.Fatal(result.Diagnostics)
+			}
+			job, ok := result.Workflow.Job("job")
+			if !ok || job.Action.Env["SELECTED"] != tt.selected {
+				t.Fatalf("job = %#v, want selected %q", job, tt.selected)
+			}
+		})
 	}
 }
 
-func TestMissingIncludeContextDoesNotLoadUncertainIncludes(t *testing.T) {
+func TestUndefinedAndEmptyInIncludeJobAndLegacyRules(t *testing.T) {
 	root := t.TempDir()
 	write(t, root, ".gitlab-ci.yml", `include:
-  - local: missing-one.yml
+  - local: absent.yml
     rules:
-      - if: '$CI_COMMIT_BRANCH'
-      - if: '$CI_PIPELINE_SOURCE'
-  - local: missing-two.yml
+      - if: '$CI_PROJECT_PATH == ""'
+  - local: included.yml
     rules:
-      - if: '$CI_PROJECT_PATH'
-  - local: missing-three.yml
+      - if: '$CI_PROJECT_PATH == null'
+      - when: never
 job:
   script: echo ok
-`)
-	result := loadWithRequest(t, root, engine.LoadRequest{})
-	want := []string{"CI_COMMIT_BRANCH", "CI_PIPELINE_SOURCE", "CI_PROJECT_PATH"}
-	if len(result.Diagnostics) != 1 || !reflect.DeepEqual(result.Diagnostics[0].MissingVariables(), want) ||
-		strings.Contains(result.Diagnostics[0].Message, "matched no files") {
-		t.Fatalf("diagnostics = %#v, want %v without include loading", result.Diagnostics, want)
-	}
-}
-
-func TestMissingContextKeepsUnrelatedErrorsExplicit(t *testing.T) {
-	root := t.TempDir()
-	write(t, root, ".gitlab-ci.yml", `a:
+  rules:
+    - if: '$CI_COMMIT_BRANCH == ""'
+      variables: {SELECTED: empty}
+    - if: '$CI_COMMIT_BRANCH == null && $CI_PROJECT_PATH != ""'
+      variables: {SELECTED: undefined}
+    - when: never
+legacy:
   script: echo ok
   only:
-    variables: ['$CI_COMMIT_BRANCH']
-    changes: [file]
-b:
-  script: echo ok
-  rules:
-    - if: '$CI_PROJECT_PATH'
+    variables: ['$CI_MERGE_REQUEST_IID == null']
+  except:
+    variables: ['$CI_OPEN_MERGE_REQUESTS']
 `)
-	result := loadWithRequest(t, root, engine.LoadRequest{})
-	if len(result.Diagnostics) != 2 || !strings.Contains(result.Diagnostics[0].Message, "changed-path context") ||
-		!reflect.DeepEqual(result.Diagnostics[0].MissingVariables(), []string{"CI_COMMIT_BRANCH", "CI_PROJECT_PATH"}) ||
-		result.Diagnostics[0].Severity != workflow.SeverityError {
-		t.Fatalf("diagnostics = %#v", result.Diagnostics)
+	write(t, root, "included.yml", "included:\n  script: echo included\n")
+	tests := []struct {
+		name      string
+		variables map[string]string
+		selected  string
+		included  bool
+		legacy    bool
+	}{
+		{"undefined", nil, "undefined", true, true},
+		{"defined empty branch", map[string]string{"CI_COMMIT_BRANCH": ""}, "empty", true, true},
+		{"defined merge request", map[string]string{"CI_MERGE_REQUEST_IID": "1"}, "undefined", true, false},
+		{"empty merge request", map[string]string{"CI_MERGE_REQUEST_IID": ""}, "undefined", true, false},
+		{"open merge request", map[string]string{"CI_OPEN_MERGE_REQUESTS": "1"}, "undefined", true, false},
+		{"defined project", map[string]string{"CI_PROJECT_PATH": "group/project"}, "undefined", false, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := loadWithRequest(t, root, engine.LoadRequest{Variables: tt.variables})
+			if len(result.Diagnostics) != 0 {
+				t.Fatal(result.Diagnostics)
+			}
+			job, ok := result.Workflow.Job("job")
+			if !ok || job.Action.Env["SELECTED"] != tt.selected {
+				t.Fatalf("job = %#v, want selected %q", job, tt.selected)
+			}
+			if _, ok := result.Workflow.Job("included"); ok != tt.included {
+				t.Errorf("included job exists = %v, want %v", ok, tt.included)
+			}
+			if _, ok := result.Workflow.Job("legacy"); ok != tt.legacy {
+				t.Errorf("legacy job exists = %v, want %v", ok, tt.legacy)
+			}
+		})
 	}
 }
 
-func TestUnrelatedRuleErrorDoesNotHideOtherJobs(t *testing.T) {
+func TestIncludeRuleUndefinedAndDefinedEmpty(t *testing.T) {
 	root := t.TempDir()
-	write(t, root, ".gitlab-ci.yml", `a:
+	write(t, root, ".gitlab-ci.yml", `include:
+  - local: null.yml
+    rules:
+      - if: '$CI_PROJECT_PATH == null'
+  - local: empty.yml
+    rules:
+      - if: '$CI_PROJECT_PATH == ""'
+job: {script: echo ok}
+`)
+	write(t, root, "null.yml", "null_job: {script: echo null}\n")
+	write(t, root, "empty.yml", "empty_job: {script: echo empty}\n")
+	for _, tt := range []struct {
+		name      string
+		variables map[string]string
+		nullJob   bool
+		emptyJob  bool
+	}{
+		{"undefined", nil, true, false},
+		{"empty", map[string]string{"CI_PROJECT_PATH": ""}, false, true},
+		{"nonempty", map[string]string{"CI_PROJECT_PATH": "group/project"}, false, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			result := loadWithRequest(t, root, engine.LoadRequest{Variables: tt.variables})
+			if len(result.Diagnostics) != 0 {
+				t.Fatal(result.Diagnostics)
+			}
+			_, nullJob := result.Workflow.Job("null_job")
+			_, emptyJob := result.Workflow.Job("empty_job")
+			if nullJob != tt.nullJob || emptyJob != tt.emptyJob {
+				t.Fatalf("null job = %v, empty job = %v", nullJob, emptyJob)
+			}
+		})
+	}
+}
+
+func TestRuleChangesStillRequiresContext(t *testing.T) {
+	tests := []struct {
+		name, config, message string
+	}{
+		{"include", "include:\n  - local: absent.yml\n    rules:\n      - if: '$CI_PROJECT_PATH == null'\n        changes: [file]\njob: {script: echo ok}\n", "changed-path context"},
+		{"workflow", "workflow:\n  rules:\n    - if: '$CI_PROJECT_PATH == null'\n      changes: {paths: [file], compare_to: main}\njob: {script: echo ok}\n", "diff context"},
+		{"job", "job:\n  script: echo ok\n  rules:\n    - if: '$CI_PROJECT_PATH == null'\n      changes: [file]\n", "changed-path context"},
+		{"legacy", "job:\n  script: echo ok\n  only:\n    variables: ['$CI_PROJECT_PATH == null']\n    changes: [file]\n", "changed-path context"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			write(t, root, ".gitlab-ci.yml", tt.config)
+			result := loadWithRequest(t, root, engine.LoadRequest{})
+			if len(result.Diagnostics) != 1 || !strings.Contains(result.Diagnostics[0].Message, tt.message) {
+				t.Fatalf("diagnostics = %#v, want %q", result.Diagnostics, tt.message)
+			}
+		})
+	}
+}
+
+func TestRuleFirstMatchSkipsUnavailableChanges(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, ".gitlab-ci.yml", `job:
   script: echo ok
   rules:
+    - if: '$CI_COMMIT_BRANCH == null'
+      variables: {CHOSEN: first}
     - changes: [file]
-b:
-  script: echo ok
-  rules:
-    - if: '$CI_PROJECT_PATH'
 `)
 	result := loadWithRequest(t, root, engine.LoadRequest{})
-	if len(result.Diagnostics) != 2 || !strings.Contains(result.Diagnostics[0].Message, "changed-path context") ||
-		!reflect.DeepEqual(result.Diagnostics[1].MissingVariables(), []string{"CI_PROJECT_PATH"}) {
-		t.Fatalf("diagnostics = %#v", result.Diagnostics)
+	if len(result.Diagnostics) != 0 {
+		t.Fatal(result.Diagnostics)
+	}
+	job, ok := result.Workflow.Job("job")
+	if !ok || job.Action.Env["CHOSEN"] != "first" {
+		t.Fatalf("job = %#v", job)
 	}
 }

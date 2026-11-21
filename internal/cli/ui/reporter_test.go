@@ -32,6 +32,51 @@ func TestFormatDiagnosticSourceLocation(t *testing.T) {
 	}
 }
 
+func TestTextSeverityMarkers(t *testing.T) {
+	tests := []struct {
+		name     string
+		terminal bool
+		noColor  bool
+		warning  string
+		err      string
+	}{
+		{"terminal", true, false, "\x1b[1;38;5;214m!\x1b[0m", "\x1b[31m✕\x1b[0m"},
+		{"no color", true, true, "!", "✕"},
+		{"redirected", false, false, "!", "✕"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var stderr bytes.Buffer
+			reporter, err := newReporter(Options{
+				Stderr: &stderr, Terminal: test.terminal, NoColor: test.noColor, Verbose: true,
+			}, func(io.Writer) (bool, func() error, error) {
+				return true, nil, nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = reporter.Finish(Outcome{
+				Diagnostics: []workflow.Diagnostic{
+					{Severity: workflow.SeverityWarning, Code: "run.warning", JobID: "build", Message: "limit reached\x1b[31m"},
+					{Severity: workflow.SeverityError, Message: "invalid"},
+				},
+				Error: "failed",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := reporter.Close(); err != nil {
+				t.Fatal(err)
+			}
+			want := test.warning + " warning [run.warning] (build): limit reached\n" +
+				test.err + " error: invalid\n" + test.err + " error: failed\n"
+			if got := stderr.String(); got != want {
+				t.Fatalf("stderr = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
 func TestJSONOutputIsOneDocumentAndKeepsJobBytesOffStdout(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	reporter, err := New(Options{Stdout: &stdout, Stderr: &stderr, Format: "json", Terminal: true})

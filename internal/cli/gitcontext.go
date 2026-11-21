@@ -81,8 +81,9 @@ func newGitContextRequest(dir string, supplied map[string]string, invocation eng
 	return request
 }
 
-// gitContextVariables derives GitLab commit variables from the Git repository
-// containing request.dir. An explicit ref is never replaced: its commit is read
+// gitContextVariables derives GitLab commit variables and a default pipeline
+// source from the Git repository containing request.dir. An explicit ref is
+// never replaced: its commit is read
 // from the exactly matching local branch or tag, and nothing commit-specific is
 // derived when that ref is missing or ambiguous. Without an explicit ref, HEAD's
 // branch (or its only tag when detached) supplies the ref. Merge-request
@@ -118,6 +119,9 @@ func gitContextVariables(ctx context.Context, request gitContextRequest) map[str
 		return peel(strings.TrimSpace(output))
 	}
 	variables := make(map[string]string)
+	if _, ok := git("rev-parse", "--git-dir"); ok {
+		variables["CI_PIPELINE_SOURCE"] = "push"
+	}
 	if head, ok := git("symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"); ok {
 		if branch, found := strings.CutPrefix(strings.TrimSpace(head), "refs/remotes/origin/"); found && branch != "" {
 			variables["CI_DEFAULT_BRANCH"] = branch

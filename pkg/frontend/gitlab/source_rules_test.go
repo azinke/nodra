@@ -778,6 +778,8 @@ func TestInvocationRefAndEventDriveGitLabRuleVariables(t *testing.T) {
   rules:
     - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_REF_NAME == "main"'
   script: echo contextual
+fallback:
+  script: echo fallback
 `)
 	result := loadWithRequest(t, root, engine.LoadRequest{
 		Context: engine.InvocationContext{Ref: "main", Event: "push"},
@@ -789,8 +791,11 @@ func TestInvocationRefAndEventDriveGitLabRuleVariables(t *testing.T) {
 		t.Fatal("explicit ref/event context was not used for rules:if")
 	}
 	missing := load(t, root, ".gitlab-ci.yml")
-	if len(missing.Diagnostics) != 1 || !strings.Contains(missing.Diagnostics[0].Message, "explicit invocation context") {
+	if len(missing.Diagnostics) != 0 {
 		t.Fatalf("missing ref/event context diagnostics: %#v", missing.Diagnostics)
+	}
+	if _, ok := missing.Workflow.Job("job"); ok {
+		t.Fatal("job with undefined ref/event context should not match")
 	}
 }
 

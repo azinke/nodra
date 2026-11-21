@@ -9,6 +9,7 @@ import (
 
 	"github.com/azinke/nodra/internal/termsafe"
 	"github.com/azinke/nodra/pkg/storage"
+	"github.com/azinke/nodra/pkg/workflow"
 )
 
 type LogContent struct {
@@ -97,7 +98,7 @@ func (reporter *Reporter) writeLog(outcome Outcome, log LogContent) error {
 		err := log.Copy(termsafe.NewWriter(reporter.options.Stdout))
 		if err != nil {
 			reporter.recordError(err)
-			return errors.Join(err, reporter.writeStderr([]byte("error: "+err.Error()+"\n")))
+			return errors.Join(err, reporter.writeSeverity(workflow.SeverityError, "error: "+err.Error()+"\n"))
 		}
 		return nil
 	}

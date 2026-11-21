@@ -198,7 +198,7 @@ func (parser *expressionParser) parseComparison() (bool, error) {
 	}
 	operator := parser.tokens[parser.position].text
 	if operator != "==" && operator != "!=" && operator != "=~" && operator != "!~" {
-		return false, nil
+		return left.defined && left.text != "" && left.text != "false", nil
 	}
 	parser.position++
 	right, err := parser.parseValue()

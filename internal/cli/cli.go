@@ -206,11 +206,8 @@ func (app *application) commands() *cobra.Command {
 		cmd.Flags().String("event", "", "GitLab event source for context-dependent rules")
 		cmd.Flags().StringArray("changed-path", nil, "Changed repository path for rules:changes (repeatable)")
 		cmd.Flags().StringArray("compare-to-changes", nil, "Changed path for a compare_to ref: REF=PATH (repeatable)")
-		cmd.Flags().Bool("no-git-context", false, "Do not derive GitLab commit variables from local Git metadata")
+		cmd.Flags().Bool("no-git-context", false, "Do not derive GitLab pipeline source or commit variables from local Git metadata")
 		cmd.Flags().Bool("pages", false, "Deploy the sites of succeeded Pages jobs to local storage for nod pages serve")
-		if operation == "validate" {
-			cmd.Flags().Bool("generate-config", false, "Create .nod.yaml with placeholders for missing non-secret context variables")
-		}
 		if operation == "run" {
 			cmd.Flags().BoolP("verbose", "v", false, "Stream all job output permanently instead of animating a bounded tail")
 			cmd.Flags().Int("concurrency", 0, "Maximum parallel jobs; 0 uses GOMAXPROCS")
@@ -538,24 +535,6 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 	}
 	app.outcome.Diagnostics = append(app.outcome.Diagnostics, loaded.Diagnostics...)
 	if diagnosticErrors(app.outcome.Diagnostics) {
-		if operation == "validate" {
-			generate, err := cmd.Flags().GetBool("generate-config")
-			if err != nil {
-				return app.failure(err, true)
-			}
-			if generate {
-				path, err := generateMissingVariableConfig(s.Workspace, loaded.Diagnostics)
-				if err != nil {
-					return app.failure(err, false)
-				}
-				if path != "" {
-					app.outcome.Diagnostics = append(app.outcome.Diagnostics, workflow.Diagnostic{
-						Severity: workflow.SeverityWarning, Code: "config.template.generated",
-						Message: fmt.Sprintf("created non-secret variable template %s", path),
-					})
-				}
-			}
-		}
 		app.outcome.ExitCode = 2
 		return nil
 	}

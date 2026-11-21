@@ -152,7 +152,6 @@ func (frontend Frontend) Load(ctx context.Context, request engine.LoadRequest) (
 	frame := &pipelineFrame{runID: request.RunID, pipelineID: variables["CI_PIPELINE_ID"]}
 	graph, diagnostics, err := compiler.compile(config, jobVariables, request.Context, path, frame)
 	diagnostics = append(diagnostics, compiler.diagnostics...)
-	aggregateMissingVariables(diagnostics)
 	if err != nil {
 		return engine.LoadResult{}, err
 	}
@@ -279,37 +278,11 @@ func diagnostic(code, message, jobID string) workflow.Diagnostic {
 
 func diagnosticFromError(code string, err error, jobID string) workflow.Diagnostic {
 	result := diagnostic(code, err.Error(), jobID)
-	result.SetMissingVariables(missingNames(err))
 	var located *sourceError
 	if errors.As(err, &located) {
 		result.Source, result.Line, result.Column = located.mark.file, located.mark.line, located.mark.column
 	}
 	return result
-}
-
-func aggregateMissingVariables(diagnostics []workflow.Diagnostic) {
-	first := -1
-	names := make(map[string]bool)
-	for i, item := range diagnostics {
-		if len(item.MissingVariables()) == 0 {
-			continue
-		}
-		if first < 0 {
-			first = i
-		}
-		for _, name := range item.MissingVariables() {
-			names[name] = true
-		}
-	}
-	if first < 0 {
-		return
-	}
-	all := make([]string, 0, len(names))
-	for name := range names {
-		all = append(all, name)
-	}
-	sort.Strings(all)
-	diagnostics[first].SetMissingVariables(all)
 }
 
 func warning(code, message, jobID string) workflow.Diagnostic {

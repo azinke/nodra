@@ -80,6 +80,22 @@ func TestLogReplayFailuresDoNotBecomeSuccessfulDocuments(t *testing.T) {
 	}
 }
 
+func TestLogReplayTextFailureHasErrorMarker(t *testing.T) {
+	failure := errors.New("corrupt blob")
+	var stderr bytes.Buffer
+	reporter, err := New(Options{Stderr: &stderr})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reporter.Close()
+	err = reporter.Finish(Outcome{Data: LogContent{
+		Copy: func(io.Writer) error { return failure },
+	}})
+	if !errors.Is(err, failure) || stderr.String() != "✕ error: corrupt blob\n" {
+		t.Fatalf("error = %v, stderr = %q", err, stderr.String())
+	}
+}
+
 func TestColoredGlyphTruncationPreservesANSIAndWidth(t *testing.T) {
 	line := "\x1b[38;5;214m●\x1b[0m build: abcdef01"
 	truncated := truncateLine(line, 12)

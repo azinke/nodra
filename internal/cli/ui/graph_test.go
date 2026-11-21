@@ -749,6 +749,64 @@ func TestVerboseStreamsAllOutputWithoutClearingOrTruncating(t *testing.T) {
 	}
 }
 
+func TestRunSummaryShowsFailedAttemptWarnings(t *testing.T) {
+	for _, grouped := range []bool{false, true} {
+		t.Run(fmt.Sprintf("grouped=%v", grouped), func(t *testing.T) {
+			build := workflow.Job{ID: "build"}
+			other := workflow.Job{ID: "other"}
+			if grouped {
+				build.Group = &workflow.Group{Name: "build"}
+				other.Group = build.Group
+			}
+			var stdout, stderr bytes.Buffer
+			reporter, err := New(Options{Stdout: &stdout, Stderr: &stderr})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reporter.Close()
+			if err := reporter.SetPlan(graphPlan(t, build, other)); err != nil {
+				t.Fatal(err)
+			}
+			const message = "publish artifacts: artifact limit exceeded"
+			for _, event := range []engine.Event{
+				{Type: engine.EventRunStarted, RunID: "run"},
+				{Type: engine.EventJobStarted, RunID: "run", JobID: "build", Attempt: 1},
+				{Type: engine.EventWarning, RunID: "run", JobID: "build", Attempt: 1, Message: "old attempt warning"},
+				{Type: engine.EventJobAttemptFinished, RunID: "run", JobID: "build", Attempt: 1, Status: engine.StatusFailed},
+				{Type: engine.EventJobStarted, RunID: "run", JobID: "build", Attempt: 2},
+				{Type: engine.EventWarning, RunID: "run", JobID: "build", Attempt: 2, Message: message + "\x1b[31m"},
+				{Type: engine.EventJobFinished, RunID: "run", JobID: "build", Attempt: 2, Status: engine.StatusFailed},
+				{Type: engine.EventJobStarted, RunID: "run", JobID: "other", Attempt: 1},
+				{Type: engine.EventWarning, RunID: "run", JobID: "other", Attempt: 1, Message: "successful job warning"},
+				{Type: engine.EventJobFinished, RunID: "run", JobID: "other", Attempt: 1, Status: engine.StatusSuccess},
+			} {
+				if err := reporter.Emit(context.Background(), event); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := reporter.Finish(Outcome{
+				Data: engine.RunResult{ID: "run", Outcome: engine.OutcomeFailed, Jobs: []engine.JobRunResult{
+					{JobID: "build", Status: engine.StatusFailed, Attempts: []engine.AttemptResult{{Number: 1}, {Number: 2}}},
+					{JobID: "other", Status: engine.StatusSuccess, Attempts: []engine.AttemptResult{{Number: 1}}},
+				}},
+				Diagnostics: []workflow.Diagnostic{{Severity: workflow.SeverityWarning, Code: "run.warning", JobID: "build", Message: message}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			summary := stdout.String()
+			buildAt, warningAt, otherAt := strings.Index(summary, "build  Failed"), strings.Index(summary, "! warning: "+message), strings.Index(summary, "other")
+			if buildAt < 0 || warningAt <= buildAt || otherAt <= warningAt ||
+				strings.Contains(summary, "old attempt warning") || strings.Contains(summary, "successful job warning") ||
+				strings.Contains(summary, "\x1b") {
+				t.Fatalf("unexpected summary:\n%s", summary)
+			}
+			if !strings.Contains(stderr.String(), "warning [run.warning] (build): "+message) {
+				t.Fatalf("original diagnostic missing: %q", stderr.String())
+			}
+		})
+	}
+}
+
 func TestChildPipelineGraphRoutesEventsAndExposesIDs(t *testing.T) {
 	child, err := workflow.New([]workflow.Job{{ID: "same", Action: workflow.Command{Path: "child"}}})
 	if err != nil {
@@ -784,6 +842,7 @@ func TestChildPipelineGraphRoutesEventsAndExposesIDs(t *testing.T) {
 		{Type: engine.EventJobStarted, RunID: parentRun, JobID: "trigger", Attempt: 1},
 		{Type: engine.EventRunStarted, RunID: childRun, ParentRunID: parentRun, ParentJobID: "trigger"},
 		{Type: engine.EventJobStarted, RunID: childRun, ParentRunID: parentRun, ParentJobID: "trigger", JobID: "same", Attempt: 1},
+		{Type: engine.EventWarning, RunID: childRun, ParentRunID: parentRun, ParentJobID: "trigger", JobID: "same", Attempt: 1, Message: "child artifact limit exceeded"},
 		{Type: engine.EventJobFinished, RunID: childRun, ParentRunID: parentRun, ParentJobID: "trigger", JobID: "same", Attempt: 1, Status: engine.StatusFailed, ExitCode: 3},
 	} {
 		if err := reporter.Emit(context.Background(), event); err != nil {
@@ -799,6 +858,7 @@ func TestChildPipelineGraphRoutesEventsAndExposesIDs(t *testing.T) {
 	got := strings.Join(reporter.graph.runLines(reporter, true), "\n")
 	for _, want := range []string{
 		"trigger  Running", " · child run fedcba98", "     ╰─ ● same  Failed · exit 3 · id " + shortID(identity.AttemptID()),
+		"! warning: child artifact limit exceeded",
 		"log: nod log show " + shortID(identity.AttemptID()),
 	} {
 		if !strings.Contains(got, want) {
@@ -812,7 +872,8 @@ func TestChildPipelineGraphRoutesEventsAndExposesIDs(t *testing.T) {
 		{JobID: "same", Status: engine.StatusSuccess, Attempts: []engine.AttemptResult{{ID: "bbbbbbbb12345678", Number: 1}}},
 	}}}})
 	got = strings.Join(reporter.graph.lines(reporter, true), "\n")
-	if !strings.Contains(got, "child run aaaaaaaa") || !strings.Contains(got, "╰─ ● same  Done · id bbbbbbbb") {
+	if !strings.Contains(got, "child run aaaaaaaa") || !strings.Contains(got, "╰─ ● same  Done · id bbbbbbbb") ||
+		strings.Contains(got, "child artifact limit exceeded") {
 		t.Fatalf("final child result not applied:\n%s", got)
 	}
 }

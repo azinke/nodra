@@ -4,8 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
-	"sort"
-	"strings"
 	"unicode/utf8"
 
 	"github.com/azinke/nodra/pkg/engine"
@@ -188,14 +186,10 @@ func jobPolicy(
 	if err := validateRuleDefinitions(rules, false); err != nil {
 		return result, atKeyword("rules", err)
 	}
-	for i, rawRule := range rules {
+	for _, rawRule := range rules {
 		rule := configMap(rawRule)
 		matched, err := evaluateRuleConditions(rule, env, workspace, invocation, index, globChecks)
 		if err != nil {
-			var missing *missingContextError
-			if errors.As(err, &missing) {
-				err = errors.Join(err, scanRemainingRules(rules[i+1:], env))
-			}
 			return result, atKeyword("rules", err)
 		}
 		if !matched {
@@ -249,14 +243,10 @@ func evaluateRules(
 	if err := validateRuleDefinitions(rules, true); err != nil {
 		return false, nil, nil, err
 	}
-	for i, raw := range rules {
+	for _, raw := range rules {
 		rule := configMap(raw)
 		matched, err := evaluateRuleConditions(rule, env, workspace, invocation, index, globChecks)
 		if err != nil {
-			var missing *missingContextError
-			if errors.As(err, &missing) {
-				err = errors.Join(err, scanRemainingRules(rules[i+1:], env))
-			}
 			return false, nil, nil, err
 		}
 		if !matched {
@@ -297,9 +287,6 @@ func evaluateRuleConditions(
 ) (bool, error) {
 	if condition, exists := rule["if"]; exists {
 		expression := condition.(string)
-		if err := requireContextVariables(expression, env); err != nil {
-			return false, err
-		}
 		matched, err := evaluateExpression(expression, env)
 		if err != nil || !matched {
 			return matched, err
@@ -336,169 +323,6 @@ func evaluateRuleConditions(
 		}
 	}
 	return true, nil
-}
-
-func requireContextVariables(expression string, environment map[string]string) error {
-	tokens, err := tokenizeExpression(expression)
-	if err != nil {
-		return err
-	}
-	missing := make(map[string]bool)
-	for _, token := range tokens {
-		if token.kind != "variable" || !requiresInvocationContext(token.text) {
-			continue
-		}
-		if _, exists := environment[token.text]; !exists {
-			missing[token.text] = true
-		}
-	}
-	if len(missing) != 0 {
-		names := make([]string, 0, len(missing))
-		for name := range missing {
-			names = append(names, name)
-		}
-		sort.Strings(names)
-		return &missingContextError{names: names}
-	}
-	return nil
-}
-
-type missingContextError struct{ names []string }
-
-func (err *missingContextError) Error() string {
-	names := make([]string, len(err.names))
-	for i, name := range err.names {
-		names[i] = "$" + name
-	}
-	return fmt.Sprintf("rules:if variable %s requires explicit invocation context", strings.Join(names, ", "))
-}
-
-// Once a prior rule is unknown, inspect conditions without selecting a rule or
-// consulting the repository. A condition known to match ends the reachable list.
-func scanRemainingRules(rules []any, env map[string]string) error {
-	return scanRulesWithUncertainty(rules, env, nil)
-}
-
-func scanRulesWithUncertainty(rules []any, env map[string]string, uncertain map[string]bool) error {
-	var found []error
-	for _, raw := range rules {
-		rule := configMap(raw)
-		condition, hasIf := rule["if"]
-		if hasIf {
-			expression := condition.(string)
-			if err := requireContextVariables(expression, env); err != nil {
-				found = append(found, err)
-				continue
-			}
-			tokens, err := tokenizeExpression(expression)
-			if err != nil {
-				found = append(found, err)
-				continue
-			}
-			unknown := false
-			for _, token := range tokens {
-				if token.kind == "variable" && uncertain[token.text] {
-					unknown = true
-				}
-			}
-			if unknown {
-				continue
-			}
-			matched, err := evaluateExpression(expression, env)
-			if err != nil {
-				found = append(found, err)
-				continue
-			}
-			if !matched {
-				continue
-			}
-		}
-		if _, exists := rule["exists"]; exists {
-			continue
-		}
-		if _, exists := rule["changes"]; exists {
-			continue
-		}
-		break
-	}
-	return errors.Join(found...)
-}
-
-func scanJobPolicyVariables(job map[string]any, env map[string]string, uncertain map[string]bool) error {
-	only, hasOnly := job["only"]
-	except, hasExcept := job["except"]
-	if rawRules, hasRules := job["rules"]; hasRules {
-		if hasOnly || hasExcept {
-			return atKeyword("rules", errors.New("rules cannot be combined with only or except"))
-		}
-		rules, ok := rawRules.([]any)
-		if !ok {
-			return atKeyword("rules", errors.New("rules must be a list"))
-		}
-		if err := validateRuleDefinitions(rules, false); err != nil {
-			return atKeyword("rules", err)
-		}
-		return atKeyword("rules", scanRulesWithUncertainty(rules, env, uncertain))
-	}
-	var found []error
-	for _, entry := range []struct {
-		value   any
-		name    string
-		present bool
-	}{{only, "only", hasOnly}, {except, "except", hasExcept}} {
-		if !entry.present {
-			continue
-		}
-		definition, err := legacyDefinition(entry.value, entry.name)
-		if err != nil {
-			found = append(found, err)
-			continue
-		}
-		if raw, ok := definition["variables"]; ok {
-			list, _ := stringList(raw, entry.name+":variables")
-			for _, expression := range list {
-				found = append(found, requireContextVariables(expression, env))
-			}
-		}
-	}
-	return errors.Join(found...)
-}
-
-func missingNames(err error) []string {
-	names := make(map[string]bool)
-	var visit func(error)
-	visit = func(err error) {
-		if err == nil {
-			return
-		}
-		if missing, ok := err.(*missingContextError); ok {
-			for _, name := range missing.names {
-				names[name] = true
-			}
-		}
-		if many, ok := err.(interface{ Unwrap() []error }); ok {
-			for _, child := range many.Unwrap() {
-				visit(child)
-			}
-		} else if one, ok := err.(interface{ Unwrap() error }); ok {
-			visit(one.Unwrap())
-		}
-	}
-	visit(err)
-	result := make([]string, 0, len(names))
-	for name := range names {
-		result = append(result, name)
-	}
-	sort.Strings(result)
-	return result
-}
-
-func requiresInvocationContext(name string) bool {
-	return strings.HasPrefix(name, "CI_COMMIT_") ||
-		strings.HasPrefix(name, "CI_PIPELINE_") ||
-		strings.HasPrefix(name, "CI_MERGE_REQUEST_") ||
-		strings.HasPrefix(name, "CI_PROJECT_") ||
-		name == "CI_DEFAULT_BRANCH" || name == "CI_OPEN_MERGE_REQUESTS"
 }
 
 func existencePatterns(value any) ([]string, error) {

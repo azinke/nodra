@@ -49,7 +49,9 @@ statuses change instead of continuing to follow running jobs automatically.
 Stage groups show membership, not execution barriers: explicit `needs` still
 controls eligibility independently of stage grouping. Grouped live views show
 status rows rather than inline log tails; select a job and use F2 for its full output.
-Final summaries retain failed-job output and log commands.
+Final summaries retain failed-job output, the latest attempt's warnings (such as
+artifact publication failures), and log commands. Warnings also remain in the
+run diagnostics.
 Run status rows omit dependency lists; use
 xref:nodra-inspect.1.adoc[NODRA-INSPECT(1)] for job details or
 xref:nodra-graph.1.adoc[NODRA-GRAPH(1)] for the dependency graph.

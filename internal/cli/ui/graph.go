@@ -50,6 +50,7 @@ type graphJob struct {
 	duration           time.Duration
 	started            time.Time
 	timedAttempt       int
+	warnings           []string
 	descendants        []nestedJob
 	// run is the graph owning this job; child is a trigger job's child pipeline.
 	run   *runGraph
@@ -351,6 +352,11 @@ func (graph *runGraph) update(event engine.Event) {
 		job.status = string(engine.StatusRunning)
 		job.attempt = event.Attempt
 		job.started = time.Now()
+		job.warnings = nil
+	case engine.EventWarning:
+		if event.Attempt > 0 && event.Attempt == job.attempt {
+			job.warnings = append(job.warnings, event.Message)
+		}
 	case engine.EventJobAttemptFinished, engine.EventJobFinished:
 		job.status = strings.ToLower(string(event.Status))
 		job.attempt = event.Attempt
@@ -424,6 +430,7 @@ func (graph *runGraph) reset(runID string) {
 		}
 		job.attemptID, job.attempt, job.exitCode = "", 0, 0
 		job.duration, job.started, job.timedAttempt = 0, time.Time{}, 0
+		job.warnings = nil
 		if job.child != nil {
 			job.child.reset("")
 		}
@@ -823,6 +830,11 @@ func (graph *runGraph) jobOutput(reporter *Reporter, job *graphJob, final bool) 
 			for _, text := range output[max(0, len(output)-jobTailLines):] {
 				lines = append(lines, "   "+text)
 			}
+		}
+	}
+	if final && job.status == string(engine.StatusFailed) {
+		for _, warning := range job.warnings {
+			lines = append(lines, "   "+reporter.severityIcon(workflow.SeverityWarning)+" warning: "+safeInline(warning))
 		}
 	}
 	if final && job.status != string(engine.StatusSuccess) {

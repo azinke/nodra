@@ -106,8 +106,10 @@ Text is the default result format. `--format text` displays human-readable
 summaries, lists, settings, and confirmations rather than JSON objects.
 It sends final results to stdout; diagnostics, progress, and job
 stdout/stderr go to stderr. `--quiet` disables progress but retains errors and
-job output. `--no-color` disables color while preserving Unicode and status
-text. Redirected output never includes reporter-generated ANSI.
+job output. Warning and error messages have `!` and `✕` markers, colored amber
+and red on supported terminals. `--no-color` disables color while preserving
+markers, Unicode, and status text. Redirected output never includes
+reporter-generated ANSI.
 Job terminal escapes and control characters are sanitized in every output mode.
 Ordinary workflow commands never prompt; secret management and destructive
 age-based storage maintenance require explicit confirmation.
