@@ -183,6 +183,7 @@ func (app *application) runsCommand() *cobra.Command {
 			return nil
 		},
 	}
+	command.AddCommand(app.runsDiffCommand(), app.runsTrendsCommand())
 	command.Flags().BoolVar(&showAll, "all", false, "List runs from all projects")
 	return command
 }

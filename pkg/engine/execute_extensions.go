@@ -31,8 +31,11 @@ func (e *engine) executeExtended(ctx context.Context, planned PlannedJob, invoca
 				return attemptRun{err: fmt.Errorf("create child run identity: %w", err)}, nil
 			}
 		}
-		childOptions.ApprovedManualJobs = nil
+		childOptions.ApprovedManualJobs = append([]string(nil), options.childApprovals[job.ID]...)
 		childOptions.Retry = nil
+		if options.Retry != nil {
+			childOptions.Retry = options.Retry.Children[job.ID]
+		}
 		childOptions.Supersession = SupersessionContext{}
 		if job.Trigger.Workspace != "" {
 			binding := e.childWorkspaces[job.Trigger.Workspace]
@@ -74,6 +77,9 @@ func (e *engine) executeExtended(ctx context.Context, planned PlannedJob, invoca
 			}
 		}
 		child, err := childEngine.Run(childCtx, childPlan, childOptions)
+		if err != nil && child.ID == "" {
+			return failChild(err), nil
+		}
 		child.ParentRunID, child.ParentJobID = invocation.Identity.RunID, job.ID
 		run := attemptRun{err: err}
 		switch child.Outcome {

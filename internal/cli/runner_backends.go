@@ -108,7 +108,7 @@ func (app *application) executionBackends(s settings.Settings, environment map[s
 		shell, err := local.New(local.Options{
 			Workspace: s.Workspace, GracePeriod: s.GracePeriod, Environment: baseEnv,
 			Isolated: s.Isolation != "shared", RejectImages: profile.Executor == "shell",
-			Attach: app.attach,
+			Attach: app.attach, FailureShellWait: app.failureShellWait, OnFailureShell: app.openFailureShell,
 		})
 		if err != nil {
 			return nil, false, fmt.Errorf("configure runner %q: %w", name, err)
@@ -123,7 +123,7 @@ func (app *application) executionBackends(s settings.Settings, environment map[s
 				Limits: ociLimits(profile.Limits), ServiceLimits: ociLimits(profile.ServiceLimits),
 				RuntimeEnvironment: app.ociRuntimeEnvironment(baseEnv),
 				SecurityOptions:    append(append([]string(nil), profile.OCI.SecurityOptions...), app.securityOptions...),
-				Attach:             app.attach,
+				Attach:             app.attach, FailureShell: app.failureShell, FailureShellWait: app.failureShellWait, OnFailureShell: app.openFailureShell,
 			}
 			for _, mount := range profile.OCI.Mounts {
 				readOnly := mount.ReadOnly == nil || *mount.ReadOnly

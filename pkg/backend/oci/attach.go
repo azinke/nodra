@@ -2,6 +2,7 @@ package oci
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os/exec"
 	"strings"
@@ -51,7 +52,7 @@ func attachShell(ctx context.Context, runtimePath string, runtimeEnvironment []s
 	return nil
 }
 
-func (backend *Backend) runAttachable(ctx context.Context, command *exec.Cmd, runtimePath string, runtimeEnvironment []string, name, directory string, identity engine.JobIdentity, shellAttached *atomic.Bool) error {
+func (backend *Backend) runAttachable(ctx context.Context, command *exec.Cmd, runtimePath string, runtimeEnvironment []string, name, directory string, identity engine.JobIdentity, shellAttached *atomic.Bool, debug *failureShell, output io.Writer) error {
 	if backend.attach == nil {
 		return command.Run()
 	}
@@ -61,6 +62,15 @@ func (backend *Backend) runAttachable(ctx context.Context, command *exec.Cmd, ru
 	done := make(chan error, 1)
 	go func() { done <- command.Wait() }()
 	var retire func() error
+	notified := false
+	var released <-chan struct{}
+	var window context.Context
+	var cancelWindow context.CancelFunc
+	defer func() {
+		if cancelWindow != nil {
+			cancelWindow()
+		}
+	}()
 	ticker := time.NewTicker(25 * time.Millisecond)
 	defer ticker.Stop()
 	for {
@@ -72,8 +82,28 @@ func (backend *Backend) runAttachable(ctx context.Context, command *exec.Cmd, ru
 				}
 			}
 			return err
+		case <-released:
+			_ = debug.release.Close()
+			released = nil
 		case <-ticker.C:
 			if ctx.Err() != nil {
+				continue
+			}
+			if debug != nil && debug.failed() && window == nil {
+				failureShellNotice(output, identity.AttemptID(), debug.wait)
+				window, cancelWindow = context.WithTimeout(ctx, debug.wait)
+				released = window.Done()
+			}
+			if retire != nil {
+				if window != nil && !notified {
+					notified = true
+					if backend.onFailureShell != nil {
+						backend.onFailureShell(window, identity)
+					}
+				}
+				if debug == nil || window != nil {
+					ticker.Stop()
+				}
 				continue
 			}
 			checkCtx, cancel := context.WithTimeout(ctx, time.Second)
@@ -87,9 +117,18 @@ func (backend *Backend) runAttachable(ctx context.Context, command *exec.Cmd, ru
 			}
 			retire, _ = backend.attach.Register(ctx, identity, "oci", func(ctx context.Context, shell string, stdin io.Reader, stdout, stderr io.Writer) error {
 				shellAttached.Store(true)
-				return attachShell(ctx, runtimePath, runtimeEnvironment, name, directory, shell, stdin, stdout, stderr)
+				err := attachShell(ctx, runtimePath, runtimeEnvironment, name, directory, shell, stdin, stdout, stderr)
+				var exitErr *exec.ExitError
+				if debug != nil && (err == nil || errors.As(err, &exitErr)) && debug.failed() {
+					_ = debug.release.Close()
+				}
+				return err
 			})
-			ticker.Stop()
+			if debug == nil {
+				ticker.Stop()
+			} else {
+				ticker.Reset(100 * time.Millisecond)
+			}
 		}
 
 	}

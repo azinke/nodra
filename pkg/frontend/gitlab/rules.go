@@ -127,6 +127,7 @@ func jobPolicy(
 	invocation engine.InvocationContext,
 	index func() (*repositoryIndex, error),
 	globChecks *pathglob.Budget,
+	explanation *explanationTrace,
 ) (jobPolicyResult, error) {
 	result := jobPolicyResult{when: "on_success"}
 	legacyIncluded, err := legacyPolicy(job, env, invocation, globChecks)
@@ -186,9 +187,13 @@ func jobPolicy(
 	if err := validateRuleDefinitions(rules, false); err != nil {
 		return result, atKeyword("rules", err)
 	}
-	for _, rawRule := range rules {
+	for ruleIndex, rawRule := range rules {
 		rule := configMap(rawRule)
-		matched, err := evaluateRuleConditions(rule, env, workspace, invocation, index, globChecks)
+		trace := explanation.addRule(ruleIndex + 1)
+		matched, err := evaluateRuleConditions(rule, env, workspace, invocation, index, globChecks, explanation, trace)
+		if trace != nil {
+			trace.Matched = matched && err == nil
+		}
 		if err != nil {
 			return result, atKeyword("rules", err)
 		}
@@ -239,13 +244,18 @@ func evaluateRules(
 	invocation engine.InvocationContext,
 	index func() (*repositoryIndex, error),
 	globChecks *pathglob.Budget,
+	explanation *explanationTrace,
 ) (bool, map[string]variable, *workflow.AutoCancelPolicy, error) {
 	if err := validateRuleDefinitions(rules, true); err != nil {
 		return false, nil, nil, err
 	}
-	for _, raw := range rules {
+	for ruleIndex, raw := range rules {
 		rule := configMap(raw)
-		matched, err := evaluateRuleConditions(rule, env, workspace, invocation, index, globChecks)
+		trace := explanation.addRule(ruleIndex + 1)
+		matched, err := evaluateRuleConditions(rule, env, workspace, invocation, index, globChecks, explanation, trace)
+		if trace != nil {
+			trace.Matched = matched && err == nil
+		}
 		if err != nil {
 			return false, nil, nil, err
 		}
@@ -284,10 +294,29 @@ func evaluateRuleConditions(
 	invocation engine.InvocationContext,
 	index func() (*repositoryIndex, error),
 	globChecks *pathglob.Budget,
+	explanation *explanationTrace,
+	trace *engine.RuleExplanation,
 ) (bool, error) {
+	record := func(kind string, matched bool) {
+		if trace != nil {
+			trace.Conditions = append(trace.Conditions, engine.RuleCondition{Kind: kind, Matched: matched})
+		}
+	}
 	if condition, exists := rule["if"]; exists {
-		expression := condition.(string)
-		matched, err := evaluateExpression(expression, env)
+		tokens, err := tokenizeExpression(condition.(string))
+		if err != nil {
+			record("if", false)
+			return false, err
+		}
+		if explanation != nil {
+			for _, token := range tokens {
+				if token.kind == "variable" {
+					explanation.addMissingVariable(token.text, env)
+				}
+			}
+		}
+		matched, err := evaluateExpressionTokens(tokens, env)
+		record("if", matched && err == nil)
 		if err != nil || !matched {
 			return matched, err
 		}
@@ -312,12 +341,14 @@ func evaluateRuleConditions(
 				break
 			}
 		}
+		record("exists", matched)
 		if !matched {
 			return false, nil
 		}
 	}
 	if condition, exists := rule["changes"]; exists {
 		matched, err := changesMatch(condition, invocation, globChecks)
+		record("changes", matched && err == nil)
 		if err != nil || !matched {
 			return matched, err
 		}

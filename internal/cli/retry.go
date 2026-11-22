@@ -27,6 +27,7 @@ import (
 
 type retryFingerprintInput struct {
 	Frontend         string
+	MappedWorkspaces map[string]string `json:",omitempty"`
 	WorkflowIdentity string
 	SourceDigest     string
 	WorkspaceDigest  string
@@ -85,9 +86,10 @@ func executionFingerprint(
 	runID string,
 	shell string,
 	runnerFile string,
-	poolRoot string,
+	workspaceHash string,
 	securityOptions []string,
 	s settings.Settings,
+	mapped ...map[string]string,
 ) (string, error) {
 	var sourceDigest string
 	if file != "" {
@@ -105,10 +107,7 @@ func executionFingerprint(
 	if err != nil {
 		return "", fmt.Errorf("read runner configuration for retry validation: %w", err)
 	}
-	workspaceDigest, err := workspaceDigest(ctx, s.Workspace, s.StorageRoot, scratchRoot(s), poolRoot)
-	if err != nil {
-		return "", fmt.Errorf("fingerprint workspace for retry validation: %w", err)
-	}
+
 	sources := append([]engine.Source(nil), loaded.Sources...)
 	sort.Slice(sources, func(i, j int) bool {
 		if sources[i].Identity == sources[j].Identity {
@@ -121,16 +120,12 @@ func executionFingerprint(
 		return "", fmt.Errorf("encode executable plan for retry validation: %w", err)
 	}
 	ids := append([]string{runID}, nestedRunIDs(plan)...)
-	for _, id := range ids {
-		if id != "" {
-			executionPlan = bytes.ReplaceAll(executionPlan, []byte(id), []byte("<generated-run-id>"))
-		}
-	}
+	executionPlan = engine.NormalizeRunIDs(executionPlan, ids)
 	grants = sortedGrants(grants)
 	childGrants = cloneSortedGrants(childGrants)
 	input := retryFingerprintInput{
 		Frontend: frontend, WorkflowIdentity: workflowIdentity,
-		SourceDigest: sourceDigest, WorkspaceDigest: workspaceDigest, RunnerDigest: runnerDigest,
+		SourceDigest: sourceDigest, WorkspaceDigest: workspaceHash, RunnerDigest: runnerDigest,
 		Sources: sources, Plan: engine.NewPlanSnapshot(plan),
 		ExecutionPlan: executionPlan,
 		Environment:   environment, Predefined: predefined, Inputs: inputs,
@@ -139,6 +134,9 @@ func executionFingerprint(
 		Context:         invocation, Runners: runners, Grants: grants, ChildGrants: childGrants,
 		SecretMappings: s.SecretEnv, Shell: shell,
 		SecurityOptions: append([]string(nil), securityOptions...),
+	}
+	if len(mapped) > 0 {
+		input.MappedWorkspaces = mapped[0]
 	}
 	normalizeRunIDs(&input.Plan)
 	input.Settings.Backend = s.Backend
@@ -470,6 +468,7 @@ func retryFingerprintKey(store storage.Store, scope string) ([]byte, error) {
 func selectRetrySource(
 	store storage.Store,
 	requested, scope, project, frontend, workflowIdentity, fingerprint string,
+	allowSuccessful ...bool,
 ) (engine.RunSnapshot, error) {
 	var record storage.Record
 	if requested != "" {
@@ -526,19 +525,115 @@ func selectRetrySource(
 			break
 		}
 	}
-	if !retryable {
+	if !retryable && !(len(allowSuccessful) > 0 && allowSuccessful[0]) {
 		return engine.RunSnapshot{}, errors.New("retry source has no failed or manual jobs")
 	}
 	return snapshot, nil
 }
 
-func retryState(snapshot engine.RunSnapshot) (*engine.RetryState, error) {
+// selectRetrySourceWithApprovals additionally permits an explicitly approved
+// manual descendant of a successful trigger. A successful source without such
+// a pending approval remains ineligible for ordinary --retry.
+func selectRetrySourceWithApprovals(store storage.Store, requested, scope, project, frontend, workflowIdentity, fingerprint string, allowSuccessful bool, approvals []string) (engine.RunSnapshot, error) {
+	source, err := selectRetrySource(store, requested, scope, project, frontend, workflowIdentity, fingerprint, true)
+	if err != nil {
+		return engine.RunSnapshot{}, err
+	}
+	if allowSuccessful {
+		return source, nil
+	}
+	for _, job := range source.Result.Jobs {
+		if job.Status == engine.StatusFailed || job.Status == engine.StatusManual {
+			return source, nil
+		}
+	}
+	if len(approvals) == 0 {
+		return engine.RunSnapshot{}, errors.New("retry source has no failed or manual jobs")
+	}
+	state, err := retryState(source, approvals)
+	if err != nil {
+		return engine.RunSnapshot{}, err
+	}
+	for _, job := range state.Jobs {
+		if job.Status == engine.StatusFailed || job.Status == engine.StatusManual {
+			return source, nil
+		}
+	}
+	return engine.RunSnapshot{}, errors.New("retry source has no failed or manual jobs or approved pending child jobs")
+}
+
+func retryState(snapshot engine.RunSnapshot, approvals ...[]string) (*engine.RetryState, error) {
 	if snapshot.Result == nil || !workflow.ValidRunID(snapshot.ID) {
 		return nil, errors.New("retry source has no valid completed result")
 	}
-	result := snapshot.Result
+	state, err := retryResultState(*snapshot.Result, false)
+	if err != nil {
+		return nil, err
+	}
+	if len(approvals) > 0 {
+		activateApprovedChildren(state, &snapshot.Plan, approvals[0])
+	}
+	return state, nil
+}
+
+// activateApprovedChildren follows the same exact-name/longest-trigger-prefix
+// rule as engine approvals. Only an explicitly approved pending manual job
+// activates its enclosing triggers; other successful branches remain reused.
+func activateApprovedChildren(state *engine.RetryState, plan *engine.PlanSnapshot, approvals []string) bool {
+	byID := make(map[string]int, len(state.Jobs))
+	for index, job := range state.Jobs {
+		byID[job.JobID] = index
+	}
+	activated := false
+	for _, approval := range approvals {
+		if index, exact := byID[approval]; exact {
+			activated = activated || state.Jobs[index].Status == engine.StatusManual
+			continue
+		}
+		trigger := ""
+		var childPlan *engine.PlanSnapshot
+		if plan != nil {
+			for _, job := range plan.Jobs {
+				if (job.Child != nil || job.Deferred) && strings.HasPrefix(approval, job.ID+"/") && len(job.ID) > len(trigger) {
+					trigger, childPlan = job.ID, job.Child
+				}
+			}
+		}
+		childState := state.Children[trigger]
+		if trigger == "" || childState == nil {
+			continue
+		}
+		childApproval := strings.TrimPrefix(approval, trigger+"/")
+		if !activateApprovedChildren(childState, childPlan, []string{childApproval}) {
+			continue
+		}
+		index, exists := byID[trigger]
+		if !exists {
+			continue
+		}
+		job := &state.Jobs[index]
+		if job.Status == engine.StatusSuccess || job.Status == engine.StatusReused {
+			job.Status = engine.StatusFailed // schedule the trigger with its retained child state
+			job.Tests = nil
+			job.ArtifactsPublished, job.ArtifactRunID, job.Attempt = false, "", 0
+		}
+		activated = true
+	}
+	return activated
+}
+
+func retryResultState(result engine.RunResult, child bool) (*engine.RetryState, error) {
+	if !workflow.ValidRunID(result.ID) {
+		return nil, errors.New("retry source has an invalid run identity")
+	}
 	seen := make(map[string]bool, len(result.Jobs))
-	state := &engine.RetryState{SourceRunID: snapshot.ID, Jobs: make([]engine.RetryJob, 0, len(result.Jobs))}
+	state := &engine.RetryState{SourceRunID: result.ID, Jobs: make([]engine.RetryJob, 0, len(result.Jobs)), Children: make(map[string]*engine.RetryState)}
+	if child {
+		if result.ExecutionDigest == "" {
+			return nil, errors.New("child retry source predates execution validation; start a fresh run")
+		}
+		state.ExecutionDigest = result.ExecutionDigest
+	}
 	for _, job := range result.Jobs {
 		if seen[job.JobID] {
 			return nil, fmt.Errorf("retry source contains duplicate job %q", job.JobID)
@@ -555,7 +650,29 @@ func retryState(snapshot engine.RunSnapshot) (*engine.RetryState, error) {
 		if retryJob.ArtifactsPublished && retryJob.ArtifactRunID == "" {
 			return nil, fmt.Errorf("retry source has no artifact provenance for job %q", job.JobID)
 		}
+		if job.Tests != nil {
+			copy := *job.Tests
+			copy.Failures = append([]engine.TestFailure(nil), job.Tests.Failures...)
+			retryJob.Tests = &copy
+		}
 		state.Jobs = append(state.Jobs, retryJob)
+	}
+	// Children are appended when an invocation completes. Attempts of one
+	// trigger are serial, so reverse traversal selects its last attempt while
+	// preserving independent histories for other triggers.
+	for index := len(result.Children) - 1; index >= 0; index-- {
+		child := result.Children[index]
+		if child.ParentRunID != result.ID || !seen[child.ParentJobID] {
+			return nil, errors.New("retry source child has invalid parent provenance")
+		}
+		if _, selected := state.Children[child.ParentJobID]; selected {
+			continue
+		}
+		childState, err := retryResultState(child, true)
+		if err != nil {
+			return nil, err
+		}
+		state.Children[child.ParentJobID] = childState
 	}
 	return state, nil
 }

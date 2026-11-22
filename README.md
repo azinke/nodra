@@ -47,7 +47,7 @@ frontend: gitlab
 file: .gitlab-ci.yml
 ```
 
-Now validate and run the pipeline with no frontend or file flags:
+If the workflow file already exists, `nod init` writes these project settings. Now validate and run the pipeline with no frontend or file flags:
 
 ```sh
 nod validate
@@ -77,6 +77,11 @@ nod run check-go --concurrency 2
 
 Workflows run local commands with your user permissions. Run only workflows
 you trust.
+
+Inspect GitLab rules with `nod plan --explain JOB`, run a single stage with
+`nod run --stage test`, or leave `nod run --watch JOB` running while editing.
+Use `nod pull` to warm OCI images, `nod run --shell-on-failure` to inspect a
+failing attempt, and `nod runs diff FROM TO` to compare retained runs.
 
 ## Next steps
 

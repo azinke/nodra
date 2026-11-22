@@ -13,7 +13,7 @@ import (
 
 func (app *application) shellCommand() *cobra.Command {
 	command := &cobra.Command{
-		Use: "shell ATTEMPT-ID", Short: "Open a shell in a running job (Linux only)", Args: cobra.ExactArgs(1),
+		Use: "shell ATTEMPT-ID", Aliases: []string{"debug"}, Short: "Open a shell in a running job (Linux only)", Args: cobra.ExactArgs(1),
 		Example: "  nod shell 1a2b3c4d",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			effective, err := app.configure(cmd)

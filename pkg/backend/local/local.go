@@ -26,10 +26,12 @@ const (
 // Options configures the local process backend.
 type Options struct {
 	// Attach publishes active attempts for same-user live shells. Nil disables it.
-	Attach      *liveattach.Server
-	Workspace   string
-	Environment map[string]string
-	GracePeriod time.Duration
+	Attach           *liveattach.Server
+	FailureShellWait time.Duration
+	OnFailureShell   func(context.Context, engine.JobIdentity)
+	Workspace        string
+	Environment      map[string]string
+	GracePeriod      time.Duration
 	// Isolated declares that jobs run in per-attempt copies of Workspace, so
 	// Check rejects command directories outside it.
 	Isolated bool
@@ -40,12 +42,14 @@ type Options struct {
 
 // Backend executes workflow commands in isolated process groups.
 type Backend struct {
-	attach       *liveattach.Server
-	workspace    string
-	environment  map[string]string
-	gracePeriod  time.Duration
-	isolated     bool
-	rejectImages bool
+	attach           *liveattach.Server
+	failureShellWait time.Duration
+	onFailureShell   func(context.Context, engine.JobIdentity)
+	workspace        string
+	environment      map[string]string
+	gracePeriod      time.Duration
+	isolated         bool
+	rejectImages     bool
 }
 
 var _ engine.Backend = (*Backend)(nil)
@@ -76,12 +80,14 @@ func New(options Options) (*Backend, error) {
 		return nil, fmt.Errorf("resolve workspace: %w", err)
 	}
 	return &Backend{
-		attach:       options.Attach,
-		workspace:    workspace,
-		environment:  cloneEnvironment(options.Environment),
-		gracePeriod:  grace,
-		isolated:     options.Isolated,
-		rejectImages: options.RejectImages,
+		attach:           options.Attach,
+		failureShellWait: options.FailureShellWait,
+		onFailureShell:   options.OnFailureShell,
+		workspace:        workspace,
+		environment:      cloneEnvironment(options.Environment),
+		gracePeriod:      grace,
+		isolated:         options.Isolated,
+		rejectImages:     options.RejectImages,
 	}, nil
 }
 
@@ -222,19 +228,19 @@ func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvoca
 	if err != nil {
 		return engine.JobResult{}, err
 	}
+	attach := func(ctx context.Context, shell string, stdin io.Reader, stdout, stderr io.Writer) error {
+		pipeInput := liveattach.NonTerminalInput(ctx)
+		var args []string
+		if !pipeInput {
+			args = []string{"-i"}
+		}
+		return runAttachedCommand(ctx, shell, args, workDir, environmentList(environment), stdin, stdout, stderr, pipeInput)
+	}
 	onStart := func() (func() error, error) {
 		if backend.attach == nil {
 			return func() error { return nil }, nil
 		}
-		return backend.attach.Register(runContext, invocation.Identity, "local", func(ctx context.Context, shell string, stdin io.Reader, stdout, stderr io.Writer) error {
-			// Non-terminal input runs as a plain stdin script through a pipe,
-			// so no shell-specific flag is needed to read commands from it.
-			args, pipeInput := []string{"-i"}, liveattach.NonTerminalInput(ctx)
-			if pipeInput {
-				args = nil
-			}
-			return runAttachedCommand(ctx, shell, args, workDir, environmentList(environment), stdin, stdout, stderr, pipeInput)
-		})
+		return backend.attach.Register(runContext, invocation.Identity, "local", attach)
 	}
 	exitCode, interrupted, runErr := runProcessAttached(runContext, commandPath, job.Action.Args, workDir, environmentList(environment), output, backend.gracePeriod, onStart)
 	if interrupted {
@@ -261,6 +267,9 @@ func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvoca
 		// The foreground exit code is kept, but cleanup and output failures
 		// are infrastructure errors and never reported as a normal result.
 		return engine.JobResult{ExitCode: exitCode}, fmt.Errorf("run local command: %w", shieldContextErrors(runErr))
+	}
+	if exitCode != 0 && backend.attach != nil && backend.failureShellWait > 0 && ctx.Err() == nil {
+		waitForFailureShell(runContext, backend.attach, invocation.Identity, attach, backend.failureShellWait, output.Stderr, backend.onFailureShell)
 	}
 	return engine.JobResult{ExitCode: exitCode}, nil
 }

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -37,6 +38,7 @@ func (e *engine) Run(ctx context.Context, plan *Plan, options RunOptions) (RunRe
 		return RunResult{}, err
 	}
 	setup.diagnostics = append(setup.diagnostics, plan.diagnostics...)
+	options.childApprovals = setup.childApprovals
 	var knownIDs map[string]bool
 	if options.root == nil {
 		knownIDs = map[string]bool{runID: true}
@@ -63,6 +65,19 @@ func (e *engine) Run(ctx context.Context, plan *Plan, options RunOptions) (RunRe
 				return RunResult{}, err
 			}
 			options.CoordinationScope = "tree:" + id
+		}
+	}
+
+	// Root runs are authenticated by their controller. Child plans, including
+	// dynamically generated ones, need an execution digest for later reuse.
+	if options.parentRunID != "" || options.Retry != nil && options.Retry.ExecutionDigest != "" {
+		digest, err := executionDigest(plan, options)
+		if err != nil {
+			return RunResult{}, err
+		}
+		options.executionDigest = digest
+		if options.Retry != nil && options.Retry.ExecutionDigest != "" && options.Retry.ExecutionDigest != digest {
+			return RunResult{}, errors.New("retry child execution plan changed; start a fresh run")
 		}
 	}
 
@@ -107,11 +122,12 @@ func checkTriggerRunIDs(plan *Plan, seen map[string]bool) error {
 }
 
 type runSetup struct {
-	limit       int
-	plannedByID map[string]PlannedJob
-	approved    map[string]struct{}
-	retryJobs   map[string]RetryJob
-	diagnostics []workflow.Diagnostic
+	limit          int
+	plannedByID    map[string]PlannedJob
+	approved       map[string]struct{}
+	childApprovals map[string][]string
+	retryJobs      map[string]RetryJob
+	diagnostics    []workflow.Diagnostic
 }
 
 func prepareRun(plan *Plan, options RunOptions) (runSetup, error) {
@@ -134,7 +150,7 @@ func prepareRun(plan *Plan, options RunOptions) (runSetup, error) {
 
 	plannedByID := make(map[string]PlannedJob, len(plan.jobs))
 	approved := make(map[string]struct{}, len(options.ApprovedManualJobs))
-	setup := runSetup{limit: limit, plannedByID: plannedByID, approved: approved}
+	setup := runSetup{limit: limit, plannedByID: plannedByID, approved: approved, childApprovals: make(map[string][]string)}
 	for _, job := range plan.jobs {
 		plannedByID[job.job.ID] = job
 	}
@@ -155,6 +171,11 @@ func prepareRun(plan *Plan, options RunOptions) (runSetup, error) {
 				retryJob.ArtifactsPublished && (!success || retryJob.Attempt < 1 || !workflow.ValidRunID(retryJob.ArtifactRunID)) {
 				return runSetup{}, fmt.Errorf("retry source has invalid state for job %q", retryJob.JobID)
 			}
+			if retryJob.Tests != nil {
+				copy := *retryJob.Tests
+				copy.Failures = append([]TestFailure(nil), retryJob.Tests.Failures...)
+				retryJob.Tests = &copy
+			}
 			setup.retryJobs[retryJob.JobID] = retryJob
 		}
 		if len(setup.retryJobs) != len(plannedByID) {
@@ -164,7 +185,17 @@ func prepareRun(plan *Plan, options RunOptions) (runSetup, error) {
 	for _, id := range options.ApprovedManualJobs {
 		job, exists := plannedByID[id]
 		if !exists {
-			setup.diagnostics = append(setup.diagnostics, errorDiagnostic("run.manual_job.missing", fmt.Sprintf("manual approval refers to unplanned job %q", id), id))
+			trigger := ""
+			for triggerID, planned := range plannedByID {
+				if planned.job.Trigger != nil && strings.HasPrefix(id, triggerID+"/") && len(id) > len(triggerID)+1 && len(triggerID) > len(trigger) {
+					trigger = triggerID
+				}
+			}
+			if trigger != "" {
+				setup.childApprovals[trigger] = append(setup.childApprovals[trigger], strings.TrimPrefix(id, trigger+"/"))
+			} else {
+				setup.diagnostics = append(setup.diagnostics, errorDiagnostic("run.manual_job.missing", fmt.Sprintf("manual approval refers to unplanned job %q", id), id))
+			}
 			continue
 		}
 		if !job.job.Manual {
@@ -262,14 +293,15 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 	}
 	policies := plan.Policies()
 	result := RunResult{
-		ParentRunID:  options.parentRunID,
-		ParentJobID:  options.parentJobID,
-		ID:           runID,
-		WorkflowName: plan.Name(),
-		Variables:    plan.Variables(),
-		Outcome:      OutcomeSuccess,
-		Diagnostics:  append([]workflow.Diagnostic(nil), setup.diagnostics...),
-		Jobs:         make([]JobRunResult, len(plan.jobs)),
+		ParentRunID:     options.parentRunID,
+		ParentJobID:     options.parentJobID,
+		ID:              runID,
+		WorkflowName:    plan.Name(),
+		ExecutionDigest: options.executionDigest,
+		Variables:       plan.Variables(),
+		Outcome:         OutcomeSuccess,
+		Diagnostics:     append([]workflow.Diagnostic(nil), setup.diagnostics...),
+		Jobs:            make([]JobRunResult, len(plan.jobs)),
 	}
 	if policies != (workflow.Policies{}) {
 		result.Policies = &policies
@@ -516,6 +548,7 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 			}
 			resultJob := &result.Jobs[resultIndex[retryJob.JobID]]
 			resultJob.ReusedFrom = options.Retry.SourceRunID
+			resultJob.Tests = retryJob.Tests
 			resultJob.AllowedFailure = retryJob.AllowedFailure
 			resultJob.ArtifactsPublished = retryJob.ArtifactsPublished
 			resultJob.ArtifactRunID = retryJob.ArtifactRunID
@@ -628,7 +661,16 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 				backendSecrets[name] = value
 			}
 		}
+		var diagnosticMu sync.Mutex
+		var diagnosticFlushes []func()
 		invocation := JobInvocation{
+			DeferDiagnostics: func(flush func()) {
+				diagnosticMu.Lock()
+				defer diagnosticMu.Unlock()
+				if flush != nil {
+					diagnosticFlushes = append(diagnosticFlushes, flush)
+				}
+			},
 			Job: cloneWorkflowJob(planned.job), Attempt: attempt, Identity: identity,
 			Secrets: backendSecrets, SecretFilePaths: secretFileSet.Paths(),
 		}
@@ -649,11 +691,18 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 			} else {
 				run, children = e.executeExtended(jobCtx, planned, invocation, output, producers, jobOptions, plan.Name(), plan.identity)
 			}
+			diagnosticMu.Lock()
+			flushes := diagnosticFlushes
+			diagnosticFlushes = nil
+			diagnosticMu.Unlock()
+			for _, flush := range flushes {
+				flush()
+			}
 			if err := secretFileSet.Close(); err != nil {
 				run.err = errors.Join(run.err, fmt.Errorf("remove secret files for job %q: %w", jobID, err))
 			}
 			executionCanceled := jobCtx.Err() != nil
-			outputErr := errors.Join(finalize(), tracked.stdout.Error(), tracked.stderr.Error())
+			outputErr := errors.Join(finalize(), tracked.Error())
 			if pages := invocation.Job.Pages; pages != nil && e.files.pages && inputErr == nil && run.err == nil && outputErr == nil &&
 				!executionCanceled && run.result.ExitCode == 0 && run.result.FailureKind == "" {
 				// Only a cleanly succeeded attempt deploys; failing to deploy fails it.
@@ -664,6 +713,15 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 				}
 			}
 			var coverageValue *float64
+			if run.result.Tests != nil {
+				for index := range run.result.Tests.Failures {
+					failure := &run.result.Tests.Failures[index]
+					redact := func(value string) string { text, _ := registry.filter([]byte(value), true); return string(text) }
+					failure.Class = redact(failure.Class)
+					failure.Name = redact(failure.Name)
+					failure.Message = redact(failure.Message)
+				}
+			}
 			if coverage != nil {
 				var err error
 				coverageValue, err = coverage.finish()
@@ -916,10 +974,12 @@ func processExecution(
 		allowed = true
 	}
 	jobResult.Attempts = append(jobResult.Attempts, AttemptResult{
-		ID: identity.AttemptID(), Number: execution.attempt, ExitCode: execution.result.ExitCode,
+		Tests: execution.result.Tests,
+		ID:    identity.AttemptID(), Number: execution.attempt, ExitCode: execution.result.ExitCode,
 		Duration: execution.duration, FailureKind: failure,
 	})
 	jobResult.ArtifactsPublished = execution.published
+	jobResult.Tests = execution.result.Tests
 	if execution.published {
 		jobResult.ArtifactRunID = result.ID
 		jobResult.ArtifactAttempt = execution.attempt

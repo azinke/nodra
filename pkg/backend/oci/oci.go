@@ -31,10 +31,13 @@ const cleanupGracePeriod = 2 * time.Second
 type Options struct {
 	// Attach publishes running containers for fresh live shells. Disconnected
 	// exec processes may continue until mandatory job-container cleanup.
-	Attach      *liveattach.Server
-	Workspace   string
-	Runtime     string
-	Environment map[string]string
+	Attach           *liveattach.Server
+	FailureShell     string
+	FailureShellWait time.Duration
+	OnFailureShell   func(context.Context, engine.JobIdentity)
+	Workspace        string
+	Runtime          string
+	Environment      map[string]string
 	// RuntimeEnvironment is a non-secret, operator-owned client context. It is
 	// not forwarded into containers and is recorded for workspace cleanup.
 	RuntimeEnvironment map[string]string
@@ -71,22 +74,25 @@ type Device struct {
 }
 
 type Backend struct {
-	attach        *liveattach.Server
-	local         engine.Backend
-	workspace     string
-	runtime       string
-	environment   map[string]string
-	runtimeEnv    map[string]string
-	offline       bool
-	requireImage  bool
-	defaultImage  string
-	platform      string
-	privileged    bool
-	mounts        []Mount
-	devices       []Device
-	limits        Limits
-	serviceLimits Limits
-	security      []string
+	attach           *liveattach.Server
+	failureShell     string
+	failureShellWait time.Duration
+	onFailureShell   func(context.Context, engine.JobIdentity)
+	local            engine.Backend
+	workspace        string
+	runtime          string
+	environment      map[string]string
+	runtimeEnv       map[string]string
+	offline          bool
+	requireImage     bool
+	defaultImage     string
+	platform         string
+	privileged       bool
+	mounts           []Mount
+	devices          []Device
+	limits           Limits
+	serviceLimits    Limits
+	security         []string
 	// relabel shares the workspace SELinux label with containers (:z).
 	relabel bool
 }
@@ -131,9 +137,18 @@ func New(local engine.Backend, options Options) (*Backend, error) {
 	if err := validateOptions(options); err != nil {
 		return nil, err
 	}
+	if options.FailureShellWait > 0 {
+		if options.FailureShell == "" {
+			options.FailureShell = "/bin/sh"
+		}
+		if err := liveattach.ValidateShell(options.FailureShell); err != nil {
+			return nil, err
+		}
+	}
 	return &Backend{
-		attach: options.Attach,
-		local:  local, workspace: workspace, runtime: options.Runtime,
+		onFailureShell: options.OnFailureShell,
+		attach:         options.Attach, failureShell: options.FailureShell, failureShellWait: options.FailureShellWait,
+		local: local, workspace: workspace, runtime: options.Runtime,
 		environment:  cloneEnvironment(options.Environment),
 		runtimeEnv:   cloneEnvironment(options.RuntimeEnvironment),
 		offline:      options.Offline,
@@ -539,6 +554,14 @@ func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvoca
 		runContext, cancel = context.WithTimeout(ctx, job.Action.Timeout)
 	}
 	defer cancel()
+	var debug *failureShell
+	if backend.attach != nil && backend.failureShellWait > 0 {
+		debug, err = newFailureShell(backend.failureShell, backend.failureShellWait)
+		if err != nil {
+			return engine.JobResult{}, fmt.Errorf("prepare OCI failure shell: %w", err)
+		}
+		defer func() { resultErr = errors.Join(resultErr, debug.close()) }()
+	}
 	var resources serviceResources
 	var shellAttached atomic.Bool
 	defer func() {
@@ -547,6 +570,15 @@ func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvoca
 				resultErr = fmt.Errorf("OCI job interrupted (%v); cleanup: %w", resultErr, err)
 			} else {
 				resultErr = errors.Join(resultErr, err)
+			}
+		}
+		stopServiceLogs(resources)
+		if len(resources.logs) > 0 {
+			flush := func() { writeServiceLogs(resources, diagnosticOutput(output)) }
+			if invocation.DeferDiagnostics != nil {
+				invocation.DeferDiagnostics(flush)
+			} else {
+				flush()
 			}
 		}
 	}()
@@ -567,7 +599,7 @@ func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvoca
 
 	args := backend.containerArguments(job, container{
 		name: name, runID: invocation.Identity.RunID, workspace: workspace, directory: containerDirectory, network: resources.network,
-		secretMounts: secretMounts,
+		secretMounts: secretMounts, failureShell: debug,
 	}, variables)
 
 	command := exec.CommandContext(runContext, runtimePath, args...)
@@ -575,7 +607,10 @@ func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvoca
 	command.Env = runtimeEnvironment
 	command.Stdout = output.Stdout
 	command.Stderr = output.Stderr
-	runErr := backend.runAttachable(runContext, command, runtimePath, runtimeEnvironment, name, containerDirectory, invocation.Identity, &shellAttached)
+	if debug != nil {
+		command.Stdin = debug.input
+	}
+	runErr := backend.runAttachable(runContext, command, runtimePath, runtimeEnvironment, name, containerDirectory, invocation.Identity, &shellAttached, debug, output.Stderr)
 	if err := runErr; err != nil {
 		if runContext.Err() != nil {
 			if ctx.Err() != nil {
@@ -618,6 +653,7 @@ type container struct {
 	directory    string
 	network      string
 	secretMounts []Mount
+	failureShell *failureShell
 }
 
 func (backend *Backend) containerArguments(job workflow.Job, target container, variables []string) []string {
@@ -665,20 +701,24 @@ func (backend *Backend) containerArguments(job workflow.Job, target container, v
 	for _, name := range variables {
 		args = append(args, "--env", name)
 	}
+	command := append([]string{job.Action.Path}, job.Action.Args...)
 	if len(entrypoint) > 0 {
-		args = append(args, "--entrypoint", entrypoint[0], job.Action.Image)
-		args = append(args, entrypoint[1:]...)
+		command = append([]string(nil), entrypoint...)
 		if shellEntrypoint(entrypoint[0]) {
 			if len(entrypoint) == 1 || entrypoint[len(entrypoint)-1] != "-c" {
-				args = append(args, "-c")
+				command = append(command, "-c")
 			}
-			return append(args, shellCommand(job.Action))
+			command = append(command, shellCommand(job.Action))
+		} else {
+			command = append(command, job.Action.Path)
+			command = append(command, job.Action.Args...)
 		}
-		args = append(args, job.Action.Path)
-		return append(args, job.Action.Args...)
 	}
-	args = append(args, "--entrypoint", job.Action.Path, job.Action.Image)
-	return append(args, job.Action.Args...)
+	if target.failureShell != nil {
+		return target.failureShell.arguments(args, command, job.Action.Image, backend.relabel)
+	}
+	args = append(args, "--entrypoint", command[0], job.Action.Image)
+	return append(args, command[1:]...)
 }
 
 func containsSecretFile(names []string, name string) bool {

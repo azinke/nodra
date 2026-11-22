@@ -5,13 +5,15 @@
 
 == NAME
 
-nodra-runs - list retained workflow runs.
+nodra-runs - list or compare retained workflow runs.
 
 == SYNOPSIS
 
 [source,text]
 ----
 nod runs [OPTIONS]
+nod runs diff FROM TO [GLOBAL-OPTIONS]
+nod runs trends RUN-ID [OPTIONS]
 ----
 
 == DESCRIPTION
@@ -25,10 +27,29 @@ through symbolic links are treated as the same project; an unavailable old
 path can only match by its original workspace path. Artifact and cache scopes
 continue to use the original workspace path.
 
+`nod runs diff FROM TO` compares outcomes, jobs and measured attempt durations
+for two finished runs. It also reports whether their recorded execution context
+matches. Child jobs are qualified by their trigger path. Reused jobs have no
+new attempt timing. If a trigger runs more than once, its final child invocation
+sets the displayed job membership and final statuses. Jobs present only in an
+earlier child invocation are omitted. For paths surviving in the final child
+invocation, timing and attempt counts sum all measured executions at that path
+within the root run; the exit code comes from the final invocation.
+
+`nod runs trends RUN-ID` summarizes minimum, maximum and mean job duration
+across retained finished runs with the same execution fingerprint as RUN-ID.
+Only jobs with fresh success or failure results are counted. A job with both
+outcomes is marked as mixed, or `flaky: true` in JSON. This describes observed
+outcomes. External services and inputs outside the fingerprint can still vary.
+
 == OPTIONS
 
 `--all`::
 List retained runs from all projects instead of only the current workspace.
+
+`--limit` _COUNT_::
+Maximum number of comparable finished runs to include in trends, newest first.
+Defaults to 20, maximum 1000.
 
 === Global options
 

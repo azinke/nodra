@@ -17,7 +17,7 @@ nod plan [JOB-NAME...] [OPTIONS]
 == DESCRIPTION
 
 Resolves the workflow and optionally limits the plan to the named jobs and
-their dependencies. With no job names, plans the whole workflow.
+their dependencies. With no job names or selection flags, plans the whole workflow.
 Default text output displays selected jobs, their execution settings and
 dependencies, workflow metadata, and source identities and digests.
 Command arguments are quoted so spaces, newlines, and tabs remain distinguishable.
@@ -32,6 +32,25 @@ See xref:nodra-cache.1.adoc[NODRA-CACHE(1)].
 For a dependency diagram, use xref:nodra-graph.1.adoc[NODRA-GRAPH(1)].
 
 == OPTIONS
+
+`--explain` _JOB_::
+Retain and display GitLab eligibility decisions for the named job, including
+jobs omitted from the executable workflow by their rules. Use `*` to show all
+decisions (quote it in a shell). If parent and static child pipelines have the
+same job name, all matching decisions are shown with their source paths.
+Traces identify the
+visited rule clauses (one-based), condition outcomes actually evaluated before
+short-circuiting, the matching clause's `when` policy, and missing variable
+names referenced by visited `rules:if` expressions or the job image. Variable
+values and expanded image credentials are never included. An unset referenced
+name is not proof that setting it would include the job. Workflow-level rule
+decisions use an empty job ID in JSON. This is frontend eligibility, separate
+from runtime dependency or approval status. Go callers opt in with
+`engine.LoadRequest.Explain` and read `engine.LoadResult.Explanations`.
+
+=== Job selection
+
+include::partials/selection-options.adoc[]
 
 === Workflow options
 
@@ -55,6 +74,15 @@ Resolve the complete GitLab workflow with an explicit ref:
 [source,sh]
 ----
 nod plan --frontend gitlab --file .gitlab-ci.yml --ref main
+----
+
+Plan test-stage jobs and their prerequisites:
+
+[source,sh]
+----
+nod plan --stage test
+nod plan --job-pattern 'test:*' --exclude test:slow
+nod plan --from build --until deploy
 ----
 
 == SEE ALSO

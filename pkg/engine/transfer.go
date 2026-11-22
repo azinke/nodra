@@ -188,6 +188,21 @@ func (transfer *fileTransfer) run(ctx context.Context, backend Backend, invocati
 
 	condition := attemptCondition(run.result, run.err, ctx.Err() != nil)
 	if condition != "" {
+		if job.Artifacts != nil {
+			var patterns []string
+			for _, report := range job.Artifacts.Reports {
+				if report.Type == "junit" {
+					patterns = append(patterns, report.Paths...)
+				}
+			}
+			if len(patterns) > 0 {
+				var reportErr error
+				run.result.Tests, reportErr = artifact.ReadJUnitReports(ctx, root, patterns)
+				if reportErr != nil {
+					run.warn("JUnit summary: %v", reportErr)
+				}
+			}
+		}
 		published, err := transfer.publish(ctx, invocation.Identity, job, root, condition)
 		run.published = published
 		if err != nil {

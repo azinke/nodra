@@ -18,19 +18,21 @@ const (
 )
 
 type pipelineCompiler struct {
-	projects    map[string]ProjectWorkspace
-	history     GitHistory
-	deferred    *childLoader
-	jobInputs   map[string]map[string]any
-	loader      *sourceLoader
-	files       fs.FS
-	shell       string
-	root        string
-	active      map[string]bool
-	depth       int
-	children    int
-	diagnostics []workflow.Diagnostic
-	sourceErr   error
+	explain      bool
+	explanations []engine.JobExplanation
+	projects     map[string]ProjectWorkspace
+	history      GitHistory
+	deferred     *childLoader
+	jobInputs    map[string]map[string]any
+	loader       *sourceLoader
+	files        fs.FS
+	shell        string
+	root         string
+	active       map[string]bool
+	depth        int
+	children     int
+	diagnostics  []workflow.Diagnostic
+	sourceErr    error
 	// pipelineIDs assigns each child its own run ID, exposed as CI_PIPELINE_ID
 	// unless an explicitly supplied value is forwarded. generatedIDs tells
 	// those generated values apart from supplied ones.
@@ -53,6 +55,9 @@ func (compiler *pipelineCompiler) compile(config map[string]any, variables map[s
 	defer func() { compiler.frames = compiler.frames[:len(compiler.frames)-1] }()
 	origins := compiler.loader.origins
 	var metadata lowerMetadata
+	if compiler.explain {
+		metadata.explanations = &compiler.explanations
+	}
 	metadata.origins = origins
 	metadata.sourceTree = compiler.loader.sourceTree
 	locate := func(jobID string) sourceMark {

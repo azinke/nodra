@@ -1,0 +1,228 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Nodra project settings v1",
+  "description": "Editor assistance for .nod.yaml/.nod.yml; nod config show remains the authoritative semantic validator. Project settings cannot grant trust or credentials.",
+  "$id": "https://github.com/azinke/nodra/schemas/nod-project.schema.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version"],
+  "properties": {
+    "version": {
+      "type": "integer",
+      "const": 1,
+      "description": "Settings format version.",
+      "examples": [
+        1
+      ]
+    },
+    "workspace": {
+      "type": "string",
+      "description": "Workspace directory; paths resolve relative to this settings file.",
+      "examples": [
+        "."
+      ]
+    },
+    "frontend": {
+      "type": "string",
+      "description": "Workflow frontend name (json or gitlab by default).",
+      "examples": [
+        "gitlab"
+      ]
+    },
+    "file": {
+      "type": "string",
+      "description": "Workflow input file, separate from project settings.",
+      "examples": [
+        ".gitlab-ci.yml"
+      ]
+    },
+    "backend": {
+      "type": "string",
+      "description": "Default registered execution backend name.",
+      "examples": [
+        "local"
+      ]
+    },
+    "concurrency": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Maximum concurrent jobs; zero uses the process default.",
+      "examples": [
+        4
+      ]
+    },
+    "offline": {
+      "type": "boolean",
+      "description": "Forbid source fetching and image pulls.",
+      "examples": [
+        false
+      ]
+    },
+    "quiet": {
+      "type": "boolean",
+      "description": "Disable progress output.",
+      "examples": [
+        false
+      ]
+    },
+    "no_color": {
+      "type": "boolean",
+      "description": "Disable terminal colors.",
+      "examples": [
+        false
+      ]
+    },
+    "non_interactive": {
+      "type": "boolean",
+      "description": "Forbid prompts.",
+      "examples": [
+        false
+      ]
+    },
+    "keep_failed_workspaces": {
+      "type": "boolean",
+      "description": "Retain isolated workspaces after failure.",
+      "examples": [
+        false
+      ]
+    },
+    "no_git_context": {
+      "type": "boolean",
+      "description": "Do not derive local GitLab Git context.",
+      "examples": [
+        false
+      ]
+    },
+    "pages": {
+      "type": "boolean",
+      "description": "Publish successful Pages jobs to local storage.",
+      "examples": [
+        false
+      ]
+    },
+    "environment_merge": {
+      "type": "boolean",
+      "description": "Merge project environment over user environment instead of replacing it.",
+      "examples": [
+        false
+      ]
+    },
+    "format": {
+      "type": "string",
+      "enum": [
+        "text",
+        "json"
+      ],
+      "description": "Output format.",
+      "examples": [
+        "text"
+      ]
+    },
+    "isolation": {
+      "type": "string",
+      "enum": [
+        "isolated",
+        "shared"
+      ],
+      "description": "Per-attempt private workspaces or shared checkout.",
+      "examples": [
+        "isolated"
+      ]
+    },
+    "workspace_seed": {
+      "type": "string",
+      "enum": [
+        "copy",
+        "git",
+        "empty"
+      ],
+      "description": "Current workspace source selection; git selects tracked and unignored files, not a historical commit.",
+      "examples": [
+        "copy"
+      ]
+    },
+    "artifact_max_files": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 50000,
+      "description": "Maximum files published by one attempt.",
+      "examples": [
+        10000
+      ]
+    },
+    "artifact_max_file_size": {
+      "oneOf": [
+        {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1073741824
+        },
+        {
+          "type": "string",
+          "pattern": "^[0-9]+(B|KiB|MiB|GiB|TiB)?$"
+        }
+      ],
+      "description": "Positive size in bytes or binary units, at most 1073741824 bytes; runtime validation also checks string limits.",
+      "examples": [
+        "1GiB"
+      ]
+    },
+    "artifact_max_total_size": {
+      "oneOf": [
+        {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967296
+        },
+        {
+          "type": "string",
+          "pattern": "^[0-9]+(B|KiB|MiB|GiB|TiB)?$"
+        }
+      ],
+      "description": "Positive size in bytes or binary units, at most 4294967296 bytes; runtime validation also checks string limits.",
+      "examples": [
+        "1GiB"
+      ]
+    },
+    "pages_max_site_size": {
+      "oneOf": [
+        {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967296
+        },
+        {
+          "type": "string",
+          "pattern": "^[0-9]+(B|KiB|MiB|GiB|TiB)?$"
+        }
+      ],
+      "description": "Positive size in bytes or binary units, at most 4294967296 bytes; runtime validation also checks string limits.",
+      "examples": [
+        "1GiB"
+      ]
+    },
+    "grace_period": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Positive Go duration used for termination grace, for example 2s or 500ms; runtime checks duration syntax.",
+      "examples": [
+        "2s"
+      ]
+    },
+    "environment": {
+      "type": "object",
+      "propertyNames": {
+        "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+      },
+      "additionalProperties": {
+        "type": "string"
+      },
+      "description": "Literal non-secret workflow variables. Names must also satisfy runtime case-collision and secret-binding checks.",
+      "examples": [
+        {
+          "MODE": "test"
+        }
+      ]
+    }
+  }
+}

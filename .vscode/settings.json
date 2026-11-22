@@ -1,0 +1,9 @@
+{
+  "yaml.schemas": {
+    "./schemas/nod-project.schema.json": [
+      ".nod.yaml",
+      ".nod.yml"
+    ]
+  },
+  "yaml.validate": true
+}

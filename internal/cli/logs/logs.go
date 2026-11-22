@@ -32,10 +32,11 @@ type Metadata struct {
 }
 
 type RunRecordMetadata struct {
-	Project          string `json:"project"`
-	Scope            string `json:"scope"`
-	Frontend         string `json:"frontend,omitempty"`
-	WorkflowIdentity string `json:"workflow_identity,omitempty"`
+	Project              string `json:"project"`
+	Scope                string `json:"scope"`
+	Frontend             string `json:"frontend,omitempty"`
+	WorkflowIdentity     string `json:"workflow_identity,omitempty"`
+	ExecutionFingerprint string `json:"execution_fingerprint,omitempty"`
 }
 
 type Recorder struct {
@@ -137,7 +138,7 @@ func (recorder *Recorder) startRun(id string) error {
 	}
 	metadata, err := json.Marshal(RunRecordMetadata{
 		Project: recorder.project, Scope: recorder.artifactScope,
-		Frontend: recorder.frontend, WorkflowIdentity: recorder.workflowID,
+		Frontend: recorder.frontend, WorkflowIdentity: recorder.workflowID, ExecutionFingerprint: recorder.fingerprint,
 	})
 	if err != nil {
 		return err
@@ -216,9 +217,17 @@ func (recorder *Recorder) Output(ctx context.Context, identity engine.JobIdentit
 	}
 	recorder.jobs[identity.AttemptID()] = job
 	recorder.mu.Unlock()
+	diagnostics := output.Diagnostics
+	if diagnostics == nil {
+		diagnostics = output.Stderr
+	}
+	if diagnostics == nil {
+		diagnostics = io.Discard
+	}
 	return engine.JobOutput{
-		Stdout: &stream{attempt: job, output: output.Stdout, persist: termsafe.NewWriter(writer)},
-		Stderr: &stream{attempt: job, output: output.Stderr, persist: termsafe.NewWriter(writer)},
+		Stdout:      &stream{attempt: job, output: output.Stdout, persist: termsafe.NewWriter(writer)},
+		Stderr:      &stream{attempt: job, output: output.Stderr, persist: termsafe.NewWriter(writer)},
+		Diagnostics: &stream{attempt: job, output: diagnostics, persist: termsafe.NewWriter(writer)},
 	}, nil
 }
 

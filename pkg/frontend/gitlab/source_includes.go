@@ -107,7 +107,7 @@ func (loader *sourceLoader) evaluateIncludeRules(value any) (bool, error) {
 	for _, raw := range rules {
 		rule := configMap(raw)
 		matched, err := evaluateRuleConditions(
-			rule, loader.variables, loader.root, loader.invocation, loader.repositoryIndex, &loader.globChecks,
+			rule, loader.variables, loader.root, loader.invocation, loader.repositoryIndex, &loader.globChecks, nil, nil,
 		)
 		if err != nil {
 			return false, err

@@ -61,6 +61,13 @@ func localProjectCoordination(ctx context.Context, workspace string, overrides e
 		}
 		commit, err := localContextGit(ctx, workspace, "rev-parse", "--verify", "--quiet", "--end-of-options", revision+"^{commit}")
 		if err != nil {
+			// A repository with an unborn HEAD still has a stable scope
+			// for resource groups, but cannot advertise a newer commit.
+			if overrides.Ref == "" && overrides.Commit == "" && !overrides.NewCommit && ctx.Err() == nil {
+				if head, headErr := localContextGit(ctx, workspace, "symbolic-ref", "--quiet", "HEAD"); headErr == nil && strings.HasPrefix(head, "refs/heads/") {
+					return "local-project:" + root, overrides, nil
+				}
+			}
 			return "", overrides, fmt.Errorf("derive coordination commit: %w", err)
 		}
 		overrides.Commit = strings.TrimSpace(commit)

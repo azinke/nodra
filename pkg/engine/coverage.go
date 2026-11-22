@@ -106,7 +106,8 @@ func coverageOutput(pattern string, output JobOutput) (JobOutput, *coverageStrea
 	}
 	collector := &coverageStream{pattern: regexp.MustCompile(pattern)}
 	return JobOutput{
-		Stdout: coverageWriter{collector: collector, writer: output.Stdout},
-		Stderr: coverageWriter{collector: collector, stream: 1, writer: output.Stderr},
+		Stdout:      coverageWriter{collector: collector, writer: output.Stdout},
+		Stderr:      coverageWriter{collector: collector, stream: 1, writer: output.Stderr},
+		Diagnostics: output.Diagnostics,
 	}, collector
 }

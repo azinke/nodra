@@ -16,7 +16,7 @@ nod run [JOB-NAME...] [OPTIONS]
 
 == DESCRIPTION
 
-Executes the selected jobs, or the whole workflow when no jobs are named.
+Executes the selected jobs, or the whole workflow when no jobs or selection flags are given.
 Dependencies are included in the selection.
 Provider-neutral JSON and supported GitLab CI YAML share the workflow model.
 The legacy backend uses Podman or Docker for GitLab image jobs and local
@@ -140,6 +140,10 @@ xref:nodra-graph.1.adoc[NODRA-GRAPH(1)].
 
 == OPTIONS
 
+=== Job selection
+
+include::partials/selection-options.adoc[]
+
 === Run options
 
 `--verbose, -v`::
@@ -151,12 +155,70 @@ Use an absolute shell executable path for the F3 job shell. Defaults to
 `/bin/sh`; this does not change the job's script shell. The path is checked
 when F3 starts the shell in the job environment.
 
+`--shell-on-failure`::
+Open a shell after a nonzero command exit in the interactive run viewer.
+With redirected or streaming output, the attempt pauses and prints the
+`nod debug ATTEMPT-ID` command for use from a separate terminal.
+Closing a successful debug session resumes
+failure handling with the original exit code. The pause keeps the attempt's
+workspace, variables and file-backed secret grants available. OCI uses the
+same running container and services, with the configured `--attach-shell`
+as a POSIX wrapper for the original command. OCI images need that executable.
+This option applies on Linux with text output and interaction enabled.
+
+`--failure-shell-wait` _DURATION_::
+Maximum pause after a failure (default `5m`, maximum `1h`). The job or step deadline can end the pause sooner. Infrastructure failures,
+cancellation and command timeouts do not open a shell.
+
+`--watch`::
+Run once, then rerun when workspace files are added, changed or removed.
+In a Git repository, track indexed and nonignored files. The first run uses
+the ordinary pipeline context. Subsequent GitLab runs use the changed paths
+as `rules:changes` input. The selected jobs and their dependencies are planned
+again on each run. Jobs without path conditions remain eligible. Use an
+explicit selection for workflows with deployment jobs. Changes during a run
+are picked up afterward. This mode uses text output and isolated workspaces.
+
+`--watch-interval` _DURATION_::
+Set the polling interval, default `500ms`, minimum `100ms`.
+Polling checks file metadata and replacement identity and skips private storage
+and scratch roots, including when the workspace or storage path uses a symbolic
+link. Changing the workspace target requires restarting watch mode.
+
+`--watch-content`::
+Also hash file contents during polling. This detects edits that preserve size
+and timestamps, with extra disk I/O.
+
+`--notify` _MODE_::
+Send an opt-in completion notice. `bell` writes a terminal bell when stderr is
+a terminal. `desktop` invokes `notify-send` in the current desktop session.
+The notice contains the run ID and outcome. Notification delivery does not
+change the run's outcome.
+
+`--staged`::
+Load workflow files and seed isolated attempts from the current Git index.
+Unstaged and untracked files are excluded. GitLab `rules:changes` receives
+the staged paths unless `--changed-path` supplies an explicit override.
+The current branch is preserved for GitLab rule context. Before the first
+commit its branch name is available, while commit SHA and commit metadata remain
+unavailable. Project `.nod.yaml`/`.nod.yml` still comes from the working checkout,
+rather than the index; user settings and trusted runner configuration also
+retain their invocation sources. Invalid working settings fail before the snapshot is loaded; an
+index-only settings file is not discovered. Use explicit `--frontend` and
+`--file` when project settings are unavailable.
+Use `--commit` to select an existing commit instead of the index. This option
+is incompatible with `--require-clean`. See
+xref:nodra-hooks.1.adoc[NODRA-HOOKS(1)] for installation.
+
 `--concurrency` _COUNT_::
 Set the maximum number of parallel jobs; `0` uses the available processor count
 (`GOMAXPROCS`).
 
 `--approve` _JOB_::
-Explicitly approve a manual job by name; may be repeated.
+Explicitly approve a manual job by name; may be repeated. For a child job,
+use `TRIGGER/JOB`, extending the path for nested triggers. Exact root job names
+take precedence; otherwise the longest matching trigger name determines the
+child path. Approvals never automatically apply to other child jobs.
 
 `--require-clean`::
 Before loading or executing the workflow, require a Git working tree with a
@@ -193,7 +255,8 @@ resource groups.
 Retry failed and manual jobs from the latest retained run matching this
 workspace, frontend, and workflow file. Successful jobs are reused, including
 their retained artifacts. Manual jobs still require `--approve` for this run.
-If the latest matching run is incomplete or has no failed or manual jobs, the
+If the latest matching run is incomplete or has no failed or manual jobs
+(and no explicitly approved pending manual descendant), the
 command fails rather than falling back to an older run. Skipped jobs remain
 skipped and do not by themselves prevent success; canceled jobs remain canceled.
 A successful job remains reused even if its dependencies are retried; use a
@@ -205,7 +268,47 @@ change ordinary `nod run` behavior.
 Use the specified retained run as the retry source instead of selecting the
 latest matching run. The current workflow and execution context must match the
 source run. Each retry creates a new run; it does not modify the source.
-Child-pipeline runs cannot currently be retried.
+Failed trigger jobs retry their child pipeline, reusing successful child jobs
+and their original artifacts. Each executed child gets a new run identity.
+Compiled child execution settings must match the source; a changed dynamic
+child configuration is rejected before executing it. Sources recorded before
+child validation was available require a fresh run. When a trigger had automatic
+retries, its most recently completed child attempt supplies the retained state.
+Child manual approvals use `--approve TRIGGER/JOB`. An explicit approval of a
+pending manual descendant also resumes its enclosing successful triggers, so
+GitLab's optional manual child jobs can be approved after a successful run.
+Only that ancestor chain is resumed; successful child jobs and other trigger
+branches stay reused. Without the explicit child approval, a successful trigger
+remains reused. The named source must retain the child's result. If a later
+retry reused the enclosing trigger without retaining that child result, use
+`--retry-from` with the original run ID that contains the pending child.
+
+`--reuse-from` _RUN-ID_::
+Reuse successful dependency results and their retained artifacts from an exact
+named run while executing jobs requested with `--rerun` or `--no-deps`.
+The source may have succeeded. Its entire original selection is re-planned and
+authenticated against the current workflow, workspace contents, environment,
+runner configuration, grants, and other execution settings. Selecting a subset
+does not bypass these checks. Every retained job in the current plan
+must have succeeded; failed dependencies must be explicitly rerun. Missing
+artifacts fail restoration rather than silently running a different producer.
+Cannot combine with `--retry` or `--retry-from`.
+
+`--rerun` _JOB_::
+Execute an exact job even if it succeeded in `--reuse-from`; repeatable.
+The job must be in the current selected plan. Rerunning a trigger starts its
+child workflow fresh. Manual jobs still require explicit approval.
+
+`--no-deps`::
+With `--reuse-from`, rerun the explicitly named positional jobs while retaining
+their successful dependencies. Dependencies stay visible in the plan with
+`reused` status and retain their original artifact provenance. Requires exact
+positional job names; cannot combine stage, pattern or range selectors.
+
+For example, after a full run, `nod run test --no-deps --reuse-from RUN-ID`
+reruns `test` and restores artifacts from the named run's successful build jobs.
+`nod run --reuse-from RUN-ID --rerun test` retains the full plan and reruns only
+`test`; successful downstream jobs remain reused and are not recomputed.
 
 `--grace-period` _DURATION_::
 Set the time allowed for a job to stop after cancellation, for example `2s`.

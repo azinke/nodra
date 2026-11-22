@@ -28,6 +28,11 @@ GitLab keyword locations follow includes and inheritance where provenance is
 available. Some diagnostics identify only a job or file when the precise
 location cannot be determined; ambiguous locations are omitted.
 
+Use xref:nodra-gitlab-lint.1.adoc[NODRA-GITLAB-LINT(1)] for an explicit opt-in
+comparison with a trusted GitLab server's validation and selected job names.
+Server lint uploads the workflow file and uses hosted project context; ordinary
+`validate` does not call the server lint API.
+
 == OPTIONS
 
 === Workflow options

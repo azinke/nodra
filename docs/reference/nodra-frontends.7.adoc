@@ -166,9 +166,9 @@ As in GitLab, `public` and `access` cannot be combined in the same job.
 `never`; omission uses the local 24-hour default.
 `reports:dotenv` automatically uploads its report and adds its variables to
 same-pipeline jobs that download artifacts; dotenv values override YAML-defined
-variables, but not supplied pipeline variables. Other reports are collected
-as opaque files with type/path metadata, without parsing summaries or rendering
-GitLab/MR widgets. Opaque report-only files remain available for local inspection
+variables, but not supplied pipeline variables. JUnit reports also produce bounded
+local test summaries for isolated jobs. Reports are retained as files with type
+and path metadata. Report-only files remain available for local inspection
 and extraction, but are not restored into downstream workspaces unless also
 selected by `artifacts:paths` (after exclusions and `when`). Report path strings and lists are supported; `coverage++_++report`
 requires `coverage++_++format` (`cobertura` or `jacoco`) and a path string.

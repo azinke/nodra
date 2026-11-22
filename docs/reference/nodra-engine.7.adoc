@@ -118,8 +118,9 @@ Define dependency outcome predicates and legal policy transitions before phase 1
 
 The backend receives a prepared `JobInvocation`: job/attempt identity, action, attempt
 workspace path (empty in shared mode, meaning the backend's configured workspace), resolved environment, authorized secret bindings, and timeout. `JobOutput` provides
-caller-routed stdout/stderr writers. It must not choose job dependencies, evaluate provider
-rules, prompt, or render progress.
+caller-routed stdout and stderr writers, plus a diagnostics stream for output that
+should be redacted and retained without feeding command coverage extraction.
+The backend must not choose job dependencies, evaluate provider rules, prompt, or render progress.
 
 `Check` reports unsupported action kinds, images, services, workspace requirements, or other
 capabilities before any job starts. `Execute` honors cancellation, terminates its process
@@ -195,6 +196,21 @@ the configured workspace, nothing is transferred, and planning warns when a job 
 artifacts or caches. With a provider, running jobs that transfer files requires an injected
 `FileStore`; a missing one is reported before any job starts.
 New backends run the same contract suite, not a forked scheduler.
+
+After each OCI service starts, a runtime `logs --follow --tail 10000` client
+collects its application stdout and stderr into a bounded buffer while readiness
+checks and the job execute. Capture is best effort, limited to 1 MiB per service
+and 8 MiB across services in that invocation. Followers are canceled at the byte
+limit, job cancellation, or container cleanup, and their processes are reaped
+without waiting for daemon retrieval before publishing artifacts. A very short
+service can finish before its log stream arrives.
+
+Buffered logs are redacted and retained with attempt output through
+`engine.JobOutput.Diagnostics`, which bypasses command coverage extraction.
+The engine defers writing them until attempt classification and artifact
+publication are complete, so slow log output cannot turn a completed command
+into a timeout. Direct backend callers get synchronous diagnostic writes;
+without a Diagnostics writer, these fall back to stderr.
 
 === Local capability slices
 

@@ -63,7 +63,7 @@ The GitLab loader lowers `artifacts:paths/exclude/when/expire++_++in`, `dependen
 job, `default:`, and legacy top-level `cache`. Same-stage downloads require `needs`; a
 `dependencies` entry must be an earlier-stage job or listed in `needs`. Reports
 upload after both success and script failure independently of ordinary paths and
-exclusions; non-dotenv contents remain opaque. Report types, concrete paths,
+exclusions; original report contents are retained unchanged. Report types, concrete paths,
 coverage format, and useful name/exposure/access/public metadata are retained in
 the manifest. Access/public metadata does not enforce GitLab visibility on local
 files. Per-file archive membership distinguishes opaque report-only files from
@@ -74,6 +74,26 @@ Legacy manifest entries without this distinction remain downloadable.
 reject report-only files. Dotenv files remain downloadable for variable
 consumption. Dotenv reports inject variables into downloading jobs without overriding
 supplied pipeline variables. `untracked` and archives remain unsupported.
+
+=== JUnit summaries
+
+After an isolated attempt succeeds or fails with a script error, Nodra reads
+declared `junit` report paths before releasing the workspace. Text run output
+lists testcase totals, failures, errors, skipped cases, and up to 20 failing
+test names and messages. Structured results expose `tests` on the job and its
+attempt; these diagnostics do not change the script's exit status. Approved
+secret values are redacted from retained test names, class names and messages.
+Shared workspaces do not produce summaries because the engine does not own
+their backend-specific workspace paths.
+
+Parsing accepts `testsuite` or `testsuites` roots, derives counts from testcase
+elements, rejects XML directives, and never resolves external entities. Limits
+are 100 files, 2 MiB per file, 8 MiB across an attempt, 100,000 cases per file,
+64 nested elements, and 2 KiB per retained text field. File selection is bounded
+and secure artifact capture rejects symlinks, hard links and changing files.
+Invalid or oversized reports produce warnings while summaries from valid
+files remain available. Raw artifacts are still retained independently; inspect
+them for additional failures or other report types.
 
 === Local storage, lifecycle, and isolation
 

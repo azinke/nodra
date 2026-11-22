@@ -21,6 +21,9 @@ import (
 type serviceResources struct {
 	network    string
 	containers []string
+	started    []string
+	logs       []*serviceLogCollector
+	logBudget  *serviceLogBudget
 }
 
 const serviceWaitTimeout = 30 * time.Second
@@ -130,6 +133,13 @@ func (backend *Backend) startServices(ctx context.Context, runtimePath string, j
 		command.Env, command.Stderr = environmentList(backend.jobClientEnvironment(serviceEnvironment)), output.Stderr
 		if err := command.Run(); err != nil {
 			return fmt.Errorf("start service %q: %w", service.Image, err)
+		}
+		resources.started = append(resources.started, name)
+		if diagnosticOutput(output) != nil {
+			if resources.logBudget == nil {
+				resources.logBudget = &serviceLogBudget{remaining: maxTotalServiceLogBytes}
+			}
+			resources.logs = append(resources.logs, startServiceLogs(ctx, runtimePath, environmentList(backend.jobClientEnvironment(serviceEnvironment)), name, resources.logBudget))
 		}
 	}
 	return backend.waitServices(ctx, runtimePath, environment, job.Services, resources, output.Stderr, serviceWaitTimeout)

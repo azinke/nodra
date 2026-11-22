@@ -17,6 +17,13 @@ type PlanRequest struct {
 	WorkflowIdentity string
 	Workflow         workflow.Workflow
 	Jobs             []string
+	// Selection filters apply to this workflow only; dependencies are always included.
+	Stages           []string
+	JobPatterns      []string
+	JobRegexps       []string
+	ExcludeJobs      []string
+	From             []string
+	Until            []string
 	Backend          string
 	BackendOverrides map[string]string
 	SecretGrants     []SecretGrant
@@ -38,6 +45,10 @@ type PlannedJob struct {
 }
 
 func (job PlannedJob) Runner() string { return job.runner }
+
+// CandidateRunners lists the profiles eligible to execute this job, in
+// preference order. A job without explicit routing has no candidates.
+func (job PlannedJob) CandidateRunners() []string { return append([]string(nil), job.candidates...) }
 
 // BlockedReason is non-empty when no configured runner can accept the job.
 func (job PlannedJob) BlockedReason() string { return job.blockedReason }

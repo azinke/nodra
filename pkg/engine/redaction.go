@@ -110,7 +110,12 @@ func writeRedacted(writer io.Writer, data []byte) error {
 func (r *redactions) wrap(output JobOutput) (JobOutput, func() error) {
 	stdout := &redactingWriter{registry: r, writer: output.Stdout}
 	stderr := &redactingWriter{registry: r, writer: output.Stderr}
-	return JobOutput{Stdout: stdout, Stderr: stderr}, func() error {
-		return errors.Join(stdout.close(), stderr.close())
+	diagnosticDestination := output.Diagnostics
+	if diagnosticDestination == nil {
+		diagnosticDestination = output.Stderr
+	}
+	diagnostics := &redactingWriter{registry: r, writer: diagnosticDestination}
+	return JobOutput{Stdout: stdout, Stderr: stderr, Diagnostics: diagnostics}, func() error {
+		return errors.Join(stdout.close(), stderr.close(), diagnostics.close())
 	}
 }

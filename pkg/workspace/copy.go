@@ -152,7 +152,19 @@ func removeAll(path string) error {
 // Submodules and nested repositories are skipped.
 func gitFiles(ctx context.Context, source string) (func(string, bool) bool, error) {
 	var stdout, stderr bytes.Buffer
-	command := exec.CommandContext(ctx, "git", "-C", source, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+	command := exec.CommandContext(ctx, "git", "-C", source, "-c", "core.fsmonitor=false", "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+	// Source selection belongs to source, including when the caller is a hook
+	// with a temporary index or repository environment. The staged-input adapter
+	// has already frozen that explicit index into its own checkout.
+	for _, entry := range os.Environ() {
+		name, _, _ := strings.Cut(entry, "=")
+		switch name {
+		case "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX":
+		default:
+			command.Env = append(command.Env, entry)
+		}
+	}
+	command.Env = append(command.Env, "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0", "GIT_NO_LAZY_FETCH=1")
 	command.Stdout, command.Stderr = &stdout, &stderr
 	if err := command.Run(); err != nil {
 		return nil, fmt.Errorf("list git files in %s: %w: %s", source, err, strings.TrimSpace(stderr.String()))

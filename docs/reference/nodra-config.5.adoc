@@ -141,6 +141,39 @@ The command reports `key` and whether a user value was removed; removing an
 absent setting succeeds with `removed: false`. Project, environment, and flag
 values are not changed and may still supply the effective setting afterward.
 
+=== Editor assistance
+
+The repository ships `schemas/nod-project.schema.json` for project `.nod.yaml`
+and `.nod.yml`, with property inventory and examples checked against runtime
+settings parsing. It rejects unknown and user-only settings and supplies types,
+enums, descriptions and common limits. Runtime validation remains authoritative
+for duration syntax, string size ceilings, environment collisions and path rules.
+The GitLab keyword schema baseline is separate from this settings schema.
+
+The checked-in `.vscode/settings.json` maps the schema to both project settings
+names, and `.vscode/extensions.json` recommends Red Hat's YAML extension. Other
+projects can configure their YAML language server with a local copy or absolute
+schema path. For VS Code with that extension:
+
+[source,json]
+----
+{
+  "yaml.schemas": {
+    "/absolute/path/to/nodra/schemas/nod-project.schema.json": [".nod.yaml", ".nod.yml"]
+  }
+}
+----
+
+A YAML language-server modeline can instead select the local schema:
+
+[source,yaml]
+----
+# yaml-language-server: $schema=/absolute/path/to/nodra/schemas/nod-project.schema.json
+version: 1
+frontend: gitlab
+file: .gitlab-ci.yml
+----
+
 === Runner configuration
 
 Runner profiles are a separate trusted file, not a setting in `.nod.yaml` or

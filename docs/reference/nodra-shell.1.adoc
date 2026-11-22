@@ -5,13 +5,14 @@
 
 == NAME
 
-nodra-shell - open a shell in a running job.
+nodra-shell - open a shell in an active job attempt.
 
 == SYNOPSIS
 
 [source,text]
 ----
 nod shell ATTEMPT-ID [OPTIONS]
+nod debug ATTEMPT-ID [OPTIONS]
 ----
 
 == DESCRIPTION
@@ -23,8 +24,10 @@ modify the job workspace and affect its results. Live attachment is supported
 on Linux only, requires kernel pidfd support and permission to use it, and is
 accessible to processes running as the same user.
 
-The shell is available only while the job is running. It ends when the job
-finishes or is canceled; it does not keep the job or container alive. Changes
+A regular shell ends when the job finishes or is canceled. With
+`nod run --shell-on-failure`, a nonzero command exit may pause the attempt
+before cleanup. Attach with either command while the pause is active. The
+pause ends when the debug shell exits or the configured wait expires. Changes
 to shell-local variables do not change the running job process. As with other
 local execution, deliberately detached processes may escape session cleanup.
 For jobs with separate execution steps, a shell also ends when its current step

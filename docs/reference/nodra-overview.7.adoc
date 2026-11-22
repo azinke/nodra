@@ -67,8 +67,8 @@ Local inline steps and child pipelines are supported, but referenced GitLab
 steps and step inputs are not. GitLab release publication, identity issuance,
 DAST configuration and external secret providers require service adapters.
 Local Pages and environment state are not GitLab-hosted deployments. Reports
-other than dotenv are stored as files and metadata, not rendered as GitLab
-widgets; cache keys based on files hash content rather than GitLab's latest
+other than dotenv are stored as files and metadata. Local JUnit summaries
+report test counts and failed cases; other report formats remain opaque; cache keys based on files hash content rather than GitLab's latest
 commits. Service readiness is a best-effort TCP probe, not an application health
 guarantee. See xref:nodra-frontends.7.adoc[NODRA-FRONTENDS(7)] for the supported
 forms and specific restrictions.
@@ -111,8 +111,8 @@ Other CI dialects, such as GitHub Actions, would need separate frontends and
 compatibility contracts rather than being treated as GitLab YAML.
 
 Pipeline context::
-Improve visibility of missing context and its effect on rules and image
-selection. Consider explicit, trusted project profiles and an opt-in GitLab
+Use `nod plan --explain JOB` to inspect visited rules and missing context.
+Expand coverage to additional context-dependent source phases. Consider explicit, trusted project profiles and an opt-in GitLab
 context adapter for verified project, server and merge-request metadata. Define
 availability phases, precedence, offline behavior and errors; do not infer
 registry endpoints from Git remotes or fabricate hosted identities, numeric

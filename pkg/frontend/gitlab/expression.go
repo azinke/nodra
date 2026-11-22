@@ -13,6 +13,10 @@ func evaluateExpression(expression string, environment map[string]string) (bool,
 	if err != nil {
 		return false, err
 	}
+	return evaluateExpressionTokens(tokens, environment)
+}
+
+func evaluateExpressionTokens(tokens []expressionToken, environment map[string]string) (bool, error) {
 	parser := expressionParser{tokens: tokens, environment: environment}
 	value, err := parser.parseOr()
 	if err != nil {
@@ -41,7 +45,7 @@ func validateExpression(expression string) error {
 			return fmt.Errorf("invalid rules:if regular expression: %w", err)
 		}
 	}
-	_, err = evaluateExpression(expression, nil)
+	_, err = evaluateExpressionTokens(tokens, nil)
 	return err
 }
 

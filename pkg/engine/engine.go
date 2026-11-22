@@ -331,61 +331,6 @@ func runnerMatchesTags(job workflow.Job, runner *runnerState) bool {
 	return true
 }
 
-func selectJobs(request PlanRequest, jobs []workflow.Job) (map[string]struct{}, []workflow.Diagnostic) {
-	byID := make(map[string]workflow.Job, len(jobs))
-	for _, job := range jobs {
-		byID[job.ID] = job
-	}
-	selected := make(map[string]struct{}, len(jobs))
-	var diagnostics []workflow.Diagnostic
-	requested := request.Jobs
-	if len(requested) == 0 {
-		for _, job := range jobs {
-			selected[job.ID] = struct{}{}
-		}
-	} else {
-		seen := make(map[string]struct{}, len(requested))
-		for _, id := range requested {
-			if _, duplicate := seen[id]; duplicate {
-				diagnostics = append(diagnostics, errorDiagnostic("plan.job.duplicate", fmt.Sprintf("job %q was selected more than once", id), id))
-				continue
-			}
-			seen[id] = struct{}{}
-			if _, exists := byID[id]; !exists {
-				diagnostics = append(diagnostics, errorDiagnostic("plan.job.missing", fmt.Sprintf("selected job %q does not exist", id), id))
-				continue
-			}
-			selected[id] = struct{}{}
-		}
-	}
-
-	queue := append([]string(nil), request.Jobs...)
-	for head := 0; head < len(queue); head++ {
-		id := queue[head]
-		for _, dependency := range byID[id].Dependencies {
-			if _, exists := byID[dependency.JobID]; !exists {
-				continue
-			}
-			if _, alreadySelected := selected[dependency.JobID]; alreadySelected {
-				continue
-			}
-			selected[dependency.JobID] = struct{}{}
-			queue = append(queue, dependency.JobID)
-		}
-	}
-	var unknownOverrides []string
-	for id := range request.BackendOverrides {
-		if _, exists := byID[id]; !exists {
-			unknownOverrides = append(unknownOverrides, id)
-		}
-	}
-	sort.Strings(unknownOverrides)
-	for _, id := range unknownOverrides {
-		diagnostics = append(diagnostics, errorDiagnostic("plan.backend_override.job_missing", fmt.Sprintf("backend override refers to unknown job %q", id), id))
-	}
-	return selected, diagnostics
-}
-
 func topologicalJobs(jobs []workflow.Job, selected map[string]struct{}) []workflow.Job {
 	byID := make(map[string]workflow.Job, len(jobs))
 	for _, job := range jobs {

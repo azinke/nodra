@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"io"
 	"strconv"
 	"sync"
@@ -28,11 +29,21 @@ func (identity JobIdentity) AttemptID() string {
 type JobOutput struct {
 	Stdout io.Writer
 	Stderr io.Writer
+	// Diagnostics is retained and redacted like stderr, but does not feed
+	// command-output interpretation such as coverage extraction. Nil defaults
+	// to Stderr when the engine prepares output writers.
+	Diagnostics io.Writer
 }
 
 type JobInvocation struct {
-	Job     workflow.Job
-	Attempt int
+	// DeferDiagnostics schedules a bounded in-memory diagnostic flush after
+	// attempt classification and artifact publication, before output closes.
+	// Backends must enqueue before Execute returns and must not enqueue daemon
+	// work or retain the attempt workspace through this callback. Nil means
+	// direct callers receive diagnostics synchronously.
+	DeferDiagnostics func(func())
+	Job              workflow.Job
+	Attempt          int
 	// Identity names the attempt within its run.
 	Identity JobIdentity
 	// Workspace is the attempt-owned workspace root. It is empty when the
@@ -53,6 +64,7 @@ type JobInvocation struct {
 }
 
 type JobResult struct {
+	Tests              *TestSummary
 	childOutcome       RunOutcome
 	childBlockedReason string
 	ExitCode           int
@@ -60,10 +72,12 @@ type JobResult struct {
 }
 
 type RunOptions struct {
-	root        *rootExecution
-	parentRunID string
-	parentJobID string
-	depth       int
+	root            *rootExecution
+	parentRunID     string
+	parentJobID     string
+	depth           int
+	childApprovals  map[string][]string
+	executionDigest string
 	// upstream snapshots the ancestor runs' job states for artifact restore.
 	upstream upstreamRuns
 	// RunID pre-assigns the run identity, for example so that a frontend can
@@ -88,10 +102,15 @@ type RunOptions struct {
 type RetryState struct {
 	SourceRunID string
 	Jobs        []RetryJob
+	// Children is keyed by the parent trigger job ID.
+	Children map[string]*RetryState
+	// ExecutionDigest validates the compiled child plan before reusing results.
+	ExecutionDigest string
 }
 
 // RetryJob is the retained state of one job in the source run.
 type RetryJob struct {
+	Tests              *TestSummary
 	JobID              string
 	Status             JobStatus
 	AllowedFailure     bool
@@ -155,6 +174,7 @@ type Event struct {
 }
 
 type AttemptResult struct {
+	Tests       *TestSummary         `json:"tests,omitempty"`
 	ID          string               `json:"id,omitempty"`
 	Number      int                  `json:"number"`
 	ExitCode    int                  `json:"exit_code"`
@@ -163,6 +183,7 @@ type AttemptResult struct {
 }
 
 type JobRunResult struct {
+	Tests              *TestSummary          `json:"tests,omitempty"`
 	Runner             string                `json:"runner,omitempty"`
 	Coverage           *float64              `json:"coverage,omitempty"`
 	Environment        *workflow.Environment `json:"environment,omitempty"`
@@ -180,16 +201,17 @@ type JobRunResult struct {
 }
 
 type RunResult struct {
-	ParentRunID  string                        `json:"parent_run_id,omitempty"`
-	ParentJobID  string                        `json:"parent_job_id,omitempty"`
-	Children     []RunResult                   `json:"children,omitempty"`
-	ID           string                        `json:"id"`
-	WorkflowName string                        `json:"workflow_name,omitempty"`
-	Variables    []workflow.VariableDefinition `json:"variables,omitempty"`
-	Policies     *workflow.Policies            `json:"policies,omitempty"`
-	Outcome      RunOutcome                    `json:"outcome"`
-	Jobs         []JobRunResult                `json:"jobs"`
-	Diagnostics  []workflow.Diagnostic         `json:"diagnostics,omitempty"`
+	ParentRunID     string                        `json:"parent_run_id,omitempty"`
+	ParentJobID     string                        `json:"parent_job_id,omitempty"`
+	Children        []RunResult                   `json:"children,omitempty"`
+	ID              string                        `json:"id"`
+	WorkflowName    string                        `json:"workflow_name,omitempty"`
+	ExecutionDigest string                        `json:"execution_digest,omitempty"`
+	Variables       []workflow.VariableDefinition `json:"variables,omitempty"`
+	Policies        *workflow.Policies            `json:"policies,omitempty"`
+	Outcome         RunOutcome                    `json:"outcome"`
+	Jobs            []JobRunResult                `json:"jobs"`
+	Diagnostics     []workflow.Diagnostic         `json:"diagnostics,omitempty"`
 }
 
 type executionResult struct {
@@ -218,8 +240,17 @@ type resourceGrant struct {
 }
 
 type runOutput struct {
-	stdout *trackingWriter
-	stderr *trackingWriter
+	stdout      *trackingWriter
+	stderr      *trackingWriter
+	diagnostics *trackingWriter
+}
+
+func (output runOutput) Error() error {
+	var diagnosticErr error
+	if output.diagnostics != nil && output.diagnostics != output.stderr {
+		diagnosticErr = output.diagnostics.Error()
+	}
+	return errors.Join(output.stdout.Error(), output.stderr.Error(), diagnosticErr)
 }
 
 type trackingWriter struct {
@@ -273,5 +304,9 @@ func outputWriters(output JobOutput, onError func(error)) (JobOutput, runOutput)
 		stdout: &trackingWriter{writer: stdout, onError: onError},
 		stderr: &trackingWriter{writer: stderr, onError: onError},
 	}
-	return JobOutput{Stdout: tracked.stdout, Stderr: tracked.stderr}, tracked
+	tracked.diagnostics = tracked.stderr
+	if output.Diagnostics != nil {
+		tracked.diagnostics = &trackingWriter{writer: output.Diagnostics, onError: onError}
+	}
+	return JobOutput{Stdout: tracked.stdout, Stderr: tracked.stderr, Diagnostics: tracked.diagnostics}, tracked
 }

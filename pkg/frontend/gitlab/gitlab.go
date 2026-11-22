@@ -143,7 +143,8 @@ func (frontend Frontend) Load(ctx context.Context, request engine.LoadRequest) (
 		files = historyFileSystem{FS: files, ctx: ctx, root: root, history: frontend.GitHistory}
 	}
 	compiler := pipelineCompiler{
-		loader: &loader, files: files, shell: shell, root: root,
+		explain: request.Explain,
+		loader:  &loader, files: files, shell: shell, root: root,
 		active: make(map[string]bool), pipelineIDs: request.RunID != "", generatedIDs: generatedIDs,
 		predefined: request.Predefined,
 		projects:   frontend.Projects, history: frontend.GitHistory,
@@ -159,7 +160,7 @@ func (frontend Frontend) Load(ctx context.Context, request engine.LoadRequest) (
 		return engine.LoadResult{}, err
 	}
 	if hasDiagnosticErrors(diagnostics) {
-		return engine.LoadResult{Diagnostics: diagnostics}, nil
+		return engine.LoadResult{Diagnostics: diagnostics, Explanations: compiler.explanations}, nil
 	}
 	sources := make([]engine.Source, 0, len(loader.sources))
 	for _, source := range loader.sources {
@@ -168,7 +169,7 @@ func (frontend Frontend) Load(ctx context.Context, request engine.LoadRequest) (
 	sort.Slice(sources, func(i, j int) bool { return sources[i].Identity < sources[j].Identity })
 	compiler.deferred.filesRead, compiler.deferred.bytesRead = loader.filesRead, loader.bytesRead
 	compiler.deferred.children = compiler.children
-	return engine.LoadResult{Workflow: graph, Diagnostics: diagnostics, Sources: sources, ChildLoader: compiler.deferred}, nil
+	return engine.LoadResult{Workflow: graph, Diagnostics: diagnostics, Sources: sources, ChildLoader: compiler.deferred, Explanations: compiler.explanations}, nil
 }
 
 func attachSourceMarks(diagnostics []workflow.Diagnostic, origins map[string]sourceMark, root string, unlocated map[string]bool) {

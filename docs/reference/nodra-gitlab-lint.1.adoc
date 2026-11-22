@@ -1,0 +1,96 @@
+= nodra-gitlab-lint(1)
+:doctype: manpage
+:idprefix:
+:idseparator: -
+
+== NAME
+
+nodra-gitlab-lint - compare local job selection with a trusted GitLab lint server.
+
+== SYNOPSIS
+
+[source,text]
+----
+nod gitlab-lint --project PROJECT --source-host HOST [OPTIONS]
+----
+
+== DESCRIPTION
+
+Uploads the configured workflow file to an explicitly selected GitLab project's
+CI Lint API using `POST /api/v4/projects/PROJECT/ci/lint` with `dry_run: true` and
+`include_jobs: true`. GitLab simulates pipeline creation; this command does not
+start a pipeline or execute jobs. It also translates the local file with Nodra's
+GitLab frontend and reports validity, local/server job names and differences.
+Exit status 2 reports invalid configuration or differing selection.
+
+The endpoint must use HTTPS and its exact host, including a port when applicable,
+must be explicitly trusted with `--source-host`. Project identity is required
+and is never inferred from Git remotes. `--gitlab-token-env` grants only the
+named environment credential to the selected trusted host. Redirects are not
+followed, transport errors omit response bodies and credentials, requests and
+responses use the existing 8 MiB source budget, and requests time out after
+15 seconds. `--offline` rejects the command before network access.
+
+This explicitly uploads the workflow's literal contents, which can contain
+embedded values. GitLab resolves includes and project variables in its hosted
+project context. Nodra uses the checkout, configured non-secret environment,
+local Git context and explicit local context flags. Local variable/input flags
+are not uploaded separately. The command compares validation and selected job
+names only; matching results do not establish behavioral or execution parity.
+It does not retain or print GitLab's merged YAML or scripts.
+
+The API contract is documented at https://docs.gitlab.com/api/lint/[GitLab CI Lint API].
+
+== OPTIONS
+
+`--project` _PROJECT_::
+Required numeric project ID or namespace/project path.
+
+`--file` _PATH_::
+Workflow YAML to upload; defaults to the configured workflow file. The command
+always uses the GitLab frontend, regardless of the configured frontend.
+
+`--gitlab-url` _ORIGIN_::
+HTTPS server origin. Default: `https://gitlab.com`.
+
+`--source-host` _HOST_::
+Trust an exact lint or configuration source host. Repeatable.
+
+`--gitlab-token-env` _NAME_::
+Environment variable holding the server credential. No implicit token lookup.
+
+`--gitlab-template-ref` _SHA_::
+Pinned GitLab commit for local bundled-template resolution.
+
+`--ref` _REF_::
+Server simulation ref and local rule context. Without it the server uses its
+default branch while local Git context follows the checkout.
+
+`--event`, `--changed-path`, `--compare-to-changes`, `--no-git-context`, `--env`,
+`--input`, `--job-input`::
+Local translation context with the same forms as workflow commands. These
+values are not supplied separately to the server simulation.
+
+`--offline`::
+Forbid network access; server lint is unavailable in this mode.
+
+=== Global options
+
+include::partials/global-options.adoc[]
+
+== EXAMPLES
+
+[source,sh]
+----
+nod gitlab-lint --file .gitlab-ci.yml --project group/project \
+  --source-host gitlab.com --ref main --format json
+nod gitlab-lint --file .gitlab-ci.yml --project 123 \
+  --gitlab-url https://gitlab.example --source-host gitlab.example \
+  --gitlab-token-env GITLAB_LINT_TOKEN
+----
+
+== SEE ALSO
+
+xref:nodra-validate.1.adoc[NODRA-VALIDATE(1)], xref:nodra-frontends.7.adoc[NODRA-FRONTENDS(7)].
+
+include::partials/manual-footer.adoc[]

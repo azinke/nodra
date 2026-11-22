@@ -62,6 +62,7 @@ type Reporter struct {
 	shellCancel     context.CancelFunc
 	shellDone       chan struct{}
 	shellErr        error
+	failureShells   []failureShellRequest
 	viewerJobTarget *graphJobKey
 	err             error
 	closed          bool
@@ -458,6 +459,34 @@ func (reporter *Reporter) reportShellError() {
 	}
 }
 
+type failureShellRequest struct {
+	ctx      context.Context
+	identity engine.JobIdentity
+}
+
+// OpenFailureShell hands over the run terminal for a paused failure. The
+// backend owns the deadline; stale requests are discarded before handoff.
+func (reporter *Reporter) OpenFailureShell(ctx context.Context, identity engine.JobIdentity) {
+	reporter.mu.Lock()
+	defer reporter.mu.Unlock()
+	if reporter.viewer == nil || reporter.shellHandler == nil || reporter.finished || reporter.closed {
+		return
+	}
+	reporter.failureShells = append(reporter.failureShells, failureShellRequest{ctx, identity})
+	reporter.openNextFailureShell()
+}
+
+func (reporter *Reporter) openNextFailureShell() {
+	for reporter.shellDone == nil && len(reporter.failureShells) > 0 {
+		request := reporter.failureShells[0]
+		reporter.failureShells[0] = failureShellRequest{}
+		reporter.failureShells = reporter.failureShells[1:]
+		if request.ctx.Err() == nil {
+			reporter.startShellFor(request.ctx, request.identity)
+		}
+	}
+}
+
 // startShell resolves the selection while holding mu, before relinquishing input.
 func (reporter *Reporter) startShell() {
 	if reporter.shellHandler == nil || reporter.graph == nil || reporter.shellDone != nil {
@@ -477,6 +506,12 @@ func (reporter *Reporter) startShell() {
 		job.attempt <= 0 || job.run.runID == "" {
 		return
 	}
+	identity := engine.JobIdentity{RunID: job.run.runID, JobID: job.id, Attempt: job.attempt}
+	reporter.startShellFor(context.Background(), identity)
+}
+
+// startShellFor is called with reporter.mu held.
+func (reporter *Reporter) startShellFor(parent context.Context, identity engine.JobIdentity) {
 	v := reporter.viewer
 	reporter.clearWindow()
 	if reporter.viewing {
@@ -494,11 +529,10 @@ func (reporter *Reporter) startShell() {
 		v.notice = ""
 		v.revision++
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(parent)
 	done := make(chan struct{})
 	reporter.shellCancel, reporter.shellDone = cancel, done
 	handler := reporter.shellHandler
-	identity := engine.JobIdentity{RunID: job.run.runID, JobID: job.id, Attempt: job.attempt}
 	go func() {
 		// Wait for the initiating poll to release the lock before the callback.
 		reporter.mu.Lock()
@@ -518,7 +552,10 @@ func (reporter *Reporter) startShell() {
 			reporter.reportShellError()
 			reporter.windowFrame = nil
 			reporter.viewerRendered = false
-			reporter.render()
+			reporter.openNextFailureShell()
+			if reporter.shellDone == nil {
+				reporter.render()
+			}
 		}
 		close(done)
 		reporter.mu.Unlock()
@@ -654,6 +691,9 @@ func (reporter *Reporter) writeStderrClean(data []byte) error {
 }
 
 func (reporter *Reporter) writeTextData(data any) error {
+	if result, ok := data.(TextResult); ok {
+		return result.Write(reporter.options.Stdout)
+	}
 	if data == nil {
 		return nil
 	}
@@ -718,6 +758,7 @@ func (reporter *Reporter) writeTextData(data any) error {
 				output.WriteString(line)
 				output.WriteString("\n")
 			}
+			writeTestSummaries(&output, run)
 			return writeFull(reporter.options.Stdout, []byte(output.String()))
 		}
 		for _, job := range run.Jobs {
@@ -740,6 +781,7 @@ func (reporter *Reporter) writeTextData(data any) error {
 			}
 			output.WriteByte('\n')
 		}
+		writeTestSummaries(&output, run)
 		return writeFull(reporter.options.Stdout, []byte(output.String()))
 	}
 	return fmt.Errorf("unsupported text result type %T", data)

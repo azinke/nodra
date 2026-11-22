@@ -1,0 +1,31 @@
+`--stage` _NAME_::
+Select all jobs in an exact stage/group name; repeatable.
+
+`--job-pattern` _GLOB_::
+Select job names using shell-style `*`, `?`, and character classes; repeatable.
+Quote patterns so the shell does not expand them. `*` does not match `/`.
+An invalid pattern or a selector that matches no jobs is an error.
+
+`--job-regex` _REGEX_::
+Select job names matching an RE2 regular expression; repeatable. Matches may
+occur anywhere in the name; use `^` and `$` for an exact match. Invalid or
+nonmatching expressions are errors. Quote expressions before passing to a shell.
+
+`--exclude` _JOB_::
+Remove an exact job name from the selection; repeatable. Excluding a required
+dependency of a retained job is an error rather than silently breaking the graph.
+
+`--from` _JOB_::
+Restrict selection to this job and its transitive dependents; repeatable.
+Multiple boundaries form a union. Required prerequisites are still included,
+even when they precede the boundary.
+
+`--until` _JOB_::
+Restrict selection to this job and its transitive prerequisites; repeatable.
+Multiple boundaries form a union. Combining `--from` and `--until` takes the
+intersection of their reachable sets before required dependencies are added.
+
+Positional names, stages, glob patterns and regular expressions form a union; with none, selection starts
+with the whole workflow. Range filters intersect that set, exclusions remove
+jobs, and transitive prerequisites are added last. These selectors apply to the
+root workflow. Selecting a trigger runs its child workflow normally.

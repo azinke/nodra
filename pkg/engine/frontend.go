@@ -13,6 +13,8 @@ type Frontend interface {
 }
 
 type LoadRequest struct {
+	// Explain retains frontend selection decisions, including excluded jobs.
+	Explain   bool
 	File      string
 	Workspace string
 	Offline   bool
@@ -50,8 +52,9 @@ type Source struct {
 }
 
 type LoadResult struct {
-	Workflow    workflow.Workflow
-	Diagnostics []workflow.Diagnostic
-	Sources     []Source
-	ChildLoader ChildLoader
+	Explanations []JobExplanation
+	Workflow     workflow.Workflow
+	Diagnostics  []workflow.Diagnostic
+	Sources      []Source
+	ChildLoader  ChildLoader
 }

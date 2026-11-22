@@ -32,10 +32,11 @@ type PlannedJob struct {
 }
 
 type PlanResult struct {
-	Jobs      []PlannedJob                  `json:"jobs"`
-	Name      string                        `json:"name,omitempty"`
-	Sources   []engine.Source               `json:"sources"`
-	Variables []workflow.VariableDefinition `json:"variables,omitempty"`
+	Explanations []engine.JobExplanation       `json:"explanations,omitempty"`
+	Jobs         []PlannedJob                  `json:"jobs"`
+	Name         string                        `json:"name,omitempty"`
+	Sources      []engine.Source               `json:"sources"`
+	Variables    []workflow.VariableDefinition `json:"variables,omitempty"`
 }
 
 type ConfigShow struct {
@@ -187,6 +188,27 @@ func (reporter *Reporter) writeResultText(data any) (bool, error) {
 		text.sources(result.Sources)
 		text.variables(result.Variables)
 	case PlanResult:
+		for _, explanation := range result.Explanations {
+			name := explanation.JobID
+			if name == "" {
+				name = "workflow"
+			}
+			text.field("Eligibility", name)
+			text.indent = "  "
+			text.field("Included", explanation.Included)
+			text.field("Reason", explanation.Reason)
+			text.optional("Source", explanation.Source)
+			if len(explanation.MissingVariables) > 0 {
+				text.list("Missing variables", explanation.MissingVariables)
+			}
+			for _, rule := range explanation.Rules {
+				text.field(fmt.Sprintf("Rule %d matched", rule.Index), rule.Matched)
+				for _, condition := range rule.Conditions {
+					text.field("  "+condition.Kind, condition.Matched)
+				}
+			}
+			text.indent = ""
+		}
 		text.optional("Workflow", result.Name)
 		text.field("Jobs", len(result.Jobs))
 		text.sources(result.Sources)

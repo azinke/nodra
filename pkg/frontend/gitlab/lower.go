@@ -216,7 +216,22 @@ func lowerWorkflow(
 	workflowEnv := rawVariables(result.variables)
 	if value := configMap(config["workflow"]); value != nil {
 		if rules, exists := value["rules"]; exists {
-			matched, ruleVariables, ruleAutoCancel, err := evaluateRules(rules.([]any), workflowEnv, workspace, invocation, repositoryIndex, globChecks)
+			var explanation *explanationTrace
+			if metadata.explanations != nil {
+				explanation = &explanationTrace{JobExplanation: engine.JobExplanation{Source: metadata.origins["workflow"].file}}
+			}
+			matched, ruleVariables, ruleAutoCancel, err := evaluateRules(rules.([]any), workflowEnv, workspace, invocation, repositoryIndex, globChecks, explanation)
+			if explanation != nil {
+				explanation.Included = matched && err == nil
+				explanation.Reason = "workflow rules exclude this pipeline"
+				if matched {
+					explanation.Reason = "workflow rule matched and includes this pipeline"
+				}
+				if err != nil {
+					explanation.Reason = "workflow eligibility evaluation failed; see diagnostics"
+				}
+				*metadata.explanations = append(*metadata.explanations, explanation.report())
+			}
 			if err != nil {
 				return nil, []workflow.Diagnostic{diagnosticFromError("gitlab.workflow.rules", err, "")}
 			}
@@ -270,18 +285,19 @@ func lowerWorkflow(
 }
 
 type lowerMetadata struct {
-	origins    map[string]sourceMark
-	sourceTree *sourceTree
-	jobMarks   map[string]map[string]sourceMark
-	unlocated  map[string]bool
-	name       string
-	baseIDs    map[string]string
-	variables  []workflow.VariableDefinition
-	policies   workflow.Policies
-	warnings   []workflow.Diagnostic
-	predefined map[string]string
-	jobInputs  map[string]map[string]any
-	trigger    func(name string, value any, environment, yamlVariables, pipelineVariables map[string]string) (*workflow.Trigger, error)
+	explanations *[]engine.JobExplanation
+	origins      map[string]sourceMark
+	sourceTree   *sourceTree
+	jobMarks     map[string]map[string]sourceMark
+	unlocated    map[string]bool
+	name         string
+	baseIDs      map[string]string
+	variables    []workflow.VariableDefinition
+	policies     workflow.Policies
+	warnings     []workflow.Diagnostic
+	predefined   map[string]string
+	jobInputs    map[string]map[string]any
+	trigger      func(name string, value any, environment, yamlVariables, pipelineVariables map[string]string) (*workflow.Trigger, error)
 	// upstream resolves a needs:pipeline:job reference of job consumer
 	// whose pipeline value is already expanded.
 	upstream func(consumer string, reference need) (workflow.UpstreamProducer, error)
@@ -567,7 +583,15 @@ func lower(
 				setDefault("CI_PIPELINE_NAME", metadata.name)
 			}
 			env := rawVariables(jobDefinitions)
-			policy, err := jobPolicy(resolvedJob, env, workspace, invocation, repositoryIndex, globChecks)
+			var explanation *explanationTrace
+			if metadata.explanations != nil {
+				explanation = &explanationTrace{JobExplanation: engine.JobExplanation{JobID: jobID, Source: metadata.origins[name].file}}
+			}
+			policy, err := jobPolicy(resolvedJob, env, workspace, invocation, repositoryIndex, globChecks, explanation)
+			if explanation != nil {
+				completeExplanation(explanation, resolvedJob, env, policy, err)
+				*metadata.explanations = append(*metadata.explanations, explanation.report())
+			}
 			if err != nil {
 				item := metadata.jobDiagnostic("gitlab.rules.invalid", jobID, "", err)
 				pending = append(pending, item)

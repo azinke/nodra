@@ -535,3 +535,44 @@ func shellIntegrationEnv(root, project, cache string) []string {
 		"NODRA_SHELL_INTEGRATION_ROOT="+root,
 	)
 }
+
+func TestFailureShellAutomaticallyOpensInFailedWorkspace(t *testing.T) {
+	root, err := os.MkdirTemp("", "nod-failure-shell-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+	project := filepath.Join(root, "project")
+	cache := filepath.Join(root, "cache")
+	for _, path := range []string{project, cache} {
+		if err := os.MkdirAll(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	workflow := "job:\n  variables:\n    PS1: '__FAILURE_PROMPT__ '\n    FAILURE_ENV: from-job\n" +
+		"  script: 'printf failed-workspace > marker; exit 17'\n"
+	if err := os.WriteFile(filepath.Join(project, ".gitlab-ci.yml"), []byte(workflow), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	session := startTerminalIntegrationSession(t, ctx, project, root, cache,
+		"run", "--frontend", "gitlab", "--file", ".gitlab-ci.yml",
+		"--storage-root", filepath.Join(root, "state"), "--no-git-context",
+		"--shell-on-failure", "--failure-shell-wait", "10s")
+	waitForShellTranscript(t, ctx, &session.mu, &session.transcript, "__FAILURE_PROMPT__")
+	if _, err := session.master.Write([]byte("printf 'debug-%s-%s\\n' \"$FAILURE_ENV\" \"$(cat marker)\"; exit\n")); err != nil {
+		t.Fatal(err)
+	}
+	waitForShellTranscript(t, ctx, &session.mu, &session.transcript, "debug-from-job-failed-workspace")
+	select {
+	case <-session.done:
+		var exitErr *exec.ExitError
+		if !errors.As(session.err, &exitErr) || exitErr.ExitCode() != 1 ||
+			!strings.Contains(shellTranscript(&session.mu, &session.transcript), "exit 17") {
+			t.Fatalf("run did not preserve original failure: %v\n%s", session.err, shellTranscript(&session.mu, &session.transcript))
+		}
+	case <-ctx.Done():
+		t.Fatal("failed attempt did not resume after shell exit")
+	}
+}

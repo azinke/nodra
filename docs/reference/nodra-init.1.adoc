@@ -1,0 +1,46 @@
+= nodra-init(1)
+:doctype: manpage
+:idprefix:
+:idseparator: -
+
+== NAME
+
+nodra-init - create minimal project settings for an existing workflow.
+
+== SYNOPSIS
+
+[source,text]
+----
+nod init [OPTIONS]
+----
+
+== DESCRIPTION
+
+Creates workspace `.nod.yaml` with version, frontend and workflow file. Detection
+prefers `.gitlab-ci.yml`, then `.gitlab-ci.yaml`, then `nod.workflow.json`.
+If none exists, the command fails without creating settings. Existing `.nod.yaml`
+or `.nod.yml`, including symbolic links, are never overwritten. `--config` is
+rejected because the destination is always the workspace project configuration.
+
+The command does not run or validate scripts, fetch includes, resolve secrets,
+create a workflow, change user settings, or provision a container runtime.
+Use `nod doctor`, then `nod validate` and `nod plan` to inspect the configuration.
+
+== OPTIONS
+
+include::partials/global-options.adoc[]
+
+== EXAMPLES
+
+[source,sh]
+----
+nod init
+nod init --workspace /path/to/project --format json
+----
+
+== SEE ALSO
+
+xref:nodra-doctor.1.adoc[NODRA-DOCTOR(1)], xref:nodra-config.5.adoc[NODRA-CONFIG(5)],
+xref:nodra-validate.1.adoc[NODRA-VALIDATE(1)].
+
+include::partials/manual-footer.adoc[]

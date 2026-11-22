@@ -1,0 +1,56 @@
+= nodra-hooks(1)
+:doctype: manpage
+:idprefix:
+:idseparator: -
+
+== NAME
+
+nodra-hooks - install a Git hook that runs selected Nodra jobs.
+
+== SYNOPSIS
+
+[source,text]
+----
+nod hooks install pre-commit|pre-push [JOB-NAME...] [GLOBAL-OPTIONS]
+----
+
+== DESCRIPTION
+
+Installs an executable hook in the current repository's standard Git hook
+directory. It requires `nod` on the hook's PATH. An existing hook or a
+configured `core.hooksPath` is refused. In a repo using a hook manager, call
+the equivalent `nod run` command from the manager instead.
+
+The pre-commit hook runs against the index Git is committing, including a
+temporary index used by commands such as `git commit --only`. The pre-push
+hook resolves the local objects passed by Git and runs each distinct commit.
+Deletions and objects that do not resolve to a commit are skipped.
+Both hooks use isolated workspaces, non-interactive execution, and disable
+newer-run cancellation notices. A failed run rejects the commit or push.
+Commit or push the intended project workflow alongside the files it tests.
+Project settings are read from the working checkout, not the staged or pushed
+tree. Keep those settings valid and available when invoking the hook. A staged
+first commit has its verified branch name in local GitLab rule context, with no
+commit SHA until a commit exists.
+
+Use explicit job names when the whole pipeline includes publication or
+deployment jobs. Standard dependency selection still applies. Git hook
+selection and deletion are controlled by Git.
+
+=== Global options
+
+include::partials/global-options.adoc[]
+
+== EXAMPLES
+
+[source,sh]
+----
+nod hooks install pre-commit unit
+nod hooks install pre-push integration
+----
+
+== SEE ALSO
+
+xref:nodra-run.1.adoc[NODRA-RUN(1)].
+
+include::partials/manual-footer.adoc[]

@@ -1,10 +1,23 @@
-These options are accepted by `validate`, `plan`, `run`, and `graph`.
+These options are accepted by `validate`, `plan`, `run`, `graph`, and `pull`.
 Workflow-specific flags do not affect `graph RUN-ID`.
 
 `--file` _FILE_::
 Read the workflow from this file; this is separate from the settings file.
 Relative paths are resolved from the invocation directory; `--workspace`
 affects only the default workflow path.
+
+`--commit` _REVISION_::
+Load the workflow and seed isolated attempts from an exact local Git commit
+resolved from _REVISION_. The repository root must be the workspace and the
+workflow file must be inside it. The temporary checkout includes tracked files
+and workflow symlinks must resolve within that frozen checkout. This applies to
+both JSON and GitLab workflows. The checkout uses detached commit context.
+Project settings and trusted runner settings
+come from the invocation. Relative runner paths use the original workspace.
+Explicit project-workspace mappings remain separate
+checkouts. Submodules are unsupported by commit and staged snapshots. This
+option cannot be combined with `--ref`, `--mr`, shared or empty workspaces.
+Newer-run supersession notices are suppressed for snapshot runs.
 
 `--frontend` _FORMAT_::
 Select the workflow format: `json` or `gitlab`.

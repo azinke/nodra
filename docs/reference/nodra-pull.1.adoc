@@ -1,0 +1,61 @@
+= nodra-pull(1)
+:doctype: manpage
+:idprefix:
+:idseparator: -
+
+== NAME
+
+nodra-pull - prefetch OCI images for a workflow.
+
+== SYNOPSIS
+
+[source,text]
+----
+nod pull [JOB-NAME...] [OPTIONS]
+----
+
+== DESCRIPTION
+
+Plan the workflow using the same job selection and runner routing as
+`nod run`, then pull the images for the selected OCI jobs, including step
+and service images across all eligible runner profiles. Equivalent requests for the same runtime, client context,
+image and platform are coalesced within an invocation. Shell jobs are skipped.
+Legacy OCI execution uses each command's inherited non-secret client
+environment, including job-specific daemon and authentication settings.
+Different environments are distinct pull contexts, even for the same image.
+Explicit runner profiles keep their operator-owned runtime context; job and
+service variables cannot replace it. Service image pulls use the command's
+client context before service-specific variables are applied.
+Statically resolved child workflows are included. Child workflows that need
+runtime artifacts or context are reported and skipped.
+
+The command uses the configured runtime and its existing registry credentials.
+It does not start containers, execute job scripts, or resolve job secret grants.
+Use the same runner configuration later with `nod run --offline`. A warm
+image tag can change on the registry, so use digests when reproducibility matters.
+
+== OPTIONS
+
+include::partials/workflow-options.adoc[]
+
+`pull` requires online mode. The selection flags are documented in
+xref:nodra-plan.1.adoc[NODRA-PLAN(1)].
+
+=== Global options
+
+include::partials/global-options.adoc[]
+
+== EXAMPLE
+
+[source,sh]
+----
+nod pull --stage test
+nod run --stage test --offline
+----
+
+== SEE ALSO
+
+xref:nodra-run.1.adoc[NODRA-RUN(1)],
+xref:nodra-runners.1.adoc[NODRA-RUNNERS(1)].
+
+include::partials/manual-footer.adoc[]
