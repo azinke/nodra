@@ -1,14 +1,18 @@
 package privatefs
 
 import (
+	"errors"
 	"fmt"
 	"os"
+	"runtime"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
-// Check verifies that file is owned by the current user, is not accessible to
-// others, and is a directory or a single-link regular file as requested.
+// Check verifies that file is owned by the current token's default owner,
+// access is restricted to the token user, and file is a directory or a
+// single-link regular file as requested.
 func Check(file *os.File, directory bool) error {
 	handle := windows.Handle(file.Fd())
 	var info windows.ByHandleFileInformation
@@ -20,7 +24,12 @@ func Check(file *os.File, directory bool) error {
 		(!directory && info.NumberOfLinks != 1) {
 		return fmt.Errorf("storage paths must not be reparse points or hard links")
 	}
-	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	token := windows.GetCurrentProcessToken()
+	user, err := token.GetTokenUser()
+	if err != nil {
+		return err
+	}
+	tokenOwner, err := windowsTokenOwner(token)
 	if err != nil {
 		return err
 	}
@@ -32,10 +41,12 @@ func Check(file *os.File, directory bool) error {
 	if err != nil {
 		return err
 	}
-	if !owner.Equals(user.User.Sid) {
+	if !owner.Equals(tokenOwner) {
 		return fmt.Errorf("storage paths must be owned by the current user")
 	}
-	descriptor, err := windows.SecurityDescriptorFromString("D:P(A;OICI;FA;;;" + user.User.Sid.String() + ")")
+	// OWNER RIGHTS suppresses the implicit owner WRITE_DAC grant if the token's
+	// default owner is a group rather than the user SID.
+	descriptor, err := windows.SecurityDescriptorFromString("D:P(A;OICI;FA;;;" + user.User.Sid.String() + ")(A;OICI;0x0;;;OW)")
 	if err != nil {
 		return err
 	}
@@ -47,4 +58,36 @@ func Check(file *os.File, directory bool) error {
 	return windows.SetNamedSecurityInfo(file.Name(), windows.SE_FILE_OBJECT,
 		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
 		nil, nil, dacl, nil)
+}
+
+func windowsTokenOwner(token windows.Token) (*windows.SID, error) {
+	var size uint32
+	err := windows.GetTokenInformation(token, windows.TokenOwner, nil, 0, &size)
+	if !errors.Is(err, windows.ERROR_INSUFFICIENT_BUFFER) {
+		return nil, err
+	}
+	wordSize := uint32(unsafe.Sizeof(uintptr(0)))
+	if size < wordSize {
+		return nil, fmt.Errorf("process token owner information is too short")
+	}
+	buffer := make([]uintptr, (size+wordSize-1)/wordSize)
+	var returned uint32
+	err = windows.GetTokenInformation(token, windows.TokenOwner,
+		(*byte)(unsafe.Pointer(&buffer[0])), size, &returned)
+	if err != nil {
+		return nil, err
+	}
+	if returned < wordSize || returned > size {
+		return nil, fmt.Errorf("process token owner information has an unexpected length")
+	}
+	owner := (*struct{ Owner *windows.SID })(unsafe.Pointer(&buffer[0])).Owner
+	if owner == nil || !owner.IsValid() {
+		return nil, fmt.Errorf("process token owner SID is invalid")
+	}
+	copy, err := owner.Copy()
+	runtime.KeepAlive(buffer)
+	if err != nil {
+		return nil, fmt.Errorf("copy process token owner SID: %w", err)
+	}
+	return copy, nil
 }

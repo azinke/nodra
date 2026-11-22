@@ -88,26 +88,12 @@ func (run *darwinProcessRun) drained() bool {
 	if !exited {
 		return false
 	}
-	running, err := processGroupRunning(run.pgid)
+	drained, err := darwinGroupDrained(run.pgid, inspectProcessGroup)
 	if err != nil {
 		run.inspectErr = err
 		return false
 	}
-	if running {
-		return false
-	}
-	// sysctl is a non-atomic snapshot. Confirm an empty/live-free snapshot
-	// with group-wide KILL and a rescan while the leader still pins its PID.
-	if err := run.signal(syscall.SIGKILL); err != nil {
-		run.inspectErr = err
-		return false
-	}
-	running, err = processGroupRunning(run.pgid)
-	if err != nil {
-		run.inspectErr = err
-		return false
-	}
-	return !running
+	return drained
 }
 
 func (run *darwinProcessRun) terminateGroup(grace, bound time.Duration) error {
@@ -143,12 +129,24 @@ func (run *darwinProcessRun) waitDrained(deadline time.Time, resendKill bool) bo
 	}
 }
 
-// Darwin can report EPERM for a group containing only zombies. Do not ignore
-// it unless the retained leader is a zombie and two snapshots independently
-// show zombie members only; an empty, inaccessible, or live group fails closed.
 func (run *darwinProcessRun) signal(signal syscall.Signal) error {
 	err := signalProcessGroup(run.pgid, signal)
 	return confirmDarwinSignalError(run.pgid, err, darwinLeaderZombie, inspectProcessGroup)
+}
+
+func darwinGroupDrained(pgid int, inspect func(int) (darwinGroupState, error)) (bool, error) {
+	// A retained leader pins the process-group ID; require repeated snapshots
+	// showing only zombies rather than signaling a group that is already dead.
+	for range 2 {
+		state, err := inspect(pgid)
+		if err != nil {
+			return false, err
+		}
+		if state != darwinGroupZombies {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 func confirmDarwinSignalError(pgid int, err error, leaderZombie func(int) (bool, error), inspect func(int) (darwinGroupState, error)) error {
@@ -159,11 +157,9 @@ func confirmDarwinSignalError(pgid int, err error, leaderZombie func(int) (bool,
 	if inspectErr != nil || !zombie {
 		return errors.Join(err, inspectErr)
 	}
-	for range 2 {
-		state, inspectErr := inspect(pgid)
-		if inspectErr != nil || state != darwinGroupZombies {
-			return errors.Join(err, inspectErr)
-		}
+	drained, inspectErr := darwinGroupDrained(pgid, inspect)
+	if inspectErr != nil || !drained {
+		return errors.Join(err, inspectErr)
 	}
 	return nil
 }
