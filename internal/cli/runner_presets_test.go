@@ -16,7 +16,9 @@ func TestCLIPresetRunnersAndUserDefault(t *testing.T) {
 		t.Skip("fake OCI runtime uses a POSIX executable")
 	}
 	dir, execute := capabilityFixture(t, map[string]string{
-		".gitlab-ci.yml": `shell-job:
+		".gitlab-ci.yml": `variables:
+  XDG_CACHE_HOME: /workspace/.cache
+shell-job:
   tags: [shell]
   script: echo ran-on-shell
 container-job:
@@ -30,7 +32,8 @@ container-job:
 	}
 	runtimePath := filepath.Join(dir, "runtime")
 	trace := filepath.Join(dir, "runtime-calls")
-	if err := os.WriteFile(runtimePath, []byte("#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$TRACE\"\n"), 0o700); err != nil {
+	script := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$@\" >> %q\n", trace)
+	if err := os.WriteFile(runtimePath, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	config := fmt.Sprintf(`runners:
@@ -60,7 +63,8 @@ container-job:
 	}
 	calls, err := os.ReadFile(trace)
 	if err != nil || !bytes.Contains(calls, []byte("--platform\nlinux/arm64\n")) ||
-		!bytes.Contains(calls, []byte("--cpus\n1.5\n")) {
+		!bytes.Contains(calls, []byte("--cpus\n1.5\n")) ||
+		!bytes.Contains(calls, []byte("--env\nXDG_CACHE_HOME=/workspace/.cache\n")) {
 		t.Fatalf("container options missing: %s %v", calls, err)
 	}
 	code, output, _ = execute("plan", "--runners", "")

@@ -53,7 +53,7 @@ func (backend *Backend) startServices(ctx context.Context, runtimePath string, j
 	}
 	for name, value := range job.Action.Env {
 		setEnvironment(environment, name, value)
-		forwarded[name] = true
+		setForwarded(forwarded, name)
 	}
 	for _, service := range job.Services {
 		if err := backend.pullServiceImage(ctx, runtimePath, environment, service, output.Stderr); err != nil {
@@ -69,7 +69,7 @@ func (backend *Backend) startServices(ctx context.Context, runtimePath string, j
 	args = append(args, resources.network)
 	command := exec.CommandContext(ctx, runtimePath, args...)
 	configureRunCommand(command)
-	command.Env, command.Stderr = environmentList(backend.clientEnvironment(environment)), output.Stderr
+	command.Env, command.Stderr = environmentList(backend.jobClientEnvironment(environment)), output.Stderr
 	if err := command.Run(); err != nil {
 		return fmt.Errorf("create service network: %w", err)
 	}
@@ -114,13 +114,9 @@ func (backend *Backend) startServices(ctx context.Context, runtimePath string, j
 		}
 		for name, value := range service.Variables {
 			setEnvironment(serviceEnvironment, name, strings.ReplaceAll(value, workflow.WorkspacePlaceholder, containerWorkspace))
-			serviceForwarded[name] = true
+			setForwarded(serviceForwarded, name)
 		}
-		variables := make([]string, 0, len(serviceForwarded))
-		for name := range serviceForwarded {
-			variables = append(variables, name)
-		}
-		sort.Strings(variables)
+		variables := containerEnvironmentArguments(serviceEnvironment, serviceForwarded, nil, backend.requireImage)
 		for _, name := range variables {
 			args = append(args, "--env", name)
 		}
@@ -131,7 +127,7 @@ func (backend *Backend) startServices(ctx context.Context, runtimePath string, j
 		args = append(args, service.Command...)
 		command := exec.CommandContext(ctx, runtimePath, args...)
 		configureRunCommand(command)
-		command.Env, command.Stderr = environmentList(backend.clientEnvironment(serviceEnvironment)), output.Stderr
+		command.Env, command.Stderr = environmentList(backend.jobClientEnvironment(serviceEnvironment)), output.Stderr
 		if err := command.Run(); err != nil {
 			return fmt.Errorf("start service %q: %w", service.Image, err)
 		}
@@ -202,7 +198,7 @@ func (backend *Backend) pullServiceImage(ctx context.Context, runtimePath string
 	for _, policy := range service.PullPolicy {
 		command := exec.CommandContext(ctx, runtimePath, "image", "inspect", service.Image)
 		configureRunCommand(command)
-		command.Env = environmentList(backend.clientEnvironment(environment))
+		command.Env = environmentList(backend.jobClientEnvironment(environment))
 		present := command.Run() == nil
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -227,7 +223,7 @@ func (backend *Backend) pullServiceImage(ctx context.Context, runtimePath string
 		}
 		command = exec.CommandContext(ctx, runtimePath, append(args, service.Image)...)
 		configureRunCommand(command)
-		command.Env, command.Stderr = environmentList(backend.clientEnvironment(environment)), stderr
+		command.Env, command.Stderr = environmentList(backend.jobClientEnvironment(environment)), stderr
 		if err := command.Run(); err == nil {
 			return nil
 		} else {
@@ -267,7 +263,7 @@ func (backend *Backend) waitServicesUsing(ctx context.Context, runtimePath strin
 	defer cancel()
 	command := exec.CommandContext(waitCtx, runtimePath, append([]string{"inspect"}, resources.containers...)...)
 	configureRunCommand(command)
-	command.Env = environmentList(backend.clientEnvironment(environment))
+	command.Env = environmentList(backend.jobClientEnvironment(environment))
 	data, err := command.Output()
 	if ctx.Err() != nil {
 		return ctx.Err()
@@ -314,7 +310,7 @@ func (backend *Backend) waitServicesUsing(ctx context.Context, runtimePath strin
 			defer group.Done()
 			probeErr := errors.New("no exposed TCP ports or service network address")
 			if len(ports) > 0 && address != "" {
-				probeErr = probe(waitCtx, runtimePath, environmentList(backend.clientEnvironment(environment)), inspections[index], address, ports)
+				probeErr = probe(waitCtx, runtimePath, environmentList(backend.jobClientEnvironment(environment)), inspections[index], address, ports)
 			}
 			if probeErr == nil {
 				return

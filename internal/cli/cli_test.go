@@ -136,6 +136,77 @@ func TestGitLabValidationReportsSourceLocations(t *testing.T) {
 	}
 }
 
+func TestGitLabValidationWarnsForIgnoredRetryReasons(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, ".gitlab-ci.yml")
+	if err := os.WriteFile(path, []byte("job:\n  script: echo ok\n  retry: {max: 1, when: scheduler_failure}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, format := range []string{"text", "json"} {
+		t.Run(format, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			code := Execute(context.Background(), []string{
+				"validate", "--frontend", "gitlab", "--file", ".gitlab-ci.yml", "--format", format,
+			}, Options{Dir: dir, UserConfig: filepath.Join(dir, "user.yaml"), Stdout: &stdout, Stderr: &stderr})
+			if code != 0 {
+				t.Fatalf("code=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+			}
+			if format == "text" {
+				if !strings.Contains(stderr.String(), "gitlab.retry.ignored") ||
+					!strings.Contains(stderr.String(), "scheduler_failure") ||
+					!strings.Contains(stderr.String(), path+":3:3") {
+					t.Fatalf("stderr = %q", stderr.String())
+				}
+			} else {
+				var outcome struct {
+					Diagnostics []workflow.Diagnostic `json:"diagnostics"`
+				}
+				if err := json.Unmarshal(stdout.Bytes(), &outcome); err != nil {
+					t.Fatalf("invalid JSON %q: %v", stdout.String(), err)
+				}
+				if len(outcome.Diagnostics) != 1 || outcome.Diagnostics[0].Severity != workflow.SeverityWarning ||
+					outcome.Diagnostics[0].Code != "gitlab.retry.ignored" ||
+					!strings.Contains(outcome.Diagnostics[0].Message, "scheduler_failure") {
+					t.Fatalf("diagnostics = %#v", outcome.Diagnostics)
+				}
+			}
+		})
+	}
+}
+
+func TestGitLabRunIgnoredRetryReasonDoesNotRetryScriptFailure(t *testing.T) {
+	_, execute := capabilityFixture(t, map[string]string{
+		".gitlab-ci.yml": `ignored:
+  script: exit 1
+  retry: {max: 2, when: scheduler_failure}
+combined:
+  script: exit 1
+  retry: {max: 2, when: [scheduler_failure, script_failure]}
+`,
+	})
+	code, output, stderr := execute("run", "--no-git-context", "--runners=")
+	if code != 1 {
+		t.Fatalf("run code=%d stdout=%s stderr=%s", code, output, stderr)
+	}
+	var result struct {
+		Data engine.RunResult `json:"data"`
+	}
+	if err := json.Unmarshal(output, &result); err != nil {
+		t.Fatalf("invalid JSON %q: %v", output, err)
+	}
+	wantAttempts := map[string]int{"ignored": 1, "combined": 3}
+	for _, job := range result.Data.Jobs {
+		want, ok := wantAttempts[job.JobID]
+		if !ok || job.Status != engine.StatusFailed || len(job.Attempts) != want {
+			t.Errorf("unexpected job result: %#v", job)
+		}
+		delete(wantAttempts, job.JobID)
+	}
+	if len(wantAttempts) != 0 {
+		t.Errorf("missing jobs: %v", wantAttempts)
+	}
+}
+
 func TestGitLabValidationReportsInheritedKeywordLocation(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "included.yml")

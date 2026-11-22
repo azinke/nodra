@@ -298,13 +298,21 @@ func TestRuntimePolicyLoweringRejectsUnsupportedAndInvalidForms(t *testing.T) {
   script: echo x
   retry: {max: 3, when: [script_failure]}
 `,
-		"hosted retry category": `job:
+		"invalid retry reason": `job:
   script: echo x
-  retry: {max: 1, when: [api_failure]}
+  retry: {max: 1, when: [123]}
 `,
-		"unsupported retry category at zero max": `job:
+		"empty retry reasons": `job:
   script: echo x
-  retry: {max: 0, when: [api_failure]}
+  retry: {max: 0, when: []}
+`,
+		"empty retry reason": `job:
+  script: echo x
+  retry: {max: 1, when: ""}
+`,
+		"blank retry reason among valid and unsupported reasons": `job:
+  script: echo x
+  retry: {max: 0, when: [script_failure, scheduler_failure, "  "]}
 `,
 		"fractional retry exit code": `job:
   script: echo x
@@ -395,6 +403,83 @@ disabled:
 		job, ok := result.Workflow.Job(test.id)
 		if !ok || job.Retries != test.retries || !reflect.DeepEqual(job.RetryPolicy, test.policy) {
 			t.Errorf("%s retries = %d, policy = %#v, found %t", test.id, job.Retries, job.RetryPolicy, ok)
+		}
+	}
+}
+
+func TestIgnoredRetryReasons(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, ".gitlab-ci.yml", `interrupted:
+  script: exit 1
+  retry: {max: 2, when: runner_interrupted}
+api:
+  script: exit 1
+  retry: {max: 2, when: api_failure}
+hosted:
+  script: exit 1
+  retry: {max: 1, when: [api_failure, runner_interrupted]}
+unknown:
+  script: exit 1
+  retry: {max: 1, when: [scheduler_failure, future_failure, scheduler_failure]}
+combined:
+  script: exit 1
+  retry: {max: 1, when: [scheduler_failure, script_failure, runner_system_failure]}
+exit_codes:
+  script: exit 17
+  retry: {max: 1, when: scheduler_failure, exit_codes: [17]}
+disabled:
+  script: exit 1
+  retry: {max: 0, when: scheduler_failure}
+`)
+	result := load(t, root, ".gitlab-ci.yml")
+	wantWarnings := map[string][]string{
+		"interrupted": {"runner_interrupted"},
+		"api":         {"api_failure"},
+		"hosted":      {"api_failure", "runner_interrupted"},
+		"unknown":     {"scheduler_failure", "future_failure"},
+		"combined":    {"scheduler_failure"},
+		"exit_codes":  {"scheduler_failure"},
+		"disabled":    {"scheduler_failure"},
+	}
+	for _, diagnostic := range result.Diagnostics {
+		if diagnostic.Severity != workflow.SeverityWarning || diagnostic.Code != "gitlab.retry.ignored" ||
+			diagnostic.Source == "" || diagnostic.Line == 0 || diagnostic.Column == 0 {
+			t.Errorf("unexpected diagnostic: %#v", diagnostic)
+			continue
+		}
+		reasons := wantWarnings[diagnostic.JobID]
+		if len(reasons) == 0 || !strings.Contains(diagnostic.Message, fmt.Sprintf("%q", reasons[0])) {
+			t.Errorf("unexpected warning: %#v", diagnostic)
+			continue
+		}
+		wantWarnings[diagnostic.JobID] = reasons[1:]
+	}
+	for job, reasons := range wantWarnings {
+		if len(reasons) != 0 {
+			t.Errorf("%s: missing warnings for %v", job, reasons)
+		}
+	}
+	tests := []struct {
+		id      string
+		retries int
+		policy  *workflow.RetryPolicy
+	}{
+		{"interrupted", 0, nil},
+		{"api", 0, nil},
+		{"hosted", 0, nil},
+		{"unknown", 0, nil},
+		{"combined", 1, &workflow.RetryPolicy{When: []workflow.FailureKind{workflow.FailureScript, workflow.FailureRunnerSystem}}},
+		{"exit_codes", 1, &workflow.RetryPolicy{ExitCodes: []int{17}}},
+		{"disabled", 0, nil},
+	}
+	for _, test := range tests {
+		job, ok := result.Workflow.Job(test.id)
+		if !ok {
+			t.Errorf("%s: job missing", test.id)
+			continue
+		}
+		if job.Retries != test.retries || !reflect.DeepEqual(job.RetryPolicy, test.policy) {
+			t.Errorf("%s retries = %d, policy = %#v", test.id, job.Retries, job.RetryPolicy)
 		}
 	}
 }

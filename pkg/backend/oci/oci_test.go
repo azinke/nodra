@@ -411,7 +411,7 @@ func TestLegacyRuntimeControlContextIsNotRecorded(t *testing.T) {
 	}
 }
 
-func TestExplicitRunnerRequiresImageAndProtectsRuntimeEnvironment(t *testing.T) {
+func TestExplicitRunnerRequiresImageAndProtectsRuntimeSecrets(t *testing.T) {
 	dir := t.TempDir()
 	fakeRuntime := filepath.Join(dir, "runtime")
 	if err := os.WriteFile(fakeRuntime, nil, 0o700); err != nil {
@@ -429,8 +429,8 @@ func TestExplicitRunnerRequiresImageAndProtectsRuntimeEnvironment(t *testing.T) 
 	job.Action.Image = "alpine"
 	job.Action.Env = map[string]string{"DOCKER_HOST": "tcp://example.test"}
 	diagnostics, err = backend.Check(context.Background(), job)
-	if err != nil || len(diagnostics) != 1 || diagnostics[0].Code != "oci.environment.runtime" {
-		t.Fatalf("runtime override: %#v %v", diagnostics, err)
+	if err != nil || len(diagnostics) != 0 {
+		t.Fatalf("container runtime variable: %#v %v", diagnostics, err)
 	}
 	job.Action.Env = nil
 	token, err := secret.NewValue([]byte("private-daemon"))
@@ -442,6 +442,121 @@ func TestExplicitRunnerRequiresImageAndProtectsRuntimeEnvironment(t *testing.T) 
 	}, engine.JobOutput{})
 	if !errors.Is(err, engine.ErrExecutionNotStarted) {
 		t.Fatalf("pre-launch rejection did not report that execution never started: %v", err)
+	}
+}
+
+func TestExplicitRunnerSeparatesContainerAndRuntimeEnvironments(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake OCI runtime uses a POSIX executable")
+	}
+	for _, hostCache := range []bool{false, true} {
+		t.Run(fmt.Sprintf("host-cache=%t", hostCache), func(t *testing.T) {
+			dir := t.TempDir()
+			trace := filepath.Join(dir, "calls")
+			fakeRuntime := filepath.Join(dir, "runtime")
+			script := fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' '---' >> %q
+printf 'client:%%s|%%s|%%s|%%s|%%s\n' "${HOME-unset}" "${XDG_CACHE_HOME-unset}" "${DOCKER_HOST-unset}" "${JOB_ONLY-unset}" "${TOKEN:+present}" >> %q
+printf 'arg:%%s\n' "$@" >> %q
+if [ "$1" = inspect ]; then printf '[{}]\n'; fi
+`, trace, trace, trace)
+			if err := os.WriteFile(fakeRuntime, []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			client := map[string]string{"HOME": "/host/home"}
+			cache := "unset"
+			if hostCache {
+				client["XDG_CACHE_HOME"] = "/host/cache"
+				cache = "/host/cache"
+			}
+			backend, err := New(&localBackend{}, Options{
+				Workspace: dir, Runtime: fakeRuntime, RequireImage: true,
+				Environment: map[string]string{"PATH": "/bin"}, RuntimeEnvironment: client,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			token, err := secret.NewValue([]byte("private-token"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			job := workflow.Job{
+				ID: "job",
+				Action: workflow.Command{Path: "sh", Image: "client", Env: map[string]string{
+					"HOME": "/container/home", "XDG_CACHE_HOME": "/container/cache",
+					"DOCKER_HOST": "job-host", "JOB_ONLY": "job-value", "EMPTY": "",
+				}},
+				Services: []workflow.Service{{
+					Image: "service", PullPolicy: []string{"always"},
+					Variables: map[string]string{"XDG_CACHE_HOME": "/service/cache", "DOCKER_HOST": "service-host"},
+				}},
+			}
+			if diagnostics, err := backend.Check(context.Background(), job); err != nil || len(diagnostics) != 0 {
+				t.Fatalf("check: %#v %v", diagnostics, err)
+			}
+			var recorded engine.ContainerRuntime
+			_, err = backend.Execute(context.Background(), engine.JobInvocation{
+				Job: job, Secrets: map[string]secret.Value{"TOKEN": token},
+				RecordContainerRuntime: func(value engine.ContainerRuntime) error {
+					recorded = value
+					return nil
+				},
+			}, engine.JobOutput{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !recorded.ContextUnknown || recorded.Environment["HOME"] != "/host/home" ||
+				recorded.Environment["DOCKER_HOST"] != "" || recorded.Environment["XDG_CACHE_HOME"] != client["XDG_CACHE_HOME"] {
+				t.Fatalf("recorded runtime context = %#v", recorded)
+			}
+			data, err := os.ReadFile(trace)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var jobCall, serviceCall string
+			for _, call := range strings.Split(string(data), "---\n") {
+				if call == "" {
+					continue
+				}
+				if !strings.HasPrefix(call, "client:/host/home|"+cache+"|unset|unset|") {
+					t.Errorf("job variables reached runtime: %s", call)
+				}
+				if strings.Contains(call, "arg:run\narg:--detach\n") {
+					serviceCall = call
+				}
+				if strings.Contains(call, "arg:run\narg:--rm\narg:--init\n") {
+					jobCall = call
+				}
+			}
+			for _, expected := range []string{
+				"arg:HOME=/container/home\n", "arg:XDG_CACHE_HOME=/container/cache\n",
+				"arg:DOCKER_HOST=job-host\n", "arg:JOB_ONLY=job-value\n", "arg:EMPTY=\n",
+				"arg:--env\narg:TOKEN\n",
+			} {
+				if !strings.Contains(jobCall, expected) {
+					t.Errorf("job call missing %q:\n%s", expected, jobCall)
+				}
+			}
+			for _, expected := range []string{"arg:HOME=/container/home\n", "arg:XDG_CACHE_HOME=/service/cache\n", "arg:DOCKER_HOST=service-host\n"} {
+				if !strings.Contains(serviceCall, expected) {
+					t.Errorf("service call missing %q:\n%s", expected, serviceCall)
+				}
+			}
+			if strings.Contains(serviceCall, "arg:TOKEN") || strings.Contains(string(data), "private-token") ||
+				!strings.Contains(serviceCall, "|unset|unset|\n") {
+				t.Fatalf("secret reached arguments or service: %s", data)
+			}
+			_, err = backend.Execute(context.Background(), engine.JobInvocation{
+				Job: job,
+				RecordContainerRuntime: func(value engine.ContainerRuntime) error {
+					recorded = value
+					return nil
+				},
+			}, engine.JobOutput{})
+			if err != nil || recorded.ContextUnknown {
+				t.Fatalf("job variables changed runtime context: %#v, %v", recorded, err)
+			}
+		})
 	}
 }
 

@@ -707,9 +707,16 @@ func lower(
 			retries := 0
 			var retry *workflow.RetryPolicy
 			if rawRetry, exists := resolvedJob["retry"]; exists {
-				retries, retry, err = retryPolicy(rawRetry)
+				var ignored []string
+				retries, retry, ignored, err = retryPolicy(rawRetry)
 				if err != nil {
 					return nil, []workflow.Diagnostic{metadata.jobDiagnostic("gitlab.retry.invalid", jobID, "retry", err)}
+				}
+				for _, reason := range ignored {
+					item := metadata.jobDiagnostic("gitlab.retry.ignored", jobID, "retry",
+						fmt.Errorf("retry:when %q is unsupported and will not trigger retries locally", reason))
+					item.Severity = workflow.SeverityWarning
+					metadata.warnings = append(metadata.warnings, item)
 				}
 			}
 			timeout, err := timeoutValue(resolvedJob["timeout"])

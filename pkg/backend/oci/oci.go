@@ -330,7 +330,7 @@ func (backend *Backend) check(ctx context.Context, job workflow.Job, workspace s
 			add("oci.services.environment", fmt.Sprintf("service %d: %s", index+1, err))
 		}
 		for name := range service.Variables {
-			if runtimeControlVariable(name) {
+			if !backend.requireImage && runtimeControlVariable(name) {
 				add("oci.services.environment", fmt.Sprintf("service %d cannot override OCI runtime variable %q; set it at job level", index+1, name))
 				break
 			}
@@ -365,9 +365,6 @@ func (backend *Backend) check(ctx context.Context, job workflow.Job, workspace s
 	jobEnvironment := cloneEnvironment(backend.environment)
 	for key, value := range job.Action.Env {
 		setEnvironment(jobEnvironment, key, value)
-		if backend.requireImage && runtimeControlVariable(key) {
-			add("oci.environment.runtime", fmt.Sprintf("OCI runner jobs cannot override runtime control variable %q", key))
-		}
 	}
 	if err := validateEnvironment(jobEnvironment); err != nil {
 		add("oci.environment.invalid", err.Error())
@@ -459,19 +456,27 @@ func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvoca
 	}
 	for key, value := range job.Action.Env {
 		setEnvironment(environment, key, value)
-		forwarded[key] = true
+		setForwarded(forwarded, key)
 	}
+	secretEnvironment := make(map[string]string, len(invocation.Secrets))
 	for key, value := range invocation.Secrets {
 		if (backend.requireImage || len(job.Services) > 0) && runtimeControlVariable(key) {
 			return engine.JobResult{}, fmt.Errorf("job cannot bind a secret to OCI runtime variable %q", key)
 		}
-		setEnvironment(environment, key, string(value.Reveal()))
-		forwarded[key] = true
+		revealed := string(value.Reveal())
+		setEnvironment(environment, key, revealed)
+		setEnvironment(secretEnvironment, key, revealed)
+		setForwarded(forwarded, key)
 	}
 	if err := validateEnvironment(environment); err != nil {
 		return engine.JobResult{}, fmt.Errorf("invalid OCI job environment: %w", err)
 	}
-	clientEnvironment := backend.clientEnvironment(environment)
+	clientEnvironment := backend.jobClientEnvironment(environment)
+	if backend.requireImage {
+		for key, value := range secretEnvironment {
+			setEnvironment(clientEnvironment, key, value)
+		}
+	}
 	runtimeEnvironment := environmentList(clientEnvironment)
 	if invocation.RecordContainerRuntime != nil {
 		runtimeContext := cloneEnvironment(backend.runtimeEnv)
@@ -493,11 +498,7 @@ func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvoca
 			return engine.JobResult{}, fmt.Errorf("record OCI runtime for cleanup: %w", err)
 		}
 	}
-	variables := make([]string, 0, len(forwarded))
-	for name := range forwarded {
-		variables = append(variables, name)
-	}
-	sort.Strings(variables)
+	variables := containerEnvironmentArguments(environment, forwarded, secretEnvironment, backend.requireImage)
 
 	runContext := ctx
 	cancel := func() {}
@@ -787,6 +788,17 @@ func setEnvironment(environment map[string]string, name, value string) {
 	environment[name] = value
 }
 
+func setForwarded(forwarded map[string]bool, name string) {
+	if runtime.GOOS == "windows" {
+		for existing := range forwarded {
+			if strings.EqualFold(existing, name) {
+				delete(forwarded, existing)
+			}
+		}
+	}
+	forwarded[name] = true
+}
+
 func cloneEnvironment(environment map[string]string) map[string]string {
 	copy := make(map[string]string, len(environment))
 	for key, value := range environment {
@@ -801,6 +813,28 @@ func (backend *Backend) clientEnvironment(environment map[string]string) map[str
 		setEnvironment(client, name, value)
 	}
 	return client
+}
+
+func (backend *Backend) jobClientEnvironment(environment map[string]string) map[string]string {
+	if backend.requireImage {
+		return backend.clientEnvironment(backend.environment)
+	}
+	return backend.clientEnvironment(environment)
+}
+
+func containerEnvironmentArguments(environment map[string]string, forwarded map[string]bool, secrets map[string]string, explicit bool) []string {
+	names := make([]string, 0, len(forwarded))
+	for name := range forwarded {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for index, name := range names {
+		if _, secret := lookupEnvironment(secrets, name); explicit && !secret {
+			value, _ := lookupEnvironment(environment, name)
+			names[index] = name + "=" + value
+		}
+	}
+	return names
 }
 
 func runtimeContextVariable(name string) bool {

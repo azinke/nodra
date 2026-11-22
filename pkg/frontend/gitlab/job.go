@@ -175,9 +175,9 @@ func imageValue(value any, environment map[string]string) (string, []string, err
 	return name, entrypoint, nil
 }
 
-func retryPolicy(value any) (int, *workflow.RetryPolicy, error) {
+func retryPolicy(value any) (int, *workflow.RetryPolicy, []string, error) {
 	if value == nil {
-		return 0, nil, errors.New("retry must not be null")
+		return 0, nil, nil, errors.New("retry must not be null")
 	}
 	maximum := value
 	var reasons []string
@@ -186,17 +186,22 @@ func retryPolicy(value any) (int, *workflow.RetryPolicy, error) {
 	if mapping := configMap(value); mapping != nil {
 		for key := range mapping {
 			if !hasKey(set("max", "when", "exit_codes"), key) {
-				return 0, nil, fmt.Errorf("retry keyword %q is not supported", key)
+				return 0, nil, nil, fmt.Errorf("retry keyword %q is not supported", key)
 			}
 		}
 		if rawReasons, exists := mapping["when"]; exists {
 			hasWhen = true
 			list, err := stringList(rawReasons, "retry:when")
 			if err != nil {
-				return 0, nil, err
+				return 0, nil, nil, err
 			}
 			if len(list) == 0 {
-				return 0, nil, errors.New("retry:when must contain at least one failure type")
+				return 0, nil, nil, errors.New("retry:when must contain at least one failure type")
+			}
+			for _, reason := range list {
+				if strings.TrimSpace(reason) == "" {
+					return 0, nil, nil, errors.New("retry:when failure types must not be blank")
+				}
 			}
 			reasons = list
 		}
@@ -205,7 +210,7 @@ func retryPolicy(value any) (int, *workflow.RetryPolicy, error) {
 			var err error
 			codes, err = integerCodes(rawCodes, "retry:exit_codes")
 			if err != nil {
-				return 0, nil, err
+				return 0, nil, nil, err
 			}
 		}
 		rawMaximum, exists := mapping["max"]
@@ -216,10 +221,10 @@ func retryPolicy(value any) (int, *workflow.RetryPolicy, error) {
 	}
 	count, ok := integerValue(maximum)
 	if !ok || count < 0 || count > 2 {
-		return 0, nil, errors.New("retry must be an integer or mapping with max from 0 to 2")
+		return 0, nil, nil, errors.New("retry must be an integer or mapping with max from 0 to 2")
 	}
 	if count == 0 && !hasWhen && !hasExitCodes {
-		return 0, nil, nil
+		return 0, nil, nil, nil
 	}
 
 	if !hasWhen && !hasExitCodes {
@@ -227,6 +232,8 @@ func retryPolicy(value any) (int, *workflow.RetryPolicy, error) {
 	}
 	policy := &workflow.RetryPolicy{ExitCodes: codes}
 	seen := make(map[workflow.FailureKind]bool, len(reasons)+2)
+	var ignored []string
+	seenIgnored := make(map[string]bool)
 	for _, reason := range reasons {
 		switch reason {
 		case "always":
@@ -252,16 +259,22 @@ func retryPolicy(value any) (int, *workflow.RetryPolicy, error) {
 				seen[workflow.FailureRunnerSystem] = true
 			}
 		default:
-			return 0, nil, fmt.Errorf("retry:when %q requires hosted runner failure information not available to local backends", reason)
+			if !seenIgnored[reason] {
+				ignored = append(ignored, reason)
+				seenIgnored[reason] = true
+			}
 		}
 	}
 	if count == 0 {
-		return 0, nil, nil
+		return 0, nil, ignored, nil
 	}
 	if len(policy.When) == 0 && len(policy.ExitCodes) == 0 {
-		return 0, nil, errors.New("retry requires at least one retry selector")
+		if len(ignored) > 0 {
+			return 0, nil, ignored, nil
+		}
+		return 0, nil, nil, errors.New("retry requires at least one retry selector")
 	}
-	return count, policy, nil
+	return count, policy, ignored, nil
 }
 
 func integerCodes(value any, field string) ([]int, error) {

@@ -377,8 +377,11 @@ accounting require cooperative jobs; detached processes can outlive their lease.
 A matching job from an allowed workflow can use all of the profile's access;
 the workflow-path allowlist does not make its contents trustworthy. Only load
 trusted workflows and images on runners with host mounts, devices, or privileged
-access. For explicit OCI runners, job variables and secret destinations cannot
-override OCI-client control variables such as `PATH`, `HOME`, or `DOCKER_*`.
+access. Explicit OCI runners pass non-secret job and service variables as OCI
+command arguments, separate from the host runtime environment. These values
+may therefore be visible to other host processes; use secret bindings for
+secrets. Secret destinations cannot use OCI-client control names such as
+`PATH`, `HOME`, or `DOCKER_*`.
 Legacy `backend: local` profiles retain automatic GitLab image/host behavior and
 cannot be combined with the new executor or resource options.
 
@@ -639,8 +642,9 @@ environment variables are passed to services, with service-specific variables ta
 precedence; approved secret bindings
 are passed only to the job container. Service-specific overrides and secret bindings on
 service jobs cannot set OCI-client control variables (such as `PATH`, `HOME`, `DOCKER_*`,
-`CONTAINER_*`, or `XDG_*`). Explicit OCI profiles also reject these variables in the
-job environment and secret destinations. Services
+`CONTAINER_*`, or `XDG_*`) when using the legacy backend. Explicit OCI profiles
+allow job and service variables with these names, but still reject them as secret
+destinations. Services
 require a job image and cannot be combined with inline steps or pre-source hooks.
 The CLI performs bounded TCP readiness checks when a verified local Linux
 network namespace is available; unsupported access and timeouts warn rather

@@ -276,9 +276,12 @@ steps or pre-source hooks; the local backend does not run services. The job and
 services share a network and the `/workspace` mount, and services can reach the
 job as `build`. The runtime passes the job's non-secret environment plus each
 service's overrides; secret-provider bindings are not forwarded, and references
-to those bindings in service values are rejected. Service-specific variables
-and secret-binding destinations on service jobs cannot use OCI-client control
-names (case-insensitive): `PATH`, `HOME`, `TMPDIR`, `HTTP++_++PROXY`,
+to those bindings in service values are rejected. Explicit OCI profiles pass
+non-secret job and service variables in OCI command arguments, which may be
+visible to other host processes. Secret-binding destinations cannot use
+OCI-client control names. With the legacy backend, service-specific variables
+and secret-binding destinations on service jobs cannot use those names
+(case-insensitive): `PATH`, `HOME`, `TMPDIR`, `HTTP++_++PROXY`,
 `HTTPS++_++PROXY`, `ALL++_++PROXY`, `NO++_++PROXY`,
 `REGISTRY++_++AUTH++_++FILE`, `STORAGE++_++DRIVER`,
 `STORAGE++_++OPTS`, or names beginning `DOCKER++_++`, `CONTAINER++_++`,
@@ -326,7 +329,7 @@ as jobs; executable jobs must still use supported keywords after inheritance.
 |Local capabilities |Routing, selection, inline steps, child runs, hooks, secrets and coverage below.
 |Local capabilities (opt-in) |Pages deployment with `--pages`, served by `nod pages serve`.
 |Service-gated |Release publication, identity issuance/federation, DAST and external secrets.
-|Unsupported |Component contexts, `run`-step inputs, other custom YAML tags and hosted-only retry categories.
+|Unsupported |Component contexts, `run`-step inputs and other custom YAML tags.
 |===
 
 The root `retry` and `timeout` keywords, `default:variables`, and rule
@@ -495,8 +498,10 @@ runner system failures (such as artifact transfer or Pages deployment
 failures). It does not cover all GitLab-hosted runner failures, and backend
 infrastructure errors are not retried. `stuck++_++or++_++timeout++_++failure`
 retries local action timeouts; hosted jobs stuck waiting for a runner have no
-local equivalent. Other GitLab failure reasons requiring hosted runner state
-are diagnosed as unsupported.
+local equivalent. Unsupported or unrecognized `retry:when` reasons, such as
+`runner++_++interrupted`, `api++_++failure`, and `scheduler++_++failure`, are
+ignored with a warning. If they are the only selectors, no retries occur;
+other selectors still apply. Malformed retry configuration remains an error.
 
 Manual jobs are not auto-approved and commands do not prompt. The
 `manual++_++confirmation` message is display metadata shown in text plan/status
