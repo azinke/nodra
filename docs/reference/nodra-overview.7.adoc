@@ -44,6 +44,110 @@ Non-goals for the initial release:
 * Dynamic Go plugins, a DI container, or an arbitrary expression-language framework.
 * Sandboxing untrusted code with the local process backend.
 
+=== Current boundaries
+
+Nodra is a local workflow runner, not a GitLab Runner replacement or a hosted
+GitLab instance. It accepts neutral JSON workflows and a bounded subset of
+GitLab CI YAML; it does not have a GitHub Actions frontend (yet). GitLab keyword
+recognition is not a guarantee of equivalent execution. The detailed feature
+and limitation reference is xref:nodra-frontends.7.adoc[NODRA-FRONTENDS(7)].
+
+The GitLab frontend derives local Git, pipeline and job context where available,
+but does not recreate hosted project, runner, merge-request or token context.
+In particular, local pipeline IDs are not GitLab pipeline IDs, and registry
+addresses and credentials are not automatically supplied. Undefined variables
+can change rule selection or image names without an unsupported-keyword error.
+Review the local plan and explicitly supply the context needed by the pipeline.
+The registry options and their security limits are documented in
+xref:nodra-frontends.7.adoc[NODRA-FRONTENDS(7)].
+
+Local inline steps and child pipelines are supported, but referenced GitLab
+steps and step inputs are not. GitLab release publication, identity issuance,
+DAST configuration and external secret providers require service adapters.
+Local Pages and environment state are not GitLab-hosted deployments. Reports
+other than dotenv are stored as files and metadata, not rendered as GitLab
+widgets; cache keys based on files hash content rather than GitLab's latest
+commits. Service readiness is a best-effort TCP probe, not an application health
+guarantee. See xref:nodra-frontends.7.adoc[NODRA-FRONTENDS(7)] for the supported
+forms and specific restrictions.
+
+Commands run with the user's permissions. OCI containers have a writable
+workspace and network access and are not a security sandbox. Runner tags are
+routing labels, not authorization. A job granted a secret can disclose it;
+redaction is best effort. Only run trusted workflows, review the plan before
+execution, and use appropriately scoped credentials and destinations. `CI` is
+set and local Git context normally selects a `push` pipeline, so publication or
+deployment jobs may be eligible locally. `validate` and `plan` do not execute
+jobs or resolve secrets, but can fetch declared sources unless `--offline` is
+used. See xref:nodra-engine.7.adoc[NODRA-ENGINE(7)] and
+xref:nodra-secrets.7.adoc[NODRA-SECRETS(7)].
+
+The automated CI matrix currently tests Linux; macOS and Windows test jobs are
+disabled while failures are investigated. This is a validation boundary, not a
+claim that every feature works or fails on other platforms. Source installation
+and local builds are documented; automated release artifacts, checksums and
+signatures are not currently provided by the repository's CI.
+
+=== Roadmap
+
+The roadmap outlines areas for extending support within the scope above.
+Hosted integrations require explicit designs.
+
+Compatibility and verification::
+Publish a target GitLab version and maintain a supported, partial, unsupported
+and service-gated feature matrix. Compare representative real pipelines against
+that target, including include and rule phases, variable precedence, job
+selection, artifacts, caches, retries and diagnostics. A pinned editor schema
+and passing unit tests alone do not establish behavioral parity. Expand support
+only with conformance fixtures and explicit handling of unsupported behavior.
+Other CI dialects, such as GitHub Actions, would need separate frontends and
+compatibility contracts rather than being treated as GitLab YAML.
+
+Pipeline context::
+Improve visibility of missing context and its effect on rules and image
+selection. Consider explicit, trusted project profiles and an opt-in GitLab
+context adapter for verified project, server and merge-request metadata. Define
+availability phases, precedence, offline behavior and errors; do not infer
+registry endpoints from Git remotes or fabricate hosted identities, numeric
+pipeline identifiers or job tokens.
+
+Registry and image workflows::
+Test explicit non-secret registry metadata, per-job secret grants, private
+image pulls and script-driven builds and pushes against a disposable registry.
+Consider a trusted registry profile with separate credential
+references and an optional GitLab metadata adapter. Evaluate host tools,
+socket access, rootless or remote builders, and service-based builders with
+explicit capabilities and security controls; none should silently grant host
+daemon access or privileges.
+
+Referenced steps::
+Design a step runner for supported predefined and remote steps, including
+versioned resolution, inputs and outputs, job-context expressions, artifact
+transfer, credentials, trust and offline behavior. Until those contracts exist,
+referenced steps remain capability-gated.
+
+Hosted integrations::
+Evaluate opt-in adapters for release publication, deployment records, identity
+and federation, external secret providers, and DAST. Each needs actual provider
+authority, scoped credentials, explicit side effects and failure handling;
+local files or locally generated tokens must not be presented as hosted results.
+Broader report processing and cross-pipeline integrations likewise require
+documented provider-specific contracts.
+
+Execution and platforms::
+Restore and validate macOS and Windows CI, and test real OCI runtimes, private
+pulls, service readiness, cancellation and cleanup across the platforms and
+configurations claimed as supported. Preserve the distinction between local
+runner routing and isolation; stronger isolation or remote execution requires
+its own backend and trust model.
+
+Release and distribution::
+Decide the license, supported platform and version policy, release notes and
+distribution channels. If distributing binaries, add reproducible release
+builds, installation verification and an integrity/signing policy appropriate
+to the chosen channels. Keep source installation and the public Go API's
+compatibility policy documented.
+
 === Architecture and terminology
 
 Use a ports-and-adapters architecture with three explicit boundaries:
@@ -72,7 +176,8 @@ flowchart TD
     Plan --> Run[Scheduling and lifecycle]
     Run --> Port[Execution backend port]
     Port --> Local[Local process backend]
-    Port -. future .-> Container[Container or remote backend]
+    Port --> Container[OCI backend]
+    Port -. future .-> Remote[Remote backend]
     CLI --> Keyring[OS-keyring adapter]
     CLI --> Env[Explicit environment secret adapter]
     Keyring --> Secrets[Secret resolver port]

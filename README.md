@@ -81,6 +81,7 @@ you trust.
 ## Next steps
 
 - [CLI overview and command reference](docs/reference/nodra-cli.1.adoc)
+- [Current scope and roadmap](docs/reference/nodra-overview.7.adoc)
 - [Workflow formats and GitLab CI support](docs/reference/nodra-frontends.7.adoc)
 - [Configuration options](docs/reference/nodra-config.5.adoc)
 - [Execution model and security notes](docs/reference/nodra-engine.7.adoc)

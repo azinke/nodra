@@ -468,9 +468,12 @@ references and legacy `only`/`except` refs, the same configuration can select di
 jobs depending on the checkout. `--ref` fixes the ref but still reads its local commit;
 pass the needed variables with `--env`, or disable derivation with `--no-git-context`,
 for selection that does not depend on the checkout.
-Hosted merge-request metadata, runner, server, and token variables still require
-`--env`. `--mr` derives local MR branch context; explicitly mapped projects
-derive project names and their own checkout context.
+Hosted merge-request metadata and runner and server variables require explicit
+context such as `--env`. `--mr` derives local MR branch context; explicitly
+mapped projects derive project names and their own checkout context. Hosted
+tokens are not generated; use an explicit secret binding rather than `--env`
+for credentials. See <<registry-context-and-image-publication>> for registry
+variables and an example.
 
 The frontend rejects unsupported include rule keys and input forms.
 Hosted interactive manual gates and GitLab-hosted execution services are not
@@ -588,6 +591,81 @@ no implicit approvals or ordinary-command prompts. Unapproved blocking manual
 jobs make the result incomplete; optional manual jobs remain allowed failures.
 Concurrency zero uses the available processor count; negative values are invalid.
 Timeouts accept values such as `30s` or `5m`; zero disables the timeout.
+
+=== Registry context and image publication
+
+Nodra does not automatically provide `CI++_++REGISTRY`,
+`CI++_++REGISTRY++_++IMAGE`, `CI++_++REGISTRY++_++USER`,
+`CI++_++REGISTRY++_++PASSWORD`, `CI++_++JOB++_++TOKEN` or
+`CI++_++PIPELINE++_++IID`. In GitLab, registry values depend on the instance
+and project configuration, and the registry password and job token are
+job-scoped credentials issued by GitLab. Nodra cannot create those credentials
+or infer a registry address reliably from a Git remote.
+
+For local runs, supply non-secret values in YAML or with repeatable
+`--env NAME=VALUE` flags. For example, `CI++_++REGISTRY` is a host with an
+optional port and `CI++_++REGISTRY++_++IMAGE` includes that host and the image
+repository path. Do not put credentials in YAML or `--env`: these are
+non-secret channels. Use a scoped registry credential and an explicit per-job
+secret grant instead. For example, adapt a GitLab job with the Nodra-specific
+`secrets:nodra` extension:
+
+[source,yaml]
+----
+publish:
+  secrets:
+    CI_REGISTRY_PASSWORD:
+      nodra: registry-password
+      file: false
+  script:
+    - printf '%s' "$CI_REGISTRY_PASSWORD" | docker login "$CI_REGISTRY" --username "$CI_REGISTRY_USER" --password-stdin
+    - docker build -t "$CI_REGISTRY_IMAGE:local" .
+    - docker push "$CI_REGISTRY_IMAGE:local"
+----
+
+With `REGISTRY++_++PASSWORD` set securely in the invoking environment, and a
+usable Docker client and daemon in the job environment:
+
+[source,sh]
+----
+nod run --frontend gitlab --file .gitlab-ci.yml \
+  --env CI_REGISTRY=registry.example.com \
+  --env CI_REGISTRY_IMAGE=registry.example.com/group/project \
+  --env CI_REGISTRY_USER=my-user \
+  --secret-provider env \
+  --secret-env default/registry-password=REGISTRY_PASSWORD \
+  --secret-grant publish/registry-password=default/registry-password \
+  publish
+----
+
+This example pushes an image: use a disposable destination when testing. The
+secret mapping reads the value only for the approved job, not from a command
+argument. Docker login can persist credentials in its client configuration or
+credential helper; the secret provider does not clean those files. Use a
+scoped, expiring credential and manage the client's credential storage
+separately. The YAML extension is not a GitLab hosted secret provider; an
+existing pipeline needs a local adaptation. Secrets are resolved immediately
+before execution, so they cannot supply load-time rules or image selection.
+For keyring and environment-provider configuration, see
+xref:nodra-secrets.7.adoc[NODRA-SECRETS(7)].
+
+Running a job in an image does not itself provide a builder or Docker daemon.
+Host tools, a builder in the job image, a remote builder, or an explicitly
+configured socket or service are different operational choices. An explicit
+shell runner rejects image-backed jobs. Socket access can grant control over
+the host daemon; a job's privileged setting, mounts and devices are not
+inherited by its services, so a GitLab privileged Docker-in-Docker setup is not
+automatically reproduced. Configure the OCI runtime's own registry
+authentication separately for private job-image pulls, which happen before
+job secrets are injected. Services do not receive approved job secrets. See
+xref:nodra-engine.7.adoc[NODRA-ENGINE(7)] for runner configuration and trust
+boundaries.
+
+Inspect `nod plan` with the intended non-secret context before running. Missing
+variables can cause rules to select different jobs or change an image name
+without an error; a successful local run is not proof of GitLab equivalence.
+Referenced GitLab `run` steps still require a step runner even when all registry
+variables are supplied.
 
 == SEE ALSO
 
