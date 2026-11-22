@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -182,6 +183,210 @@ func TestViewerRoutesJobKeysOnlyOutsideFullOutput(t *testing.T) {
 	viewerKeys(v, "\x1b[B\r\x1bOQ\x1b[A\r\x1bOQ\x1b[H\n")
 	if got := strings.Join(keys, "|"); got != "\x1b[B|\r|\x1b[H|\n" {
 		t.Fatalf("job navigation keys = %q", got)
+	}
+}
+
+func TestViewerClearsShellNoticeOnCloseAndReopen(t *testing.T) {
+	for name, keys := range map[string]string{
+		"F2": "\x1bOQ", "q": "q", "escape followed by key": "\x1bx",
+	} {
+		t.Run(name, func(t *testing.T) {
+			v := &logViewer{active: true, notice: "old error"}
+			viewerKeys(v, keys)
+			if v.active || v.notice != "" {
+				t.Fatalf("after close: active=%v notice=%q", v.active, v.notice)
+			}
+			viewerKeys(v, "\x1bOQ")
+			if !v.active || v.notice != "" {
+				t.Fatalf("after reopen: active=%v notice=%q", v.active, v.notice)
+			}
+		})
+	}
+}
+
+func TestViewerShellNoticeWithoutJobOutput(t *testing.T) {
+	for _, name := range []string{"job", ""} {
+		for _, height := range []int{1, 2, 5} {
+			v := testLogViewer(t)
+			v.jobSource = func() (string, string) { return "missing", name }
+			v.notice = "Shell error: attach failed\x1b[31m"
+			lines, err := v.Lines(80, height)
+			if err != nil {
+				t.Fatal(err)
+			}
+			text := strings.Join(lines, "\n")
+			if !strings.Contains(text, "Shell error: attach failed") || strings.Contains(text, "\x1b") {
+				t.Fatalf("name %q height %d: error not safely visible: %q", name, height, text)
+			}
+			if len(lines) > height {
+				t.Fatalf("height %d: got %d lines", height, len(lines))
+			}
+		}
+	}
+}
+
+func TestUngroupedShellSelectionMarkersIncludeChildRows(t *testing.T) {
+	child := &engine.PlanSnapshot{Jobs: []engine.JobSnapshot{{ID: "child"}}}
+	graph := graphForPlan(engine.PlanSnapshot{Jobs: []engine.JobSnapshot{
+		{ID: "trigger", Child: child},
+		{ID: "last"},
+	}})
+	graph.runID = "root"
+	graph.jobs["trigger"].child.runID = "child-run"
+	reporter := &Reporter{
+		graph: graph, viewer: &logViewer{},
+		options: Options{WindowLines: 12},
+		shellHandler: func(context.Context, engine.JobIdentity) error {
+			return nil
+		},
+	}
+	jobs := []*graphJob{graph.jobs["trigger"], graph.jobs["trigger"].child.jobs["child"], graph.jobs["last"]}
+	for cursor, want := range jobs {
+		graph.cursor, graph.browsing = cursor, true
+		lines := graph.runLines(reporter, false)
+		if len(lines) != len(jobs) {
+			t.Fatalf("lines = %q", lines)
+		}
+		for row, line := range lines {
+			if strings.HasPrefix(line, "> ") != (row == cursor) {
+				t.Fatalf("cursor %d: incorrect marker on row %d: %q", cursor, row, lines)
+			}
+		}
+		if selected := graph.selectedJob(); selected != want {
+			t.Fatalf("cursor %d: selected %#v, want %#v", cursor, selected, want)
+		}
+	}
+}
+
+func TestShellRejectsNonRunningAndTriggerRows(t *testing.T) {
+	child := &engine.PlanSnapshot{Jobs: []engine.JobSnapshot{{ID: "child"}}}
+	graph := graphForPlan(engine.PlanSnapshot{Jobs: []engine.JobSnapshot{
+		{ID: "trigger", Group: &workflow.Group{Name: "stage"}, Child: child},
+		{ID: "deferred", Group: &workflow.Group{Name: "stage"}, Deferred: true},
+		{ID: "pending", Group: &workflow.Group{Name: "stage"}},
+		{ID: "finished", Group: &workflow.Group{Name: "stage"}},
+	}})
+	graph.runID = "run"
+	for _, id := range []string{"trigger", "deferred"} {
+		graph.jobs[id].status = string(engine.StatusRunning)
+		graph.jobs[id].attempt = 1
+	}
+	graph.jobs["finished"].status = string(engine.StatusSuccess)
+	graph.jobs["finished"].attempt = 1
+	called := make(chan struct{}, 1)
+	reporter := &Reporter{
+		graph: graph, viewer: &logViewer{notice: "previous shell failure"},
+		shellHandler: func(context.Context, engine.JobIdentity) error {
+			called <- struct{}{}
+			return nil
+		},
+	}
+	for cursor := 0; cursor < graph.groupRowCount(true); cursor++ {
+		graph.cursor = cursor
+		reporter.startShell()
+		if reporter.shellDone != nil {
+			t.Fatalf("shell started for row %d", cursor)
+		}
+		if reporter.viewer.notice != "previous shell failure" {
+			t.Fatalf("invalid row %d erased shell error", cursor)
+		}
+	}
+	select {
+	case <-called:
+		t.Fatal("shell handler was called for an invalid row")
+	default:
+	}
+}
+
+func TestShellResolvesOpenLogTargetAfterGraphReplacement(t *testing.T) {
+	for _, grouped := range []bool{false, true} {
+		for _, change := range []string{"replace-child", "retry-child", "remove-job", "replace-plan"} {
+			t.Run(fmt.Sprintf("grouped=%v/%s", grouped, change), func(t *testing.T) {
+				v := testLogViewer(t)
+				reporter := &Reporter{viewer: v, format: "text", options: Options{Stderr: io.Discard}}
+				var group *workflow.Group
+				if grouped {
+					group = &workflow.Group{Name: "stage"}
+				}
+				plan := graphPlan(t, workflow.Job{ID: "trigger", Group: group})
+				if err := reporter.SetPlan(plan); err != nil {
+					t.Fatal(err)
+				}
+				childPlan := engine.PlanSnapshot{Jobs: []engine.JobSnapshot{{ID: "job"}}}
+				reporter.graph.update(engine.Event{Type: engine.EventRunStarted, RunID: "root"})
+				reporter.graph.update(engine.Event{
+					Type: engine.EventRunStarted, RunID: "child", ParentRunID: "root",
+					ParentJobID: "trigger", Plan: &childPlan,
+				})
+				reporter.graph.update(engine.Event{
+					Type: engine.EventJobStarted, RunID: "child", ParentRunID: "root",
+					ParentJobID: "trigger", JobID: "job", Attempt: 1,
+				})
+				reporter.graph.cursor = 1
+				if grouped {
+					reporter.graph.cursor = 2
+				}
+				viewerKeys(v, "\x1bOQ")
+				v.notice = "previous shell failure"
+				childRun := "child"
+				switch change {
+				case "retry-child":
+					childRun = "retry"
+				case "remove-job":
+					childPlan.Jobs = []engine.JobSnapshot{{ID: "other"}}
+				case "replace-plan":
+					if err := reporter.SetPlan(plan); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if change != "replace-plan" {
+					reporter.graph.update(engine.Event{
+						Type: engine.EventRunStarted, RunID: childRun, ParentRunID: "root",
+						ParentJobID: "trigger", Plan: &childPlan,
+					})
+					reporter.graph.update(engine.Event{
+						Type: engine.EventJobStarted, RunID: childRun, ParentRunID: "root",
+						ParentJobID: "trigger", JobID: "job", Attempt: 3,
+					})
+				}
+				if grouped && change != "replace-plan" {
+					key, name := v.jobSource()
+					if key != logKey("child", "job") || name != "job" {
+						t.Fatalf("displayed log identity changed: %q, %q", key, name)
+					}
+				}
+				called := make(chan engine.JobIdentity, 1)
+				reporter.shellHandler = func(_ context.Context, identity engine.JobIdentity) error {
+					called <- identity
+					return nil
+				}
+				reporter.mu.Lock()
+				reporter.startShell()
+				done := reporter.shellDone
+				notice := v.notice
+				reporter.mu.Unlock()
+				if change != "replace-child" {
+					if done != nil || notice != "previous shell failure" {
+						t.Fatalf("missing target started shell or cleared notice: done=%v notice=%q", done, notice)
+					}
+					return
+				}
+				if done == nil {
+					t.Fatal("replacement job was not resolved")
+				}
+				select {
+				case <-done:
+				case <-time.After(3 * time.Second):
+					t.Fatal("shell did not complete")
+				}
+				if identity := <-called; identity != (engine.JobIdentity{RunID: "child", JobID: "job", Attempt: 3}) {
+					t.Fatalf("shell used stale target: %#v", identity)
+				}
+				if notice != "" {
+					t.Fatalf("started shell retained error: %q", notice)
+				}
+			})
+		}
 	}
 }
 

@@ -439,3 +439,415 @@ func TestReporterStageGroupsPTYNavigation(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestReporterShellHandoff(t *testing.T) {
+	for _, grouped := range []bool{false, true} {
+		t.Run(fmt.Sprintf("grouped=%v", grouped), func(t *testing.T) {
+			master, slave := viewerPTY(t)
+			before, err := unix.IoctlGetTermios(int(slave.Fd()), unix.TCGETS)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stderr := &sizedWriter{file: slave}
+			reporter, err := New(Options{Stdin: slave, Stderr: stderr, Terminal: true, NoColor: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reporter.Close()
+			group := (*workflow.Group)(nil)
+			if grouped {
+				group = &workflow.Group{Name: "stage"}
+			}
+			child := &engine.PlanSnapshot{Jobs: []engine.JobSnapshot{{ID: "same"}}}
+			plan := engine.PlanSnapshot{Jobs: []engine.JobSnapshot{
+				{ID: "trigger", Group: group, Child: child},
+				{ID: "same", Group: group},
+			}}
+			reporter.mu.Lock()
+			reporter.graph = graphForPlan(plan)
+			reporter.viewer.onKey = reporter.graph.navigate
+			reporter.mu.Unlock()
+			ctx := context.Background()
+			for _, event := range []engine.Event{
+				{Type: engine.EventRunStarted, RunID: "root"},
+				{Type: engine.EventJobStarted, RunID: "root", JobID: "trigger", Attempt: 1},
+				{Type: engine.EventRunStarted, RunID: "child", ParentRunID: "root", ParentJobID: "trigger"},
+				{Type: engine.EventJobStarted, RunID: "child", ParentRunID: "root", ParentJobID: "trigger", JobID: "same", Attempt: 2},
+			} {
+				if err := reporter.Emit(ctx, event); err != nil {
+					t.Fatal(err)
+				}
+			}
+			started := make(chan engine.JobIdentity, 1)
+			input := make(chan string, 1)
+			release := make(chan struct{})
+			reporter.SetShellHandler(func(ctx context.Context, id engine.JobIdentity) error {
+				state, err := unix.IoctlGetTermios(int(slave.Fd()), unix.TCGETS)
+				if err != nil || !reflect.DeepEqual(before, state) {
+					input <- fmt.Sprintf("bad terminal state: %v", err)
+					return nil
+				}
+				started <- id
+				buf := make([]byte, 32)
+				n, err := slave.Read(buf)
+				if err != nil {
+					input <- err.Error()
+				} else {
+					input <- string(buf[:n])
+				}
+				select {
+				case <-release:
+				case <-ctx.Done():
+				}
+				return errors.New("attach failed\x1b[31m")
+			})
+			// Home, then navigate to the child before F3, followed immediately
+			// by shell input in the same terminal write.
+			keys := "\x1b[H\x1b[B\x1bORhello\n"
+			if grouped {
+				keys = "\x1b[H\x1b[B\x1b[B\x1b[13~hello\n"
+			}
+			if _, err := master.Write([]byte(keys)); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case id := <-started:
+				if want := (engine.JobIdentity{RunID: "child", JobID: "same", Attempt: 2}); id != want {
+					t.Fatalf("identity = %#v, want %#v", id, want)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("shell did not start")
+			}
+			select {
+			case got := <-input:
+				if got != "hello\n" {
+					t.Fatalf("shell input = %q", got)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("shell input was consumed by viewer")
+			}
+			reporter.mu.Lock()
+			beforeOutput := stderr.String()
+			reporter.mu.Unlock()
+			out, err := reporter.Output(ctx, engine.JobIdentity{RunID: "child", JobID: "same", Attempt: 2})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := io.WriteString(out.Stdout, "job output\n"); err != nil {
+				t.Fatal(err)
+			}
+			if err := reporter.Emit(ctx, engine.Event{Type: engine.EventJobAttemptFinished, RunID: "child", ParentRunID: "root", ParentJobID: "trigger", JobID: "same", Attempt: 2, Status: engine.StatusSuccess}); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(250 * time.Millisecond)
+			reporter.mu.Lock()
+			duringOutput := stderr.String()
+			reporter.mu.Unlock()
+			if beforeOutput != duringOutput {
+				t.Fatal("reporter wrote to terminal during shell")
+			}
+			close(release)
+			deadline := time.Now().Add(3 * time.Second)
+			for {
+				reporter.mu.Lock()
+				done, text := reporter.shellDone == nil, stderr.String()
+				reporter.mu.Unlock()
+				if done {
+					if !strings.Contains(text, "attach failed") || strings.Contains(text, "\x1b[31m") {
+						t.Fatalf("shell error not safely displayed: %q", text)
+					}
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("viewer did not resume")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			state, err := unix.IoctlGetTermios(int(slave.Fd()), unix.TCGETS)
+			if err != nil || reflect.DeepEqual(before, state) {
+				t.Fatalf("viewer did not resume raw mode: %v", err)
+			}
+		})
+	}
+}
+
+func TestReporterShellFinishAndClose(t *testing.T) {
+	for _, finish := range []bool{false, true} {
+		t.Run(fmt.Sprintf("finish=%v", finish), func(t *testing.T) {
+			master, slave := viewerPTY(t)
+			before, err := unix.IoctlGetTermios(int(slave.Fd()), unix.TCGETS)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			reporter, err := New(Options{Stdin: slave, Stderr: &sizedWriter{file: slave}, Terminal: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reporter.Close()
+			if err := reporter.SetPlan(graphPlan(t, workflow.Job{ID: "job"})); err != nil {
+				t.Fatal(err)
+			}
+			if err := reporter.Emit(context.Background(), engine.Event{Type: engine.EventJobStarted, RunID: "run", JobID: "job", Attempt: 1}); err != nil {
+				t.Fatal(err)
+			}
+			started, canceled, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			reporter.SetShellHandler(func(ctx context.Context, _ engine.JobIdentity) error {
+				close(started)
+				<-ctx.Done()
+				close(canceled)
+				<-release
+				return ctx.Err()
+			})
+			if _, err := master.Write([]byte("\x1bOR")); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-started:
+			case <-time.After(3 * time.Second):
+				t.Fatal("shell did not start")
+			}
+			done := make(chan error, 1)
+			go func() {
+				if finish {
+					done <- reporter.Finish(Outcome{})
+				} else {
+					done <- reporter.Close()
+				}
+			}()
+			select {
+			case <-canceled:
+			case <-time.After(3 * time.Second):
+				t.Fatal("handler context was not canceled")
+			}
+			select {
+			case <-done:
+				t.Fatal("reporter returned before handler")
+			default:
+			}
+			close(release)
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("reporter did not complete")
+			}
+			after, err := unix.IoctlGetTermios(int(slave.Fd()), unix.TCGETS)
+			if err != nil || !reflect.DeepEqual(before, after) {
+				t.Fatalf("terminal state not restored: %v", err)
+			}
+		})
+	}
+}
+
+func TestReporterShellFromSelectedLogKeepsDisplayedJobIdentity(t *testing.T) {
+	for _, grouped := range []bool{false, true} {
+		t.Run(fmt.Sprintf("grouped=%v", grouped), func(t *testing.T) {
+			master, slave := viewerPTY(t)
+			reporter, err := New(Options{Stdin: slave, Stderr: &sizedWriter{file: slave}, Terminal: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reporter.Close()
+			var group *workflow.Group
+			if grouped {
+				group = &workflow.Group{Name: "stage"}
+			}
+			if err := reporter.SetPlan(graphPlan(t,
+				workflow.Job{ID: "trigger", Group: group},
+				workflow.Job{ID: "target", Group: group},
+			)); err != nil {
+				t.Fatal(err)
+			}
+			ctx := context.Background()
+			for _, event := range []engine.Event{
+				{Type: engine.EventRunStarted, RunID: "root"},
+				{Type: engine.EventJobStarted, RunID: "root", JobID: "trigger", Attempt: 1},
+				{Type: engine.EventJobStarted, RunID: "root", JobID: "target", Attempt: 1},
+			} {
+				if err := reporter.Emit(ctx, event); err != nil {
+					t.Fatal(err)
+				}
+			}
+			reporter.mu.Lock()
+			reporter.graph.cursor, reporter.graph.browsing = 1, true
+			if grouped {
+				reporter.graph.cursor = 2
+			}
+			reporter.mu.Unlock()
+			started := make(chan engine.JobIdentity, 1)
+			reporter.SetShellHandler(func(_ context.Context, identity engine.JobIdentity) error {
+				started <- identity
+				return nil
+			})
+			if _, err := master.Write([]byte("\x1bOQ")); err != nil {
+				t.Fatal(err)
+			}
+			deadline := time.Now().Add(3 * time.Second)
+			for {
+				reporter.mu.Lock()
+				viewing := reporter.viewing
+				reporter.mu.Unlock()
+				if viewing {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("selected log viewer did not open")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			reporter.mu.Lock()
+			filtered := reporter.viewer.jobSource != nil
+			reporter.mu.Unlock()
+			if filtered != grouped {
+				t.Fatalf("selected log filtering = %v, want %v", filtered, grouped)
+			}
+			childPlan := engine.PlanSnapshot{Jobs: []engine.JobSnapshot{{ID: "nested"}}}
+			for _, event := range []engine.Event{
+				{Type: engine.EventRunStarted, RunID: "child", ParentRunID: "root", ParentJobID: "trigger", Plan: &childPlan},
+				{Type: engine.EventJobStarted, RunID: "child", ParentRunID: "root", ParentJobID: "trigger", JobID: "nested", Attempt: 2},
+			} {
+				if err := reporter.Emit(ctx, event); err != nil {
+					t.Fatal(err)
+				}
+			}
+			reporter.mu.Lock()
+			selected := reporter.graph.selectedJob()
+			reporter.mu.Unlock()
+			if selected == nil || selected.id != "nested" {
+				t.Fatalf("test did not shift graph selection onto nested job: %#v", selected)
+			}
+			if _, err := master.Write([]byte("\x1bOR")); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case identity := <-started:
+				if want := (engine.JobIdentity{RunID: "root", JobID: "target", Attempt: 1}); identity != want {
+					t.Fatalf("shell identity = %#v, want displayed log identity %#v", identity, want)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("shell did not start")
+			}
+		})
+	}
+}
+
+func TestReporterShellResumesOpenLogViewer(t *testing.T) {
+	master, slave := viewerPTY(t)
+	stderr := &sizedWriter{file: slave}
+	reporter, err := New(Options{Stdin: slave, Stderr: stderr, Terminal: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reporter.Close()
+	if err := reporter.SetPlan(graphPlan(t, workflow.Job{ID: "job"})); err != nil {
+		t.Fatal(err)
+	}
+	if err := reporter.Emit(context.Background(), engine.Event{Type: engine.EventJobStarted, RunID: "run", JobID: "job", Attempt: 1}); err != nil {
+		t.Fatal(err)
+	}
+	started, release := make(chan struct{}), make(chan struct{})
+	reporter.SetShellHandler(func(ctx context.Context, _ engine.JobIdentity) error {
+		close(started)
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		return errors.New("attach failed")
+	})
+	if _, err := master.Write([]byte("\x1bOQ")); err != nil {
+		t.Fatal(err)
+	}
+	wait := func(predicate func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			reporter.mu.Lock()
+			ok := predicate()
+			reporter.mu.Unlock()
+			if ok {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatal("timed out waiting for viewer")
+	}
+	wait(func() bool { return reporter.viewing })
+	if _, err := master.Write([]byte("\x1bOR")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("shell did not start")
+	}
+	reporter.mu.Lock()
+	suspended := !reporter.viewing && reporter.viewer.active
+	reporter.mu.Unlock()
+	if !suspended {
+		t.Fatal("log viewer was not suspended")
+	}
+	close(release)
+	wait(func() bool { return reporter.viewing && reporter.shellDone == nil })
+	reporter.mu.Lock()
+	output := stderr.String()
+	reporter.mu.Unlock()
+	if !strings.Contains(output, "Shell error: attach failed") {
+		t.Fatalf("shell error was not visible in resumed viewer: %q", output)
+	}
+	if strings.Count(output, "\x1b[?1049h") != 2 || strings.Count(output, "\x1b[?1049l") != 1 {
+		t.Fatalf("alternate screen transitions = %q", output)
+	}
+
+	retryStarted, retryRelease := make(chan struct{}), make(chan struct{})
+	reporter.SetShellHandler(func(ctx context.Context, _ engine.JobIdentity) error {
+		close(retryStarted)
+		select {
+		case <-retryRelease:
+		case <-ctx.Done():
+		}
+		return nil
+	})
+	if _, err := master.Write([]byte("\x1bOR")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-retryStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("retry shell did not start")
+	}
+	reporter.mu.Lock()
+	notice := reporter.viewer.notice
+	reporter.mu.Unlock()
+	if notice != "" {
+		t.Fatalf("notice persisted during retry: %q", notice)
+	}
+	close(retryRelease)
+	wait(func() bool { return reporter.viewing && reporter.shellDone == nil })
+	reporter.mu.Lock()
+	notice = reporter.viewer.notice
+	frame := strings.Join(reporter.viewerFrame, "\n")
+	reporter.mu.Unlock()
+	if notice != "" || strings.Contains(frame, "Shell error:") {
+		t.Fatalf("notice persisted after successful retry: %q, frame %q", notice, frame)
+	}
+}
+
+func TestViewerClearsShellNoticeOnEscapeTimeout(t *testing.T) {
+	_, slave := viewerPTY(t)
+	v, err := newLogViewer(slave)
+	if err != nil || v == nil {
+		t.Fatalf("new viewer: %v", err)
+	}
+	defer v.Close()
+	v.active, v.notice = true, "old error"
+	v.escape, v.escapeAt = "\x1b", time.Now().Add(-time.Second)
+	if err := v.Poll(); err != nil {
+		t.Fatal(err)
+	}
+	if v.active || v.notice != "" {
+		t.Fatalf("after escape: active=%v notice=%q", v.active, v.notice)
+	}
+}

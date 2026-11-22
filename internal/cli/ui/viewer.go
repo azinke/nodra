@@ -28,6 +28,7 @@ type logViewer struct {
 	jobSource   func() (string, string)
 	fd          int
 	state       *term.State
+	suspended   bool
 	active      bool
 	interrupted bool
 	closed      bool
@@ -40,6 +41,8 @@ type logViewer struct {
 	revision    uint64
 	onKey       func(string)
 	onOpen      func()
+	shellKey    bool
+	notice      string
 }
 
 type viewerJobFile struct {
@@ -147,9 +150,10 @@ func (v *logViewer) Poll() error {
 	if v.closed {
 		return os.ErrClosed
 	}
-	var data [256]byte
+	v.shellKey = false
+	var data [1]byte
 	// Bound work per tick even if another process continuously writes input.
-	for i := 0; i < 16; i++ {
+	for i := 0; i < 4096; i++ {
 		n, err := viewerReadInput(v.fd, data[:])
 		if err != nil {
 			return err
@@ -160,13 +164,15 @@ func (v *logViewer) Poll() error {
 		for _, b := range data[:n] {
 			v.key(b)
 		}
+		if v.shellKey {
+			break
+		}
 	}
 	if v.escape != "" && time.Since(v.escapeAt) >= 100*time.Millisecond {
 		bare := v.escape == "\x1b"
 		v.escape = ""
 		if bare && v.active {
-			v.active = false
-			v.revision++
+			v.setActive(false)
 		}
 	}
 	return nil
@@ -181,13 +187,14 @@ func (v *logViewer) key(b byte) {
 		v.escape += string(b)
 		seq := v.escape
 		switch seq {
+		case "\x1bOR", "\x1b[13~":
+			v.shellKey = true
 		case "\x1bOQ", "\x1b[12~":
-			v.active = !v.active
+			v.setActive(!v.active)
 			if v.active && v.onOpen != nil {
 				v.onOpen()
 				v.top, v.total, v.follow = 0, 0, true
 			}
-			v.revision++
 		case "\x1b[A", "\x1b[B", "\x1b[5~", "\x1b[6~", "\x1b[H", "\x1b[F", "\x1b[1~", "\x1b[4~", "\x1b[7~", "\x1b[8~", "\x1bOH", "\x1bOF":
 			if v.active {
 				v.navigate(seq)
@@ -195,15 +202,14 @@ func (v *logViewer) key(b byte) {
 				v.onKey(seq)
 			}
 		default:
-			for _, known := range []string{"\x1bOQ", "\x1b[12~", "\x1b[A", "\x1b[B", "\x1b[5~", "\x1b[6~", "\x1b[H", "\x1b[F", "\x1b[1~", "\x1b[4~", "\x1b[7~", "\x1b[8~", "\x1bOH", "\x1bOF"} {
+			for _, known := range []string{"\x1bOQ", "\x1b[12~", "\x1bOR", "\x1b[13~", "\x1b[A", "\x1b[B", "\x1b[5~", "\x1b[6~", "\x1b[H", "\x1b[F", "\x1b[1~", "\x1b[4~", "\x1b[7~", "\x1b[8~", "\x1bOH", "\x1bOF"} {
 				if strings.HasPrefix(known, seq) {
 					return
 				}
 			}
 			// A bare Escape followed by a normal key closes the viewer.
 			if len(seq) == 2 && b != '[' && b != 'O' && v.active {
-				v.active = false
-				v.revision++
+				v.setActive(false)
 			}
 		}
 		v.escape = ""
@@ -212,11 +218,38 @@ func (v *logViewer) key(b byte) {
 	if b == 0x1b {
 		v.escape, v.escapeAt = "\x1b", time.Now()
 	} else if b == 'q' && v.active {
-		v.active = false
-		v.revision++
+		v.setActive(false)
 	} else if (b == '\r' || b == '\n') && !v.active && v.onKey != nil {
 		v.onKey(string(b))
 	}
+}
+
+func (v *logViewer) setActive(active bool) {
+	v.active = active
+	v.notice = ""
+	v.revision++
+}
+
+func (v *logViewer) suspend() error {
+	if v.state == nil || v.suspended {
+		return nil
+	}
+	if err := term.Restore(v.fd, v.state); err != nil {
+		return fmt.Errorf("restore viewer terminal: %w", err)
+	}
+	v.suspended = true
+	return nil
+}
+
+func (v *logViewer) resume() error {
+	if !v.suspended {
+		return nil
+	}
+	if _, err := viewerMakeRaw(v.fd); err != nil {
+		return fmt.Errorf("set viewer terminal raw: %w", err)
+	}
+	v.suspended = false
+	return nil
 }
 
 func (v *logViewer) navigate(seq string) {
@@ -274,7 +307,20 @@ func (v *logViewer) Lines(width, height int) ([]string, error) {
 		return []string{}, nil
 	}
 	width, height = min(width, 4096), min(height, 10000)
+	frame := func(header string, selected []string) []string {
+		if v.notice != "" && height == 1 {
+			return []string{viewerClip(safeInline(v.notice), width)}
+		}
+		lines := []string{viewerClip(header, width)}
+		if v.notice != "" {
+			lines = append(lines, viewerClip(safeInline(v.notice), width))
+		}
+		return append(lines, selected...)
+	}
 	rows := height - 1
+	if v.notice != "" {
+		rows = max(0, rows-1)
+	}
 	v.page = max(1, rows)
 	file := v.file
 	index := &v.index
@@ -282,13 +328,13 @@ func (v *logViewer) Lines(width, height int) ([]string, error) {
 	if v.jobSource != nil {
 		key, name := v.jobSource()
 		if name == "" {
-			return []string{viewerClip("Select a job to view its output  F2/Esc/q close", width)}, nil
+			return frame("Select a job to view its output  F2/Esc/q close", nil), nil
 		}
 		title = "Output: " + safeInline(name)
 		path := v.jobPaths[key]
 		if path == "" {
 			v.total, v.top = 0, 0
-			return []string{viewerClip(title+"  0-0/0  F2/Esc/q close", width)}, nil
+			return frame(title+"  0-0/0  F2/Esc/q close", nil), nil
 		}
 		var err error
 		file, err = os.Open(path)
@@ -403,8 +449,7 @@ func (v *logViewer) Lines(width, height int) ([]string, error) {
 	}
 	v.total = total
 	header := fmt.Sprintf("%s  %d-%d/%d  ↑↓ PgUp/PgDn Home/End  F2/Esc/q close", title, min(total, v.top+1), min(total, v.top+rows), total)
-	header = viewerClip(header, width)
-	return append([]string{header}, selected...), nil
+	return frame(header, selected), nil
 }
 
 func viewerClip(s string, width int) string {

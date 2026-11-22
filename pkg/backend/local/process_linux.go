@@ -40,6 +40,10 @@ type processRun struct {
 }
 
 func runProcess(ctx context.Context, path string, args []string, dir string, environment []string, output engine.JobOutput, grace time.Duration) (int, bool, error) {
+	return runProcessAttached(ctx, path, args, dir, environment, output, grace, nil)
+}
+
+func runProcessAttached(ctx context.Context, path string, args []string, dir string, environment []string, output engine.JobOutput, grace time.Duration, onStart func() (func() error, error)) (int, bool, error) {
 	if ctx.Err() != nil {
 		return 0, true, nil
 	}
@@ -67,14 +71,31 @@ func runProcess(ctx context.Context, path string, args []string, dir string, env
 	bound := cleanupBound(grace)
 	run := &processRun{command: command, pgid: command.Process.Pid, exited: make(chan leaderExit, 1)}
 	go func() { run.exited <- waitLeaderExit(command) }()
+	retire := func() error { return nil }
+	var attachErr error
+	if onStart != nil {
+		retire, attachErr = onStart()
+		if retire == nil {
+			retire = func() error { return nil }
+		}
+	}
 
 	interrupted := false
+	// Attachment is an optional observation facility. An unavailable server
+	// must not terminate an otherwise healthy foreground command.
+	if attachErr != nil {
+		retire = func() error { return nil }
+	}
 	select {
 	case state := <-run.exited:
 		run.leaderDone, run.leaderState = true, state
 	case <-ctx.Done():
 		interrupted = true
 	case <-pipes.failed:
+	}
+	retireErr := retire()
+	if retireErr != nil {
+		retireErr = errors.Join(engine.ErrWorkspaceBusy, retireErr)
 	}
 
 	// Attempt-owned processes must not outlive the attempt, whether it ended
@@ -84,7 +105,7 @@ func runProcess(ctx context.Context, path string, args []string, dir string, env
 	reapErr := run.reap(bound)
 	// Copy failures, including the one that ended the wait above, are
 	// reported by drain.
-	infraErr := errors.Join(run.leaderState.pinErr, cleanupErr, reapErr, drainErr)
+	infraErr := errors.Join(retireErr, run.leaderState.pinErr, cleanupErr, reapErr, drainErr)
 
 	if interrupted {
 		return 0, true, infraErr

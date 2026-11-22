@@ -21,6 +21,7 @@ import (
 	"github.com/azinke/nodra/pkg/engine"
 	gitlabfrontend "github.com/azinke/nodra/pkg/frontend/gitlab"
 	jsonfrontend "github.com/azinke/nodra/pkg/frontend/json"
+	"github.com/azinke/nodra/pkg/liveattach"
 	"github.com/azinke/nodra/pkg/secret"
 	"github.com/azinke/nodra/pkg/transfer"
 	"github.com/azinke/nodra/pkg/workflow"
@@ -51,6 +52,7 @@ type application struct {
 	cancel        context.CancelFunc
 	// securityOptions are the --security-opt values of the current command.
 	securityOptions []string
+	attach          *liveattach.Server
 }
 
 // Execute owns parsing and reporting, returning a process-independent exit code.
@@ -210,6 +212,7 @@ func (app *application) commands() *cobra.Command {
 		cmd.Flags().Bool("pages", false, "Deploy the sites of succeeded Pages jobs to local storage for nod pages serve")
 		if operation == "run" {
 			cmd.Flags().BoolP("verbose", "v", false, "Stream all job output permanently instead of animating a bounded tail")
+			cmd.Flags().String("attach-shell", "/bin/sh", "Absolute shell executable path for the F3 job shell")
 			cmd.Flags().Int("concurrency", 0, "Maximum parallel jobs; 0 uses GOMAXPROCS")
 			cmd.Flags().StringArray("approve", nil, "Explicitly approve manual jobs (repeatable)")
 			cmd.Flags().Bool("retry", false, "Retry failed and manual jobs from the latest matching run")
@@ -294,6 +297,7 @@ func (app *application) commands() *cobra.Command {
 	root.AddCommand(app.pagesCommand())
 	root.AddCommand(app.inspectCommand())
 	root.AddCommand(app.runsCommand())
+	root.AddCommand(app.shellCommand())
 	root.AddCommand(app.workspaceCommand())
 	root.AddCommand(app.runnersCommand())
 	root.AddCommand(config, &cobra.Command{
@@ -390,12 +394,24 @@ func (app *application) failure(err error, invalid bool) error {
 
 type plannedJob = ui.PlannedJob
 
-func (app *application) workflowCommand(cmd *cobra.Command, operation string, selected []string) error {
+func (app *application) workflowCommand(cmd *cobra.Command, operation string, selected []string) (resultErr error) {
 	effective, err := app.configure(cmd)
 	if err != nil {
 		return err
 	}
 	s := effective.Settings
+	attachShell := ""
+	if operation == "run" {
+		attachShell, err = cmd.Flags().GetString("attach-shell")
+		if err != nil {
+			return app.failure(err, true)
+		}
+		if cmd.Flags().Changed("attach-shell") {
+			if err := liveattach.ValidateShell(attachShell); err != nil {
+				return app.failure(fmt.Errorf("--attach-shell: %w", err), true)
+			}
+		}
+	}
 	if flag := cmd.Flags().Lookup("security-opt"); flag != nil {
 		app.securityOptions, _ = cmd.Flags().GetStringArray("security-opt")
 	}
@@ -537,6 +553,24 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 	if diagnosticErrors(app.outcome.Diagnostics) {
 		app.outcome.ExitCode = 2
 		return nil
+	}
+	if operation == "run" && runtime.GOOS == "linux" {
+		app.attach, err = liveattach.NewServer("")
+		if err != nil {
+			app.outcome.Diagnostics = append(app.outcome.Diagnostics, workflow.Diagnostic{
+				Severity: workflow.SeverityWarning, Code: "cli.shell.unavailable",
+				Message: "live shells are unavailable: " + err.Error(),
+			})
+		} else {
+			defer func() {
+				if err := app.attach.Close(); err != nil {
+					resultErr = app.failure(errors.Join(resultErr, fmt.Errorf("close live shells: %w", err)), false)
+				}
+			}()
+			app.reporter.SetShellHandler(func(ctx context.Context, identity engine.JobIdentity) error {
+				return app.attachShell(ctx, identity.AttemptID(), attachShell)
+			})
+		}
 	}
 	backends, hasOCI, err := app.executionBackends(s, environment, runnerConfig)
 	if err != nil {
@@ -770,6 +804,16 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 		Coordinator: coordinator, CoordinationScope: coordinationScope, Supersession: supersession,
 		SuppressSupersession: noSupersession,
 	})
+	if app.attach != nil {
+		select {
+		case attachErr := <-app.attach.Errors():
+			app.outcome.Diagnostics = append(app.outcome.Diagnostics, workflow.Diagnostic{
+				Severity: workflow.SeverityWarning, Code: "cli.shell.unavailable",
+				Message: "live shells were unavailable for at least one attempt: " + attachErr.Error(),
+			})
+		default:
+		}
+	}
 	var saveErr error
 	if result.ID != "" {
 		saveErr = recorder.SaveRun(result)
@@ -798,7 +842,7 @@ func (app *application) executionBackend(s settings.Settings, environment map[st
 	baseEnv := app.executionEnvironment(s, environment)
 	localBackend, err := local.New(local.Options{
 		Workspace: s.Workspace, GracePeriod: s.GracePeriod, Environment: baseEnv, Isolated: s.Isolation != "shared",
-		RejectImages: s.Frontend == "json",
+		RejectImages: s.Frontend == "json", Attach: app.attach,
 	})
 	if err != nil {
 		return nil, err
@@ -808,6 +852,7 @@ func (app *application) executionBackend(s settings.Settings, environment map[st
 	}
 	return ocibackend.New(localBackend, ocibackend.Options{
 		Workspace: s.Workspace, Environment: baseEnv, Offline: s.Offline, SecurityOptions: app.securityOptions,
+		Attach: app.attach,
 	})
 }
 

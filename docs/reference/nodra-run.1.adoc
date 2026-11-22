@@ -90,6 +90,17 @@ This viewer requires supported terminal input/output and is disabled by
 `--non-interactive`, `--quiet`, `--verbose`, and JSON output. Runs still exit
 normally on failure; use `nod log show ID` to browse afterward.
 
+On Linux, `F3` opens a shell for the selected running job attempt,
+including jobs in child runs. Select a job rather than a stage header or
+trigger; completed and pending jobs cannot be attached. In ungrouped views,
+arrow keys, Page Up/Down, and Home/End select jobs. The viewer pauses while
+the shell owns the terminal and resumes when it exits. Shell errors are
+displayed without stopping the run. The shell ends when the job finishes or
+is canceled. F3 uses `/bin/sh` by default; use `--attach-shell` to select
+another absolute shell path in the job environment. See
+xref:nodra-shell.1.adoc[NODRA-SHELL(1)] for the separate
+command and secret-handling considerations.
+
 `nod run --verbose` (`-v`) disables animation and streams *all* sanitized job
 output live, with job/attempt labels, without clearing or truncating it.
 Retries retain their own output. Interleaved partial lines are separated and
@@ -134,6 +145,11 @@ xref:nodra-graph.1.adoc[NODRA-GRAPH(1)].
 `--verbose, -v`::
 Stream all sanitized job output continuously instead of showing an animated,
 bounded output tail.
+
+`--attach-shell` _PATH_::
+Use an absolute shell executable path for the F3 job shell. Defaults to
+`/bin/sh`; this does not change the job's script shell. The path is checked
+when F3 starts the shell in the job environment.
 
 `--concurrency` _COUNT_::
 Set the maximum number of parallel jobs; `0` uses the available processor count

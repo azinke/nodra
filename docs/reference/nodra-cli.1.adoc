@@ -41,6 +41,8 @@ xref:nodra-plan.1.adoc[`plan`]::
 Resolve the workflow, selected jobs, and their dependencies.
 xref:nodra-run.1.adoc[`run`]::
 Execute jobs; includes retry, isolation, Pages deployment, and live output behavior.
+xref:nodra-shell.1.adoc[`shell`]::
+Open a shell in a running job.
 xref:nodra-graph.1.adoc[`graph`]::
 Display the current workflow or a stored run's dependency graph.
 xref:nodra-runs.1.adoc[`runs`]::

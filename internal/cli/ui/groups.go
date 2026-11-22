@@ -155,6 +155,19 @@ func (graph *runGraph) groupRow(index int, interactive bool) (*graphGroup, int) 
 }
 
 func (graph *runGraph) selectedJob() *graphJob {
+	if len(graph.groups) == 0 {
+		var selected *graphJob
+		index := 0
+		graph.eachRunRow(func(job *graphJob, _ *nestedJob) bool {
+			if index == graph.cursor {
+				selected = job
+				return false
+			}
+			index++
+			return true
+		})
+		return selected
+	}
 	group, index := graph.groupRow(graph.cursor, true)
 	if group == nil || index < 0 {
 		return nil
@@ -170,6 +183,31 @@ func (graph *runGraph) selectedJob() *graphJob {
 }
 
 func (graph *runGraph) navigate(key string) {
+	if len(graph.groups) == 0 {
+		total := 0
+		graph.eachRunRow(func(_ *graphJob, _ *nestedJob) bool { total++; return true })
+		if total == 0 {
+			return
+		}
+		switch key {
+		case "\x1b[A":
+			graph.cursor = max(0, graph.cursor-1)
+		case "\x1b[B":
+			graph.cursor = min(total-1, graph.cursor+1)
+		case "\x1b[5~":
+			graph.cursor = max(0, graph.cursor-max(1, graph.page))
+		case "\x1b[6~":
+			graph.cursor = min(total-1, graph.cursor+max(1, graph.page))
+		case "\x1b[H", "\x1b[1~", "\x1b[7~", "\x1bOH":
+			graph.cursor = 0
+		case "\x1b[F", "\x1b[4~", "\x1b[8~", "\x1bOF":
+			graph.cursor = total - 1
+		default:
+			return
+		}
+		graph.browsing = true
+		return
+	}
 	total := graph.groupRowCount(true)
 	if total == 0 {
 		return

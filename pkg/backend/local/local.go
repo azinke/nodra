@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/azinke/nodra/pkg/engine"
+	"github.com/azinke/nodra/pkg/liveattach"
 	"github.com/azinke/nodra/pkg/secretfiles"
 	"github.com/azinke/nodra/pkg/workflow"
 )
@@ -24,6 +25,8 @@ const (
 
 // Options configures the local process backend.
 type Options struct {
+	// Attach publishes active attempts for same-user live shells. Nil disables it.
+	Attach      *liveattach.Server
 	Workspace   string
 	Environment map[string]string
 	GracePeriod time.Duration
@@ -37,6 +40,7 @@ type Options struct {
 
 // Backend executes workflow commands in isolated process groups.
 type Backend struct {
+	attach       *liveattach.Server
 	workspace    string
 	environment  map[string]string
 	gracePeriod  time.Duration
@@ -72,6 +76,7 @@ func New(options Options) (*Backend, error) {
 		return nil, fmt.Errorf("resolve workspace: %w", err)
 	}
 	return &Backend{
+		attach:       options.Attach,
 		workspace:    workspace,
 		environment:  cloneEnvironment(options.Environment),
 		gracePeriod:  grace,
@@ -217,7 +222,21 @@ func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvoca
 	if err != nil {
 		return engine.JobResult{}, err
 	}
-	exitCode, interrupted, runErr := runProcess(runContext, commandPath, job.Action.Args, workDir, environmentList(environment), output, backend.gracePeriod)
+	onStart := func() (func() error, error) {
+		if backend.attach == nil {
+			return func() error { return nil }, nil
+		}
+		return backend.attach.Register(runContext, invocation.Identity, "local", func(ctx context.Context, shell string, stdin io.Reader, stdout, stderr io.Writer) error {
+			// Non-terminal input runs as a plain stdin script through a pipe,
+			// so no shell-specific flag is needed to read commands from it.
+			args, pipeInput := []string{"-i"}, liveattach.NonTerminalInput(ctx)
+			if pipeInput {
+				args = nil
+			}
+			return runAttachedCommand(ctx, shell, args, workDir, environmentList(environment), stdin, stdout, stderr, pipeInput)
+		})
+	}
+	exitCode, interrupted, runErr := runProcessAttached(runContext, commandPath, job.Action.Args, workDir, environmentList(environment), output, backend.gracePeriod, onStart)
 	if interrupted {
 		// The first cancellation decides the outcome: a caller cancellation
 		// arriving during timeout cleanup does not turn the timeout into a

@@ -14,10 +14,12 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/azinke/nodra/pkg/backend/local"
 	"github.com/azinke/nodra/pkg/engine"
+	"github.com/azinke/nodra/pkg/liveattach"
 	"github.com/azinke/nodra/pkg/secret"
 	"github.com/azinke/nodra/pkg/secretfiles"
 	"github.com/azinke/nodra/pkg/workflow"
@@ -27,6 +29,9 @@ const timeoutExitCode = 124
 const cleanupGracePeriod = 2 * time.Second
 
 type Options struct {
+	// Attach publishes running containers for fresh live shells. Disconnected
+	// exec processes may continue until mandatory job-container cleanup.
+	Attach      *liveattach.Server
 	Workspace   string
 	Runtime     string
 	Environment map[string]string
@@ -66,6 +71,7 @@ type Device struct {
 }
 
 type Backend struct {
+	attach        *liveattach.Server
 	local         engine.Backend
 	workspace     string
 	runtime       string
@@ -126,7 +132,8 @@ func New(local engine.Backend, options Options) (*Backend, error) {
 		return nil, err
 	}
 	return &Backend{
-		local: local, workspace: workspace, runtime: options.Runtime,
+		attach: options.Attach,
+		local:  local, workspace: workspace, runtime: options.Runtime,
 		environment:  cloneEnvironment(options.Environment),
 		runtimeEnv:   cloneEnvironment(options.RuntimeEnvironment),
 		offline:      options.Offline,
@@ -533,8 +540,9 @@ func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvoca
 	}
 	defer cancel()
 	var resources serviceResources
+	var shellAttached atomic.Bool
 	defer func() {
-		if err := backend.cleanup(runtimePath, name, job.Action.Image, workspace, invocation.Workspace != "", runtimeEnvironment, resources); err != nil {
+		if err := backend.cleanup(runtimePath, name, job.Action.Image, workspace, invocation.Workspace != "", runtimeEnvironment, resources, shellAttached.Load()); err != nil {
 			if errors.Is(resultErr, context.Canceled) || errors.Is(resultErr, context.DeadlineExceeded) {
 				resultErr = fmt.Errorf("OCI job interrupted (%v); cleanup: %w", resultErr, err)
 			} else {
@@ -567,7 +575,8 @@ func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvoca
 	command.Env = runtimeEnvironment
 	command.Stdout = output.Stdout
 	command.Stderr = output.Stderr
-	if err := command.Run(); err != nil {
+	runErr := backend.runAttachable(runContext, command, runtimePath, runtimeEnvironment, name, containerDirectory, invocation.Identity, &shellAttached)
+	if err := runErr; err != nil {
 		if runContext.Err() != nil {
 			if ctx.Err() != nil {
 				return engine.JobResult{}, fmt.Errorf("run OCI job: %w", ctx.Err())

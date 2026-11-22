@@ -56,30 +56,48 @@ type Reporter struct {
 	viewing          bool
 	runID            string
 
-	mu             sync.Mutex
-	err            error
-	closed         bool
-	finished       bool
-	finishErr      error
-	renderedLines  int
-	windowFrame    []string
-	windowWidth    int
-	windowHeight   int
-	viewerFrame    []string
-	viewerWidth    int
-	viewerRows     int
-	viewerRevision uint64
-	viewerRendered bool
-	pendingRender  bool
-	spinner        int
-	jobs           map[string]*jobView
-	jobLogs        map[string][]string
-	savedLogs      map[string]bool
-	stop           chan struct{}
-	done           chan struct{}
-	stopOnce       sync.Once
-	closeOnce      sync.Once
-	restore        func() error
+	mu              sync.Mutex
+	lifecycle       sync.Mutex
+	shellHandler    func(context.Context, engine.JobIdentity) error
+	shellCancel     context.CancelFunc
+	shellDone       chan struct{}
+	shellErr        error
+	viewerJobTarget *graphJobKey
+	err             error
+	closed          bool
+	finished        bool
+	finishErr       error
+	renderedLines   int
+	windowFrame     []string
+	windowWidth     int
+	windowHeight    int
+	viewerFrame     []string
+	viewerWidth     int
+	viewerRows      int
+	viewerRevision  uint64
+	viewerRendered  bool
+	pendingRender   bool
+	spinner         int
+	jobs            map[string]*jobView
+	jobLogs         map[string][]string
+	savedLogs       map[string]bool
+	stop            chan struct{}
+	done            chan struct{}
+	stopOnce        sync.Once
+	closeOnce       sync.Once
+	restore         func() error
+}
+
+// SetShellHandler enables F3 for the selected running job. The handler must
+// return when the attempt exits or its context is canceled by Finish or Close.
+// It runs without the reporter lock and temporarily owns terminal input/output.
+func (reporter *Reporter) SetShellHandler(handler func(context.Context, engine.JobIdentity) error) {
+	reporter.mu.Lock()
+	defer reporter.mu.Unlock()
+	if !reporter.closed && !reporter.finished {
+		reporter.shellHandler = handler
+		reporter.pendingRender = true
+	}
 }
 
 type jobView struct {
@@ -300,6 +318,8 @@ func (reporter *Reporter) Output(_ context.Context, identity engine.JobIdentity)
 
 // Finish writes the command result exactly once.
 func (reporter *Reporter) Finish(outcome Outcome) error {
+	reporter.lifecycle.Lock()
+	defer reporter.lifecycle.Unlock()
 	reporter.mu.Lock()
 	defer reporter.mu.Unlock()
 	if reporter.finished {
@@ -312,7 +332,9 @@ func (reporter *Reporter) Finish(outcome Outcome) error {
 		return reporter.finishErr
 	}
 	reporter.finished = true
+	reporter.waitShell()
 	reporter.closeViewer()
+	reporter.reportShellError()
 	if log, ok := outcome.Data.(LogContent); ok {
 		reporter.finishErr = reporter.writeLog(outcome, log)
 		reporter.restoreTerminal()
@@ -388,16 +410,19 @@ func (reporter *Reporter) summaryWarnings(data any) map[workflow.Diagnostic]int 
 
 // Close stops the animation timer and returns any output error retained by the reporter.
 func (reporter *Reporter) Close() error {
+	reporter.lifecycle.Lock()
+	defer reporter.lifecycle.Unlock()
 	reporter.closeOnce.Do(func() {
 		reporter.stopOnce.Do(func() { close(reporter.stop) })
+		reporter.mu.Lock()
+		reporter.closed = true
+		reporter.waitShell()
+		reporter.mu.Unlock()
 		<-reporter.done
 		reporter.mu.Lock()
 		defer reporter.mu.Unlock()
-		if reporter.closed {
-			return
-		}
-		reporter.closed = true
 		reporter.closeViewer()
+		reporter.reportShellError()
 		if reporter.tty && !reporter.finished {
 			reporter.clearWindow()
 		}
@@ -406,6 +431,98 @@ func (reporter *Reporter) Close() error {
 	reporter.mu.Lock()
 	defer reporter.mu.Unlock()
 	return reporter.err
+}
+
+// waitShell is called with mu held and returns with it held.
+func (reporter *Reporter) waitShell() {
+	if reporter.shellDone == nil {
+		return
+	}
+	done := reporter.shellDone
+	reporter.shellCancel()
+	reporter.mu.Unlock()
+	<-done
+	reporter.mu.Lock()
+}
+
+func (reporter *Reporter) reportShellError() {
+	if reporter.shellErr != nil {
+		err := reporter.shellErr
+		reporter.shellErr = nil
+		if reporter.viewer != nil && reporter.viewer.Active() {
+			reporter.viewer.notice = "Shell error: " + err.Error()
+			reporter.viewer.revision++
+			return
+		}
+		reporter.recordError(reporter.writeSeverity(workflow.SeverityError, "shell: "+err.Error()+"\n"))
+	}
+}
+
+// startShell resolves the selection while holding mu, before relinquishing input.
+func (reporter *Reporter) startShell() {
+	if reporter.shellHandler == nil || reporter.graph == nil || reporter.shellDone != nil {
+		return
+	}
+	var job *graphJob
+	if reporter.viewer != nil && reporter.viewer.Active() {
+		if target := reporter.viewerJobTarget; target != nil {
+			if run := reporter.graph.find(target.runID); run != nil {
+				job = run.jobs[target.jobID]
+			}
+		}
+	} else {
+		job = reporter.graph.selectedJob()
+	}
+	if job == nil || job.trigger || job.child != nil || job.status != string(engine.StatusRunning) ||
+		job.attempt <= 0 || job.run.runID == "" {
+		return
+	}
+	v := reporter.viewer
+	reporter.clearWindow()
+	if reporter.viewing {
+		reporter.recordError(writeFull(reporter.options.Stderr, []byte("\x1b[?1049l")))
+		reporter.viewing = false
+	}
+	if reporter.err != nil {
+		return
+	}
+	if err := v.suspend(); err != nil {
+		reporter.recordError(err)
+		return
+	}
+	if v.notice != "" {
+		v.notice = ""
+		v.revision++
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	reporter.shellCancel, reporter.shellDone = cancel, done
+	handler := reporter.shellHandler
+	identity := engine.JobIdentity{RunID: job.run.runID, JobID: job.id, Attempt: job.attempt}
+	go func() {
+		// Wait for the initiating poll to release the lock before the callback.
+		reporter.mu.Lock()
+		reporter.mu.Unlock()
+		err := ctx.Err()
+		if err == nil {
+			err = handler(ctx, identity)
+		}
+		reporter.mu.Lock()
+		if err != nil && err != ctx.Err() {
+			reporter.shellErr = err
+		}
+		cancel()
+		reporter.shellDone, reporter.shellCancel = nil, nil
+		if !reporter.finished && !reporter.closed {
+			reporter.recordError(v.resume())
+			reporter.reportShellError()
+			reporter.windowFrame = nil
+			reporter.viewerRendered = false
+			reporter.render()
+		}
+		close(done)
+		reporter.mu.Unlock()
+	}()
 }
 
 func (reporter *Reporter) restoreTerminal() {
@@ -429,10 +546,14 @@ func (reporter *Reporter) animate() {
 			return
 		case <-ticker.C:
 			reporter.mu.Lock()
-			if !reporter.closed && !reporter.finished {
+			if !reporter.closed && !reporter.finished && reporter.shellDone == nil {
 				if reporter.viewer != nil {
 					if err := reporter.viewer.Poll(); err != nil {
 						reporter.recordError(err)
+					}
+					if reporter.viewer.shellKey {
+						reporter.viewer.shellKey = false
+						reporter.startShell()
 					}
 					if reporter.viewer.Interrupted() && reporter.options.Cancel != nil {
 						reporter.options.Cancel()
@@ -690,7 +811,7 @@ func (reporter *Reporter) hasActiveJobs() bool {
 }
 
 func (reporter *Reporter) render() {
-	if reporter.err != nil {
+	if reporter.err != nil || reporter.shellDone != nil {
 		return
 	}
 	reporter.pendingRender = false
@@ -831,6 +952,9 @@ func (reporter *Reporter) displayLines() []string {
 				lines = append(lines, "F2  Selected job output")
 			} else {
 				lines = append(lines, "F2  Full output")
+			}
+			if reporter.shellHandler != nil {
+				lines[len(lines)-1] += " · F3  Shell"
 			}
 		}
 		return lines
@@ -1016,7 +1140,7 @@ func (writer *streamWriter) Write(data []byte) (int, error) {
 	if reporter.err != nil {
 		return 0, reporter.err
 	}
-	if reporter.tty && reporter.windowLines() == 0 {
+	if reporter.tty && reporter.windowLines() == 0 && reporter.shellDone == nil {
 		reporter.clearWindow()
 		if reporter.err != nil {
 			return 0, reporter.err

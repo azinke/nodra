@@ -36,7 +36,7 @@ func containerName(runID string) (string, error) {
 
 // cleanup removes all containers before restoring ownership of their shared
 // workspace. An attempt workspace whose containers may still run is busy.
-func (backend *Backend) cleanup(runtimePath, name, image, workspace string, isolated bool, environment []string, resources serviceResources) error {
+func (backend *Backend) cleanup(runtimePath, name, image, workspace string, isolated bool, environment []string, resources serviceResources, attached ...bool) error {
 	ctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
 	defer cancel()
 	containerErr := removeContainers(ctx, runtimePath, environment, name)
@@ -48,7 +48,9 @@ func (backend *Backend) cleanup(runtimePath, name, image, workspace string, isol
 		networkErr = removeNetwork(ctx, runtimePath, environment, resources.network)
 	}
 	if containerErr != nil {
-		if isolated || backend.requireImage {
+		// A disconnected exec may still be alive. Even legacy shared-workspace
+		// execution must confirm container removal after any attachment.
+		if isolated || backend.requireImage || len(attached) > 0 && attached[0] {
 			return errors.Join(fmt.Errorf("%w: %v", engine.ErrWorkspaceBusy, containerErr), networkErr)
 		}
 		if resources.network != "" {

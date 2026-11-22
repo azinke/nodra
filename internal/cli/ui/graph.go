@@ -53,8 +53,9 @@ type graphJob struct {
 	warnings           []string
 	descendants        []nestedJob
 	// run is the graph owning this job; child is a trigger job's child pipeline.
-	run   *runGraph
-	child *runGraph
+	run     *runGraph
+	child   *runGraph
+	trigger bool
 }
 
 type graphRow struct {
@@ -98,15 +99,22 @@ func (reporter *Reporter) SetPlan(plan *engine.Plan) error {
 		reporter.viewer.onKey = nil
 		reporter.viewer.onOpen = nil
 		reporter.viewer.jobSource = nil
-		if len(reporter.graph.groups) > 0 {
-			reporter.viewer.onKey = reporter.graph.navigate
-			reporter.viewer.onOpen = func() {
-				job := reporter.graph.selectedJob()
+		reporter.viewerJobTarget = nil
+		reporter.viewer.onKey = reporter.graph.navigate
+		reporter.viewer.onOpen = func() {
+			job := reporter.graph.selectedJob()
+			reporter.viewerJobTarget = nil
+			if job != nil {
+				reporter.viewerJobTarget = &graphJobKey{runID: job.run.runID, jobID: job.id}
+			}
+			if len(reporter.graph.groups) > 0 {
+				if job == nil {
+					reporter.viewer.jobSource = func() (string, string) { return "", "" }
+					return
+				}
+				key, name := logKey(job.run.runID, job.id), job.id
 				reporter.viewer.jobSource = func() (string, string) {
-					if job == nil {
-						return "", ""
-					}
-					return logKey(job.run.runID, job.id), job.id
+					return key, name
 				}
 			}
 		}
@@ -135,6 +143,9 @@ func graphForPlanTree(plan engine.PlanSnapshot) *runGraph {
 	graph := graphForJobs(jobs)
 	graph.name = plan.Name
 	for _, job := range plan.Jobs {
+		if graph.jobs[job.ID] != nil {
+			graph.jobs[job.ID].trigger = job.Child != nil || job.Deferred
+		}
 		if job.BlockedReason != "" && graph.jobs[job.ID] != nil {
 			graph.jobs[job.ID].status = string(engine.StatusBlocked)
 			graph.jobs[job.ID].blockedReason = job.BlockedReason
@@ -789,17 +800,32 @@ func (graph *runGraph) runLines(reporter *Reporter, final bool) []string {
 
 	start, end := 0, int(^uint(0)>>1)
 	if !final {
-		total, active := 0, -1
+		total, active, selected, index, jobs := 0, -1, -1, 0, 0
 		graph.eachRunRow(func(job *graphJob, _ *nestedJob) bool {
 			if active < 0 && job.status == string(engine.StatusRunning) {
 				active = total
+				if !graph.browsing {
+					graph.cursor = index
+				}
+			}
+			if index == graph.cursor {
+				selected = total
 			}
 			total += 1 + jobTailCount(tailFor(job))
+			index++
+			jobs++
 			return true
 		})
 		limit := max(1, reporter.windowLines()-2)
+		graph.page = limit
+		if jobs > 0 && graph.cursor >= jobs {
+			graph.cursor = jobs - 1
+		}
 		if total > limit {
 			start = min(max(0, active), total-limit)
+			if reporter.shellHandler != nil && graph.browsing && selected >= 0 {
+				start = min(selected, total-limit)
+			}
 			end = start + limit
 		}
 	}
@@ -807,6 +833,7 @@ func (graph *runGraph) runLines(reporter *Reporter, final bool) []string {
 	width := graph.nameWidth()
 	var lines []string
 	position := 0
+	jobIndex := 0
 	graph.eachRunRow(func(job *graphJob, nested *nestedJob) bool {
 		tail := tailFor(job)
 		count := 1
@@ -815,13 +842,21 @@ func (graph *runGraph) runLines(reporter *Reporter, final bool) []string {
 		}
 		if !final && position+count <= start {
 			position += count
+			jobIndex++
 			return true
 		}
 		if position >= start && position < end {
+			marker := ""
+			if !final && reporter.viewer != nil && reporter.shellHandler != nil {
+				marker = "  "
+				if jobIndex == graph.cursor {
+					marker = "> "
+				}
+			}
 			if nested != nil {
-				lines = append(lines, graph.nestedLine(reporter, *nested, final, true))
+				lines = append(lines, marker+graph.nestedLine(reporter, *nested, final, true))
 			} else {
-				line := reporter.jobIcon(job.status, job.allowFailure) + "  " +
+				line := marker + reporter.jobIcon(job.status, job.allowFailure) + "  " +
 					fmt.Sprintf("%-*s  %s", width, safeInline(job.id), graph.jobState(job))
 				if job.description != "" {
 					line += " · " + safeInline(job.description)
@@ -829,6 +864,7 @@ func (graph *runGraph) runLines(reporter *Reporter, final bool) []string {
 				lines = append(lines, line)
 			}
 		}
+		jobIndex++
 		position++
 		if position < end {
 			indent := ""

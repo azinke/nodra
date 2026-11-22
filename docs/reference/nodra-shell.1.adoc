@@ -1,0 +1,62 @@
+= nodra-shell(1)
+:doctype: manpage
+:idprefix:
+:idseparator: -
+
+== NAME
+
+nodra-shell - open a shell in a running job.
+
+== SYNOPSIS
+
+[source,text]
+----
+nod shell ATTEMPT-ID [OPTIONS]
+----
+
+== DESCRIPTION
+
+Open an interactive shell in the workspace of a running job attempt. For an
+OCI job, the shell runs in the job container. The shell can access the job's
+environment and any secrets granted to that job. Commands run in the shell can
+modify the job workspace and affect its results. Live attachment is supported
+on Linux only, requires kernel pidfd support and permission to use it, and is
+accessible to processes running as the same user.
+
+The shell is available only while the job is running. It ends when the job
+finishes or is canceled; it does not keep the job or container alive. Changes
+to shell-local variables do not change the running job process. As with other
+local execution, deliberately detached processes may escape session cleanup.
+For jobs with separate execution steps, a shell also ends when its current step
+finishes; attach again to the next running step if needed.
+The attempt ID may be an unambiguous prefix. The interactive shell output is
+not recorded or redacted by Nodra; avoid printing secrets.
+The command requires interactive terminal input and output and text format.
+If an OCI shell disconnects, its processes may continue in the container until
+the job ends. A new attachment starts a new shell.
+
+== OPTIONS
+
+`--shell` _PATH_::
+Use an absolute shell executable path in the job environment. Defaults to
+`/bin/sh`.
+
+=== Global options
+
+include::partials/global-options.adoc[]
+
+== EXAMPLES
+
+Open a shell using the attempt ID displayed by `nod run`:
+
+[source,sh]
+----
+nod shell 1a2b3c4d
+----
+
+== SEE ALSO
+
+xref:nodra-cli.1.adoc[NODRA-CLI(1)], xref:nodra-run.1.adoc[NODRA-RUN(1)],
+xref:nodra-runs.1.adoc[NODRA-RUNS(1)].
+
+include::partials/manual-footer.adoc[]
