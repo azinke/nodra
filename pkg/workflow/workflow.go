@@ -213,10 +213,11 @@ type Job struct {
 	ResourceGroup         string        `json:"resource_group,omitempty"`
 	Interruptible         bool          `json:"interruptible,omitempty"`
 	// Secrets maps logical binding names to destination environment variable names.
-	Secrets   map[string]string `json:"secrets,omitempty"`
-	Artifacts *ArtifactSpec     `json:"artifacts,omitempty"`
-	Caches    []CacheSpec       `json:"caches,omitempty"`
-	Services  []Service         `json:"services,omitempty"`
+	Secrets     map[string]string `json:"secrets,omitempty"`
+	SecretFiles []string          `json:"secret_files,omitempty"`
+	Artifacts   *ArtifactSpec     `json:"artifacts,omitempty"`
+	Caches      []CacheSpec       `json:"caches,omitempty"`
+	Services    []Service         `json:"services,omitempty"`
 }
 
 type Step struct {
@@ -499,6 +500,7 @@ func validateJobs(jobs []Job) []Diagnostic {
 			diagnostics = append(diagnostics, diagnostic("workflow.timeout.negative", "command timeout must not be negative", job.ID))
 		}
 		destinations := make(map[string]bool)
+		secretDestinations := make(map[string]bool, len(job.Secrets))
 		for binding, destination := range job.Secrets {
 			if err := (secret.Ref{Scope: "default", Name: binding}).Validate(); err != nil {
 				diagnostics = append(diagnostics, diagnostic("workflow.secret.binding", "invalid secret binding name", job.ID))
@@ -508,11 +510,24 @@ func validateJobs(jobs []Job) []Diagnostic {
 				diagnostics = append(diagnostics, diagnostic("workflow.secret.environment", "secret destinations must be valid, distinct environment names", job.ID))
 			}
 			destinations[key] = true
+			secretDestinations[destination] = true
 			for name := range job.Action.Env {
 				if strings.EqualFold(name, destination) {
 					diagnostics = append(diagnostics, diagnostic("workflow.secret.conflict", "secret destination conflicts with command environment", job.ID))
 				}
 			}
+		}
+		fileDestinations := make(map[string]bool, len(job.SecretFiles))
+		for _, destination := range job.SecretFiles {
+			key := strings.ToUpper(destination)
+			if !secret.ValidEnvName(destination) || fileDestinations[key] {
+				diagnostics = append(diagnostics, diagnostic("workflow.secret.file", "secret file destinations must be valid, distinct environment names", job.ID))
+				continue
+			}
+			if !secretDestinations[destination] {
+				diagnostics = append(diagnostics, diagnostic("workflow.secret.file", "secret file destination must match a declared secret destination", job.ID))
+			}
+			fileDestinations[key] = true
 		}
 	}
 
@@ -900,6 +915,7 @@ func cloneJobGraph(job Job, seen map[*Workflow]*Workflow) Job {
 		}
 		job.Secrets = bindings
 	}
+	job.SecretFiles = append([]string(nil), job.SecretFiles...)
 	job.Action = BindWorkspace(job.Action, WorkspacePlaceholder)
 	job.Dependencies = append([]Dependency(nil), job.Dependencies...)
 	job.AllowFailureExitCodes = append([]int(nil), job.AllowFailureExitCodes...)
@@ -987,7 +1003,7 @@ func validateExtensions(job Job) []Diagnostic {
 		if len(job.Steps) != 0 || job.Action.Path != "" {
 			invalid("trigger cannot also execute a command or steps")
 		}
-		if len(job.Tags) > 0 || len(job.Secrets) > 0 || job.Artifacts != nil || len(job.Caches) > 0 || len(job.Services) > 0 ||
+		if len(job.Tags) > 0 || len(job.Secrets) > 0 || len(job.SecretFiles) > 0 || job.Artifacts != nil || len(job.Caches) > 0 || len(job.Services) > 0 ||
 			job.Hooks != nil || job.Environment != nil || job.Pages != nil || job.Coverage != "" ||
 			len(job.Action.Args) > 0 || len(job.Action.Env) > 0 || job.Action.Image != "" || len(job.Action.ImageEntrypoint) > 0 || job.Action.Dir != "" {
 			invalid("trigger jobs cannot own runner tags, secrets, artifacts, caches, services, hooks, environments, Pages, coverage, or command arguments/environment/image/directory; declare these on child jobs")

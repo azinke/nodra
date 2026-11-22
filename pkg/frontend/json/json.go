@@ -45,6 +45,7 @@ type job struct {
 	ResourceGroup         string                 `json:"resource_group"`
 	Interruptible         bool                   `json:"interruptible"`
 	Secrets               map[string]string      `json:"secrets"`
+	SecretFiles           []string               `json:"secret_files"`
 	Artifacts             *workflow.ArtifactSpec `json:"artifacts"`
 	Caches                []workflow.CacheSpec   `json:"caches"`
 	Tags                  []string               `json:"tags"`
@@ -212,7 +213,7 @@ func compileDocument(ctx context.Context, doc document, depth int) (workflow.Wor
 			Dependencies: deps, AllowFailure: item.AllowFailure, AllowFailureExitCodes: item.AllowFailureExitCodes,
 			Manual: item.Manual, Retries: item.Retries, RetryPolicy: item.RetryPolicy, Delay: delay,
 			ManualConfirmation: item.ManualConfirmation, ResourceGroup: item.ResourceGroup, Interruptible: item.Interruptible,
-			Secrets: item.Secrets, Artifacts: item.Artifacts, Caches: item.Caches,
+			Secrets: item.Secrets, SecretFiles: item.SecretFiles, Artifacts: item.Artifacts, Caches: item.Caches,
 			Tags: item.Tags, Coverage: item.Coverage, Requirements: item.Requirements,
 		}
 		for _, rawStep := range item.Steps {
@@ -449,7 +450,7 @@ func knownMember(kind, key string) bool {
 		switch key {
 		case "id", "description", "command", "dependencies", "allow_failure", "allow_failure_exit_codes",
 			"manual", "manual_confirmation", "retries", "retry_policy", "delay", "resource_group",
-			"interruptible", "secrets", "artifacts", "caches", "tags", "steps", "trigger",
+			"interruptible", "secrets", "secret_files", "artifacts", "caches", "tags", "steps", "trigger",
 			"environment", "coverage", "hooks", "requirements", "pages":
 			return true
 		}

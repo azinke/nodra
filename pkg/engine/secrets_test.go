@@ -6,11 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/azinke/nodra/pkg/secret"
+	"github.com/azinke/nodra/pkg/secretfiles"
 	"github.com/azinke/nodra/pkg/workflow"
 )
 
@@ -125,6 +127,168 @@ func TestSecretsRequireGrantsAndResolveOnlyOnAttempts(t *testing.T) {
 	}
 	if len(provider.calls) != 0 {
 		t.Fatal("unselected job resolved credentials")
+	}
+}
+
+type fileSecretBackend struct {
+	path string
+}
+
+func (*fileSecretBackend) SupportsSecretFiles() bool { return true }
+
+func (*fileSecretBackend) Check(context.Context, workflow.Job) ([]workflow.Diagnostic, error) {
+	return nil, nil
+}
+
+func (backend *fileSecretBackend) Execute(_ context.Context, invocation JobInvocation, output JobOutput) (JobResult, error) {
+	if len(invocation.Secrets) != 0 {
+		return JobResult{}, errors.New("file secret was passed as an environment value")
+	}
+	backend.path = invocation.SecretFilePaths["TOKEN"]
+	content, err := os.ReadFile(backend.path)
+	if err != nil {
+		return JobResult{}, err
+	}
+	if _, err := output.Stdout.Write(content); err != nil {
+		return JobResult{}, err
+	}
+	return JobResult{}, nil
+}
+
+func TestFileSecretsAreGrantedRedactedAndRemovedAfterAttempt(t *testing.T) {
+	provider := &testSecrets{}
+	backend := &fileSecretBackend{}
+	var stdout bytes.Buffer
+	runner, err := New(Options{
+		Backends: map[string]Backend{"files": backend}, Secrets: provider,
+		Output: func(context.Context, JobIdentity) (JobOutput, error) {
+			return JobOutput{Stdout: &stdout}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	graph, err := workflow.New([]workflow.Job{{
+		ID: "file-secret", Action: workflow.Command{Path: "read-secret"},
+		Secrets: map[string]string{"credential": "TOKEN"}, SecretFiles: []string{"TOKEN"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	planned, err := runner.Plan(context.Background(), PlanRequest{
+		Workflow: graph, Backend: "files",
+		SecretGrants: []SecretGrant{{JobID: "file-secret", Binding: "credential", Ref: secret.Ref{Scope: "default", Name: "credential"}}},
+	})
+	if err != nil || planned.Plan == nil {
+		t.Fatalf("plan: %+v, %v", planned.Diagnostics, err)
+	}
+	result, err := runner.Run(context.Background(), planned.Plan, RunOptions{Concurrency: 1})
+	if err != nil || result.Outcome != OutcomeSuccess {
+		t.Fatalf("run: %+v, %v", result, err)
+	}
+	if stdout.String() != "[REDACTED]" {
+		t.Fatalf("file secret output = %q", stdout.String())
+	}
+	if _, err := os.Stat(backend.path); !os.IsNotExist(err) {
+		t.Fatalf("secret file still exists after attempt: %v", err)
+	}
+}
+
+type retryFileSecretBackend struct {
+	paths    []string
+	contents []string
+}
+
+func (*retryFileSecretBackend) SupportsSecretFiles() bool { return true }
+
+func (*retryFileSecretBackend) Check(context.Context, workflow.Job) ([]workflow.Diagnostic, error) {
+	return nil, nil
+}
+
+func (backend *retryFileSecretBackend) Execute(_ context.Context, invocation JobInvocation, _ JobOutput) (JobResult, error) {
+	if len(backend.paths) > 0 {
+		if _, err := os.Stat(backend.paths[len(backend.paths)-1]); !os.IsNotExist(err) {
+			return JobResult{}, errors.New("previous attempt secret file was not removed")
+		}
+	}
+	path := invocation.SecretFilePaths["TOKEN"]
+	content, err := os.ReadFile(path)
+	if err != nil {
+		return JobResult{}, err
+	}
+	backend.paths = append(backend.paths, path)
+	backend.contents = append(backend.contents, string(content))
+	if invocation.Attempt == 1 {
+		return JobResult{ExitCode: 17}, nil
+	}
+	return JobResult{}, nil
+}
+
+func TestFileSecretsAreRecreatedAndCleanedAcrossRetries(t *testing.T) {
+	provider := &testSecrets{}
+	backend := &retryFileSecretBackend{}
+	runner, err := New(Options{Backends: map[string]Backend{"files": backend}, Secrets: provider})
+	if err != nil {
+		t.Fatal(err)
+	}
+	graph, err := workflow.New([]workflow.Job{{
+		ID: "file-secret", Action: workflow.Command{Path: "read-secret"}, Retries: 1,
+		Secrets: map[string]string{"credential": "TOKEN"}, SecretFiles: []string{"TOKEN"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	planned, err := runner.Plan(context.Background(), PlanRequest{
+		Workflow: graph, Backend: "files",
+		SecretGrants: []SecretGrant{{JobID: "file-secret", Binding: "credential", Ref: secret.Ref{Scope: "default", Name: "credential"}}},
+	})
+	if err != nil || planned.Plan == nil {
+		t.Fatalf("plan: %+v, %v", planned.Diagnostics, err)
+	}
+	result, err := runner.Run(context.Background(), planned.Plan, RunOptions{Concurrency: 1})
+	if err != nil || result.Outcome != OutcomeSuccess {
+		t.Fatalf("run: %+v, %v", result, err)
+	}
+	if len(result.Jobs) != 1 || len(result.Jobs[0].Attempts) != 2 || len(backend.paths) != 2 ||
+		backend.paths[0] == backend.paths[1] ||
+		!reflect.DeepEqual(backend.contents, []string{"credential-1", "credential-2"}) ||
+		len(provider.calls) != 2 {
+		t.Fatalf("retry file lifecycle: result=%+v paths=%v contents=%v provider calls=%d",
+			result, backend.paths, backend.contents, len(provider.calls))
+	}
+	for _, path := range backend.paths {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("secret file remains after its attempt: %q, %v", path, err)
+		}
+	}
+}
+
+func TestFileSecretsRequireBackendCapability(t *testing.T) {
+	backend := &credentialBackend{t: t}
+	runner, err := New(Options{
+		Backends: map[string]Backend{"plain": backend}, Secrets: &testSecrets{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	graph, err := workflow.New([]workflow.Job{{
+		ID: "file-secret", Action: workflow.Command{Path: "read-secret"},
+		Secrets: map[string]string{"credential": "TOKEN"}, SecretFiles: []string{"TOKEN"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	planned, err := runner.Plan(context.Background(), PlanRequest{
+		Workflow: graph, Backend: "plain",
+		SecretGrants: []SecretGrant{{JobID: "file-secret", Binding: "credential", Ref: secret.Ref{Scope: "default", Name: "credential"}}},
+	})
+	expectedCode := "plan.secret_files.unsupported"
+	if !secretfiles.PlatformSupported() {
+		expectedCode = "plan.secret_files.unsupported_platform"
+	}
+	if err != nil || planned.Plan != nil || len(planned.Diagnostics) == 0 ||
+		planned.Diagnostics[0].Code != expectedCode {
+		t.Fatalf("unsupported backend plan: %+v, %v", planned, err)
 	}
 }
 

@@ -18,6 +18,14 @@ type Backend interface {
 	Execute(ctx context.Context, invocation JobInvocation, output JobOutput) (JobResult, error)
 }
 
+// SecretFileBackend reports whether a backend can inject file-backed secrets.
+// The engine owns the paths for one attempt and keeps them valid across all
+// Execute calls in that attempt, removing them after backend cleanup completes.
+// Backends must not retain the paths or expose them to service containers.
+type SecretFileBackend interface {
+	SupportsSecretFiles() bool
+}
+
 type EventSink interface {
 	// Emits are serial within a run, but may be concurrent across runs.
 	Emit(ctx context.Context, event Event) error

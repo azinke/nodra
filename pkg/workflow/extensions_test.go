@@ -15,6 +15,7 @@ func TestExtensionSnapshotIncludesNestedChildren(t *testing.T) {
 	jobs := []Job{
 		{ID: "parent", Requirements: []string{"service"}, Trigger: &Trigger{Workflow: &child, Strategy: "mirror"}},
 		{ID: "metadata", Tags: []string{"linux"}, Action: Command{Path: "run"}, Environment: &Environment{Name: "review"},
+			Secrets: map[string]string{"binding": "TOKEN"}, SecretFiles: []string{"TOKEN"},
 			Hooks: &Hooks{PreGetSources: []Command{{Path: "hook", Args: []string{"original"}, Env: map[string]string{"KEY": "original"}}}}},
 	}
 	snapshot, err := New(jobs)
@@ -24,13 +25,15 @@ func TestExtensionSnapshotIncludesNestedChildren(t *testing.T) {
 	jobs[1].Tags[0] = "changed"
 	jobs[0].Requirements[0] = "changed"
 	jobs[1].Environment.Name = "changed"
+	jobs[1].SecretFiles[0] = "changed"
 	jobs[1].Hooks.PreGetSources[0].Args[0] = "changed"
 	jobs[1].Hooks.PreGetSources[0].Env["KEY"] = "changed"
 	child = Workflow{}
 	first := snapshot.Jobs()[0]
 	metadata := snapshot.Jobs()[1]
 	if metadata.Tags[0] != "linux" || first.Requirements[0] != "service" || metadata.Environment.Name != "review" ||
-		metadata.Hooks.PreGetSources[0].Args[0] != "original" || metadata.Hooks.PreGetSources[0].Env["KEY"] != "original" || first.Trigger.Workflow.Len() != 1 {
+		metadata.SecretFiles[0] != "TOKEN" || metadata.Hooks.PreGetSources[0].Args[0] != "original" ||
+		metadata.Hooks.PreGetSources[0].Env["KEY"] != "original" || first.Trigger.Workflow.Len() != 1 {
 		t.Fatalf("caller mutation reached snapshot: %#v", first)
 	}
 	copyChild := first.Trigger.Workflow.Jobs()
@@ -102,6 +105,10 @@ func TestExtensionValidationRejectsInvalidAndCyclicGraphs(t *testing.T) {
 		{ID: "env", Action: Command{Path: "run"}, Environment: &Environment{Name: "review", Action: "destroy"}},
 		{ID: "conflict", Steps: []Step{{Command: Command{Path: "run", Env: map[string]string{"token": "public"}}}}, Secrets: map[string]string{"binding": "TOKEN"}},
 		{ID: "hook-conflict", Action: Command{Path: "run"}, Hooks: &Hooks{PreGetSources: []Command{{Path: "hook", Env: map[string]string{"TOKEN": "public"}}}}, Secrets: map[string]string{"binding": "TOKEN"}},
+		{ID: "orphan-file-secret", Action: Command{Path: "run"}, SecretFiles: []string{"TOKEN"}},
+		{ID: "mismatched-file-secret", Action: Command{Path: "run"}, Secrets: map[string]string{"binding": "TOKEN"}, SecretFiles: []string{"OTHER"}},
+		{ID: "mismatched-case-file-secret", Action: Command{Path: "run"}, Secrets: map[string]string{"binding": "TOKEN"}, SecretFiles: []string{"token"}},
+		{ID: "duplicate-file-secret", Action: Command{Path: "run"}, Secrets: map[string]string{"binding": "TOKEN"}, SecretFiles: []string{"TOKEN", "TOKEN"}},
 		{ID: "trigger", Trigger: &Trigger{}},
 	} {
 		if _, err := New([]Job{job}); err == nil {

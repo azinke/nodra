@@ -1,10 +1,12 @@
 // Package settings loads version 1 CLI settings. Environment contains literal,
-// non-secret child-process environment values. SecretProvider selects "env" or
-// "keyring" (default); SecretEnv maps SCOPE/NAME references to portable
-// environment variable names, and SecretGrants maps JOB/BINDING pairs to
-// SCOPE/NAME references. Secret mapping fields and secret_provider are accepted
-// only in user configuration; secret_provider may also be overridden with
-// NOD_SECRET_PROVIDER. Project configuration may set environment.
+// non-secret workflow variable values. The GitLab frontend uses them during
+// variable expansion and job selection; other frontends forward them to child
+// processes. SecretProvider selects "env" or "keyring" (default); SecretEnv
+// maps SCOPE/NAME references to portable environment variable names, and
+// SecretGrants maps JOB/BINDING pairs to SCOPE/NAME references. Secret mapping
+// fields and secret_provider are accepted only in user configuration;
+// secret_provider may also be overridden with NOD_SECRET_PROVIDER. Project
+// configuration may set environment.
 //
 // Precedence is flags, NOD_* environment variables, project configuration, user
 // configuration, then defaults. Sources uses the labels "flag", "env", "project",

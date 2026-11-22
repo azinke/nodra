@@ -18,8 +18,38 @@ import (
 	"time"
 
 	"github.com/azinke/nodra/pkg/engine"
+	"github.com/azinke/nodra/pkg/secret"
+	"github.com/azinke/nodra/pkg/secretfiles"
 	"github.com/azinke/nodra/pkg/workflow"
 )
+
+func TestExecuteExposesFileSecretPathAndReadsSecretContent(t *testing.T) {
+	value, err := secret.NewValue([]byte("private-token"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	files, err := secretfiles.New(map[string]secret.Value{"TOKEN": value}, []string{"TOKEN"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer files.Close()
+
+	backend, err := New(Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stdout bytes.Buffer
+	job := workflow.Job{
+		ID: "file-secret", SecretFiles: []string{"TOKEN"},
+		Action: workflow.Command{Path: "/bin/sh", Args: []string{"-c", `cat "$TOKEN"`}},
+	}
+	result, err := backend.Execute(context.Background(), engine.JobInvocation{
+		Job: job, SecretFilePaths: files.Paths(),
+	}, engine.JobOutput{Stdout: &stdout})
+	if err != nil || result.ExitCode != 0 || stdout.String() != "private-token" {
+		t.Fatalf("file secret execution = %#v, %v, output %q", result, err, stdout.String())
+	}
+}
 
 func TestExecuteUsesWorkspaceAndOnlyConfiguredEnvironment(t *testing.T) {
 	backend, err := New(Options{Environment: map[string]string{"BASE": "base"}})

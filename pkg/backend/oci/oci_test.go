@@ -15,6 +15,7 @@ import (
 
 	"github.com/azinke/nodra/pkg/engine"
 	"github.com/azinke/nodra/pkg/secret"
+	"github.com/azinke/nodra/pkg/secretfiles"
 	"github.com/azinke/nodra/pkg/workflow"
 )
 
@@ -73,6 +74,95 @@ func TestSELinuxRelabelsWorkspaceAndAppliesSecurityOptions(t *testing.T) {
 		if _, err := New(&localBackend{}, Options{SecurityOptions: []string{option}}); err == nil {
 			t.Errorf("security option %q accepted", option)
 		}
+	}
+}
+
+func TestExecuteMountsFileSecretsReadOnlyIntoTheJob(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake OCI runtime uses a POSIX executable")
+	}
+	dir := t.TempDir()
+	trace := filepath.Join(dir, "calls")
+	fakeRuntime := filepath.Join(dir, "runtime")
+	script := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$@\" >> %q\n", trace)
+	if err := os.WriteFile(fakeRuntime, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	value, err := secret.NewValue([]byte("private-token"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	files, err := secretfiles.New(map[string]secret.Value{"TOKEN": value}, []string{"TOKEN"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer files.Close()
+
+	backend, err := New(&localBackend{}, Options{
+		Workspace: dir, Runtime: fakeRuntime, RequireImage: true, Environment: map[string]string{"PATH": "/bin"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	job := workflow.Job{
+		ID: "file-secret", SecretFiles: []string{"TOKEN"},
+		Action: workflow.Command{Path: "sh", Image: "alpine"},
+	}
+	invocation := engine.JobInvocation{Job: job, SecretFilePaths: files.Paths()}
+	for i := 0; i < 2; i++ {
+		if _, err := backend.Execute(context.Background(), invocation, engine.JobOutput{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	args, err := os.ReadFile(trace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(args)
+	if !strings.Contains(text, "--mount\ntype=bind,source="+files.Paths()["TOKEN"]+",target=/nod-secret-") ||
+		!strings.Contains(text, ",readonly\n") || !strings.Contains(text, "--env\nTOKEN=/nod-secret-") ||
+		strings.Contains(text, "private-token") {
+		t.Fatalf("file secret was not privately mounted for the job: %s", text)
+	}
+}
+
+func TestExecuteRejectsSecretMountPathWithComma(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("secret file permissions are unsupported on Windows")
+	}
+	dir := t.TempDir()
+	secretDir := filepath.Join(dir, "with,comma")
+	if err := os.Mkdir(secretDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	secretPath := filepath.Join(secretDir, "TOKEN")
+	if err := os.WriteFile(secretPath, []byte("private-token"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fakeRuntime := filepath.Join(dir, "runtime")
+	trace := filepath.Join(dir, "calls")
+	script := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$@\" >> %q\n", trace)
+	if err := os.WriteFile(fakeRuntime, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	backend, err := New(&localBackend{}, Options{
+		Workspace: dir, Runtime: fakeRuntime, RequireImage: true, Environment: map[string]string{"PATH": "/bin"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	job := workflow.Job{
+		ID: "file-secret", SecretFiles: []string{"TOKEN"},
+		Action: workflow.Command{Path: "sh", Image: "alpine"},
+	}
+	_, err = backend.Execute(context.Background(), engine.JobInvocation{
+		Job: job, SecretFilePaths: map[string]string{"TOKEN": secretPath},
+	}, engine.JobOutput{})
+	if err == nil || !strings.Contains(err.Error(), "comma") {
+		t.Fatalf("comma-containing mount path error = %v", err)
+	}
+	if _, err := os.Stat(trace); !os.IsNotExist(err) {
+		t.Fatalf("OCI runtime started before path validation: %v", err)
 	}
 }
 

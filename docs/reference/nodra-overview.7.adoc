@@ -24,12 +24,14 @@ are implemented, as are isolated job workspaces with artifact and cache transfer
 document also describes future architecture, including broader GitLab compatibility.
 
 Target users are developers running CI locally and Go projects embedding workflow execution.
-Their main needs are understandable compatibility, reusable workflows, predictable output,
-and headless execution without reliance on an OS keyring.
+Their main needs are running existing GitLab CI locally with minimal adaptation,
+understandable compatibility limits, reusable workflows, predictable output, and headless
+execution without reliance on an OS keyring.
 
 Goals:
 
-* Offer `nod validate`, `nod plan`, and `nod run`, OS-keyring and explicit CI environment secrets.
+* Run existing GitLab CI pipelines locally with minimal adaptation and report unsupported behavior explicitly.
+* Offer `nod validate`, `nod plan`, and `nod run`, OS-keyring and explicitly granted CI secrets, including file-backed secret delivery.
 * Provide configurable, private local storage for cached data, logs, and artifacts.
 * Expose a public Go API used by the CLI itself, not an inaccessible `internal` application API.
 * Separate CI configuration frontends from execution backends, allowing either to be replaced.
@@ -97,9 +99,14 @@ Compatibility and verification::
 Publish a target GitLab version and maintain a supported, partial, unsupported
 and service-gated feature matrix. Compare representative real pipelines against
 that target, including include and rule phases, variable precedence, job
-selection, artifacts, caches, retries and diagnostics. A pinned editor schema
+selection, variable and file-secret behavior, artifacts, caches, retries and diagnostics. A pinned editor schema
 and passing unit tests alone do not establish behavioral parity. Expand support
 only with conformance fixtures and explicit handling of unsupported behavior.
+Project `.nod.yaml`/`.nod.yml` already supplies literal, non-secret values to
+workflow variable evaluation; the GitLab frontend uses them for expansion and
+job selection. The settings map does not express GitLab CI/CD variables of type
+`file`. If added, typed file variables should extend the existing project
+configuration with explicit precedence rather than introduce a duplicate source.
 Other CI dialects, such as GitHub Actions, would need separate frontends and
 compatibility contracts rather than being treated as GitLab YAML.
 

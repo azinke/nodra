@@ -125,6 +125,12 @@ rules, prompt, or render progress.
 capabilities before any job starts. `Execute` honors cancellation, terminates its process
 tree, waits for cleanup, and reports exit status separately from launch/transport failure.
 Retries never happen silently inside an adapter; they are engine policy.
+Backends that support file-backed secrets implement `engine.SecretFileBackend`.
+They receive file paths in `JobInvocation.SecretFilePaths`, while those secret
+values are excluded from `JobInvocation.Secrets`; unsupported backends reject
+such jobs during planning. Paths remain valid across backend invocations for an
+attempt and are removed after backend cleanup completes. Backends must not retain
+the paths or expose them to service containers.
 Cancellation is context-driven, not a separate global cancel API. The local backend exposes
 a configured termination grace period; after it expires, it forcibly terminates the job.
 
@@ -450,21 +456,24 @@ Extraction is streaming and bounded, operates on redacted output, and is
 reported in job results. It does not implement coverage-report artifacts.
 
 The local `secrets:nodra` extension binds a destination to an existing logical
-secret grant:
+secret grant. `file: false` exposes the value as an environment variable;
+`file: true` writes it to a per-attempt temporary file and sets the variable to
+that file's path:
 
 [source,yaml]
 ----
 test:
-  script: test -n "$API_TOKEN"
+  script: test -r "$TLS_CERT"
   secrets:
-    API_TOKEN:
-      nodra: token
-      file: false
+    TLS_CERT: {nodra: tls-cert, file: true}
 ----
 
 The value comes from an existing environment mapping or keyring provider; YAML
-does not grant secret access.
-File-backed and external-provider secrets require additional capabilities.
+does not grant secret access. File contents are excluded from the backend's
+environment bindings and output is redacted as for ordinary secrets. The file
+is removed after the attempt; this is cleanup, not guaranteed secure erasure.
+For OCI jobs each file is mounted read-only into the job container only, not
+service containers. External-provider secrets still require service adapters.
 Logs are redacted; arbitrary artifacts and files are not automatically scrubbed.
 
 `hooks:pre++_++get++_++sources++_++script` runs in an empty isolated attempt before source

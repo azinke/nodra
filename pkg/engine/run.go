@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/azinke/nodra/pkg/secret"
+	"github.com/azinke/nodra/pkg/secretfiles"
 	"github.com/azinke/nodra/pkg/workflow"
 )
 
@@ -585,10 +587,21 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 		})
 		wrappedOutput, coverage := coverageOutput(planned.job.Coverage, wrappedOutput)
 		wrappedOutput, finalizeOutput := registry.wrap(wrappedOutput)
+		secretFileSet, err := secretfiles.New(secrets, planned.job.SecretFiles)
+		if err != nil {
+			slot.release()
+			releaseResource(lease)
+			recordError(fmt.Errorf("prepare secret files for job %q: %w", jobID, err))
+			finish(jobID, StatusFailed, 0, 0, workflow.FailureInfrastructure, false)
+			return
+		}
 		if err := emit(Event{
 			Type: EventJobStarted, JobID: jobID, Attempt: attempt, Status: StatusRunning,
 			ManualConfirmation: planned.job.ManualConfirmation,
 		}); err != nil {
+			if cleanupErr := secretFileSet.Close(); cleanupErr != nil {
+				err = errors.Join(err, fmt.Errorf("remove secret files for job %q: %w", jobID, cleanupErr))
+			}
 			slot.release()
 			releaseResource(lease)
 			recordError(err)
@@ -605,13 +618,26 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 		jobCancels[jobID] = jobCancel
 		backend := e.backends[planned.backend]
 		identity := JobIdentity{RunID: runID, JobID: jobID, Attempt: attempt}
-		invocation := JobInvocation{Job: cloneWorkflowJob(planned.job), Attempt: attempt, Identity: identity, Secrets: secrets}
+		fileDestinations := make(map[string]bool, len(planned.job.SecretFiles))
+		for _, name := range planned.job.SecretFiles {
+			fileDestinations[name] = true
+		}
+		backendSecrets := make(map[string]secret.Value, len(secrets)-len(fileDestinations))
+		for name, value := range secrets {
+			if !fileDestinations[name] {
+				backendSecrets[name] = value
+			}
+		}
+		invocation := JobInvocation{
+			Job: cloneWorkflowJob(planned.job), Attempt: attempt, Identity: identity,
+			Secrets: backendSecrets, SecretFilePaths: secretFileSet.Paths(),
+		}
 		producers, inputErr := e.files.producers(planned.job, published, options.upstream)
 		jobOptions := options
 		if planned.job.Trigger != nil {
 			jobOptions.upstream = options.upstream.with(runID, statuses, published)
 		}
-		go func(jobID string, number int, backend Backend, invocation JobInvocation, output JobOutput, tracked runOutput, finalize func() error, jobCtx context.Context) {
+		go func(jobID string, number int, backend Backend, invocation JobInvocation, output JobOutput, tracked runOutput, finalize func() error, jobCtx context.Context, secretFileSet *secretfiles.Set) {
 			started := time.Now()
 			var run attemptRun
 			var children []RunResult
@@ -622,6 +648,9 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 				run.warn("%v", inputErr)
 			} else {
 				run, children = e.executeExtended(jobCtx, planned, invocation, output, producers, jobOptions, plan.Name(), plan.identity)
+			}
+			if err := secretFileSet.Close(); err != nil {
+				run.err = errors.Join(run.err, fmt.Errorf("remove secret files for job %q: %w", jobID, err))
 			}
 			executionCanceled := jobCtx.Err() != nil
 			outputErr := errors.Join(finalize(), tracked.stdout.Error(), tracked.stderr.Error())
@@ -649,7 +678,7 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 				duration: time.Since(started), slot: slot, lease: lease, canceled: executionCanceled,
 				published: run.published, warnings: run.warnings,
 			}
-		}(jobID, attempt, backend, invocation, wrappedOutput, tracked, finalizeOutput, jobCtx)
+		}(jobID, attempt, backend, invocation, wrappedOutput, tracked, finalizeOutput, jobCtx, secretFileSet)
 	}
 
 	runDone := runCtx.Done()

@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/azinke/nodra/pkg/secretfiles"
 	"github.com/azinke/nodra/pkg/workflow"
 )
 
@@ -270,6 +271,13 @@ func commands(job workflow.Job) []workflow.Command {
 
 func (e *engine) checkJob(ctx context.Context, backend Backend, job workflow.Job) ([]workflow.Diagnostic, error) {
 	var diagnostics []workflow.Diagnostic
+	if len(job.SecretFiles) > 0 {
+		if !secretfiles.PlatformSupported() {
+			diagnostics = append(diagnostics, errorDiagnostic("plan.secret_files.unsupported_platform", "file-backed secrets are unsupported on Windows", job.ID))
+		} else if support, ok := backend.(SecretFileBackend); !ok || !support.SupportsSecretFiles() {
+			diagnostics = append(diagnostics, errorDiagnostic("plan.secret_files.unsupported", "selected backend does not support file-backed secrets", job.ID))
+		}
+	}
 	for _, requirement := range job.Requirements {
 		diagnostics = append(diagnostics, errorDiagnostic("plan.capability.unavailable", "unavailable execution capability: "+requirement, job.ID))
 	}

@@ -42,8 +42,14 @@ type JobInvocation struct {
 	// RecordContainerRuntime records a runtime before it starts containers so
 	// abandoned workspaces can later be cleaned by the same runtime.
 	RecordContainerRuntime func(ContainerRuntime) error
-	// Secrets contains only approved environment bindings for this attempt.
+	// Secrets contains only approved non-file environment bindings for this
+	// attempt. File-backed bindings are excluded and provided through
+	// SecretFilePaths.
 	Secrets map[string]secret.Value
+	// SecretFilePaths maps approved file-backed secret destinations to
+	// temporary host paths owned by the engine for this attempt. They remain
+	// valid across backend Execute calls and are removed after backend cleanup.
+	SecretFilePaths map[string]string
 }
 
 type JobResult struct {

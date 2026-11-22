@@ -19,6 +19,7 @@ import (
 	"github.com/azinke/nodra/pkg/backend/local"
 	"github.com/azinke/nodra/pkg/engine"
 	"github.com/azinke/nodra/pkg/secret"
+	"github.com/azinke/nodra/pkg/secretfiles"
 	"github.com/azinke/nodra/pkg/workflow"
 )
 
@@ -85,6 +86,8 @@ type Backend struct {
 }
 
 var _ engine.Backend = (*Backend)(nil)
+
+func (*Backend) SupportsSecretFiles() bool { return secretfiles.PlatformSupported() }
 
 func New(local engine.Backend, options Options) (*Backend, error) {
 	if local == nil {
@@ -458,14 +461,37 @@ func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvoca
 		setEnvironment(environment, key, value)
 		setForwarded(forwarded, key)
 	}
+	if err := secretfiles.Validate(invocation.SecretFilePaths, job.SecretFiles); err != nil {
+		return engine.JobResult{}, fmt.Errorf("prepare file-backed secrets: %w", err)
+	}
+	var secretMounts []Mount
 	secretEnvironment := make(map[string]string, len(invocation.Secrets))
 	for key, value := range invocation.Secrets {
+		if containsSecretFile(job.SecretFiles, key) {
+			return engine.JobResult{}, fmt.Errorf("file-backed secret %q was also passed as an environment value", key)
+		}
 		if (backend.requireImage || len(job.Services) > 0) && runtimeControlVariable(key) {
 			return engine.JobResult{}, fmt.Errorf("job cannot bind a secret to OCI runtime variable %q", key)
 		}
 		revealed := string(value.Reveal())
 		setEnvironment(environment, key, revealed)
 		setEnvironment(secretEnvironment, key, revealed)
+		setForwarded(forwarded, key)
+	}
+	for _, key := range job.SecretFiles {
+		if (backend.requireImage || len(job.Services) > 0) && runtimeControlVariable(key) {
+			return engine.JobResult{}, fmt.Errorf("job cannot bind a secret to OCI runtime variable %q", key)
+		}
+		hostFile := invocation.SecretFilePaths[key]
+		if strings.ContainsRune(hostFile, ',') {
+			return engine.JobResult{}, fmt.Errorf("file-backed secret %q has a comma in its OCI mount path", key)
+		}
+		if err := os.Chmod(hostFile, 0o444); err != nil {
+			return engine.JobResult{}, fmt.Errorf("prepare file-backed secret %q for OCI: %w", key, err)
+		}
+		containerFile := path.Join("/", "nod-secret-"+filepath.Base(filepath.Dir(hostFile))+"-"+key)
+		secretMounts = append(secretMounts, Mount{Source: hostFile, Target: containerFile, ReadOnly: true})
+		setEnvironment(environment, key, containerFile)
 		setForwarded(forwarded, key)
 	}
 	if err := validateEnvironment(environment); err != nil {
@@ -533,6 +559,7 @@ func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvoca
 
 	args := backend.containerArguments(job, container{
 		name: name, runID: invocation.Identity.RunID, workspace: workspace, directory: containerDirectory, network: resources.network,
+		secretMounts: secretMounts,
 	}, variables)
 
 	command := exec.CommandContext(runContext, runtimePath, args...)
@@ -576,11 +603,12 @@ const containerWorkspace = "/workspace"
 
 // container describes one job container and its workspace mount.
 type container struct {
-	name      string
-	runID     string
-	workspace string
-	directory string
-	network   string
+	name         string
+	runID        string
+	workspace    string
+	directory    string
+	network      string
+	secretMounts []Mount
 }
 
 func (backend *Backend) containerArguments(job workflow.Job, target container, variables []string) []string {
@@ -615,6 +643,13 @@ func (backend *Backend) containerArguments(job workflow.Job, target container, v
 		}
 		args = append(args, "--mount", value)
 	}
+	for _, mount := range target.secretMounts {
+		if backend.relabel && !strings.Contains(mount.Source, ":") {
+			args = append(args, "--volume", mount.Source+":"+mount.Target+":ro,z")
+			continue
+		}
+		args = append(args, "--mount", "type=bind,source="+mount.Source+",target="+mount.Target+",readonly")
+	}
 	for _, device := range backend.devices {
 		args = append(args, "--device", device.Source+":"+device.Target+":"+device.Permissions)
 	}
@@ -635,6 +670,15 @@ func (backend *Backend) containerArguments(job workflow.Job, target container, v
 	}
 	args = append(args, "--entrypoint", job.Action.Path, job.Action.Image)
 	return append(args, job.Action.Args...)
+}
+
+func containsSecretFile(names []string, name string) bool {
+	for _, candidate := range names {
+		if candidate == name {
+			return true
+		}
+	}
+	return false
 }
 
 func appendLimits(args []string, limits Limits) []string {

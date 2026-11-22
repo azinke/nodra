@@ -98,7 +98,9 @@ without executing commands or resolving secrets.
 Neutral JSON workflows may also specify a top-level `name`, per-job
 `description`, and a `variables` map containing display metadata
 (`description`, `options`, and `expand`); this map does not set environment
-values.
+values. A job may set `secret_files` to the destination names of approved
+`secrets` bindings that should be injected as files instead of environment
+values. File-secret jobs require a backend that supports file secrets.
 A JSON command may specify `image` and optional `image++_++entrypoint` for an
 explicit OCI runner. Without an OCI runner, an image-backed JSON job is rejected
 rather than run on the host.

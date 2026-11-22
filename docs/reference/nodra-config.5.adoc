@@ -57,10 +57,15 @@ environment:
   TOOL_HOME: /opt/tools
 ----
 
+The `environment` map supplies literal, non-secret workflow variable values.
+The GitLab frontend uses them during variable expansion and job selection;
+other frontends forward them to child processes. This map does not express
+GitLab CI/CD variables of type `file`. Project configuration cannot select
+storage roots or grant credentials/trust.
+
 User-only settings may additionally include `storage: ++{++root: /private/nod}`,
 `scratch++_++root`, `secret++_++provider`, `secret++_++env`, and `secret++_++grants` (see
 xref:nodra-secrets.7.adoc[NODRA-SECRETS(7)]).
-Project configuration cannot select storage roots or grant credentials/trust.
 The root is used for persisted logs and shared content storage. Changing it never
 migrates or deletes old data; old roots require an explicit cleanup invocation
 using `--storage-root OLD-PATH`.

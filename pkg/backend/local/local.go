@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/azinke/nodra/pkg/engine"
+	"github.com/azinke/nodra/pkg/secretfiles"
 	"github.com/azinke/nodra/pkg/workflow"
 )
 
@@ -44,6 +45,8 @@ type Backend struct {
 }
 
 var _ engine.Backend = (*Backend)(nil)
+
+func (*Backend) SupportsSecretFiles() bool { return secretfiles.PlatformSupported() }
 
 // New constructs a backend and snapshots its configuration.
 func New(options Options) (*Backend, error) {
@@ -175,9 +178,22 @@ func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvoca
 	if err := ctx.Err(); err != nil {
 		return engine.JobResult{}, fmt.Errorf("run local command: %w", err)
 	}
-	secretEnvironment := make(map[string]string, len(invocation.Secrets))
+	if err := secretfiles.Validate(invocation.SecretFilePaths, job.SecretFiles); err != nil {
+		return engine.JobResult{}, fmt.Errorf("prepare file-backed secrets: %w", err)
+	}
+	fileDestinations := make(map[string]bool, len(job.SecretFiles))
+	for _, name := range job.SecretFiles {
+		fileDestinations[name] = true
+	}
+	secretEnvironment := make(map[string]string, len(invocation.Secrets)+len(fileDestinations))
 	for name, value := range invocation.Secrets {
+		if fileDestinations[name] {
+			return engine.JobResult{}, fmt.Errorf("file-backed secret %q was also passed as an environment value", name)
+		}
 		secretEnvironment[name] = string(value.Reveal())
+	}
+	for _, name := range job.SecretFiles {
+		secretEnvironment[name] = invocation.SecretFilePaths[name]
 	}
 	if message := validateEnvironment(secretEnvironment); message != "" {
 		return engine.JobResult{}, errors.New("invalid secret environment binding (names must be valid and values must not contain NUL)")

@@ -300,15 +300,33 @@ job:
 	if len(diagnostics) != 0 || !reflect.DeepEqual(jobs[0].Secrets, map[string]string{"build-token": "AUTH_TOKEN"}) {
 		t.Fatalf("local secrets mapping = %v diagnostics=%v", jobs, diagnostics)
 	}
+	jobs, _, diagnostics = lowerKeywordFixture(t, `
+job:
+  script: test -r "$AUTH_TOKEN"
+  secrets:
+    AUTH_TOKEN: {nodra: build-token, file: true}
+`, nil, engine.InvocationContext{})
+	if len(diagnostics) != 0 || !reflect.DeepEqual(jobs[0].Secrets, map[string]string{"build-token": "AUTH_TOKEN"}) ||
+		!reflect.DeepEqual(jobs[0].SecretFiles, []string{"AUTH_TOKEN"}) {
+		t.Fatalf("file secret mapping = %v diagnostics=%v", jobs, diagnostics)
+	}
+	jobs, _, diagnostics = lowerKeywordFixture(t, `
+job:
+  script: test -r "$AUTH_TOKEN"
+  secrets:
+    AUTH_TOKEN: {nodra: build-token}
+`, nil, engine.InvocationContext{})
+	if len(diagnostics) != 0 || !reflect.DeepEqual(jobs[0].SecretFiles, []string{"AUTH_TOKEN"}) {
+		t.Fatalf("default file secret mapping = %v diagnostics=%v", jobs, diagnostics)
+	}
 	for _, value := range []any{
 		map[string]any{"TOKEN": "binding"},
-		map[string]any{"TOKEN": map[string]any{"nodra": "binding"}},
-		map[string]any{"TOKEN": map[string]any{"nodra": "binding", "file": true}},
 		map[string]any{"TOKEN": map[string]any{"nodra": "binding", "file": false, "token": "other"}},
+		map[string]any{"TOKEN": map[string]any{"nodra": "binding", "file": "true"}},
 		map[string]any{"TOKEN": map[string]any{"vault": map[string]any{"unknown": "path"}}},
 		map[string]any{"TOKEN": map[string]any{"vault": "path", "gcp_secret_manager": map[string]any{"name": "x"}}},
 	} {
-		if _, _, err := secretsValue(value); err == nil {
+		if _, _, _, err := secretsValue(value); err == nil {
 			t.Errorf("accepted invalid secrets %#v", value)
 		}
 	}

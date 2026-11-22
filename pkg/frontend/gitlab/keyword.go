@@ -101,7 +101,7 @@ func lowerKeywords(name string, raw map[string]any, env map[string]string, defin
 	}
 	if value, exists := raw["secrets"]; exists {
 		var providers []string
-		job.Secrets, providers, err = secretsValue(value)
+		job.Secrets, job.SecretFiles, providers, err = secretsValue(value)
 		if err != nil {
 			return job, warnings, atKeyword("secrets", err)
 		}
@@ -421,72 +421,77 @@ func runSteps(value any, env map[string]string, image any, shell string) ([]work
 	return steps, references, nil
 }
 
-func secretsValue(value any) (map[string]string, []string, error) {
+func secretsValue(value any) (map[string]string, []string, []string, error) {
 	mapping := configMap(value)
 	if len(mapping) == 0 || len(mapping) > maxKeywordItems {
-		return nil, nil, errors.New("secrets must contain from 1 to 100 destination mappings")
+		return nil, nil, nil, errors.New("secrets must contain from 1 to 100 destination mappings")
 	}
 	bindings := make(map[string]string)
+	fileDestinations := make([]string, 0)
 	providers := make(map[string]bool)
 	for destination, value := range mapping {
 		if !variableNamePattern.MatchString(destination) {
-			return nil, nil, fmt.Errorf("invalid secret destination %q", destination)
+			return nil, nil, nil, fmt.Errorf("invalid secret destination %q", destination)
 		}
 		definition := configMap(value)
 		if definition == nil {
-			return nil, nil, fmt.Errorf("secrets:%s must be a provider mapping", destination)
+			return nil, nil, nil, fmt.Errorf("secrets:%s must be a provider mapping", destination)
 		}
 		provider := ""
+		file := true
 		for key, raw := range definition {
 			switch key {
 			case "file":
-				if _, ok := raw.(bool); !ok {
-					return nil, nil, errors.New("secrets:file must be a boolean")
+				var ok bool
+				file, ok = raw.(bool)
+				if !ok {
+					return nil, nil, nil, errors.New("secrets:file must be a boolean")
 				}
 			case "token":
 				if text, ok := raw.(string); !ok || text == "" {
-					return nil, nil, errors.New("secrets:token must be a non-empty string")
+					return nil, nil, nil, errors.New("secrets:token must be a non-empty string")
 				}
 			case "nodra", "vault", "gcp_secret_manager", "azure_key_vault", "aws_secrets_manager":
 				if provider != "" {
-					return nil, nil, errors.New("each secret must declare exactly one provider")
+					return nil, nil, nil, errors.New("each secret must declare exactly one provider")
 				}
 				provider = key
 			default:
-				return nil, nil, fmt.Errorf("secret provider keyword %q is not supported", key)
+				return nil, nil, nil, fmt.Errorf("secret provider keyword %q is not supported", key)
 			}
 		}
 		if provider == "" {
-			return nil, nil, errors.New("each secret must declare a provider")
+			return nil, nil, nil, errors.New("each secret must declare a provider")
 		}
 		if provider != "nodra" {
 			if err := validateSecretProvider(provider, definition[provider]); err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 			providers[provider] = true
 			continue
 		}
 		binding, ok := definition["nodra"].(string)
 		if !ok || strings.TrimSpace(binding) == "" || len(binding) > 255 || strings.ContainsRune(binding, 0) {
-			return nil, nil, errors.New("secrets:nodra requires a non-empty logical binding of at most 255 bytes")
-		}
-		if definition["file"] != false {
-			return nil, nil, errors.New("secrets:nodra requires explicit file: false; file secrets are unavailable")
+			return nil, nil, nil, errors.New("secrets:nodra requires a non-empty logical binding of at most 255 bytes")
 		}
 		if _, exists := definition["token"]; exists {
-			return nil, nil, errors.New("secrets:nodra does not support token")
+			return nil, nil, nil, errors.New("secrets:nodra does not support token")
 		}
 		if _, exists := bindings[binding]; exists {
-			return nil, nil, fmt.Errorf("secret binding %q is mapped more than once", binding)
+			return nil, nil, nil, fmt.Errorf("secret binding %q is mapped more than once", binding)
 		}
 		bindings[binding] = destination
+		if file {
+			fileDestinations = append(fileDestinations, destination)
+		}
 	}
 	names := make([]string, 0, len(providers))
 	for provider := range providers {
 		names = append(names, provider)
 	}
 	sort.Strings(names)
-	return bindings, names, nil
+	sort.Strings(fileDestinations)
+	return bindings, fileDestinations, names, nil
 }
 
 func validateSecretProvider(provider string, value any) error {
