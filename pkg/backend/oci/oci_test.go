@@ -319,6 +319,10 @@ if [ "$1" = run ]; then printf 'arg:%%s\n' "$@" >> %q; fi
 	if err := os.WriteFile(fakeRuntime, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	resolvedRuntime, err := filepath.EvalSymlinks(fakeRuntime)
+	if err != nil {
+		t.Fatal(err)
+	}
 	client := map[string]string{"HOME": filepath.Join(dir, "home"), "XDG_RUNTIME_DIR": filepath.Join(dir, "run")}
 	backend, err := New(&localBackend{}, Options{
 		Workspace: dir, Runtime: fakeRuntime, RequireImage: true,
@@ -344,7 +348,7 @@ if [ "$1" = run ]; then printf 'arg:%%s\n' "$@" >> %q; fi
 		t.Fatal(err)
 	}
 	want := map[string]string{"HOME": client["HOME"], "XDG_RUNTIME_DIR": client["XDG_RUNTIME_DIR"], "PATH": "/bin"}
-	if recorded.Path != fakeRuntime || !recorded.ContextUnknown || !reflect.DeepEqual(recorded.Environment, want) {
+	if recorded.Path != resolvedRuntime || !recorded.ContextUnknown || !reflect.DeepEqual(recorded.Environment, want) {
 		t.Fatalf("recorded runtime = %#v", recorded)
 	}
 	cleanup, err := New(&localBackend{}, Options{

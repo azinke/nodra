@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -30,6 +31,9 @@ func (s *clockStore) Read(record storage.Record, dst io.Writer) error {
 }
 
 func TestArtifactRetentionAndRetentionAwareReads(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "windows" {
+		t.Skip("artifact workspace capture requires Linux or Windows")
+	}
 	for _, test := range []struct {
 		name     string
 		duration *time.Duration

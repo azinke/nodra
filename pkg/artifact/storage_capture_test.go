@@ -91,8 +91,8 @@ func BenchmarkPublishWorkspace64KiB(b *testing.B) {
 	}
 	b.ReportAllocs()
 	b.SetBytes(64 << 10)
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+
+	for i := 0; b.Loop(); i++ {
 		_, err := artifact.PublishWorkspace(context.Background(), store, "benchmark", workspace,
 			artifact.Identity{RunID: "run", JobID: "job", Attempt: i + 1}, output, artifact.DefaultLimits())
 		if err != nil {

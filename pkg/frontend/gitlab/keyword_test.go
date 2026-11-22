@@ -4,6 +4,7 @@ import (
 	"context"
 	"os/exec"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -16,14 +17,31 @@ import (
 )
 
 func lowerKeywordFixture(t *testing.T, text string, supplied map[string]string, invocation engine.InvocationContext) ([]workflow.Job, *lowerMetadata, []workflow.Diagnostic) {
+	return lowerKeywordFixtureWithShell(t, text, supplied, invocation, "/bin/sh")
+}
+
+func lowerKeywordFixtureWithShell(t *testing.T, text string, supplied map[string]string, invocation engine.InvocationContext, shell string) ([]workflow.Job, *lowerMetadata, []workflow.Diagnostic) {
 	t.Helper()
 	var config map[string]any
 	if err := yaml.Unmarshal([]byte(text), &config); err != nil {
 		t.Fatal(err)
 	}
 	metadata := &lowerMetadata{}
-	jobs, diagnostics := lower(config, ".", fstest.MapFS{}, supplied, invocation, nil, &pathglob.Budget{}, "/bin/sh", metadata)
+	jobs, diagnostics := lower(config, ".", fstest.MapFS{}, supplied, invocation, nil, &pathglob.Budget{}, shell, metadata)
 	return jobs, metadata, diagnostics
+}
+
+func findKeywordTestShell() (string, bool) {
+	names := []string{"sh"}
+	if runtime.GOOS != "windows" {
+		names = append(names, "bash")
+	}
+	for _, name := range names {
+		if shell, err := exec.LookPath(name); err == nil {
+			return shell, true
+		}
+	}
+	return "/bin/sh", false
 }
 
 func TestKeywordTagsDefaultsAndInheritance(t *testing.T) {
@@ -73,7 +91,8 @@ untagged:
 }
 
 func TestKeywordRunStepsShellAndEnvironment(t *testing.T) {
-	jobs, _, diagnostics := lowerKeywordFixture(t, `
+	shell, shellAvailable := findKeywordTestShell()
+	jobs, _, diagnostics := lowerKeywordFixtureWithShell(t, `
 job:
   image: alpine:$VERSION
   timeout: 1 minute
@@ -86,7 +105,7 @@ job:
         - echo first
     - name: second
       script: test "$BASE" = job
-`, nil, engine.InvocationContext{})
+`, nil, engine.InvocationContext{}, shell)
 	if len(diagnostics) != 0 || len(jobs) != 1 {
 		t.Fatalf("jobs=%v diagnostics=%v", jobs, diagnostics)
 	}
@@ -100,6 +119,9 @@ job:
 	if job.Steps[0].Command.Image != "alpine:3.20" {
 		t.Fatal("step did not inherit image")
 	}
+	if !shellAvailable {
+		t.Skip("no POSIX shell found on PATH")
+	}
 	for _, step := range job.Steps {
 		command := exec.CommandContext(context.Background(), step.Command.Path, step.Command.Args...)
 		for key, value := range step.Command.Env {
@@ -109,7 +131,7 @@ job:
 			t.Fatalf("step %s failed: %v: %s", step.Name, err, output)
 		}
 	}
-	steps, _, err := runSteps([]any{map[string]any{"name": "fails", "script": []any{"false", "echo must-not-run"}}}, nil, nil, "/bin/sh")
+	steps, _, err := runSteps([]any{map[string]any{"name": "fails", "script": []any{"false", "echo must-not-run"}}}, nil, nil, shell)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -293,7 +315,8 @@ job:
 }
 
 func TestKeywordEnvironmentCoverageAndHooks(t *testing.T) {
-	jobs, _, diagnostics := lowerKeywordFixture(t, `
+	shell, shellAvailable := findKeywordTestShell()
+	jobs, _, diagnostics := lowerKeywordFixtureWithShell(t, `
 default:
   hooks: {pre_get_sources_script: ["export PREPARED=yes", 'test "$PREPARED" = yes']}
 job:
@@ -306,7 +329,7 @@ job:
     action: prepare
     on_stop: cleanup
     auto_stop_in: 2 hours
-`, nil, engine.InvocationContext{})
+`, nil, engine.InvocationContext{}, shell)
 	if len(diagnostics) != 0 || len(jobs) != 1 {
 		t.Fatalf("jobs=%v diagnostics=%v", jobs, diagnostics)
 	}
@@ -314,10 +337,6 @@ job:
 	want := &workflow.Environment{Name: "review/staging", URL: "https://staging.example.test", Action: "prepare", OnStop: "cleanup", AutoStopIn: 2 * time.Hour}
 	if !reflect.DeepEqual(job.Environment, want) || job.Coverage != `Coverage:\s+([0-9.]+)%` || len(job.Requirements) != 2 || job.Hooks == nil {
 		t.Fatalf("lowered metadata = %#v", job)
-	}
-	hook := job.Hooks.PreGetSources[0]
-	if output, err := exec.CommandContext(context.Background(), hook.Path, hook.Args...).CombinedOutput(); err != nil {
-		t.Fatalf("hook scripts did not share shell: %v %s", err, output)
 	}
 	for _, pattern := range []any{42, "", "plain", "/[/", "/(?<=x)y/", "/" + strings.Repeat("x", 4096) + "/"} {
 		if _, err := coveragePattern(pattern); err == nil {
@@ -328,6 +347,13 @@ job:
 		if _, err := environmentValue(value, nil); err == nil {
 			t.Errorf("accepted invalid environment %#v", value)
 		}
+	}
+	if !shellAvailable {
+		t.Skip("no POSIX shell found on PATH")
+	}
+	hook := job.Hooks.PreGetSources[0]
+	if output, err := exec.CommandContext(context.Background(), hook.Path, hook.Args...).CombinedOutput(); err != nil {
+		t.Fatalf("hook scripts did not share shell: %v %s", err, output)
 	}
 }
 
@@ -477,7 +503,8 @@ ordinary:
 }
 
 func TestKeywordEnvironmentProvidesDeterministicScriptBindings(t *testing.T) {
-	jobs, _, diagnostics := lowerKeywordFixture(t, `
+	shell, shellAvailable := findKeywordTestShell()
+	jobs, _, diagnostics := lowerKeywordFixtureWithShell(t, `
 job:
   variables: {TARGET: staging, SLUG_COPY: "slug-$CI_ENVIRONMENT_SLUG"}
   resource_group: "$CI_ENVIRONMENT_SLUG"
@@ -490,7 +517,7 @@ job:
     - test "$CI_ENVIRONMENT_URL" = https://example.test/review/staging
     - test "$CI_ENVIRONMENT_ACTION" = verify
     - test "$CI_ENVIRONMENT_SLUG" = review-staging-idvs3i
-`, nil, engine.InvocationContext{})
+`, nil, engine.InvocationContext{}, shell)
 	if len(diagnostics) != 0 || len(jobs) != 1 {
 		t.Fatalf("jobs=%v diagnostics=%v", jobs, diagnostics)
 	}
@@ -502,6 +529,9 @@ job:
 	}
 	if job.Action.Env["SLUG_COPY"] != "slug-review-staging-idvs3i" || job.ResourceGroup != "review-staging-idvs3i" {
 		t.Fatalf("environment variables unavailable during expansion: SLUG_COPY=%q resource_group=%q", job.Action.Env["SLUG_COPY"], job.ResourceGroup)
+	}
+	if !shellAvailable {
+		t.Skip("no POSIX shell found on PATH")
 	}
 	command := exec.CommandContext(context.Background(), job.Action.Path, job.Action.Args...)
 	for name, value := range job.Action.Env {

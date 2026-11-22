@@ -21,6 +21,7 @@ type fakeBackend struct {
 	checks        []string
 	executeErrors map[string]error
 	exitCodes     map[string][]int
+	executeDelay  time.Duration
 	executions    []string
 	started       chan string
 }
@@ -41,6 +42,7 @@ func (backend *fakeBackend) Execute(ctx context.Context, invocation JobInvocatio
 		exitCode = codes[invocation.Attempt-1]
 	}
 	executeErr := backend.executeErrors[invocation.Job.ID]
+	executeDelay := backend.executeDelay
 	started := backend.started
 	backend.mu.Unlock()
 
@@ -54,6 +56,9 @@ func (backend *fakeBackend) Execute(ctx context.Context, invocation JobInvocatio
 	case <-ctx.Done():
 		return JobResult{}, ctx.Err()
 	default:
+	}
+	if executeDelay > 0 {
+		time.Sleep(executeDelay)
 	}
 	if _, err := fmt.Fprintf(output.Stdout, "%s\n", invocation.Job.ID); err != nil {
 		return JobResult{}, err
@@ -105,7 +110,7 @@ func newWorkflow(t *testing.T, jobs ...workflow.Job) workflow.Workflow {
 
 func TestRunReportsDurationForEachRetry(t *testing.T) {
 	sink := &recordingSink{}
-	runner := newTestEngine(t, &fakeBackend{exitCodes: map[string][]int{"build": {1, 0}}}, Options{Events: sink})
+	runner := newTestEngine(t, &fakeBackend{exitCodes: map[string][]int{"build": {1, 0}}, executeDelay: 20 * time.Millisecond}, Options{Events: sink})
 	resolved := plan(t, runner, newWorkflow(t, workflow.Job{ID: "build", Action: workflow.Command{Path: "build"}, Retries: 1}))
 	result, err := runner.Run(context.Background(), resolved, RunOptions{})
 	if err != nil {

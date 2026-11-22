@@ -146,7 +146,7 @@ func TestServiceContainersRequireOCIBackend(t *testing.T) {
 		t.Fatal(err)
 	}
 	job := workflow.Job{
-		ID: "job", Action: workflow.Command{Path: "/bin/true"},
+		ID: "job", Action: workflow.Command{Path: "/bin/sh"},
 		Services: []workflow.Service{{Image: "postgres"}},
 	}
 	diagnostics, err := backend.Check(context.Background(), job)

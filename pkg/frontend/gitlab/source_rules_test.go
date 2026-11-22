@@ -858,7 +858,15 @@ func TestDiagnosticsRetainIncludedSourceMarks(t *testing.T) {
 		t.Fatalf("diagnostics: %#v", result.Diagnostics)
 	}
 	diagnostic := result.Diagnostics[0]
-	if diagnostic.JobID != "bad" || diagnostic.Source != filepath.Join(root, ".ci/job.yml") ||
+	expected, err := os.Stat(filepath.Join(root, ".ci/job.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	actual, err := os.Stat(diagnostic.Source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diagnostic.JobID != "bad" || !os.SameFile(expected, actual) ||
 		diagnostic.Line != 2 || diagnostic.Column != 3 {
 		t.Fatalf("diagnostic source mark = %#v", diagnostic)
 	}

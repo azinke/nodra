@@ -154,11 +154,15 @@ func TestPooledRunnerRejectsChangedDevice(t *testing.T) {
 	if err := os.Symlink(first, link); err != nil {
 		t.Fatal(err)
 	}
+	resolved, err := filepath.EvalSymlinks(link)
+	if err != nil {
+		t.Fatal(err)
+	}
 	info, err := os.Stat(first)
 	if err != nil {
 		t.Fatal(err)
 	}
-	device := runnerDevice{Source: link, resolved: first, info: info}
+	device := runnerDevice{Source: link, resolved: resolved, info: info}
 	if err := device.verify(); err != nil {
 		t.Fatal(err)
 	}

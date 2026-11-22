@@ -51,7 +51,11 @@ func TestWindowsLocalHelper(t *testing.T) {
 		time.Sleep(30 * time.Second)
 	case "tree":
 		exe, _ := os.Executable()
-		child, err := os.StartProcess(exe, []string{exe, "-test.run=^TestWindowsLocalHelper$", "--", "--local-windows-helper", "mark", args[1]}, &os.ProcAttr{
+		childArgs := []string{exe, "-test.run=^TestWindowsLocalHelper$", "--", "--local-windows-helper", "mark", args[1]}
+		if len(args) > 3 && args[2] == "wait" {
+			childArgs = append(childArgs, args[3])
+		}
+		child, err := os.StartProcess(exe, childArgs, &os.ProcAttr{
 			Env: os.Environ(), Files: []*os.File{os.Stdin, os.Stdout, os.Stderr},
 			Sys: &syscall.SysProcAttr{CreationFlags: windows.CREATE_NEW_PROCESS_GROUP},
 		})
@@ -65,7 +69,20 @@ func TestWindowsLocalHelper(t *testing.T) {
 			time.Sleep(300 * time.Millisecond)
 		}
 	case "mark":
-		time.Sleep(2 * time.Second)
+		if len(args) > 2 {
+			deadline := time.Now().Add(10 * time.Second)
+			for {
+				if _, err := os.Stat(args[2]); err == nil {
+					break
+				}
+				if time.Now().After(deadline) {
+					os.Exit(4)
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		} else {
+			time.Sleep(2 * time.Second)
+		}
 		_ = os.WriteFile(args[1], []byte("survived"), 0600)
 	default:
 		os.Exit(3)
@@ -134,13 +151,21 @@ func TestWindowsCheckPathAndEnvironment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dir := filepath.Dir(exe)
+	dir := windowsTestDir(t)
+	helperExe := filepath.Join(dir, "helper.exe")
+	executable, err := os.ReadFile(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(helperExe, executable, 0700); err != nil {
+		t.Fatal(err)
+	}
 	backend, err := New(Options{Environment: map[string]string{"Path": dir}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	command := windowsHelperCommand(t, "exit")
-	command.Path = strings.TrimSuffix(filepath.Base(exe), filepath.Ext(exe))
+	command.Path = "helper"
 	result, err := backend.Execute(context.Background(), engine.JobInvocation{Job: workflow.Job{Action: command}}, engine.JobOutput{})
 	if err != nil || result.ExitCode != 7 {
 		t.Fatalf("PATH execution: result=%+v err=%v", result, err)
@@ -156,7 +181,7 @@ func TestWindowsCheckPathAndEnvironment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	command.Path = filepath.Base(exe)
+	command.Path = "helper"
 	if diagnostics, err := empty.Check(context.Background(), workflow.Job{Action: command}); err != nil || len(diagnostics) == 0 {
 		t.Fatalf("missing explicit PATH accepted: %v, %v", diagnostics, err)
 	}
@@ -248,21 +273,44 @@ func TestWindowsCleansDescendantsAfterLeaderExit(t *testing.T) {
 
 func TestWindowsCallerCancelAfterLeaderExit(t *testing.T) {
 	dir := windowsTestDir(t)
-	backend, err := New(Options{GracePeriod: 700 * time.Millisecond})
+	release := filepath.Join(dir, "release")
+	t.Cleanup(func() { _ = os.WriteFile(release, []byte("release"), 0600) })
+	backend, err := New(Options{GracePeriod: 3 * time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	writer := windowsCancelAfterExitWriter{cancel: cancel}
-	command := windowsHelperCommand(t, "tree", filepath.Join(dir, "survived"), "wait")
+	writer := windowsCancelAfterExitWriter{cancel: cancel, release: release, cancelled: make(chan struct{}), done: make(chan error, 1)}
+	command := windowsHelperCommand(t, "tree", filepath.Join(dir, "survived"), "wait", release)
 	result, err := backend.Execute(ctx, engine.JobInvocation{Job: workflow.Job{Action: command}}, engine.JobOutput{Stdout: writer})
 	if err != nil || result.ExitCode != 0 {
 		t.Fatalf("cancellation during cleanup changed completed result: result=%+v err=%v", result, err)
 	}
+	select {
+	case <-writer.cancelled:
+	default:
+		t.Fatal("Execute completed before cancellation after leader exit")
+	}
+	select {
+	case err := <-writer.done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("cancellation helper did not finish")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "survived")); err != nil {
+		t.Fatalf("descendant did not exit after cancellation: %v", err)
+	}
 }
 
-type windowsCancelAfterExitWriter struct{ cancel context.CancelFunc }
+type windowsCancelAfterExitWriter struct {
+	cancel    context.CancelFunc
+	release   string
+	cancelled chan struct{}
+	done      chan error
+}
 
 func (w windowsCancelAfterExitWriter) Write(p []byte) (int, error) {
 	fields := strings.Fields(string(p))
@@ -277,13 +325,18 @@ func (w windowsCancelAfterExitWriter) Write(p []byte) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	status, err := windows.WaitForSingleObject(handle, 2000)
-	_ = windows.CloseHandle(handle)
-	if err != nil || status != windows.WAIT_OBJECT_0 {
-		return 0, fmt.Errorf("wait for leader: status=%d err=%v", status, err)
-	}
-	time.Sleep(50 * time.Millisecond)
-	w.cancel()
+	go func() {
+		defer windows.CloseHandle(handle)
+		status, err := windows.WaitForSingleObject(handle, 2000)
+		if err != nil || status != windows.WAIT_OBJECT_0 {
+			w.done <- fmt.Errorf("wait for leader: status=%d err=%v", status, err)
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+		w.cancel()
+		close(w.cancelled)
+		w.done <- os.WriteFile(w.release, []byte("release"), 0600)
+	}()
 	return len(p), nil
 }
 

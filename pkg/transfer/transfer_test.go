@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -42,7 +43,15 @@ func write(t *testing.T, root, name, content string, mode os.FileMode) {
 	}
 }
 
+func requireArtifactWorkspaceCapture(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS != "linux" && runtime.GOOS != "windows" {
+		t.Skip("artifact workspace capture requires Linux or Windows")
+	}
+}
+
 func TestArtifactsRoundTripBetweenWorkspaces(t *testing.T) {
+	requireArtifactWorkspaceCapture(t)
 	ctx := context.Background()
 	files := newFiles(t, "scope")
 	producer, consumer := t.TempDir(), t.TempDir()
@@ -58,9 +67,15 @@ func TestArtifactsRoundTripBetweenWorkspaces(t *testing.T) {
 	if err := files.RestoreArtifacts(ctx, identity, consumer); err != nil {
 		t.Fatal(err)
 	}
-	info, err := os.Stat(filepath.Join(consumer, "out", "app"))
-	if err != nil || info.Mode()&0o100 == 0 {
-		t.Fatalf("restored app = %v, %v", info, err)
+	app := filepath.Join(consumer, "out", "app")
+	if data, err := os.ReadFile(app); err != nil || string(data) != "binary" {
+		t.Fatalf("restored app = %q, %v", data, err)
+	}
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(app)
+		if err != nil || info.Mode()&0o100 == 0 {
+			t.Fatalf("restored app mode = %v, %v", info, err)
+		}
 	}
 	for _, name := range []string{"out/debug.log", "src/main.go"} {
 		if _, err := os.Stat(filepath.Join(consumer, filepath.FromSlash(name))); !os.IsNotExist(err) {
@@ -74,6 +89,7 @@ func TestArtifactsRoundTripBetweenWorkspaces(t *testing.T) {
 }
 
 func TestDotenvReportsPublishWithoutArtifactPaths(t *testing.T) {
+	requireArtifactWorkspaceCapture(t)
 	ctx := context.Background()
 	files := newFiles(t, "scope")
 	producer, consumer := t.TempDir(), t.TempDir()
@@ -100,6 +116,7 @@ func TestDotenvReportsPublishWithoutArtifactPaths(t *testing.T) {
 }
 
 func TestOpaqueReportsPreserveFilesMetadataAndRetention(t *testing.T) {
+	requireArtifactWorkspaceCapture(t)
 	ctx := context.Background()
 	files := newFiles(t, "scope")
 	root := t.TempDir()
@@ -182,6 +199,7 @@ func TestCachesAreScoped(t *testing.T) {
 }
 
 func TestPublishArtifactsEnforcesConfiguredLimits(t *testing.T) {
+	requireArtifactWorkspaceCapture(t)
 	ctx := context.Background()
 	store, err := storagelocal.Open(t.TempDir())
 	if err != nil {

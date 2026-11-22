@@ -13,6 +13,7 @@ import (
 )
 
 func TestReportCollectionDoesNotOverwriteDownstreamCheckout(t *testing.T) {
+	requireArtifactWorkspaceCapture(t)
 	for _, test := range []struct {
 		name           string
 		paths, exclude []string
