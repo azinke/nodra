@@ -39,7 +39,7 @@ bridge:
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(child.Diagnostics) != 1 || child.Diagnostics[0].Source != filepath.Join(root, "first.yml") ||
+	if len(child.Diagnostics) != 1 || child.Diagnostics[0].Source != canonicalPath(t, filepath.Join(root, "first.yml")) ||
 		child.Diagnostics[0].Line != 2 || child.Diagnostics[0].Column != 3 {
 		t.Fatalf("child diagnostics: %#v", child.Diagnostics)
 	}

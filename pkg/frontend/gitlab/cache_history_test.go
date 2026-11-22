@@ -24,7 +24,7 @@ func TestCacheFilesCommitsUsesTypedSourceHistory(t *testing.T) {
 `)
 	commits := []string{strings.Repeat("a", 40)}
 	history := func(_ context.Context, sourceRoot string, paths []string) ([]string, error) {
-		if sourceRoot != root || !reflect.DeepEqual(paths, []string{"base.txt", "missing.txt"}) {
+		if sourceRoot != canonicalPath(t, root) || !reflect.DeepEqual(paths, []string{"base.txt", "missing.txt"}) {
 			t.Fatalf("source callback arguments: %q %q", sourceRoot, paths)
 		}
 		return commits, nil

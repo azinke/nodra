@@ -64,6 +64,59 @@ func TestDarwinWatchAlreadyExitedRetainsLeader(t *testing.T) {
 	if running, err := processGroupRunning(pid); err != nil || running {
 		t.Fatalf("zombie-only group: running=%v err=%v", running, err)
 	}
+	original := signalGroup
+	defer func() { signalGroup = original }()
+	signalGroup = func(int, syscall.Signal) error { return syscall.EPERM }
+	run := &darwinProcessRun{pgid: pid, watch: watch}
+	if !run.drained() || run.inspectErr != nil {
+		t.Fatalf("zombie-only group with EPERM: drained=false err=%v", run.inspectErr)
+	}
+}
+
+func TestDarwinSignalPermissionFailureRequiresZombieProof(t *testing.T) {
+	inspectFailure := errors.New("inspection failed")
+	tests := []struct {
+		name         string
+		signalErr    error
+		leader       bool
+		leaderErr    error
+		states       []darwinGroupState
+		inspectErr   error
+		wantErr      error
+		wantInspects int
+	}{
+		{name: "zombies", signalErr: syscall.EPERM, leader: true, states: []darwinGroupState{darwinGroupZombies, darwinGroupZombies}, wantInspects: 2},
+		{name: "live leader", signalErr: syscall.EPERM, wantErr: syscall.EPERM},
+		{name: "leader inspection failure", signalErr: syscall.EPERM, leaderErr: inspectFailure, wantErr: inspectFailure},
+		{name: "live member", signalErr: syscall.EPERM, leader: true, states: []darwinGroupState{darwinGroupRunning}, wantErr: syscall.EPERM, wantInspects: 1},
+		{name: "empty snapshot", signalErr: syscall.EPERM, leader: true, states: []darwinGroupState{darwinGroupAbsent}, wantErr: syscall.EPERM, wantInspects: 1},
+		{name: "unknown snapshot", signalErr: syscall.EPERM, leader: true, states: []darwinGroupState{darwinGroupUnknown}, wantErr: syscall.EPERM, wantInspects: 1},
+		{name: "changed snapshot", signalErr: syscall.EPERM, leader: true, states: []darwinGroupState{darwinGroupZombies, darwinGroupRunning}, wantErr: syscall.EPERM, wantInspects: 2},
+		{name: "inspection failure", signalErr: syscall.EPERM, leader: true, states: []darwinGroupState{darwinGroupUnknown}, inspectErr: inspectFailure, wantErr: inspectFailure, wantInspects: 1},
+		{name: "other signal failure", signalErr: syscall.EIO, leader: true, wantErr: syscall.EIO},
+		{name: "successful signal", leader: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			inspects := 0
+			err := confirmDarwinSignalError(42, test.signalErr,
+				func(int) (bool, error) { return test.leader, test.leaderErr },
+				func(int) (darwinGroupState, error) {
+					state := test.states[inspects]
+					inspects++
+					return state, test.inspectErr
+				})
+			if (test.wantErr == nil && err != nil) || (test.wantErr != nil && !errors.Is(err, test.wantErr)) {
+				t.Fatalf("error = %v, want %v", err, test.wantErr)
+			}
+			if test.signalErr == syscall.EPERM && test.wantErr != nil && !errors.Is(err, syscall.EPERM) {
+				t.Fatalf("lost EPERM: %v", err)
+			}
+			if inspects != test.wantInspects {
+				t.Fatalf("inspections = %d, want %d", inspects, test.wantInspects)
+			}
+		})
+	}
 }
 
 func TestDarwinRapidExitDoesNotMissKqueueRegistration(t *testing.T) {

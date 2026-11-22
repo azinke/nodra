@@ -19,6 +19,15 @@ func load(t *testing.T, root, name string) engine.LoadResult {
 	return loadWithVariables(t, root, name, nil)
 }
 
+func canonicalPath(t *testing.T, path string) string {
+	t.Helper()
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resolved
+}
+
 func loadWithVariables(t *testing.T, root, name string, variables map[string]string) engine.LoadResult {
 	t.Helper()
 	return loadWithShell(t, root, name, variables, "")

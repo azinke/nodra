@@ -14,31 +14,50 @@ import (
 // KinfoProc ABI but does not export the process-state constants.
 const darwinZombie = 5
 
-func processGroupRunning(pgid int) (bool, error) {
+type darwinGroupState uint8
+
+const (
+	darwinGroupUnknown darwinGroupState = iota
+	darwinGroupRunning
+	darwinGroupZombies
+	darwinGroupAbsent
+)
+
+func inspectProcessGroup(pgid int) (darwinGroupState, error) {
 	members, err := unix.SysctlKinfoProcSlice("kern.proc.pgrp", pgid)
 	if err != nil {
-		return false, fmt.Errorf("inspect process group %d: %w", pgid, err)
+		return darwinGroupUnknown, fmt.Errorf("inspect process group %d: %w", pgid, err)
 	}
 	sawMember := false
+	sawLeader := false
 	for _, member := range members {
 		if int(member.Eproc.Pgid) != pgid {
 			continue
 		}
 		sawMember = true
+		sawLeader = sawLeader || int(member.Proc.P_pid) == pgid
 		if member.Proc.P_stat != darwinZombie {
-			return true, nil
+			return darwinGroupRunning, nil
 		}
 	}
 	if sawMember {
-		return false, nil
+		if sawLeader {
+			return darwinGroupZombies, nil
+		}
+		return darwinGroupUnknown, nil
 	}
 	// Empty/inaccessible snapshots must not be mistaken for proof of exit.
 	if err := unix.Kill(-pgid, 0); errors.Is(err, syscall.ESRCH) {
-		return false, nil
+		return darwinGroupAbsent, nil
 	} else if err != nil && !errors.Is(err, syscall.EPERM) {
-		return false, fmt.Errorf("inspect process group %d: %w", pgid, err)
+		return darwinGroupUnknown, fmt.Errorf("inspect process group %d: %w", pgid, err)
 	}
-	return true, nil
+	return darwinGroupUnknown, nil
+}
+
+func processGroupRunning(pgid int) (bool, error) {
+	state, err := inspectProcessGroup(pgid)
+	return state == darwinGroupRunning || state == darwinGroupUnknown, err
 }
 
 func darwinLeaderZombie(pid int) (bool, error) {

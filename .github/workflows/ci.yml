@@ -35,6 +35,9 @@ jobs:
           cache-dependency-path: |
             go.sum
             examples/external/go.sum
+      - name: Diagnose Windows temporary directory ownership
+        if: runner.os == 'Windows'
+        run: go test -v -run '^TestWindowsTempDirectoryOwnership$' ./internal/privatefs
       - name: Test library, adapters, and CLI
         run: go test -race -timeout 3m ./...
       - name: Test external Go consumer

@@ -103,6 +103,10 @@ func TestGitLabValidationReportsSourceLocations(t *testing.T) {
 	if err := os.WriteFile(path, []byte("job:\n  script: echo first\n  script: echo second\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
+	canonical, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, format := range []string{"text", "json"} {
 		t.Run(format, func(t *testing.T) {
 			var stdout, stderr bytes.Buffer
@@ -123,7 +127,7 @@ func TestGitLabValidationReportsSourceLocations(t *testing.T) {
 				if err := json.Unmarshal(stdout.Bytes(), &outcome); err != nil {
 					t.Fatalf("invalid JSON %q: %v", stdout.String(), err)
 				}
-				if len(outcome.Diagnostics) != 1 || outcome.Diagnostics[0].Source != path ||
+				if len(outcome.Diagnostics) != 1 || outcome.Diagnostics[0].Source != canonical ||
 					outcome.Diagnostics[0].Line != 3 || outcome.Diagnostics[0].Column != 3 {
 					t.Fatalf("diagnostics = %#v", outcome.Diagnostics)
 				}
@@ -139,6 +143,10 @@ func TestGitLabValidationReportsInheritedKeywordLocation(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, ".gitlab-ci.yml"), []byte("include: included.yml\njob:\n  extends: .base\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	canonical, err := filepath.EvalSymlinks(path)
+	if err != nil {
 		t.Fatal(err)
 	}
 	for _, format := range []string{"text", "json"} {
@@ -161,7 +169,7 @@ func TestGitLabValidationReportsInheritedKeywordLocation(t *testing.T) {
 				if err := json.Unmarshal(stdout.Bytes(), &outcome); err != nil {
 					t.Fatalf("invalid JSON %q: %v", stdout.String(), err)
 				}
-				if len(outcome.Diagnostics) != 1 || outcome.Diagnostics[0].Source != path ||
+				if len(outcome.Diagnostics) != 1 || outcome.Diagnostics[0].Source != canonical ||
 					outcome.Diagnostics[0].Line != 2 || outcome.Diagnostics[0].Column != 3 {
 					t.Fatalf("diagnostics = %#v", outcome.Diagnostics)
 				}

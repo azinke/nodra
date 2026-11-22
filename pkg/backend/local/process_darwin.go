@@ -98,7 +98,7 @@ func (run *darwinProcessRun) drained() bool {
 	}
 	// sysctl is a non-atomic snapshot. Confirm an empty/live-free snapshot
 	// with group-wide KILL and a rescan while the leader still pins its PID.
-	if err := signalProcessGroup(run.pgid, syscall.SIGKILL); err != nil {
+	if err := run.signal(syscall.SIGKILL); err != nil {
 		run.inspectErr = err
 		return false
 	}
@@ -112,13 +112,13 @@ func (run *darwinProcessRun) drained() bool {
 
 func (run *darwinProcessRun) terminateGroup(grace, bound time.Duration) error {
 	if run.drained() {
-		return nil
+		return run.inspectErr
 	}
-	termErr := signalProcessGroup(run.pgid, syscall.SIGTERM)
+	termErr := run.signal(syscall.SIGTERM)
 	if run.waitDrained(time.Now().Add(grace), false) {
 		return errors.Join(termErr, run.inspectErr)
 	}
-	killErr := signalProcessGroup(run.pgid, syscall.SIGKILL)
+	killErr := run.signal(syscall.SIGKILL)
 	if run.waitDrained(time.Now().Add(bound), true) {
 		return errors.Join(termErr, killErr, run.inspectErr)
 	}
@@ -131,7 +131,7 @@ func (run *darwinProcessRun) waitDrained(deadline time.Time, resendKill bool) bo
 			return true
 		}
 		if resendKill {
-			if err := signalProcessGroup(run.pgid, syscall.SIGKILL); err != nil {
+			if err := run.signal(syscall.SIGKILL); err != nil {
 				run.inspectErr = err
 			}
 		}
@@ -141,6 +141,31 @@ func (run *darwinProcessRun) waitDrained(deadline time.Time, resendKill bool) bo
 			time.Sleep(min(remaining, 5*time.Millisecond))
 		}
 	}
+}
+
+// Darwin can report EPERM for a group containing only zombies. Do not ignore
+// it unless the retained leader is a zombie and two snapshots independently
+// show zombie members only; an empty, inaccessible, or live group fails closed.
+func (run *darwinProcessRun) signal(signal syscall.Signal) error {
+	err := signalProcessGroup(run.pgid, signal)
+	return confirmDarwinSignalError(run.pgid, err, darwinLeaderZombie, inspectProcessGroup)
+}
+
+func confirmDarwinSignalError(pgid int, err error, leaderZombie func(int) (bool, error), inspect func(int) (darwinGroupState, error)) error {
+	if !errors.Is(err, syscall.EPERM) {
+		return err
+	}
+	zombie, inspectErr := leaderZombie(pgid)
+	if inspectErr != nil || !zombie {
+		return errors.Join(err, inspectErr)
+	}
+	for range 2 {
+		state, inspectErr := inspect(pgid)
+		if inspectErr != nil || state != darwinGroupZombies {
+			return errors.Join(err, inspectErr)
+		}
+	}
+	return nil
 }
 
 func (run *darwinProcessRun) reap(bound time.Duration) (int, error) {

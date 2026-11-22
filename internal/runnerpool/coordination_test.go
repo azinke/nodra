@@ -17,6 +17,9 @@ import (
 
 func coordinationTestRoot(t *testing.T) string {
 	t.Helper()
+	if !filesystemSupported {
+		t.Skip("durable coordination requires Linux filesystem support")
+	}
 	path, err := os.MkdirTemp(".", ".coordination-test-")
 	if err != nil {
 		t.Fatal(err)

@@ -95,7 +95,7 @@ func TestLocalChildPipelineRejectsCyclesAndPreservesSourceDiagnostics(t *testing
 			t.Fatalf("diagnostics: %#v", result.Diagnostics)
 		}
 		d := result.Diagnostics[0]
-		if d.Source != filepath.Join(root, "child.yml") || d.Line != 3 || d.Column != 3 {
+		if d.Source != canonicalPath(t, filepath.Join(root, "child.yml")) || d.Line != 3 || d.Column != 3 {
 			t.Fatalf("child source location lost: %#v", d)
 		}
 	})
@@ -106,7 +106,7 @@ func TestLocalChildPipelineRejectsCyclesAndPreservesSourceDiagnostics(t *testing
 		write(t, root, "second.yml", "job:\n  retry: 1\n")
 		result := load(t, root, ".gitlab-ci.yml")
 		for _, d := range result.Diagnostics {
-			if d.Source == filepath.Join(root, "first.yml") && d.Line == 2 && d.Column == 3 {
+			if d.Source == canonicalPath(t, filepath.Join(root, "first.yml")) && d.Line == 2 && d.Column == 3 {
 				return
 			}
 		}

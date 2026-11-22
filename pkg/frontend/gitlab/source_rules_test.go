@@ -948,7 +948,7 @@ func TestJobKeywordDiagnosticProvenance(t *testing.T) {
 				t.Fatalf("diagnostics: %#v", result.Diagnostics)
 			}
 			d := result.Diagnostics[0]
-			if d.Source != filepath.Join(root, test.source) || d.Line != test.line || d.Column != test.column {
+			if d.Source != canonicalPath(t, filepath.Join(root, test.source)) || d.Line != test.line || d.Column != test.column {
 				t.Fatalf("diagnostic = %#v, want %s:%d:%d", d, test.source, test.line, test.column)
 			}
 		})
@@ -987,7 +987,7 @@ func TestInheritedExtendsErrorLocation(t *testing.T) {
 		t.Fatalf("diagnostics: %#v", result.Diagnostics)
 	}
 	d := result.Diagnostics[0]
-	if d.Source != filepath.Join(root, "child.yml") || d.Line != 2 || d.Column != 3 {
+	if d.Source != canonicalPath(t, filepath.Join(root, "child.yml")) || d.Line != 2 || d.Column != 3 {
 		t.Fatalf("extends diagnostic = %#v", d)
 	}
 }
@@ -1001,7 +1001,7 @@ func TestUnknownTopLevelKeywordLocation(t *testing.T) {
 		t.Fatalf("diagnostics: %#v", result.Diagnostics)
 	}
 	d := result.Diagnostics[0]
-	if d.Code != "gitlab.keyword.unknown" || d.Source != filepath.Join(root, "child.yml") || d.Line != 2 || d.Column != 1 {
+	if d.Code != "gitlab.keyword.unknown" || d.Source != canonicalPath(t, filepath.Join(root, "child.yml")) || d.Line != 2 || d.Column != 1 {
 		t.Fatalf("top-level diagnostic = %#v", d)
 	}
 }
@@ -1027,7 +1027,7 @@ func TestYAMLSourceErrorLocations(t *testing.T) {
 				t.Fatalf("diagnostics: %#v", result.Diagnostics)
 			}
 			d := result.Diagnostics[0]
-			if d.Source != filepath.Join(root, ".ci/job.yml") || d.Line != test.line ||
+			if d.Source != canonicalPath(t, filepath.Join(root, ".ci/job.yml")) || d.Line != test.line ||
 				d.Column != test.column || !strings.Contains(d.Message, test.message) {
 				t.Fatalf("diagnostic = %#v, want %s at %d:%d", d, test.message, test.line, test.column)
 			}
@@ -1044,7 +1044,7 @@ func TestReferenceErrorLocation(t *testing.T) {
 		t.Fatalf("diagnostics: %#v", result.Diagnostics)
 	}
 	d := result.Diagnostics[0]
-	if d.Code != "gitlab.reference.invalid" || d.Source != filepath.Join(root, "child.yml") || d.Line != 2 || d.Column != 11 {
+	if d.Code != "gitlab.reference.invalid" || d.Source != canonicalPath(t, filepath.Join(root, "child.yml")) || d.Line != 2 || d.Column != 11 {
 		t.Fatalf("reference diagnostic = %#v", d)
 	}
 }
