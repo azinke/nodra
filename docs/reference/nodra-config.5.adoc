@@ -29,7 +29,13 @@ For each default file, `.yaml` wins if both extensions exist; `.yml` is used
 only when `.yaml` is absent. A dangling symlink selected as a default settings
 file is an error, not an absent file. User configuration updates modify the selected
 file, or create `config.yaml` if neither exists. Explicit paths are used exactly,
-without extension fallback. This discovery does not apply to workflow files.
+without extension fallback.
+
+When no workflow is configured, Nodra checks the workspace for
+`nod.workflow.json`, then `.gitlab-ci.yml`, then `.gitlab-ci.yaml`. An explicit
+frontend limits discovery to its conventional filenames. A GitLab conventional
+filename selects the GitLab frontend when the frontend is unspecified. Commit
+and staged runs discover the workflow in the frozen tree.
 
 [source,yaml]
 ----
@@ -88,6 +94,43 @@ or use a `B`, `KiB`, `MiB`, `GiB`, or `TiB` suffix, for example
 hard ceilings of 50000 files, 1 GiB per file, and 4 GiB in total. Limits apply
 when artifacts are published; stored artifacts stay readable after a limit is
 lowered. Project configuration may set them.
+
+==== Remote artifact credentials
+
+Save artifact settings in the user configuration to reuse them across commands.
+For a token already available in the shell environment:
+
+[source,sh]
+----
+nod config set artifact_source gitlab
+nod config set artifact_token_env GITLAB_TOKEN
+----
+
+For a token stored in the OS keyring:
+
+[source,sh]
+----
+nod secret set artifact-token
+nod config set artifact_source gitlab
+nod config set artifact_token_ref default/artifact-token
+----
+
+The settings store a credential reference. Nodra reads the token when a job
+downloads an artifact. Use one credential setting at each precedence level.
+For example, remove `artifact++_++token++_++env` with `nod config remove` when
+switching a saved environment reference to a keyring reference. An invocation
+can override the saved credential with `--artifact-token-env` or
+`--artifact-token-ref`.
+
+Set `artifact++_++url` for a self-managed HTTPS origin. Set
+`artifact++_++hosts` to a JSON array of additional trusted redirect hosts with
+`nod config set artifact_hosts '++[++"cdn.example.com"++]++'`. In user YAML this
+setting is a sequence. The environment overrides are `NOD++_++ARTIFACT++_++SOURCE`,
+`NOD++_++ARTIFACT++_++URL`, `NOD++_++ARTIFACT++_++TOKEN++_++ENV`,
+`NOD++_++ARTIFACT++_++TOKEN++_++REF`, and `NOD++_++ARTIFACT++_++HOSTS` (a JSON array).
+Project configuration cannot set these fields. `--offline` skips saved remote
+artifact settings. Use `--artifact-source none` to disable the provider for an
+invocation.
 
 `pages++_++max++_++site++_++size` limits the uncompressed size of one published
 Pages site (default: 256 MiB; maximum: 4 GiB). It is independent of artifact

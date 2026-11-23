@@ -25,14 +25,19 @@ func mappedWorkspaceDigests(ctx context.Context, projects map[string]gitlab.Proj
 	byDirectory := make(map[string]string)
 	result := make(map[string]string, len(projects))
 	for _, name := range names {
-		directory := projects[name].Directory
+		project := projects[name]
+		directory := project.Directory
 		digest, ok := byDirectory[directory]
 		if !ok {
 			content, err := workspaceDigest(ctx, directory, storageRoot, scratch, poolRoot)
 			if err != nil {
 				return nil, fmt.Errorf("fingerprint mapped project %q: %w", name, err)
 			}
-			sum := sha256.Sum256([]byte(directory + "\x00" + content))
+			identity := directory
+			if project.Origin != "" {
+				identity = project.Origin + "@" + project.Commit
+			}
+			sum := sha256.Sum256([]byte(identity + "\x00" + content))
 			digest = hex.EncodeToString(sum[:])
 			byDirectory[directory] = digest
 		}

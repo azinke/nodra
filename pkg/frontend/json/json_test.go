@@ -49,7 +49,8 @@ func TestLoadPoliciesAndSourceManifest(t *testing.T) {
 
 func TestLoadImageBackedCommand(t *testing.T) {
 	result := load(t, `{"version":1,"jobs":[{"id":"build","tags":["container"],"command":{
-		"path":"sh","args":["-c","echo ok"],"image":"alpine:3","image_entrypoint":[""]
+		"path":"sh","args":["-c","echo ok"],"image":"alpine:3","image_entrypoint":[""],
+		"image_options":{"platform":"arm64/v8","user":"1000:1000","pull_policy":["always","never"],"shell_stdin":true}
 	}}]}`)
 	if len(result.Diagnostics) != 0 {
 		t.Fatalf("load: %#v", result.Diagnostics)
@@ -57,6 +58,11 @@ func TestLoadImageBackedCommand(t *testing.T) {
 	job, _ := result.Workflow.Job("build")
 	if job.Action.Image != "alpine:3" || len(job.Action.ImageEntrypoint) != 1 || job.Action.ImageEntrypoint[0] != "" {
 		t.Fatalf("image not retained: %#v", job.Action)
+	}
+	options := job.Action.ImageOptions
+	if options == nil || options.Platform != "arm64/v8" || options.User != "1000:1000" || !options.ShellStdin ||
+		strings.Join(options.PullPolicy, ",") != "always,never" {
+		t.Fatalf("image options not retained: %+v", options)
 	}
 }
 
@@ -83,7 +89,7 @@ func TestLoadStepsChildPipelinesAndLocalCapabilities(t *testing.T) {
 		 "steps":[{"name":"compile","command":{"path":"go","args":["build","./..."]}},
 		          {"name":"test","command":{"path":"go","args":["test","./..."]}}],
 		 "coverage":"coverage: ([0-9.]+)%","hooks":{"pre_get_sources":[{"path":"echo","args":["before sources"]}]},
-		 "environment":{"name":"local/test","action":"verify"}},
+		 "environment":{"name":"local/test","action":"verify","deployment_tier":"integration preview"}},
 		{"id":"child","trigger":{"strategy":"mirror","workflow":{"version":1,"jobs":[
 			{"id":"nested","command":{"path":"true"}}
 		]}}}
@@ -96,7 +102,7 @@ func TestLoadStepsChildPipelinesAndLocalCapabilities(t *testing.T) {
 	if len(build.Steps) != 2 || build.Steps[1].Name != "test" ||
 		build.Action.Timeout != time.Minute || len(build.Tags) != 2 ||
 		build.Hooks == nil || len(build.Hooks.PreGetSources) != 1 ||
-		build.Environment == nil || build.Environment.Action != "verify" ||
+		build.Environment == nil || build.Environment.Action != "verify" || build.Environment.DeploymentTier != "integration preview" ||
 		child.Trigger == nil || child.Trigger.Workflow.Len() != 1 || child.Trigger.Strategy != "mirror" {
 		t.Fatalf("lost local capability contracts: %#v %#v", build, child)
 	}
@@ -109,6 +115,8 @@ func TestRejectMalformedLocalExecutionContracts(t *testing.T) {
 		`{"version":1,"jobs":[{"id":"x","trigger":{"workflow":{"version":2,"jobs":[]}}}]}`,
 		`{"version":1,"jobs":[{"id":"x","command":{"env":{"MODE":"ignored"}},"trigger":{"workflow":{"version":1,"jobs":[{"id":"child","command":{"path":"true"}}]}}}]}`,
 		`{"version":1,"jobs":[{"id":"x","command":{"path":"true"},"environment":{"name":"x","auto_stop_in":"-1s"}}]}`,
+		`{"version":1,"jobs":[{"id":"x","command":{"path":"true"},"environment":{"name":"x","deployment_tier":"prod\npreview"}}]}`,
+		`{"version":1,"jobs":[{"id":"x","command":{"path":"true"},"environment":{"name":"x","deployment_tier":""}}]}`,
 		`{"version":1,"jobs":[{"id":"x","steps":[{"Name":"a","command":{"path":"true"}}]}]}`,
 		`{"version":1,"jobs":[{"id":"x","command":{"path":"true"},"hooks":{"pre_get_sources":[{"path":"true","extra":1}]}}]}`,
 	} {
@@ -202,6 +210,41 @@ func TestLoadArtifactsAndCaches(t *testing.T) {
 	} {
 		if result := load(t, input); len(result.Diagnostics) == 0 {
 			t.Errorf("%s: accepted invalid workflow", name)
+		}
+	}
+}
+
+func TestLoadProjectArtifactsWithProviderDefinedIdentifiers(t *testing.T) {
+	result := load(t, `{"version":1,"jobs":[{"id":"consume","command":{"path":"true"},"artifacts":{"projects":[
+		{"project":"42","ref":"published","job":"package"},
+		{"project":"release artifacts","ref":"published","job":"package"},
+		{"project":"container:release","ref":"published","job":"package"},
+		{"project":"one","ref":"published","job":"package"},
+		{"project":"two","ref":"published","job":"package"},
+		{"project":"three","ref":"published","job":"package"}
+	]}}]}`)
+	if len(result.Diagnostics) != 0 {
+		t.Fatalf("load: %#v", result.Diagnostics)
+	}
+	job, found := result.Workflow.Job("consume")
+	if !found || job.Artifacts == nil || len(job.Artifacts.Projects) != 6 ||
+		job.Artifacts.Projects[1] != (workflow.ProjectArtifact{Project: "release artifacts", Ref: "published", JobID: "package"}) ||
+		len(job.Dependencies) != 0 {
+		t.Fatalf("project artifacts: %#v", job)
+	}
+}
+
+func TestRejectInvalidProjectArtifacts(t *testing.T) {
+	for _, projects := range []string{
+		`[{"project":"42","job":"package"}]`,
+		`[{"project":"   ","ref":"published","job":"package"}]`,
+		`[{"project":"42","ref":"published","job":"package\n"}]`,
+		`[{"project":"42","ref":"published","job":"package","unknown":true}]`,
+		`[{"project":"42","ref":"published","job":"package"},{"project":"42","ref":"published","job":"package"}]`,
+	} {
+		result := load(t, `{"version":1,"jobs":[{"id":"consume","command":{"path":"true"},"artifacts":{"projects":`+projects+`}}]}`)
+		if len(result.Diagnostics) == 0 || result.Workflow.Len() != 0 {
+			t.Errorf("accepted invalid project sources %s", projects)
 		}
 	}
 }

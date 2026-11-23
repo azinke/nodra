@@ -3,6 +3,7 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -19,6 +20,7 @@ import (
 	"github.com/azinke/nodra/pkg/artifact"
 	"github.com/azinke/nodra/pkg/backend/local"
 	ocibackend "github.com/azinke/nodra/pkg/backend/oci"
+	"github.com/azinke/nodra/pkg/backend/simulate"
 	"github.com/azinke/nodra/pkg/engine"
 	gitlabfrontend "github.com/azinke/nodra/pkg/frontend/gitlab"
 	jsonfrontend "github.com/azinke/nodra/pkg/frontend/json"
@@ -39,9 +41,11 @@ type Options struct {
 	UserConfig string
 	LookupEnv  func(string) (string, bool)
 	// Frontends replaces the default bindings; registration is per invocation.
-	Frontends    map[string]engine.Frontend
-	SecretStore  secret.Store
-	watchChanges []string
+	Frontends     map[string]engine.Frontend
+	SecretStore   secret.Store
+	watchChanges  []string
+	arguments     []string
+	detachedRunID string
 }
 
 type application struct {
@@ -65,6 +69,13 @@ type application struct {
 func Execute(ctx context.Context, args []string, options Options) int {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	var workerDiagnostics io.Writer
+	if len(args) >= 3 && args[0] == detachedWorkerCommand && workflow.ValidRunID(args[1]) {
+		options.detachedRunID, args = args[1], args[2:]
+		workerDiagnostics = options.Stderr
+		options.Stdout, options.Stderr = io.Discard, io.Discard
+	}
+	options.arguments = slices.Clone(args)
 	if options.Stdout == nil {
 		options.Stdout = io.Discard
 	}
@@ -112,11 +123,14 @@ func Execute(ctx context.Context, args []string, options Options) int {
 			app.outcome.ExitCode = 2
 		}
 	}
+	if workerDiagnostics != nil {
+		writeWorkerPreflightFailure(workerDiagnostics, app.outcome)
+	}
 	if app.reporter == nil {
 		// Parsing may fail before settings are available. Explicit output flags
 		// still govern the one failure document.
 		format := failureFormat
-		if format != "json" {
+		if format != "json" && format != "jsonl" {
 			format = "text"
 		}
 		app.reporter, err = ui.New(ui.Options{Stdout: options.Stdout, Stderr: options.Stderr, Format: format})
@@ -154,7 +168,7 @@ func (app *application) commands() *cobra.Command {
 	flags := root.PersistentFlags()
 	flags.String("config", "", "Replace project settings with this YAML file")
 	flags.String("workspace", "", "Workspace root (default current directory)")
-	flags.String("format", "text", "Result format: text or json")
+	flags.String("format", "text", "Result format: text, json, or jsonl")
 	flags.Bool("quiet", false, "Disable progress; retain errors and job output")
 	flags.Bool("no-color", false, "Disable colors")
 	flags.Bool("non-interactive", false, "Forbid prompts (ordinary commands never prompt)")
@@ -189,10 +203,16 @@ func (app *application) commands() *cobra.Command {
 				if operation == "run" {
 					watch, _ := cmd.Flags().GetBool("watch")
 					if watch {
+						if detach, _ := cmd.Flags().GetBool("detach"); detach {
+							return app.failure(errors.New("--detach cannot be combined with --watch"), true)
+						}
+						if cmd.Flags().Changed("stop-environment") {
+							return app.failure(errors.New("--stop-environment cannot be used with --watch"), true)
+						}
 						return app.watchRun(cmd, jobs)
 					}
 				}
-				return app.workflowCommand(cmd, operation, jobs)
+				return app.workflowCommand(cmd, operation, jobs, nil)
 			},
 		}
 		if operation == "graph" {
@@ -200,74 +220,12 @@ func (app *application) commands() *cobra.Command {
 				"With a RUN-ID, display the stored run graph instead; workflow flags do not affect it."
 			cmd.Example += "\n  nod graph 8cff"
 		}
-		cmd.Flags().String("file", "", "Workflow input file (not settings)")
-		cmd.Flags().String("frontend", "", "Workflow frontend (json or gitlab)")
-		cmd.Flags().String("shell", "sh", "GitLab script shell executable")
-		cmd.Flags().String("backend", "", "Execution backend (local)")
-		cmd.Flags().String("runners", "", "Explicit trusted runner profile YAML file")
-		cmd.Flags().String("gitlab-url", "https://gitlab.com", "GitLab HTTPS instance URL (does not grant source trust)")
-		cmd.Flags().StringArray("source-host", nil, "Explicitly trust an HTTPS configuration source host (repeatable)")
-		cmd.Flags().StringArray("project-workspace", nil, "Trust a local checkout for project triggers: PROJECT=PATH (repeatable)")
-		cmd.Flags().String("gitlab-token-env", "", "Environment variable holding the GitLab source credential")
-		cmd.Flags().String("gitlab-template-ref", "", "Pinned GitLab commit SHA for bundled CI templates")
-		cmd.Flags().String("pages-url", "http://localhost:8080/", "Base local Pages URL for CI_PAGES_URL (match nod pages serve)")
-		cmd.Flags().Bool("offline", false, "Forbid source fetching (JSON always reads only local input)")
-		cmd.Flags().String("secret-provider", "", "Secret provider: keyring or env (no fallback)")
-		cmd.Flags().StringArray("secret-env", nil, "Map an approved reference: SCOPE/NAME=ENV_VAR (repeatable)")
-		cmd.Flags().StringArray("secret-grant", nil, "Approve a job binding: JOB/BINDING=SCOPE/NAME (repeatable)")
-		cmd.Flags().StringArray("child-secret-grant", nil, "Approve a direct child binding: TRIGGER/JOB/BINDING=SCOPE/NAME (repeatable)")
-		cmd.Flags().StringArray("env", nil, "Non-secret runtime variable NAME=VALUE (repeatable)")
-		cmd.Flags().StringArray("input", nil, "GitLab pipeline input NAME=YAML_VALUE (repeatable)")
-		cmd.Flags().StringArray("job-input", nil, "GitLab job input JOB/NAME=YAML_VALUE (repeatable)")
-		cmd.Flags().String("ref", "", "GitLab ref for context-dependent rules")
-		cmd.Flags().String("mr", "", "Simulate a GitLab merge request against this local target branch ref")
-		cmd.Flags().String("event", "", "GitLab event source for context-dependent rules")
-		cmd.Flags().StringArray("changed-path", nil, "Changed repository path for rules:changes (repeatable)")
-		cmd.Flags().StringArray("compare-to-changes", nil, "Changed path for a compare_to ref: REF=PATH (repeatable)")
-		cmd.Flags().Bool("no-git-context", false, "Do not derive GitLab pipeline source or commit variables from local Git metadata")
-		cmd.Flags().Bool("pages", false, "Deploy the sites of succeeded Pages jobs to local storage for nod pages serve")
-		cmd.Flags().String("commit", "", "Load and execute files from this local Git commit or ref")
-		if operation == "plan" {
-			cmd.Flags().String("explain", "", "Explain GitLab rule decisions for this job (or * for all)")
-		}
-		if operation == "plan" || operation == "run" || operation == "pull" {
-			cmd.Flags().StringArray("stage", nil, "Select all jobs in this stage (repeatable)")
-			cmd.Flags().StringArray("job-pattern", nil, "Select job IDs by glob (repeatable)")
-			cmd.Flags().StringArray("job-regex", nil, "Select job IDs by regular expression (repeatable)")
-			cmd.Flags().StringArray("exclude", nil, "Exclude a job ID from selection (repeatable)")
-			cmd.Flags().StringArray("from", nil, "Select jobs reachable from this job (repeatable)")
-			cmd.Flags().StringArray("until", nil, "Select predecessors of this job, including itself (repeatable)")
-		}
-		if operation == "run" {
-			cmd.Flags().BoolP("verbose", "v", false, "Stream all job output permanently instead of animating a bounded tail")
-			cmd.Flags().String("attach-shell", "", "Absolute executable path for the F3 job shell (defaults to the job platform's shell)")
-			cmd.Flags().Bool("shell-on-failure", false, "Pause a failing command while its job environment is available for a shell")
-			cmd.Flags().Bool("keep-attached-shell", true, "Keep the job environment available until open job shells exit")
-			cmd.Flags().Duration("failure-shell-wait", 5*time.Minute, "Maximum pause for --shell-on-failure")
-			cmd.Flags().Int("concurrency", 0, "Maximum parallel jobs; 0 uses GOMAXPROCS")
-			cmd.Flags().StringArray("approve", nil, "Explicitly approve manual jobs (repeatable)")
-			cmd.Flags().Bool("watch", false, "Rerun on workspace changes until interrupted")
-			cmd.Flags().Duration("watch-interval", 500*time.Millisecond, "Polling interval for workspace changes")
-			cmd.Flags().Bool("watch-content", false, "Hash watched file contents each poll (more I/O)")
-			cmd.Flags().String("notify", "", "Notify on completion: bell or desktop")
-			cmd.Flags().Bool("staged", false, "Run the staged Git index instead of working files")
-			cmd.Flags().String("reuse-from", "", "Reuse compatible jobs from this retained run")
-			cmd.Flags().StringArray("rerun", nil, "Rerun this job while reusing other jobs (repeatable)")
-			cmd.Flags().Bool("no-deps", false, "Rerun only named jobs and reuse dependencies from --reuse-from")
-			cmd.Flags().Bool("retry", false, "Retry failed and manual jobs from the latest matching run")
-			cmd.Flags().String("retry-from", "", "Retry failed and manual jobs from this run ID")
-			cmd.Flags().String("supersession-ref", "", "Explicit local ref for newer-run cancellation")
-			cmd.Flags().String("supersession-commit", "", "Explicit local commit for newer-run cancellation")
-			cmd.Flags().Bool("no-supersession", false, "Do not notify older runs of this invocation's newer commit")
-			cmd.Flags().Bool("require-clean", false, "Require committed HEAD and no staged, unstaged or untracked non-ignored files")
-			cmd.Flags().String("grace-period", "", "Termination grace period, e.g. 2s")
-			cmd.Flags().String("isolation", "", "Job workspaces: isolated (private copy per attempt) or shared")
-			cmd.Flags().String("workspace-seed", "", "Isolated workspace content: copy, git (tracked and unignored files) or empty")
-			cmd.Flags().Bool("keep-failed-workspaces", false, "Keep workspaces of failed attempts for inspection")
-			cmd.Flags().StringArray("security-opt", nil, "Security option for every job and service container, e.g. label=disable (repeatable)")
-		}
+		addWorkflowFlags(cmd, operation)
 		root.AddCommand(cmd)
 	}
+	root.AddCommand(app.environmentCommand())
+	root.AddCommand(app.runControlCommands()...)
+	root.AddCommand(app.completionCommand())
 	config := &cobra.Command{Use: "config", Short: "Inspect or update non-secret settings"}
 	show := &cobra.Command{
 		Use: "show", Short: "Show effective settings", Args: cobra.NoArgs,
@@ -291,7 +249,7 @@ func (app *application) commands() *cobra.Command {
 	show.Flags().Bool("show-origin", false, "Include field origins")
 	config.AddCommand(show, &cobra.Command{
 		Use: "set KEY VALUE", Short: "Atomically update user settings, never project settings", Args: cobra.ExactArgs(2),
-		Example: "  nod config set concurrency 4\n  nod config set storage.root /private/nod\n  nod config set artifact_max_files 20000",
+		Example: "  nod config set concurrency 4\n  nod config set storage.root /private/nod\n  nod config set artifact_source gitlab\n  nod config set artifact_token_env GITLAB_TOKEN",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if _, err := app.configure(cmd); err != nil {
 				return err
@@ -334,6 +292,8 @@ func (app *application) commands() *cobra.Command {
 	root.AddCommand(app.cacheCommand())
 	root.AddCommand(app.storageCommand())
 	root.AddCommand(app.pagesCommand())
+	root.AddCommand(app.registryCommand())
+	root.AddCommand(app.publishCommand())
 	root.AddCommand(app.inspectCommand())
 	root.AddCommand(app.runsCommand())
 	root.AddCommand(app.shellCommand(), app.hooksCommand(), app.doctorCommand(), app.initCommand(), app.gitlabLintCommand())
@@ -365,7 +325,7 @@ func (app *application) configure(cmd *cobra.Command) (settings.Effective, error
 		if app.forcedFormat {
 			format = app.failureFormat
 		}
-		if format == "text" || format == "json" {
+		if settings.ValidFormat(format) {
 			var reportErr error
 			app.reporter, reportErr = ui.New(ui.Options{
 				Stdout: app.options.Stdout, Stderr: app.options.Stderr, Format: format,
@@ -379,7 +339,7 @@ func (app *application) configure(cmd *cobra.Command) (settings.Effective, error
 	s := effective.Settings
 	var verbose bool
 	var input io.Reader
-	if cmd.Name() == "run" {
+	if cmd.Name() == "run" || cmd.Annotations["run-report"] == "true" {
 		if !s.NonInteractive {
 			input = app.options.Stdin
 		}
@@ -405,12 +365,16 @@ func (app *application) settingsOptions(cmd *cobra.Command) settings.Options {
 	cmd.Flags().Visit(func(flag *pflag.Flag) {
 		switch flag.Name {
 		case "workspace", "file", "frontend", "backend", "concurrency", "offline", "format", "quiet", "no-color", "non-interactive", "storage-root", "grace-period", "secret-provider",
-			"isolation", "workspace-seed", "keep-failed-workspaces", "no-git-context", "pages":
+			"isolation", "workspace-seed", "keep-failed-workspaces", "no-git-context", "pages", "artifact-source", "artifact-url", "artifact-token-env", "artifact-token-ref":
 			key := strings.ReplaceAll(flag.Name, "-", "_")
 			if flag.Name == "storage-root" {
 				key = "storage.root"
 			}
 			overrides[key] = flag.Value.String()
+		case "artifact-host":
+			hosts, _ := cmd.Flags().GetStringArray(flag.Name)
+			encoded, _ := json.Marshal(hosts)
+			overrides["artifact_hosts"] = string(encoded)
 		}
 	})
 	configPath, _ := cmd.Flags().GetString("config")
@@ -433,13 +397,31 @@ func (app *application) failure(err error, invalid bool) error {
 
 type plannedJob = ui.PlannedJob
 
-func (app *application) workflowCommand(cmd *cobra.Command, operation string, selected []string) (resultErr error) {
+func (app *application) workflowCommand(cmd *cobra.Command, operation string, selected []string, stopRequest *environmentStopRequest) (resultErr error) {
+	stop, err := environmentStopOptions(cmd, selected, stopRequest)
+	if err != nil {
+		return app.failure(err, true)
+	}
 	effective, err := app.configure(cmd)
 	if err != nil {
 		return err
 	}
 	s := effective.Settings
+	simulated, _ := cmd.Flags().GetBool("simulate")
+	if simulated {
+		if stop.runID != "" {
+			return app.failure(errors.New("--simulate cannot stop an environment"), true)
+		}
+		s, err = simulationSettings(cmd, s)
+		if err != nil {
+			return app.failure(err, true)
+		}
+		effective.Settings = s
+	}
 	if operation == "run" {
+		if detach, _ := cmd.Flags().GetBool("detach"); detach && app.options.detachedRunID == "" {
+			return app.startDetached(cmd, s)
+		}
 		if err := app.reporter.StartPreparation(); err != nil {
 			return app.failure(err, false)
 		}
@@ -447,6 +429,14 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 	projectSettings := s
 	commit, _ := cmd.Flags().GetString("commit")
 	staged, _ := cmd.Flags().GetBool("staged")
+	submoduleHosts, _ := cmd.Flags().GetStringArray("submodule-host")
+	if len(submoduleHosts) != 0 && !cmd.Flags().Changed("commit") && !staged {
+		return app.failure(errors.New("--submodule-host requires --commit or --staged"), true)
+	}
+	submoduleNetwork, err := newSubmoduleRemote(submoduleHosts, s.Offline)
+	if err != nil {
+		return app.failure(err, true)
+	}
 	var snapshot gitSnapshot
 	if cmd.Flags().Changed("commit") || staged {
 		if commit == "" && !staged || commit != "" && staged || s.Isolation != "isolated" || s.WorkspaceSeed == "empty" {
@@ -464,6 +454,11 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 				resultErr = app.failure(errors.Join(resultErr, err), false)
 			}
 		}()
+		if err := effective.DiscoverWorkflow(snapshot.root); err != nil {
+			return app.failure(err, true)
+		}
+		s = effective.Settings
+		projectSettings = s
 		s, err = snapshotSettings(s, snapshot)
 		if err != nil {
 			return app.failure(err, true)
@@ -473,6 +468,10 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 		return app.failure(errors.New("pull requires online mode"), true)
 	}
 	explain, _ := cmd.Flags().GetString("explain")
+	merged, _ := cmd.Flags().GetBool("merged")
+	if merged && (len(selected) > 0 || explain != "") {
+		return app.failure(errors.New("--merged prints the full workflow and cannot be combined with job selection or --explain"), true)
+	}
 	if cmd.Flags().Changed("explain") && (explain == "" || s.Frontend != "gitlab") {
 		return app.failure(errors.New("--explain requires a job ID or * and the GitLab frontend"), true)
 	}
@@ -529,20 +528,54 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 	if err != nil {
 		return app.failure(err, true)
 	}
-	allocator, err := app.resourceAllocator(runnerConfig)
-	if err != nil {
-		return app.failure(err, false)
+	var allocator engine.RunnerAllocator
+	if !simulated {
+		allocator, err = app.resourceAllocator(runnerConfig)
+		if err != nil {
+			return app.failure(err, false)
+		}
 	}
 	provider, grants, environment, err := app.runtimeBindings(cmd, s)
 	if err != nil {
 		return app.failure(err, true)
+	}
+	var privateVariables engine.VariableProvider
+	var variableIdentity *variableSourceIdentity
+	if !simulated {
+		privateVariables, variableIdentity, err = app.runtimeVariables(cmd, projectSettings)
+		if err != nil {
+			return app.failure(err, true)
+		}
+	}
+	var publications *localPublish
+	publicationEndpoint := ""
+	publish, _ := cmd.Flags().GetBool("publish")
+	if publish {
+		if s.Frontend != "gitlab" || app.options.Frontends != nil {
+			return app.failure(errors.New("--publish requires the built-in GitLab frontend"), true)
+		}
+		if simulated {
+			publicationEndpoint = "http://127.0.0.1:1/api/v4"
+		} else {
+			publications, err = startLocalPublish(projectSettings, "127.0.0.1:0", "")
+			if err != nil {
+				return app.failure(err, false)
+			}
+			defer func() {
+				if err := publications.Close(); err != nil {
+					resultErr = app.failure(errors.Join(resultErr, err), false)
+				}
+			}()
+			publicationEndpoint = publications.endpoint
+			privateVariables = publishVariables{source: privateVariables, value: publications.secret}
+		}
 	}
 	childGrants, err := childSecretGrants(cmd)
 	if err != nil {
 		return app.failure(err, true)
 	}
 	if s.Frontend == "json" {
-		for _, name := range []string{"input", "job-input", "ref", "mr", "event", "changed-path", "compare-to-changes", "gitlab-url", "source-host", "gitlab-token-env", "gitlab-template-ref", "pages-url"} {
+		for _, name := range []string{"input", "job-input", "ref", "mr", "event", "changed-path", "compare-to-changes", "gitlab-url", "source-host", "gitlab-token-env", "gitlab-template-ref", "gitlab-project-artifacts", "pages-url"} {
 			if cmd.Flags().Changed(name) {
 				return app.failure(fmt.Errorf("--%s is only supported by compatible source frontends", name), true)
 			}
@@ -554,6 +587,15 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 	projects, err := projectWorkspaces(cmd, projectSettings)
 	if err != nil {
 		return app.failure(err, true)
+	}
+	if variableIdentity != nil {
+		for _, file := range variableIdentity.Files {
+			for _, project := range projects {
+				if err := validatePrivateVariablePath(file.Path, project.Directory); err != nil {
+					return app.failure(err, true)
+				}
+			}
+		}
 	}
 	if operation == "run" {
 		requireClean, err := cmd.Flags().GetBool("require-clean")
@@ -577,20 +619,37 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 		}
 	}
 	frontends := app.options.Frontends
+	var projectArtifacts engine.ProjectArtifactRestorer
+	var artifactConfig *projectArtifactConfig
+	if !simulated || cmd.Flags().Changed("remote-project") {
+		projectArtifacts, artifactConfig, err = app.projectArtifacts(cmd, effective)
+		if err != nil {
+			return app.failure(err, true)
+		}
+	}
+	remoteCheckouts, err := remoteProjects(cmd, s, projectArtifacts)
+	if err != nil {
+		return app.failure(err, true)
+	}
+	var checkoutProject gitlabfrontend.ProjectCheckout
+	if remoteCheckouts != nil {
+		defer func() { resultErr = errors.Join(resultErr, remoteCheckouts.close()) }()
+		checkoutProject = remoteCheckouts.checkout
+	}
+	var resolver gitlabfrontend.SourceResolver
+	if s.Frontend == "gitlab" && frontends == nil {
+		resolver, err = app.sourceResolver(cmd, s)
+		if err != nil {
+			return app.failure(err, true)
+		}
+	}
 	if frontends == nil {
 		shell, err := cmd.Flags().GetString("shell")
 		if err != nil {
 			return app.failure(fmt.Errorf("read shell option: %w", err), true)
 		}
-		var resolver gitlabfrontend.SourceResolver
-		if s.Frontend == "gitlab" {
-			resolver, err = app.sourceResolver(cmd, s)
-			if err != nil {
-				return app.failure(err, true)
-			}
-		}
 		frontends = map[string]engine.Frontend{
-			"json": jsonfrontend.Frontend{}, "gitlab": gitlabfrontend.Frontend{Shell: shell, Resolver: resolver, GitHistory: localGitFileCommits, Projects: projects},
+			"json": jsonfrontend.Frontend{}, "gitlab": gitlabfrontend.Frontend{Shell: shell, Resolver: resolver, GitHistory: localGitFileCommits, Projects: projects, CheckoutProject: checkoutProject, LocalPublish: publicationEndpoint},
 		}
 	}
 	frontend, exists := frontends[s.Frontend]
@@ -617,9 +676,12 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 			invocationContext.ChangedPaths = app.options.watchChanges
 		}
 	}
-	runID, err := engine.NewRunID()
-	if err != nil {
-		return app.failure(err, false)
+	runID := app.options.detachedRunID
+	if runID == "" {
+		runID, err = engine.NewRunID()
+		if err != nil {
+			return app.failure(err, false)
+		}
 	}
 	var predefined map[string]string
 	if s.Frontend == "gitlab" {
@@ -638,6 +700,10 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 		if err != nil {
 			return app.failure(err, true)
 		}
+		if publish {
+			predefined["CI_API_V4_URL"] = publicationEndpoint
+			predefined["CI_PROJECT_ID"] = "local"
+		}
 		if !s.NoGitContext {
 			dir := s.Workspace
 			if dir == "" {
@@ -654,16 +720,53 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 			for key, value := range variables {
 				predefined[key] = value
 			}
+			invocationContext.ResolveChanges = localChanges(cmd.Context(), dir, invocationContext, environment, predefined, snapshot.root == "" || staged)
+		}
+	}
+	registryEnv, err := registryVariables(cmd, predefined["CI_PROJECT_PATH"], s.Workspace, s.Frontend == "gitlab")
+	if err != nil {
+		return app.failure(err, true)
+	}
+	registryAuth, err := registryCredentials(cmd, len(registryEnv) > 0)
+	if err != nil {
+		return app.failure(err, true)
+	}
+	if registryAuth != nil && operation == "run" && !simulated {
+		privateVariables = app.registryCredentialProvider(privateVariables, *registryAuth, s.Frontend == "gitlab")
+		if variableIdentity == nil {
+			variableIdentity = &variableSourceIdentity{}
+		}
+		variableIdentity.Registry = registryAuth
+	}
+	for name, value := range registryEnv {
+		if s.Frontend == "gitlab" {
+			predefined[name] = value
+		} else if _, exists := environment[name]; !exists {
+			environment[name] = value
 		}
 	}
 	loaded, err := frontend.Load(cmd.Context(), engine.LoadRequest{
 		File: s.File, Workspace: s.Workspace, Offline: s.Offline, Variables: environment,
-		Predefined: predefined, Inputs: inputs, JobInputs: jobInputs, Context: invocationContext, RunID: runID, Explain: explain != "",
+		Predefined: predefined, Inputs: inputs, JobInputs: jobInputs, Context: invocationContext, RunID: runID, Explain: explain != "", Merged: merged,
 	})
 	if err != nil {
 		return app.failure(err, false)
 	}
+	if remoteCheckouts != nil {
+		remoteCheckouts.bind(projects, &loaded)
+	}
 	app.outcome.Diagnostics = append(app.outcome.Diagnostics, loaded.Diagnostics...)
+	if merged {
+		if diagnosticErrors(app.outcome.Diagnostics) {
+			app.outcome.ExitCode = 2
+			return nil
+		}
+		if loaded.Merged == nil {
+			return app.failure(errors.New("this frontend does not support merged source output"), true)
+		}
+		app.outcome.Data = *loaded.Merged
+		return nil
+	}
 	var explanations []engine.JobExplanation
 	if explain != "" {
 		found := explain == "*"
@@ -682,7 +785,7 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 		app.outcome.ExitCode = 2
 		return nil
 	}
-	if operation == "run" && (attachPlatform || keepShellExplicit) {
+	if operation == "run" && !simulated && (attachPlatform || keepShellExplicit) {
 		app.attach, err = liveattach.NewServer("")
 		if err != nil {
 			if keepShellExplicit {
@@ -708,9 +811,17 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 			})
 		}
 	}
-	backends, hasOCI, err := app.executionBackends(s, environment, runnerConfig)
-	if err != nil {
-		return app.failure(err, false)
+	var backends map[string]engine.Backend
+	var hasOCI bool
+	var simulatedBackend simulate.Backend
+	if simulated {
+		simulatedBackend, backends = simulationBackends(loaded.Workflow, runnerConfig, s.Frontend)
+		provider, projectArtifacts = simulatedBackend, simulatedBackend
+	} else {
+		backends, hasOCI, err = app.executionBackends(s, environment, runnerConfig)
+		if err != nil {
+			return app.failure(err, false)
+		}
 	}
 	poolRoot := ""
 	if allocator != nil {
@@ -719,7 +830,13 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 			return app.failure(err, false)
 		}
 	}
-	workspaces, err := workspaceProvider(s, loaded.Workflow, hasOCI, poolRoot)
+	jobSettings := s
+	workspaceModel := loaded.Workflow
+	if simulated {
+		jobSettings.WorkspaceSeed = "empty"
+		workspaceModel = workflow.Workflow{}
+	}
+	workspaces, err := workspaceProvider(jobSettings, workspaceModel, hasOCI, poolRoot)
 	if err != nil {
 		return app.failure(err, false)
 	}
@@ -729,15 +846,40 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 	runnerOptions := engine.Options{
 		Backends: backends, Events: app.reporter, Output: app.reporter.Output,
 		Secrets: provider, Workspaces: workspaces, Runners: runnerConfig.profiles(),
-		RunnerAllocator: allocator, Deployments: engine.NewLocalDeployments(), Pages: s.Pages,
+		RunnerAllocator: allocator, Deployments: &environmentLifecycle{}, Pages: s.Pages,
+		ProjectArtifacts: projectArtifacts, Variables: privateVariables,
 	}
+	if privateVariables != nil {
+		for name := range environment {
+			if publications != nil && (name == gitlabfrontend.LocalPublishToken || name == "CI_JOB_TOKEN") {
+				continue
+			}
+			runnerOptions.VariableOverrides = append(runnerOptions.VariableOverrides, name)
+		}
+		if s.Frontend == "gitlab" {
+			runnerOptions.VariableOverrides = append(runnerOptions.VariableOverrides,
+				"CI_ENVIRONMENT_ID", "CI_ENVIRONMENT_SLUG", "CI_ENVIRONMENT_URL", "CI_PAGES_URL")
+		}
+	}
+	if publications != nil {
+		runnerOptions.CrossProjectVariables = publishVariables{value: publications.secret}
+	}
+	runnerOptions.PipelineStatuses, _ = projectArtifacts.(engine.PipelineStatusProvider)
 	runnerOptions.ChildLoader = loaded.ChildLoader
-	runnerOptions.ChildWorkspaces, err = childWorkspaceBindings(cmd.Context(), s, projects, hasOCI, poolRoot, nil)
+	runnerOptions.ChildWorkspaces, err = childWorkspaceBindings(cmd.Context(), jobSettings, projects, hasOCI, poolRoot, nil)
 	if err != nil {
 		return app.failure(err, false)
 	}
-	if sources, ok := workspaces.(engine.SourcePreparer); ok && s.WorkspaceSeed != "empty" {
+	if simulated {
+		runnerOptions.Sources = simulatedBackend
+		runnerOptions.Deployments = simulatedBackend
+	} else if sources, ok := workspaces.(engine.SourcePreparer); ok && s.WorkspaceSeed != "empty" {
 		runnerOptions.Sources = sources
+		if snapshot.root != "" {
+			seeds := newSnapshotSubmoduleSeeds(cmd.Context(), snapshot, submoduleNetwork)
+			defer seeds.Close()
+			runnerOptions.Sources = snapshotSources{base: sources, seeds: seeds, gitlab: s.Frontend == "gitlab"}
+		}
 	}
 	runner, err := engine.New(runnerOptions)
 	if err != nil {
@@ -756,6 +898,17 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 	})
 	if err != nil {
 		return app.failure(err, true)
+	}
+	var stopSource engine.RunSnapshot
+	if stop.runID != "" {
+		stopSource, err = readEnvironmentStopSource(s.StorageRoot, stop.runID)
+		if err != nil {
+			return app.failure(fmt.Errorf("read environment stop source: %w", err), true)
+		}
+		planRequest, err = recordedPlanRequest(planRequest, stopSource)
+		if err != nil {
+			return app.failure(err, true)
+		}
 	}
 	planned, err := runner.Plan(cmd.Context(), planRequest)
 	addDiagnostics := func(items []workflow.Diagnostic) {
@@ -850,25 +1003,25 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 			supersessionRef = ""
 		}
 	}
-	coordinator, coordinationScope, supersession, err := app.localRunCoordination(cmd.Context(), projectSettings.Workspace,
-		engine.SupersessionContext{Ref: supersessionRef, Commit: supersessionCommit})
-	if err != nil {
-		return app.failure(err, true)
+	coordinator, coordinationScope := engine.NewCoordinator(), ""
+	supersession := engine.SupersessionContext{Ref: supersessionRef, Commit: supersessionCommit}
+	if !simulated {
+		coordinator, coordinationScope, supersession, err = app.localRunCoordination(cmd.Context(), projectSettings.Workspace, supersession)
+		if err != nil {
+			return app.failure(err, true)
+		}
 	}
 	if (cmd.Flags().Changed("supersession-ref") || cmd.Flags().Changed("supersession-commit")) &&
 		(supersession.Ref == "" || supersession.Commit == "") {
 		return app.failure(errors.New("explicit local coordination requires both a ref and a commit outside Git"), true)
 	}
-	noSupersession = noSupersession || snapshot.root != ""
+	noSupersession = noSupersession || simulated || snapshot.root != "" || stop.runID != ""
 	supersession.NewCommit = !noSupersession && supersession.Ref != "" && supersession.Commit != ""
 	if runtime.GOOS != "linux" {
 		app.outcome.Diagnostics = append(app.outcome.Diagnostics, workflow.Diagnostic{
 			Severity: workflow.SeverityWarning, Code: "local.coordination.process_only",
 			Message: "shared local coordination requires Linux; resource groups and new-commit notifications are limited to this process",
 		})
-	}
-	if err := app.reporter.SetPlan(planned.Plan); err != nil {
-		return app.failure(err, false)
 	}
 	store, releaseRun, err := app.openRunStore(s.StorageRoot)
 	if err != nil {
@@ -902,7 +1055,9 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 		loaded.Sources = snapshot.rebaseSources(loaded.Sources, projectSettings.Workspace)
 	}
 	workspaceHash := "git:" + snapshot.tree
-	if snapshot.root == "" {
+	if simulated {
+		workspaceHash = "simulation"
+	} else if snapshot.root == "" {
 		workspaceHash, err = workspaceDigest(cmd.Context(), s.Workspace, s.StorageRoot, scratchRoot(s), poolRoot)
 		if err != nil {
 			err = fmt.Errorf("fingerprint workspace for retry validation: %w", err)
@@ -917,7 +1072,7 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 			cmd.Context(), store, storeScope(projectSettings), s.Frontend, identity, s.File, loaded, plan,
 			environment, predefined, app.executionEnvironment(s, environment),
 			inputs, jobInputs, invocationContext, runnerConfig, grants, childGrants, runID, shell,
-			runnerFile, workspaceHash, app.securityOptions, s, projectHashes,
+			runnerFile, workspaceHash, app.securityOptions, s, projectHashes, artifactConfig, variableIdentity, publicationEndpoint,
 		)
 	}
 	var fingerprint, sourceFingerprint string
@@ -929,7 +1084,7 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 		sourceFingerprint, err = fingerprintFor(fingerprintPlan)
 	}
 	if err != nil {
-		if retryRequested || retryFrom != "" || reuseFrom != "" {
+		if stop.runID != "" || retryRequested || retryFrom != "" || reuseFrom != "" {
 			return app.failure(errors.Join(err, releaseRun(), store.Close()), false)
 		}
 		app.outcome.Diagnostics = append(app.outcome.Diagnostics, workflow.Diagnostic{
@@ -939,7 +1094,20 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 		fingerprint = ""
 	}
 	approved, _ := cmd.Flags().GetStringArray("approve")
-	if retryRequested || retryFrom != "" || reuseFrom != "" {
+	if stop.runID != "" {
+		if err := validateRetrySource(stopSource, storeScope(projectSettings), projectSettings.Workspace, s.Frontend, identity, sourceFingerprint); err != nil {
+			return app.failure(errors.Join(err, releaseRun(), store.Close()), true)
+		}
+		stop, err := fingerprintPlan.PlanEnvironmentStop(stop.name, *stopSource.Result)
+		if err != nil {
+			return app.failure(errors.Join(err, releaseRun(), store.Close()), true)
+		}
+		planned.Plan, retry, approved, retryOf = stop.Plan, stop.Options.Retry, stop.Options.ApprovedManualJobs, stopSource.ID
+		fingerprint, err = fingerprintFor(planned.Plan)
+		if err != nil {
+			return app.failure(errors.Join(err, releaseRun(), store.Close()), false)
+		}
+	} else if retryRequested || retryFrom != "" || reuseFrom != "" {
 		sourceID := retryFrom
 		if reuseFrom != "" {
 			sourceID = reuseFrom
@@ -959,17 +1127,20 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 			return app.failure(errors.Join(err, releaseRun(), store.Close()), true)
 		}
 		retryOf = source.ID
-		if s.Isolation == "shared" {
-			for _, job := range retry.Jobs {
-				if job.Status == engine.StatusSuccess || job.Status == engine.StatusReused {
-					app.outcome.Diagnostics = append(app.outcome.Diagnostics, workflow.Diagnostic{
-						Severity: workflow.SeverityWarning, Code: "retry.shared_workspace",
-						Message: "reused jobs do not restore shared workspace outputs; use a fresh run if those outputs are needed",
-					})
-					break
-				}
+	}
+	if retry != nil && s.Isolation == "shared" {
+		for _, job := range retry.Jobs {
+			if job.Status == engine.StatusSuccess || job.Status == engine.StatusReused {
+				app.outcome.Diagnostics = append(app.outcome.Diagnostics, workflow.Diagnostic{
+					Severity: workflow.SeverityWarning, Code: "retry.shared_workspace",
+					Message: "reused jobs do not restore shared workspace outputs; use a fresh run if those outputs are needed",
+				})
+				break
 			}
 		}
+	}
+	if err := app.reporter.SetPlan(planned.Plan); err != nil {
+		return app.failure(errors.Join(err, releaseRun(), store.Close()), false)
 	}
 	recorder := logs.New(store, app.reporter, app.reporter.Output, app.reporter.LogReady)
 	recorder.SetPlan(planned.Plan)
@@ -985,19 +1156,40 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 		return app.failure(errors.Join(err, recorder.Close(), releaseRun(), store.Close()), false)
 	}
 	runnerOptions.Events, runnerOptions.Output, runnerOptions.Files = recorder, recorder.Output, files
-	runnerOptions.ChildWorkspaces, err = childWorkspaceBindings(cmd.Context(), s, projects, hasOCI, poolRoot, store)
+	lifecycle := &environmentLifecycle{store: store, scope: storeScope(projectSettings), runID: runID}
+	if !simulated {
+		runnerOptions.Deployments = lifecycle
+	}
+	runnerOptions.ProjectArtifacts, err = bindRecordedProjectArtifacts(cmd, store, projectArtifacts, artifactConfig, storeScope(projectSettings), runID, s)
+	if err != nil {
+		return app.failure(errors.Join(err, recorder.Close(), releaseRun(), store.Close()), true)
+	}
+	runnerOptions.ChildWorkspaces, err = childWorkspaceBindings(cmd.Context(), jobSettings, projects, hasOCI, poolRoot, store)
 	if err != nil {
 		return app.failure(errors.Join(err, recorder.Close(), releaseRun(), store.Close()), false)
+	}
+	control, err := app.controlDetachedRun(cmd.Context(), store, runID, planned.Plan)
+	if err != nil {
+		return app.failure(errors.Join(err, recorder.Close(), releaseRun(), store.Close()), false)
+	}
+	if control.handle != nil {
+		runnerOptions.Events = detachedEventSink{EventSink: recorder, control: control.handle}
 	}
 	runner, err = engine.New(runnerOptions)
 	if err != nil {
-		return app.failure(errors.Join(err, recorder.Close(), releaseRun(), store.Close()), false)
+		return app.failure(errors.Join(err, control.Close(), recorder.Close(), releaseRun(), store.Close()), false)
+	}
+	if stop.runID != "" {
+		if err := lifecycle.reserveCleanup(cmd.Context(), stop.name, stop.generation, stopSource.ID); err != nil {
+			return app.failure(errors.Join(err, control.Close(), recorder.Close(), releaseRun(), store.Close()), errors.Is(err, errEnvironmentTimerStale))
+		}
 	}
 	result, err := runner.Run(cmd.Context(), planned.Plan, engine.RunOptions{
-		RunID: runID, Concurrency: s.Concurrency, ApprovedManualJobs: approved, Retry: retry,
+		RunID: runID, Concurrency: s.Concurrency, ApprovedManualJobs: approved, ManualApprovals: control.approvals, Retry: retry,
 		Coordinator: coordinator, CoordinationScope: coordinationScope, Supersession: supersession,
 		SuppressSupersession: noSupersession,
 	})
+	result.Simulated = simulated
 	if app.attach != nil {
 		select {
 		case attachErr := <-app.attach.Errors():
@@ -1012,8 +1204,17 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 	if result.ID != "" {
 		saveErr = recorder.SaveRun(result)
 	}
+	cleanupErr := lifecycle.finishCleanup(result.Outcome == engine.OutcomeSuccess && err == nil && saveErr == nil)
+	if !simulated && saveErr == nil && len(lifecycle.timers) != 0 {
+		if timerErr := app.startEnvironmentTimers(cmd, projectSettings, lifecycle.timers); timerErr != nil {
+			app.outcome.Diagnostics = append(app.outcome.Diagnostics, workflow.Diagnostic{
+				Severity: workflow.SeverityWarning, Code: "cli.environment.timer",
+				Message: "start environment timer worker: " + timerErr.Error(),
+			})
+		}
+	}
 	// Retire and prune superseded Pages records after releasing this run's lease.
-	err = errors.Join(err, saveErr, recorder.Close(), releaseRun(), removeSupersededPages(store, s.Pages), store.Close())
+	err = errors.Join(err, saveErr, cleanupErr, control.Close(), recorder.Close(), releaseRun(), removeSupersededPages(store, s.Pages), store.Close())
 	app.outcome.Data = result
 	app.notify = notify
 	addDiagnostics(result.Diagnostics)

@@ -7,6 +7,27 @@ import (
 	"time"
 )
 
+func TestEnvironmentDeploymentTierIsProviderNeutral(t *testing.T) {
+	job := Job{ID: "deploy", Action: Command{Path: "deploy"}, Environment: &Environment{Name: "preview"}}
+	for _, tier := range []string{"", "canary α", strings.Repeat("x", 255)} {
+		job.Environment.DeploymentTier = tier
+		flow, err := New([]Job{job})
+		if err != nil {
+			t.Fatalf("tier %q was rejected: %v", tier, err)
+		}
+		planned, _ := flow.Job("deploy")
+		if planned.Environment.DeploymentTier != tier {
+			t.Errorf("tier = %q, want %q", planned.Environment.DeploymentTier, tier)
+		}
+	}
+	for _, tier := range []string{"   ", "preview\ncanary", "preview\x00", "\xff", strings.Repeat("x", 256)} {
+		job.Environment.DeploymentTier = tier
+		if _, err := New([]Job{job}); err == nil {
+			t.Errorf("invalid tier %q was accepted", tier)
+		}
+	}
+}
+
 func TestExtensionSnapshotIncludesNestedChildren(t *testing.T) {
 	child, err := NewWithName([]Job{{ID: "child", Steps: []Step{{Name: "build", Command: Command{Path: "build", Env: map[string]string{"KEY": "original"}}}}}}, "child")
 	if err != nil {

@@ -143,7 +143,7 @@ func (app *application) runsCommand() *cobra.Command {
 			if err = errors.Join(err, store.Close()); err != nil {
 				return app.failure(err, false)
 			}
-			if effective.Settings.Format == "json" {
+			if effective.Settings.Format != "text" {
 				app.outcome.Data = summaries
 				return nil
 			}

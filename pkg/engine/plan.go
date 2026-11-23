@@ -76,6 +76,10 @@ type Plan struct {
 	variables   []workflow.VariableDefinition
 	policies    workflow.Policies
 	jobs        []PlannedJob
+	// An explicit environment stop requires each selected teardown to succeed,
+	// even when the pipeline allows that job to fail during a normal run.
+	environmentStops       map[string]bool
+	linkedEnvironmentStops map[string]bool
 }
 
 func (plan *Plan) Name() string {

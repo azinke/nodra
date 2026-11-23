@@ -27,6 +27,34 @@ type serviceResources struct {
 
 const serviceWaitTimeout = 30 * time.Second
 
+func servicePrivileges(images []string) map[string]bool {
+	if len(images) == 0 {
+		return nil
+	}
+	result := make(map[string]bool, len(images))
+	for _, image := range images {
+		result[image] = true
+	}
+	return result
+}
+
+func validatePrivilegedServices(images []string) error {
+	if len(images) > 100 {
+		return errors.New("OCI privileged service allowlist accepts at most 100 exact images")
+	}
+	seen := make(map[string]bool, len(images))
+	for _, image := range images {
+		if image == "" || len(image) > 512 || strings.HasPrefix(image, "-") || strings.ContainsAny(image, "\x00\r\n\t *?[") {
+			return fmt.Errorf("invalid privileged service image %q", image)
+		}
+		if seen[image] {
+			return fmt.Errorf("duplicate privileged service image %q", image)
+		}
+		seen[image] = true
+	}
+	return nil
+}
+
 func runtimeControlVariable(name string) bool {
 	name = strings.ToUpper(name)
 	switch name {
@@ -88,6 +116,9 @@ func (backend *Backend) startServices(ctx context.Context, runtimePath string, j
 		}
 		args = append(args, backend.workspaceMount(workspace)...)
 		args = backend.appendSecurity(args)
+		if backend.privilegedServices[service.Image] {
+			args = append(args, "--privileged")
+		}
 		for _, alias := range service.Aliases {
 			args = append(args, "--network-alias", alias)
 		}
@@ -213,46 +244,14 @@ func (backend *Backend) pullServiceImage(ctx context.Context, runtimePath string
 	if backend.offline || len(service.PullPolicy) == 0 {
 		return nil
 	}
-	var failures []error
-	for _, policy := range service.PullPolicy {
-		command := exec.CommandContext(ctx, runtimePath, "image", "inspect", service.Image)
-		configureRunCommand(command)
-		command.Env = environmentList(backend.jobClientEnvironment(environment))
-		present := command.Run() == nil
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if policy == "never" {
-			if present {
-				return nil
-			}
-			failures = append(failures, errors.New("image is not available locally (pull policy never)"))
-			continue
-		}
-		if policy == "if-not-present" && present {
-			return nil
-		}
-		args := []string{"pull"}
-		platform := backend.platform
-		if service.Platform != "" {
-			platform = service.Platform
-		}
-		if platform != "" {
-			args = append(args, "--platform", platform)
-		}
-		command = exec.CommandContext(ctx, runtimePath, append(args, service.Image)...)
-		configureRunCommand(command)
-		command.Env, command.Stderr = environmentList(backend.jobClientEnvironment(environment)), stderr
-		if err := command.Run(); err == nil {
-			return nil
-		} else {
-			failures = append(failures, fmt.Errorf("pull policy %s: %w", policy, err))
-		}
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
+	platform := service.Platform
+	if platform == "" {
+		platform = backend.platform
 	}
-	return fmt.Errorf("pull service %q: %w", service.Image, errors.Join(failures...))
+	if err := pullImage(ctx, runtimePath, service.Image, platform, false, service.PullPolicy, environmentList(backend.jobClientEnvironment(environment)), stderr); err != nil {
+		return fmt.Errorf("pull service %q: %w", service.Image, err)
+	}
+	return nil
 }
 
 type serviceInspection struct {

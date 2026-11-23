@@ -73,7 +73,11 @@ func (index *repositoryIndex) exists(pattern string, checks *pathglob.Budget) (b
 	if err != nil {
 		return false, err
 	}
+	directory := strings.HasSuffix(pattern, "/")
 	for _, entry := range index.paths {
+		if directory != entry.directory {
+			continue
+		}
 		matched, err := glob.Match(entry.name, checks)
 		if err != nil {
 			return false, err

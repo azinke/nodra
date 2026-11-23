@@ -20,7 +20,7 @@ func (app *application) shellCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if effective.Settings.NonInteractive || effective.Settings.Format == "json" ||
+			if effective.Settings.NonInteractive || effective.Settings.Format != "text" ||
 				!ui.IsTerminal(app.options.Stdin) || !ui.IsTerminal(app.options.Stdout) {
 				return app.failure(errors.New("shell requires interactive terminal input and output and text format"), true)
 			}

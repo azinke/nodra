@@ -3,7 +3,6 @@ package ui
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -135,7 +134,7 @@ const (
 	writeChunkBytes    = 4096
 )
 
-// New constructs a reporter. Format may be "text" (the default) or "json".
+// New constructs a reporter for text, a JSON result, or JSON Lines events.
 func New(options Options) (*Reporter, error) {
 	return newReporter(options, setupTerminal)
 }
@@ -145,7 +144,7 @@ func newReporter(options Options, setup func(io.Writer) (bool, func() error, err
 	if format == "" {
 		format = "text"
 	}
-	if format != "text" && format != "json" {
+	if format != "text" && format != "json" && format != "jsonl" {
 		return nil, fmt.Errorf("unsupported output format %q", options.Format)
 	}
 	if options.Stdout == nil {
@@ -163,7 +162,7 @@ func newReporter(options Options, setup func(io.Writer) (bool, func() error, err
 	reporter := &Reporter{
 		options:   options,
 		format:    format,
-		tty:       options.Terminal && format != "json" && !options.Quiet,
+		tty:       options.Terminal && format == "text" && !options.Quiet,
 		jobs:      make(map[string]*jobView),
 		jobLogs:   make(map[string][]string),
 		savedLogs: make(map[string]bool),
@@ -203,7 +202,7 @@ func IsTerminal(stream any) bool {
 func (reporter *Reporter) StartPreparation() error {
 	reporter.mu.Lock()
 	defer reporter.mu.Unlock()
-	if reporter.options.Quiet || reporter.format == "json" || reporter.err != nil {
+	if reporter.options.Quiet || reporter.format != "text" || reporter.err != nil {
 		return reporter.err
 	}
 	if !reporter.tty {
@@ -229,6 +228,9 @@ func (reporter *Reporter) Emit(_ context.Context, event engine.Event) error {
 	}
 	if reporter.format == "json" {
 		return nil
+	}
+	if reporter.format == "jsonl" {
+		return reporter.writeRunEvent(event)
 	}
 	if reporter.runID == "" && event.RunID != "" {
 		reporter.runID = event.RunID
@@ -358,12 +360,8 @@ func (reporter *Reporter) Finish(outcome Outcome) error {
 		reporter.restoreTerminal()
 		return reporter.currentError(reporter.finishErr)
 	}
-	if reporter.format == "json" {
-		encoded, err := json.Marshal(outcome)
-		if err == nil {
-			encoded = append(encoded, '\n')
-			err = writeFull(reporter.options.Stdout, encoded)
-		}
+	if reporter.format != "text" {
+		err := reporter.writeJSON(reporter.resultDocument(outcome))
 		reporter.finishErr = reporter.currentError(err)
 		return reporter.finishErr
 	}
@@ -720,6 +718,9 @@ func (reporter *Reporter) writeTextData(data any) error {
 	if text, ok := data.(string); ok {
 		return writeFull(reporter.options.Stdout, []byte(text))
 	}
+	if config, ok := data.(engine.MergedConfiguration); ok {
+		return writeFull(reporter.options.Stdout, []byte(config.Content))
+	}
 	if graph, ok := data.(GraphContent); ok {
 		return reporter.writeGraph(graph)
 	}
@@ -753,6 +754,9 @@ func (reporter *Reporter) writeTextData(data any) error {
 	if _, ok := data.(PagesServe); ok {
 		return nil
 	}
+	if _, ok := data.(RegistryServe); ok {
+		return nil
+	}
 	if help, ok := data.(map[string]string); ok && len(help) == 1 {
 		if text, exists := help["help"]; exists {
 			return writeFull(reporter.options.Stdout, []byte(text))
@@ -767,7 +771,11 @@ func (reporter *Reporter) writeTextData(data any) error {
 		if run.Outcome == engine.OutcomeSuccess && hasAllowedFailure(run.Jobs) {
 			outcome = "warning"
 		}
-		fmt.Fprintf(&output, "Run %s: %s\n", run.ID, outcome)
+		kind := "Run"
+		if run.Simulated {
+			kind = "Simulation"
+		}
+		fmt.Fprintf(&output, "%s %s: %s\n", kind, run.ID, outcome)
 		if reporter.graph != nil {
 			reporter.graph.finish(run)
 			for _, line := range reporter.graph.runLines(reporter, true) {

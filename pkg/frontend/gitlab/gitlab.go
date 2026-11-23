@@ -24,9 +24,12 @@ const (
 )
 
 type Frontend struct {
-	Shell    string
-	Resolver SourceResolver
-	Projects map[string]ProjectWorkspace
+	Shell           string
+	Resolver        SourceResolver
+	Projects        map[string]ProjectWorkspace
+	CheckoutProject ProjectCheckout
+	// LocalPublish selects an explicitly provisioned loopback publication API.
+	LocalPublish string
 	// GitHistory reads the latest commits touching paths in the actual source
 	// checkout. It must not depend on an isolated attempt workspace.
 	GitHistory GitHistory
@@ -104,8 +107,14 @@ func (frontend Frontend) Load(ctx context.Context, request engine.LoadRequest) (
 	if sessions, ok := resolver.(SessionSourceResolver); ok {
 		resolver = sessions.NewSession()
 	}
+	includeVariables := withPipelineDefaults(variables, request.Predefined)
+	if http, ok := resolver.(*HTTPSourceResolver); ok {
+		if _, defined := includeVariables["CI_SERVER_FQDN"]; !defined {
+			includeVariables["CI_SERVER_FQDN"] = http.endpoint.Host
+		}
+	}
 	loader := sourceLoader{
-		ctx: ctx, root: root, rootFS: rootFS, variables: withPipelineDefaults(variables, request.Predefined), invocation: request.Context,
+		ctx: ctx, root: root, rootFS: rootFS, variables: includeVariables, invocation: request.Context,
 		stack: make(map[string]bool), sources: make(map[string]engine.Source), origins: make(map[string]sourceMark),
 		globChecks: pathglob.Budget{}, resolver: resolver, offline: request.Offline,
 		contexts: make(map[string]sourceContext),
@@ -131,6 +140,16 @@ func (frontend Frontend) Load(ctx context.Context, request engine.LoadRequest) (
 	if err := ctx.Err(); err != nil {
 		return engine.LoadResult{}, err
 	}
+	if request.Merged {
+		content, err := mergedSource(config)
+		if err != nil {
+			return engine.LoadResult{Diagnostics: []workflow.Diagnostic{diagnosticFromError("gitlab.merged.invalid", err, "")}}, nil
+		}
+		return engine.LoadResult{
+			Merged:  &engine.MergedConfiguration{MediaType: "application/yaml", Content: content},
+			Sources: loader.sourceManifest(),
+		}, nil
+	}
 	shell := frontend.Shell
 	if shell == "" {
 		shell = "sh"
@@ -146,8 +165,9 @@ func (frontend Frontend) Load(ctx context.Context, request engine.LoadRequest) (
 		explain: request.Explain,
 		loader:  &loader, files: files, shell: shell, root: root,
 		active: make(map[string]bool), pipelineIDs: request.RunID != "", generatedIDs: generatedIDs,
-		predefined: request.Predefined,
-		projects:   frontend.Projects, history: frontend.GitHistory,
+		predefined:   request.Predefined,
+		localPublish: frontend.LocalPublish,
+		projects:     frontend.Projects, history: frontend.GitHistory, checkoutProject: frontend.CheckoutProject,
 		deferred: newChildLoader(), jobInputs: request.JobInputs,
 	}
 	frame := &pipelineFrame{runID: request.RunID, pipelineID: variables["CI_PIPELINE_ID"]}
@@ -162,14 +182,18 @@ func (frontend Frontend) Load(ctx context.Context, request engine.LoadRequest) (
 	if hasDiagnosticErrors(diagnostics) {
 		return engine.LoadResult{Diagnostics: diagnostics, Explanations: compiler.explanations}, nil
 	}
+	compiler.deferred.filesRead, compiler.deferred.bytesRead = loader.filesRead, loader.bytesRead
+	compiler.deferred.children = compiler.children
+	return engine.LoadResult{Workflow: graph, Diagnostics: diagnostics, Sources: loader.sourceManifest(), ChildLoader: compiler.deferred, Explanations: compiler.explanations}, nil
+}
+
+func (loader *sourceLoader) sourceManifest() []engine.Source {
 	sources := make([]engine.Source, 0, len(loader.sources))
 	for _, source := range loader.sources {
 		sources = append(sources, source)
 	}
 	sort.Slice(sources, func(i, j int) bool { return sources[i].Identity < sources[j].Identity })
-	compiler.deferred.filesRead, compiler.deferred.bytesRead = loader.filesRead, loader.bytesRead
-	compiler.deferred.children = compiler.children
-	return engine.LoadResult{Workflow: graph, Diagnostics: diagnostics, Sources: sources, ChildLoader: compiler.deferred, Explanations: compiler.explanations}, nil
+	return sources
 }
 
 func attachSourceMarks(diagnostics []workflow.Diagnostic, origins map[string]sourceMark, root string, unlocated map[string]bool) {

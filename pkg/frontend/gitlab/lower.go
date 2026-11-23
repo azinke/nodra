@@ -24,7 +24,7 @@ var (
 	)
 	topLevelExtensions               = set("retry", "timeout")
 	defaultKeywords                  = set("image", "before_script", "after_script", "retry", "timeout", "variables", "interruptible", "cache", "artifacts", "tags", "hooks", "id_tokens", "services")
-	needKeywords                     = set("job", "optional", "artifacts", "pipeline", "parallel")
+	needKeywords                     = set("job", "optional", "artifacts", "pipeline", "parallel", "project", "ref")
 	knownUnsupportedTopLevelKeywords = set("spec")
 	topLevelSpecialJobs              = set()
 	jobKeywords                      = set(
@@ -109,6 +109,7 @@ type resolvedJobs struct {
 }
 
 type workflowLowering struct {
+	ruleVariables      map[string]variable
 	variables          map[string]variable
 	yamlVariables      map[string]variable
 	predefinedPipeline map[string]string
@@ -185,9 +186,8 @@ func lowerWorkflow(
 	globalVariables map[string]variable,
 	supplied map[string]variable,
 	suppliedVariables map[string]string,
-	workspace string,
 	invocation engine.InvocationContext,
-	repositoryIndex func() (*repositoryIndex, error),
+	ruleIndex ruleTreeIndex,
 	globChecks *pathglob.Budget,
 	metadata *lowerMetadata,
 ) (*workflowLowering, []workflow.Diagnostic) {
@@ -220,7 +220,7 @@ func lowerWorkflow(
 			if metadata.explanations != nil {
 				explanation = &explanationTrace{JobExplanation: engine.JobExplanation{Source: metadata.origins["workflow"].file}}
 			}
-			matched, ruleVariables, ruleAutoCancel, err := evaluateRules(rules.([]any), workflowEnv, workspace, invocation, repositoryIndex, globChecks, explanation)
+			matched, ruleVariables, ruleAutoCancel, err := evaluateRules(rules.([]any), workflowEnv, invocation, ruleIndex, globChecks, explanation)
 			if explanation != nil {
 				explanation.Included = matched && err == nil
 				switch {
@@ -244,6 +244,7 @@ func lowerWorkflow(
 				result.variables[key] = variable
 				result.yamlVariables[key] = variable
 			}
+			result.ruleVariables = ruleVariables
 			for key, variable := range supplied {
 				result.variables[key] = variable
 			}
@@ -287,19 +288,21 @@ func lowerWorkflow(
 }
 
 type lowerMetadata struct {
-	explanations *[]engine.JobExplanation
-	origins      map[string]sourceMark
-	sourceTree   *sourceTree
-	jobMarks     map[string]map[string]sourceMark
-	unlocated    map[string]bool
-	name         string
-	baseIDs      map[string]string
-	variables    []workflow.VariableDefinition
-	policies     workflow.Policies
-	warnings     []workflow.Diagnostic
-	predefined   map[string]string
-	jobInputs    map[string]map[string]any
-	trigger      func(name string, value any, environment, yamlVariables, pipelineVariables map[string]string) (*workflow.Trigger, error)
+	explanations    *[]engine.JobExplanation
+	origins         map[string]sourceMark
+	sourceTree      *sourceTree
+	jobMarks        map[string]map[string]sourceMark
+	unlocated       map[string]bool
+	name            string
+	baseIDs         map[string]string
+	variables       []workflow.VariableDefinition
+	policies        workflow.Policies
+	warnings        []workflow.Diagnostic
+	predefined      map[string]string
+	jobInputs       map[string]map[string]any
+	remoteRuleIndex func(RepositoryContext) (*repositoryIndex, error)
+	localPublish    string
+	trigger         func(name string, value any, environment, yamlVariables, pipelineVariables map[string]string) (*workflow.Trigger, error)
 	// upstream resolves a needs:pipeline:job reference of job consumer
 	// whose pipeline value is already expanded.
 	upstream func(consumer string, reference need) (workflow.UpstreamProducer, error)
@@ -344,7 +347,7 @@ func lower(
 	files fs.FS,
 	suppliedVariables map[string]string,
 	invocation engine.InvocationContext,
-	repositoryIndex func() (*repositoryIndex, error),
+	localIndex func() (*repositoryIndex, error),
 	globChecks *pathglob.Budget,
 	shell string,
 	metadata *lowerMetadata,
@@ -435,9 +438,18 @@ func lower(
 		}
 	}
 
+	ruleIndex := func(project, ref string) (*repositoryIndex, error) {
+		if project == "" {
+			return localIndex()
+		}
+		if metadata.remoteRuleIndex == nil {
+			return nil, errors.New("rules:exists requires a configured GitLab repository tree resolver")
+		}
+		return metadata.remoteRuleIndex(RepositoryContext{Project: project, Ref: ref})
+	}
 	workflowState, diagnostics := lowerWorkflow(
-		config, globalVariables, supplied, suppliedVariables, workspace,
-		invocation, repositoryIndex, globChecks, metadata,
+		config, globalVariables, supplied, suppliedVariables,
+		invocation, ruleIndex, globChecks, metadata,
 	)
 	if len(diagnostics) > 0 {
 		return nil, diagnostics
@@ -591,11 +603,13 @@ func lower(
 				explanation = &explanationTrace{JobExplanation: engine.JobExplanation{JobID: jobID, Source: metadata.origins[name].file}}
 				explanationIndex = len(*metadata.explanations)
 			}
-			policy, err := jobPolicy(resolvedJob, env, workspace, invocation, repositoryIndex, globChecks, explanation)
+			policy, err := jobPolicy(resolvedJob, env, invocation, ruleIndex, globChecks, explanation)
 			if explanation != nil {
 				explanation.recordJobPolicy(resolvedJob, policy, err)
 				if !explanation.Included {
 					explanation.recordImageVariables(resolvedJob["image"], env, policy.variables)
+					explanation.recordVariableOrigins(jobDefinitions, predefinedPipeline, resolvedJob["inherit"],
+						globalVariables, workflowState.ruleVariables, jobVariables, expansion.Variables, nil, supplied)
 				}
 				*metadata.explanations = append(*metadata.explanations, explanation.report())
 			}
@@ -630,11 +644,13 @@ func lower(
 				if err != nil {
 					return nil, []workflow.Diagnostic{metadata.jobDiagnostic("gitlab.job.invalid", jobID, "environment", err)}
 				}
-				// The keyword is authoritative for these bindings, matching
-				// lowerKeywords; only the slug may be supplied explicitly.
+				// The keyword is authoritative for these bindings, matching lowerKeywords.
 				jobDefinitions["CI_ENVIRONMENT_NAME"] = variable{value: environment.Name, expand: false}
 				jobDefinitions["CI_ENVIRONMENT_URL"] = variable{value: environment.URL, expand: false}
 				jobDefinitions["CI_ENVIRONMENT_ACTION"] = variable{value: environment.Action, expand: false}
+				if environment.DeploymentTier != "" {
+					jobDefinitions["CI_ENVIRONMENT_TIER"] = variable{value: environment.DeploymentTier, expand: false}
+				}
 				if _, exists := jobDefinitions["CI_ENVIRONMENT_SLUG"]; !exists {
 					jobDefinitions["CI_ENVIRONMENT_SLUG"] = variable{value: environmentSlug(environment.Name), expand: false}
 				}
@@ -643,8 +659,12 @@ func lower(
 			if err != nil {
 				return nil, []workflow.Diagnostic{diagnostic("gitlab.variables.invalid", err.Error(), jobID)}
 			}
-			if explanation != nil && resolvedJob["image"] != nil {
-				explanation.recordImageVariables(resolvedJob["image"], env, nil)
+			if explanation != nil {
+				if resolvedJob["image"] != nil {
+					explanation.recordImageVariables(resolvedJob["image"], env, nil)
+				}
+				explanation.recordVariableOrigins(jobDefinitions, predefinedPipeline, resolvedJob["inherit"],
+					globalVariables, workflowState.ruleVariables, jobVariables, expansion.Variables, policy.variables, supplied)
 				(*metadata.explanations)[explanationIndex] = explanation.report()
 			}
 			if policy.when != "on_success" && policy.when != "on_failure" && policy.when != "always" && policy.when != "manual" && policy.when != "delayed" {
@@ -697,7 +717,23 @@ func lower(
 				keywords = maps.Clone(resolvedJob)
 				keywords["pages"] = true
 			}
-			extras, keywordWarnings, err := lowerKeywords(jobID, keywords, env, jobDefinitions, shell, metadata, forwarding)
+			status, err := lowerPipelineStatus(keywords["needs"], env)
+			if err != nil || status != nil && policy.needsSet {
+				if err == nil {
+					err = errors.New("rules:needs cannot override a pipeline status mirror")
+				}
+				return nil, []workflow.Diagnostic{metadata.jobDiagnostic("gitlab.needs.invalid", jobID, "needs", err)}
+			}
+			var extras workflow.Job
+			var keywordWarnings []workflow.Diagnostic
+			if status != nil {
+				extras = workflow.Job{PipelineStatus: status, Action: workflow.Command{Env: env}}
+				if err := checkPipelineStatusKeywords(keywords); err != nil {
+					return nil, []workflow.Diagnostic{metadata.jobDiagnostic("gitlab.job.invalid", jobID, "", err)}
+				}
+			} else {
+				extras, keywordWarnings, err = lowerKeywords(jobID, keywords, env, jobDefinitions, shell, metadata, forwarding)
+			}
 			metadata.warnings = append(metadata.warnings, keywordWarnings...)
 			if err != nil {
 				return nil, []workflow.Diagnostic{metadata.jobDiagnostic("gitlab.job.invalid", jobID, "", err)}
@@ -759,7 +795,7 @@ func lower(
 				return nil, []workflow.Diagnostic{metadata.jobDiagnostic("gitlab.timeout.invalid", jobID, "timeout", err)}
 			}
 			command.Timeout = timeout
-			if extras.Trigger != nil {
+			if extras.Trigger != nil || extras.PipelineStatus != nil {
 				command.Env = nil
 			}
 			extras.ID, extras.Action, extras.Group = jobID, command, &workflow.Group{Name: stage, Order: stageIndex[stage]}
@@ -844,6 +880,9 @@ func (l *dependencyLinker) link() []workflow.Diagnostic {
 
 		raw := l.resolved[l.baseIDs[job.ID]]
 		needsValue := raw["needs"]
+		if job.PipelineStatus != nil {
+			needsValue = nil
+		}
 		if rawNeeds, exists := raw["needs"]; exists && rawNeeds == nil {
 			return []workflow.Diagnostic{diagnostic("gitlab.needs.invalid", "needs must be a list", job.ID)}
 		}
@@ -853,7 +892,11 @@ func (l *dependencyLinker) link() []workflow.Diagnostic {
 		if job.Trigger != nil {
 			if list, ok := needsValue.([]any); ok {
 				for _, value := range list {
-					if mapping := configMap(value); mapping != nil && mapping["artifacts"] == true {
+					mapping := configMap(value)
+					if _, project := mapping["project"]; project {
+						return []workflow.Diagnostic{diagnostic("gitlab.needs.invalid", "needs:project cannot be used in trigger jobs", job.ID)}
+					}
+					if mapping["artifacts"] == true {
 						return []workflow.Diagnostic{diagnostic("gitlab.needs.invalid", "trigger needs:artifacts: true requires unsupported cross-pipeline artifact transfer", job.ID)}
 					}
 				}
@@ -867,6 +910,12 @@ func (l *dependencyLinker) link() []workflow.Diagnostic {
 		var upstream []need
 		if present {
 			for _, need := range needs {
+				if need.project != "" {
+					if err := linkProjectArtifact(job, need, l.environments[job.ID]); err != nil {
+						return []workflow.Diagnostic{diagnostic("gitlab.needs.invalid", err.Error(), job.ID)}
+					}
+					continue
+				}
 				if need.pipeline != "" {
 					upstream = append(upstream, need)
 					continue
@@ -977,12 +1026,12 @@ func (l *dependencyLinker) link() []workflow.Diagnostic {
 				return []workflow.Diagnostic{diagnostic("gitlab.when.dependencies", "when: on_failure requires an earlier-stage job", job.ID)}
 			}
 		}
-		if job.Trigger == nil {
+		if job.Trigger == nil && job.PipelineStatus == nil {
 			if err := linkArtifacts(job, raw, present, noArtifacts, l.included, l.baseIDs, l.rawJobs); err != nil {
 				return []workflow.Diagnostic{diagnostic("gitlab.dependencies.invalid", err.Error(), job.ID)}
 			}
 		}
-		if job.Artifacts != nil && len(job.Artifacts.DotenvInputs) > 0 {
+		if job.Artifacts != nil && (len(job.Artifacts.DotenvInputs) > 0 || len(job.Artifacts.Projects) > 0) {
 			for name := range l.suppliedVariables {
 				job.Artifacts.DotenvProtected = append(job.Artifacts.DotenvProtected, name)
 			}
@@ -1033,6 +1082,8 @@ type need struct {
 	// pipeline is the unexpanded needs:pipeline value of a reference to a
 	// job of another pipeline; empty for jobs of the current pipeline.
 	pipeline string
+	project  string
+	ref      string
 	// matrix is the unresolved needs:parallel:matrix selection, if any.
 	matrix [][]needMatrixAxis
 }
@@ -1049,6 +1100,7 @@ func needs(value any) ([]need, bool, error) {
 		return nil, false, errors.New("needs must contain no more than 50 jobs")
 	}
 	result := make([]need, 0, len(items))
+	projects := 0
 	for _, item := range items {
 		switch value := item.(type) {
 		case string:
@@ -1058,6 +1110,21 @@ func needs(value any) ([]need, bool, error) {
 				if !hasKey(needKeywords, key) {
 					return nil, false, fmt.Errorf("needs keyword %q is not supported", key)
 				}
+			}
+			if _, exists := value["project"]; exists {
+				projects++
+				if projects > maxProjectArtifacts {
+					return nil, false, fmt.Errorf("needs can contain up to %d project artifact references", maxProjectArtifacts)
+				}
+				project, err := needsProject(value)
+				if err != nil {
+					return nil, false, err
+				}
+				result = append(result, project)
+				continue
+			}
+			if _, exists := value["ref"]; exists {
+				return nil, false, errors.New("needs:ref requires needs:project")
 			}
 			pipeline, err := needsPipeline(value)
 			if err != nil {

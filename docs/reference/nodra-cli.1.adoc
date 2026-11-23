@@ -29,8 +29,8 @@ execution for either frontend. This is not GitLab Runner parity: unavailable
 execution capabilities fail closed. Harmless omissions are reported as warnings
 rather than being silently ignored.
 
-Each top-level command has its own reference page, including its subcommands
-and aliases. Version and help are documented here. Invoke `nod help COMMAND...`
+The reference pages cover commands, subcommands, and aliases. Version and help
+are documented here. Invoke `nod help COMMAND...`
 or `nod COMMAND --help` for command-specific help.
 
 == COMMANDS
@@ -41,10 +41,33 @@ xref:nodra-plan.1.adoc[`plan`]::
 Resolve the workflow, selected jobs, and their dependencies.
 xref:nodra-run.1.adoc[`run`]::
 Execute jobs; includes retry, isolation, Pages deployment, and live output behavior.
+`publish serve`::
+Serve workspace-local release and generic package data over loopback, using
+the token set in `NOD_PUBLISH_TOKEN` or selected with `--token-env`.
+xref:nodra-run.1.adoc[`ps [RUN-ID]`]::
+List active detached runs or show a run's live jobs.
+xref:nodra-run.1.adoc[`cancel RUN-ID`]::
+Request cancellation of an active detached run.
+xref:nodra-run.1.adoc[`approve RUN-ID JOB`]::
+Approve a manual job in an active detached run.
+xref:nodra-run.1.adoc[`env stop NAME RUN-ID`]::
+Run an environment's linked stop jobs using a retained deployment run.
+xref:nodra-run.1.adoc[`env reap`]::
+Stop environments whose local deadlines have expired.
+`completion SHELL`::
+Generate completions for Bash, Zsh, Fish, or PowerShell.
 xref:nodra-shell.1.adoc[`shell`]::
 Open a shell in a running job or a job paused after a command failure. Alias `debug`.
 xref:nodra-pull.1.adoc[`pull`]::
 Prefetch OCI job and service images.
+`registry serve`::
+Serve the OCI Distribution registry on the runtime host until interrupted.
+The default listener is `127.0.0.1:5000` and the default persistent volume
+is `nodra-registry`. Use `--listen HOST:PORT` to choose a loopback listener,
+`--volume NAME` to select a different volume, and `--runtime PATH` to
+select Podman or Docker. `--image IMAGE` selects a Distribution image,
+and `--offline` uses a cached image. The command reports the actual
+registry address after startup.
 xref:nodra-hooks.1.adoc[`hooks`]::
 Install an optional Git hook for staged or exact-commit checks.
 xref:nodra-init.1.adoc[`init`]::
@@ -139,7 +162,12 @@ written to JSON stdout. Job output still goes to stderr. The envelope contains:
 
 Optional `diagnostics` and `error` fields describe failures. Diagnostic severities
 are numeric (`1` warning, `2` error). Command-specific data is documented on
-the command pages. See xref:nodra-run.1.adoc[NODRA-RUN(1)] for complete live UI,
+the command pages. Use `nod run --format jsonl` to stream versioned run and job
+events on stdout as they occur. Each line is one JSON object. Events identify the
+run, parent run when present, job, attempt, and sequence. A final object with
+`"type":"result"` contains the command outcome. Job output goes to stderr.
+
+See xref:nodra-run.1.adoc[NODRA-RUN(1)] for complete live UI,
 output, retry timing, and allowed-failure semantics, and
 xref:nodra-graph.1.adoc[NODRA-GRAPH(1)] for stage groups, child pipelines, and
 dependency rendering.

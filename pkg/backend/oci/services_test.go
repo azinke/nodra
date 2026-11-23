@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -43,6 +44,44 @@ func TestServiceCommandEntrypointAndDockerOptions(t *testing.T) {
 				t.Fatalf("service command arguments = %#v", args)
 			}
 		})
+	}
+}
+
+func TestOnlyAllowlistedServiceImagesRunPrivileged(t *testing.T) {
+	backend, trace := serviceTestBackend(t, "")
+	backend.requireImage = true
+	backend.privilegedServices = servicePrivileges([]string{"docker.io/library/docker:28-dind"})
+	job := workflow.Job{
+		ID: "build", Action: workflow.Command{Image: "docker.io/library/docker:28-cli", Path: "sh"},
+		Services: []workflow.Service{
+			{Image: "docker.io/library/docker:28-dind", Aliases: []string{"docker"}},
+			{Image: "docker:28-dind", Aliases: []string{"other"}},
+		},
+	}
+	if _, err := backend.Execute(context.Background(), engine.JobInvocation{Job: job, Workspace: t.TempDir()}, engine.JobOutput{}); err != nil {
+		t.Fatal(err)
+	}
+	calls, _ := serviceCalls(t, trace)
+	privileged := 0
+	for _, call := range calls {
+		if !slices.Contains(call, "--privileged") {
+			continue
+		}
+		privileged++
+		if !slices.Contains(call, "--detach") || !slices.Contains(call, "docker.io/library/docker:28-dind") {
+			t.Fatalf("unexpected privileged invocation %q", call)
+		}
+	}
+	if privileged != 1 {
+		t.Fatalf("OCI calls = %q, want one privileged service", calls)
+	}
+	if _, err := New(&localBackend{}, Options{PrivilegedServices: []string{"docker:28-dind"}}); err == nil {
+		t.Fatal("legacy backend accepted privileged services")
+	}
+	for _, images := range [][]string{{"docker:*"}, {"docker:28-dind", "docker:28-dind"}} {
+		if _, err := New(&localBackend{}, Options{RequireImage: true, PrivilegedServices: images}); err == nil {
+			t.Fatalf("invalid privileged service allowlist accepted: %q", images)
+		}
 	}
 }
 
@@ -281,7 +320,7 @@ exit 0
 					t.Fatalf("warnings = %q", stderr.String())
 				}
 			}
-			if err := backend.cleanup(path, "job", "client", "", false, nil, resources); err != nil {
+			if err := backend.cleanup(path, "job", workflow.Command{Image: "client"}, "", false, nil, resources); err != nil {
 				t.Fatal(err)
 			}
 			calls, _ := serviceCalls(t, trace)

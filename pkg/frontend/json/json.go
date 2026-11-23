@@ -31,31 +31,32 @@ type document struct {
 }
 
 type job struct {
-	ID                    string                 `json:"id"`
-	Description           string                 `json:"description"`
-	Command               command                `json:"command"`
-	Dependencies          []dependency           `json:"dependencies"`
-	AllowFailure          bool                   `json:"allow_failure"`
-	AllowFailureExitCodes []int                  `json:"allow_failure_exit_codes"`
-	Manual                bool                   `json:"manual"`
-	Retries               int                    `json:"retries"`
-	RetryPolicy           *workflow.RetryPolicy  `json:"retry_policy"`
-	Delay                 string                 `json:"delay"`
-	ManualConfirmation    string                 `json:"manual_confirmation"`
-	ResourceGroup         string                 `json:"resource_group"`
-	Interruptible         bool                   `json:"interruptible"`
-	Secrets               map[string]string      `json:"secrets"`
-	SecretFiles           []string               `json:"secret_files"`
-	Artifacts             *workflow.ArtifactSpec `json:"artifacts"`
-	Caches                []workflow.CacheSpec   `json:"caches"`
-	Tags                  []string               `json:"tags"`
-	Steps                 []step                 `json:"steps"`
-	Trigger               *trigger               `json:"trigger"`
-	Environment           *environment           `json:"environment"`
-	Coverage              string                 `json:"coverage"`
-	Hooks                 *hooks                 `json:"hooks"`
-	Requirements          []string               `json:"requirements"`
-	Pages                 *pages                 `json:"pages"`
+	ID                    string                   `json:"id"`
+	Description           string                   `json:"description"`
+	Command               command                  `json:"command"`
+	Dependencies          []dependency             `json:"dependencies"`
+	AllowFailure          bool                     `json:"allow_failure"`
+	AllowFailureExitCodes []int                    `json:"allow_failure_exit_codes"`
+	Manual                bool                     `json:"manual"`
+	Retries               int                      `json:"retries"`
+	RetryPolicy           *workflow.RetryPolicy    `json:"retry_policy"`
+	Delay                 string                   `json:"delay"`
+	ManualConfirmation    string                   `json:"manual_confirmation"`
+	ResourceGroup         string                   `json:"resource_group"`
+	Interruptible         bool                     `json:"interruptible"`
+	Secrets               map[string]string        `json:"secrets"`
+	SecretFiles           []string                 `json:"secret_files"`
+	Artifacts             *workflow.ArtifactSpec   `json:"artifacts"`
+	Caches                []workflow.CacheSpec     `json:"caches"`
+	Tags                  []string                 `json:"tags"`
+	Steps                 []step                   `json:"steps"`
+	Trigger               *trigger                 `json:"trigger"`
+	PipelineStatus        *workflow.PipelineStatus `json:"pipeline_status"`
+	Environment           *environment             `json:"environment"`
+	Coverage              string                   `json:"coverage"`
+	Hooks                 *hooks                   `json:"hooks"`
+	Requirements          []string                 `json:"requirements"`
+	Pages                 *pages                   `json:"pages"`
 }
 
 type pages struct {
@@ -75,11 +76,12 @@ type trigger struct {
 }
 
 type environment struct {
-	Name       string `json:"name"`
-	URL        string `json:"url"`
-	Action     string `json:"action"`
-	OnStop     string `json:"on_stop"`
-	AutoStopIn string `json:"auto_stop_in"`
+	Name           string  `json:"name"`
+	URL            string  `json:"url"`
+	Action         string  `json:"action"`
+	OnStop         string  `json:"on_stop"`
+	AutoStopIn     string  `json:"auto_stop_in"`
+	DeploymentTier *string `json:"deployment_tier"`
 }
 
 type hooks struct {
@@ -93,13 +95,14 @@ type variableDefinition struct {
 }
 
 type command struct {
-	Path            string            `json:"path"`
-	Args            []string          `json:"args"`
-	Dir             string            `json:"dir"`
-	Env             map[string]string `json:"env"`
-	Timeout         string            `json:"timeout"`
-	Image           string            `json:"image"`
-	ImageEntrypoint []string          `json:"image_entrypoint"`
+	Path            string                 `json:"path"`
+	Args            []string               `json:"args"`
+	Dir             string                 `json:"dir"`
+	Env             map[string]string      `json:"env"`
+	Timeout         string                 `json:"timeout"`
+	Image           string                 `json:"image"`
+	ImageEntrypoint []string               `json:"image_entrypoint"`
+	ImageOptions    *workflow.ImageOptions `json:"image_options"`
 }
 
 type dependency struct {
@@ -214,7 +217,7 @@ func compileDocument(ctx context.Context, doc document, depth int) (workflow.Wor
 			Manual: item.Manual, Retries: item.Retries, RetryPolicy: item.RetryPolicy, Delay: delay,
 			ManualConfirmation: item.ManualConfirmation, ResourceGroup: item.ResourceGroup, Interruptible: item.Interruptible,
 			Secrets: item.Secrets, SecretFiles: item.SecretFiles, Artifacts: item.Artifacts, Caches: item.Caches,
-			Tags: item.Tags, Coverage: item.Coverage, Requirements: item.Requirements,
+			Tags: item.Tags, Coverage: item.Coverage, Requirements: item.Requirements, PipelineStatus: item.PipelineStatus,
 		}
 		for _, rawStep := range item.Steps {
 			command, err := compileCommand(rawStep.Command)
@@ -235,15 +238,23 @@ func compileDocument(ctx context.Context, doc document, depth int) (workflow.Wor
 		}
 		if item.Environment != nil {
 			spec := item.Environment
+			tier := ""
+			if spec.DeploymentTier != nil {
+				tier = *spec.DeploymentTier
+				if tier == "" {
+					return fail("frontend.environment.invalid", "deployment_tier must be non-empty when present", item.ID)
+				}
+			}
 			autoStop := time.Duration(0)
-			if spec.AutoStopIn != "" {
+			if spec.AutoStopIn != "" && spec.AutoStopIn != "never" {
 				autoStop, err = time.ParseDuration(spec.AutoStopIn)
 				if err != nil || autoStop <= 0 {
-					return fail("frontend.environment.invalid", "auto_stop_in must be a positive Go duration", item.ID)
+					return fail("frontend.environment.invalid", "auto_stop_in must be never or a positive Go duration", item.ID)
 				}
 			}
 			lowered.Environment = &workflow.Environment{
-				Name: spec.Name, URL: spec.URL, Action: spec.Action, OnStop: spec.OnStop, AutoStopIn: autoStop,
+				Name: spec.Name, URL: spec.URL, Action: spec.Action, OnStop: spec.OnStop,
+				AutoStopIn: autoStop, AutoStopDisabled: spec.AutoStopIn == "never", DeploymentTier: tier,
 			}
 		}
 		if item.Pages != nil {
@@ -318,7 +329,7 @@ func compileCommand(raw command) (workflow.Command, error) {
 	}
 	return workflow.Command{
 		Path: raw.Path, Args: raw.Args, Dir: raw.Dir, Env: raw.Env, Timeout: timeout,
-		Image: raw.Image, ImageEntrypoint: raw.ImageEntrypoint,
+		Image: raw.Image, ImageEntrypoint: raw.ImageEntrypoint, ImageOptions: raw.ImageOptions,
 	}, nil
 }
 
@@ -379,10 +390,14 @@ func validateMembers(data []byte) error {
 					child = "variable_map"
 				case "command":
 					child = "command"
+				case "image_options":
+					child = "image_options"
 				case "steps":
 					child = "step"
 				case "trigger":
 					child = "trigger"
+				case "pipeline_status":
+					child = "pipeline_status"
 				case "workflow":
 					if kind == "trigger" {
 						child = "document"
@@ -405,6 +420,8 @@ func validateMembers(data []byte) error {
 					child = "retry_policy"
 				case "artifacts":
 					child = "artifacts"
+				case "projects":
+					child = "artifact_project"
 				case "caches":
 					child = "cache"
 				case "pages":
@@ -451,21 +468,25 @@ func knownMember(kind, key string) bool {
 		case "id", "description", "command", "dependencies", "allow_failure", "allow_failure_exit_codes",
 			"manual", "manual_confirmation", "retries", "retry_policy", "delay", "resource_group",
 			"interruptible", "secrets", "secret_files", "artifacts", "caches", "tags", "steps", "trigger",
-			"environment", "coverage", "hooks", "requirements", "pages":
+			"environment", "coverage", "hooks", "requirements", "pages", "pipeline_status":
 			return true
 		}
 	case "step":
 		return key == "name" || key == "command"
 	case "trigger":
 		return key == "workflow" || key == "strategy"
+	case "pipeline_status":
+		return key == "project"
 	case "environment":
-		return key == "name" || key == "url" || key == "action" || key == "on_stop" || key == "auto_stop_in"
+		return key == "name" || key == "url" || key == "action" || key == "on_stop" || key == "auto_stop_in" || key == "deployment_tier"
 	case "hooks":
 		return key == "pre_get_sources"
 	case "pages":
 		return key == "publish" || key == "path_prefix" || key == "expire_in"
 	case "artifacts":
-		return key == "paths" || key == "exclude" || key == "when" || key == "producers"
+		return key == "paths" || key == "exclude" || key == "when" || key == "producers" || key == "projects"
+	case "artifact_project":
+		return key == "project" || key == "ref" || key == "job"
 	case "cache":
 		switch key {
 		case "key", "fallback_keys", "paths", "policy", "when":
@@ -488,9 +509,11 @@ func knownMember(kind, key string) bool {
 		return true
 	case "command":
 		switch key {
-		case "path", "args", "dir", "env", "timeout", "image", "image_entrypoint":
+		case "path", "args", "dir", "env", "timeout", "image", "image_entrypoint", "image_options":
 			return true
 		}
+	case "image_options":
+		return key == "pull_policy" || key == "platform" || key == "user" || key == "shell_stdin"
 	case "dependency":
 		return key == "job" || key == "condition" || key == "optional"
 	case "env":

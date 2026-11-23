@@ -14,7 +14,9 @@ type Frontend interface {
 
 type LoadRequest struct {
 	// Explain retains frontend selection decisions, including excluded jobs.
-	Explain   bool
+	Explain bool
+	// Merged requests merged source content instead of an executable workflow.
+	Merged    bool
 	File      string
 	Workspace string
 	Offline   bool
@@ -44,6 +46,17 @@ type InvocationContext struct {
 	Event        string
 	ChangedPaths []string
 	ChangesByRef map[string][]string
+	// ResolveChanges can supply missing diff context on demand. An empty ref
+	// requests the event's default comparison. The callback must be safe for
+	// concurrent deferred child loads.
+	ResolveChanges func(ref string) (ChangeSet, error) `json:"-"`
+}
+
+// ChangeSet represents an available comparison. All marks an event where
+// every change pattern is considered applicable, such as a new branch push.
+type ChangeSet struct {
+	Paths []string
+	All   bool
 }
 
 type Source struct {
@@ -57,4 +70,11 @@ type LoadResult struct {
 	Diagnostics  []workflow.Diagnostic
 	Sources      []Source
 	ChildLoader  ChildLoader
+	Merged       *MergedConfiguration
+}
+
+// MergedConfiguration is a frontend's source after resolving its includes.
+type MergedConfiguration struct {
+	MediaType string `json:"media_type"`
+	Content   string `json:"content"`
 }

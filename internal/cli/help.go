@@ -29,11 +29,12 @@ func workflowUsage(cmd *cobra.Command) string {
 		title string
 		names []string
 	}{
-		{"Workflow flags", []string{"file", "frontend", "backend", "runners", "offline", "env", "commit"}},
-		{"GitLab flags", []string{"shell", "gitlab-url", "source-host", "project-workspace", "gitlab-token-env", "gitlab-template-ref", "input", "job-input", "ref", "mr", "event", "changed-path", "compare-to-changes", "no-git-context"}},
+		{"Workflow flags", []string{"file", "frontend", "backend", "runners", "offline", "env", "commit", "submodule-host"}},
+		{"Artifact flags", []string{"artifact-source", "artifact-url", "artifact-token-env", "artifact-token-ref", "artifact-host", "record-project-artifacts", "artifact-from"}},
+		{"GitLab flags", []string{"shell", "gitlab-url", "source-host", "project-workspace", "remote-project", "gitlab-token-env", "gitlab-template-ref", "input", "job-input", "ref", "mr", "event", "changed-path", "compare-to-changes", "no-git-context"}},
 		{"Secret flags", []string{"secret-provider", "secret-env", "secret-grant", "child-secret-grant"}},
 		{"Selection flags", []string{"stage", "job-pattern", "job-regex", "exclude", "from", "until", "explain"}},
-		{"Run flags", []string{"verbose", "concurrency", "approve", "require-clean", "grace-period", "isolation", "workspace-seed", "keep-failed-workspaces", "supersession-ref", "supersession-commit", "no-supersession"}},
+		{"Run flags", []string{"verbose", "detach", "concurrency", "approve", "retry-from", "require-clean", "grace-period", "isolation", "workspace-seed", "keep-failed-workspaces", "supersession-ref", "supersession-commit", "no-supersession"}},
 	}
 	var result strings.Builder
 	fmt.Fprintf(&result, "Usage:\n  %s\n", cmd.UseLine())

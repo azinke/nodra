@@ -29,9 +29,7 @@ make build
 
 ## First run
 
-If you already use GitLab CI, Nodra can run a `.gitlab-ci.yml` locally. Create
-these two files in your project. The project config selects GitLab CI and its
-usual pipeline filename, so you don't have to repeat those options:
+Nodra can discover and run a `.gitlab-ci.yml` locally. For example:
 
 ```yaml
 # .gitlab-ci.yml
@@ -40,22 +38,15 @@ check-go:
     - go version
 ```
 
-```yaml
-# .nod.yaml
-version: 1
-frontend: gitlab
-file: .gitlab-ci.yml
-```
-
-If the workflow file already exists, `nod init` writes these project settings. Now validate and run the pipeline with no frontend or file flags:
+Validate and run it with the default settings:
 
 ```sh
 nod validate
 nod run
 ```
 
-For personal defaults across projects, omit `.nod.yaml` and set these in your
-user config instead:
+`nod init` can save an explicit project selection. To set personal defaults
+across projects, use your user config:
 
 ```sh
 nod config set frontend gitlab

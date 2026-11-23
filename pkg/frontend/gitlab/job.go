@@ -20,6 +20,10 @@ const (
 )
 
 func lowerCommand(job map[string]any, environment map[string]string, shell string) (workflow.Command, error) {
+	return lowerCommandWithRelease(job, environment, shell, "")
+}
+
+func lowerCommandWithRelease(job map[string]any, environment map[string]string, shell, release string) (workflow.Command, error) {
 	script, err := flattenNestedStringList(job["script"], "script", maxNestedScriptDepth)
 	if err != nil {
 		return workflow.Command{}, atKeyword("script", err)
@@ -38,22 +42,26 @@ func lowerCommand(job map[string]any, environment map[string]string, shell strin
 	main := append(before, script...)
 	body := strings.Join(main, "\n")
 	var args []string
-	if len(after) == 0 {
+	if len(after) == 0 && release == "" {
 		args = []string{"-e", "-c", body}
 	} else {
 		shellCommand := shellQuote(shell)
-		args = []string{"-c", shellCommand + " -e -c " + shellQuote(body) +
-			"; status=$?; if [ \"$status\" -eq 0 ]; then CI_JOB_STATUS=success; else CI_JOB_STATUS=failed; fi; export CI_JOB_STATUS; " +
-			shellCommand + " -e -c " + shellQuote(strings.Join(after, "\n")) +
-			" || :; exit \"$status\""}
+		run := shellCommand + " -e -c " + shellQuote(body) + "; status=$?; "
+		if release != "" {
+			run += "if [ \"$status\" -eq 0 ]; then { " + release + "; }; status=$?; fi; "
+		}
+		if len(after) > 0 {
+			run += "if [ \"$status\" -eq 0 ]; then CI_JOB_STATUS=success; else CI_JOB_STATUS=failed; fi; export CI_JOB_STATUS; " +
+				shellCommand + " -e -c " + shellQuote(strings.Join(after, "\n")) + " || :; "
+		}
+		args = []string{"-c", run + "exit \"$status\""}
 	}
-	image, entrypoint, err := imageValue(job["image"], environment)
+	command, err := imageValue(job["image"], environment)
 	if err != nil {
 		return workflow.Command{}, atKeyword("image", err)
 	}
-	return workflow.Command{
-		Path: shell, Args: args, Env: environment, Image: image, ImageEntrypoint: entrypoint,
-	}, nil
+	command.Path, command.Args, command.Env = shell, args, environment
+	return command, nil
 }
 
 func flattenNestedStringList(value any, field string, maxDepth int) ([]string, error) {
@@ -114,25 +122,30 @@ func shellQuote(value string) string {
 	return "'" + strings.ReplaceAll(value, "'", "'\"'\"'") + "'"
 }
 
-func imageValue(value any, environment map[string]string) (string, []string, error) {
+func imageValue(value any, environment map[string]string) (workflow.Command, error) {
 	if value == nil {
-		return "", nil, nil
+		return workflow.Command{}, nil
 	}
 	var name string
 	var entrypoint []string
+	options := workflow.ImageOptions{ShellStdin: true}
 	switch image := value.(type) {
 	case string:
 		name = image
 	case map[string]any:
 		for key := range image {
-			if key != "name" && key != "entrypoint" {
-				return "", nil, fmt.Errorf("image keyword %q is not supported", key)
+			switch key {
+			case "name", "entrypoint", "pull_policy", "docker":
+			case "kubernetes":
+				return workflow.Command{}, errors.New("image:kubernetes requires the Kubernetes executor")
+			default:
+				return workflow.Command{}, fmt.Errorf("image keyword %q is not supported", key)
 			}
 		}
 		var ok bool
 		name, ok = image["name"].(string)
 		if !ok {
-			return "", nil, errors.New("image mapping requires a non-empty name")
+			return workflow.Command{}, errors.New("image mapping requires a non-empty name")
 		}
 		if value, exists := image["entrypoint"]; exists {
 			switch list := value.(type) {
@@ -141,38 +154,82 @@ func imageValue(value any, environment map[string]string) (string, []string, err
 				for i, item := range list {
 					text, ok := item.(string)
 					if !ok {
-						return "", nil, errors.New("image:entrypoint entries must be strings")
+						return workflow.Command{}, errors.New("image:entrypoint entries must be strings")
 					}
 					entrypoint[i] = text
 				}
 			case []string:
 				entrypoint = append([]string(nil), list...)
 			default:
-				return "", nil, errors.New("image:entrypoint must be a non-empty array of strings")
+				return workflow.Command{}, errors.New("image:entrypoint must be a non-empty array of strings")
 			}
 			if len(entrypoint) == 0 || entrypoint[0] == "" && len(entrypoint) != 1 {
-				return "", nil, errors.New("image:entrypoint must be non-empty, or [\"\"] to reset the entrypoint")
+				return workflow.Command{}, errors.New("image:entrypoint must be non-empty, or [\"\"] to reset the entrypoint")
 			}
 			for _, arg := range entrypoint {
 				if strings.ContainsRune(arg, 0) {
-					return "", nil, errors.New("image:entrypoint entries must not contain NUL bytes")
+					return workflow.Command{}, errors.New("image:entrypoint entries must not contain NUL bytes")
+				}
+			}
+		}
+		if value, exists := image["pull_policy"]; exists {
+			var err error
+			options.PullPolicy, err = stringList(value, "image:pull_policy")
+			if err != nil {
+				return workflow.Command{}, err
+			}
+			if len(options.PullPolicy) == 0 || len(options.PullPolicy) > maxKeywordItems {
+				return workflow.Command{}, errors.New("image:pull_policy requires 1 to 100 policies")
+			}
+			for _, policy := range options.PullPolicy {
+				switch policy {
+				case "always", "if-not-present", "never":
+				default:
+					return workflow.Command{}, errors.New("image:pull_policy must be always, if-not-present or never")
+				}
+			}
+		}
+		if value, exists := image["docker"]; exists {
+			docker := configMap(value)
+			if docker == nil {
+				return workflow.Command{}, errors.New("image:docker must be a mapping")
+			}
+			for key, raw := range docker {
+				if key != "platform" && key != "user" {
+					return workflow.Command{}, fmt.Errorf("image:docker:%s is not supported", key)
+				}
+				text, ok := raw.(string)
+				if !ok {
+					return workflow.Command{}, fmt.Errorf("image:docker:%s must be a string", key)
+				}
+				text, err := expandStringBounded(text, environment)
+				if err != nil {
+					return workflow.Command{}, fmt.Errorf("expand image:docker:%s: %w", key, err)
+				}
+				if text == "" || len(text) > 255 || strings.ContainsAny(text, "\x00\r\n\t ") {
+					return workflow.Command{}, fmt.Errorf("image:docker:%s must expand to a non-empty string of at most 255 bytes without spaces or controls", key)
+				}
+				if key == "platform" {
+					options.Platform = text
+				} else {
+					options.User = text
 				}
 			}
 		}
 	default:
-		return "", nil, errors.New("image must be a string or a mapping with a name")
+		return workflow.Command{}, errors.New("image must be a string or a mapping with a name")
 	}
 	if strings.TrimSpace(name) == "" {
-		return "", nil, errors.New("image name must not be empty")
+		return workflow.Command{}, errors.New("image name must not be empty")
 	}
 	name, err := expandStringBounded(name, environment)
 	if err != nil {
-		return "", nil, err
+		return workflow.Command{}, err
 	}
 	if strings.TrimSpace(name) == "" {
-		return "", nil, errors.New("expanded image name must not be empty")
+		return workflow.Command{}, errors.New("expanded image name must not be empty")
 	}
-	return name, entrypoint, nil
+	return workflow.Command{Image: name, ImageEntrypoint: entrypoint, ImageOptions: &options}, nil
 }
 
 func retryPolicy(value any) (int, *workflow.RetryPolicy, []string, error) {

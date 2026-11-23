@@ -17,11 +17,13 @@ import (
 
 type gitSnapshot struct {
 	root          string
+	source        string
 	tree          string
 	commit        string
 	branch        string
 	defaultBranch string
 	changed       []string
+	gitlinks      []snapshotGitlink
 }
 
 func snapshotGit(ctx context.Context, dir string, extra []string, args ...string) (string, error) {
@@ -34,12 +36,12 @@ func snapshotGitWithDiagnostics(ctx context.Context, dir string, extra []string,
 	for _, env := range gitContextEnvironment() {
 		name, _, _ := strings.Cut(env, "=")
 		switch name {
-		case "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_TEMPLATE_DIR":
+		case "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_TEMPLATE_DIR", "GIT_NO_LAZY_FETCH":
 		default:
 			cmd.Env = append(cmd.Env, env)
 		}
 	}
-	cmd.Env = append(cmd.Env, "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_SYSTEM="+os.DevNull)
+	cmd.Env = append(cmd.Env, "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_SYSTEM="+os.DevNull, "GIT_NO_LAZY_FETCH=1")
 	cmd.Env = append(cmd.Env, extra...)
 	cmd.Stdout = &output
 	cmd.Stderr = diagnostics
@@ -235,19 +237,14 @@ func newGitSnapshot(ctx context.Context, source, ref string, staged bool) (_ git
 	if _, err := snapshotGit(ctx, repo, nil, "read-tree", tree); err != nil {
 		return gitSnapshot{}, err
 	}
-	entries, err := snapshotGit(ctx, repo, nil, "ls-files", "--stage", "-z")
-	if err != nil {
-		return gitSnapshot{}, err
-	}
-	for entry := range strings.SplitSeq(entries, "\x00") {
-		if strings.HasPrefix(entry, "160000 ") {
-			return gitSnapshot{}, errors.New("Git snapshot execution does not support submodules")
-		}
-	}
 	if _, err := snapshotGit(ctx, repo, nil, "checkout-index", "--all"); err != nil {
 		return gitSnapshot{}, err
 	}
-	return gitSnapshot{root: repo, tree: tree + ":" + commit, commit: commit, branch: branch, defaultBranch: defaultBranch, changed: changed}, nil
+	gitlinks, err := snapshotGitlinks(ctx, repo)
+	if err != nil {
+		return gitSnapshot{}, err
+	}
+	return gitSnapshot{root: repo, source: source, tree: tree + ":" + commit, commit: commit, branch: branch, defaultBranch: defaultBranch, changed: changed, gitlinks: gitlinks}, nil
 }
 
 func snapshotSettings(s settings.Settings, snapshot gitSnapshot) (settings.Settings, error) {

@@ -92,7 +92,7 @@ func (reporter *Reporter) SetPlan(plan *engine.Plan) error {
 	if reporter.closed || reporter.finished {
 		return reporter.currentError(errors.New("cannot set plan on a finished reporter"))
 	}
-	if reporter.format == "json" {
+	if reporter.format != "text" {
 		return reporter.err
 	}
 	reporter.graph = newRunGraph(plan)
@@ -361,6 +361,8 @@ func (graph *runGraph) update(event engine.Event) {
 		job.attemptID = (engine.JobIdentity{RunID: event.RunID, JobID: event.JobID, Attempt: event.Attempt}).AttemptID()
 	}
 	switch event.Type {
+	case engine.EventJobWaiting:
+		job.status = string(engine.StatusManual)
 	case engine.EventJobStarted:
 		job.status = string(engine.StatusRunning)
 		job.attempt = event.Attempt

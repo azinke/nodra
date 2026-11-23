@@ -127,6 +127,9 @@ func (backend *Backend) check(ctx context.Context, job workflow.Job, workspace s
 	if len(job.Action.ImageEntrypoint) > 0 {
 		addDiagnostic("local.image.entrypoint", "image entrypoint requires an OCI container backend")
 	}
+	if options := job.Action.ImageOptions; options != nil {
+		addDiagnostic("local.image.options", "image options require an OCI container backend")
+	}
 	if len(job.Services) > 0 {
 		addDiagnostic("local.services.unsupported", "service containers require an OCI container backend")
 	}

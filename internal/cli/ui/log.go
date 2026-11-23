@@ -94,7 +94,7 @@ func (writer *jsonLogWriter) finish(sourceErr error) error {
 }
 
 func (reporter *Reporter) writeLog(outcome Outcome, log LogContent) error {
-	if reporter.format != "json" {
+	if reporter.format == "text" {
 		err := log.Copy(termsafe.NewWriter(reporter.options.Stdout))
 		if err != nil {
 			reporter.recordError(err)
@@ -110,10 +110,14 @@ func (reporter *Reporter) writeLog(outcome Outcome, log LogContent) error {
 	if err != nil {
 		return err
 	}
+	prefix := "{"
+	if reporter.format == "jsonl" {
+		prefix = "{\"type\":\"result\","
+	}
 	stream := &jsonLogWriter{
 		output: reporter.options.Stdout,
-		prefix: fmt.Appendf(nil, "{\"version\":%d,\"command\":%s,\"data\":{\"record\":%s,\"content\":\"",
-			outcome.Version, command, record),
+		prefix: fmt.Appendf(nil, "%s\"version\":%d,\"command\":%s,\"data\":{\"record\":%s,\"content\":\"",
+			prefix, outcome.Version, command, record),
 	}
 	err = log.Copy(termsafe.NewWriter(stream))
 	if err == nil {
@@ -121,10 +125,7 @@ func (reporter *Reporter) writeLog(outcome Outcome, log LogContent) error {
 	}
 	if !stream.started {
 		outcome.Data, outcome.ExitCode, outcome.Error = nil, 3, err.Error()
-		encoded, encodeErr := json.Marshal(outcome)
-		if encodeErr == nil {
-			encodeErr = writeFull(reporter.options.Stdout, append(encoded, '\n'))
-		}
+		encodeErr := reporter.writeJSON(reporter.resultDocument(outcome))
 		return errors.Join(err, encodeErr)
 	}
 	if stream.err != nil {

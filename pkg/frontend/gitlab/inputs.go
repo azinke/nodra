@@ -57,7 +57,7 @@ func parseInputDefinitions(value any) (map[string]inputDefinition, error) {
 			return nil, fmt.Errorf("input name %q must contain only letters, digits, or underscores", name)
 		}
 		entry := configMap(value)
-		if entry == nil {
+		if value != nil && entry == nil {
 			return nil, fmt.Errorf("input %q must be a mapping", name)
 		}
 		for key := range entry {
@@ -618,6 +618,9 @@ func interpolateInputString(value string, inputs map[string]any, variables map[s
 		}
 		input, exists := inputs[name]
 		if !exists {
+			if strings.HasPrefix(name, "component.") {
+				return nil, fmt.Errorf("component field %q is unavailable or was not declared in spec:component", name)
+			}
 			return nil, fmt.Errorf("input %q is not defined", name)
 		}
 		for _, selector := range selectors {
@@ -644,6 +647,10 @@ func interpolateInputString(value string, inputs map[string]any, variables map[s
 		}
 		if wholeValue && len(functions) == 0 {
 			return input, nil
+		}
+		if input == nil && len(functions) == 0 && strings.HasPrefix(name, "component.") {
+			value = value[end+2:]
+			continue
 		}
 		text, ok := input.(string)
 		if !ok {
@@ -683,8 +690,12 @@ func parseInputExpression(expression string) (string, []inputSelector, []string,
 	parts := strings.Split(expression, "|")
 	input := strings.TrimSpace(parts[0])
 	rest, ok := strings.CutPrefix(input, "inputs.")
+	component := false
 	if !ok {
-		return "", nil, nil, fmt.Errorf("unsupported interpolation expression %q", expression)
+		rest, component = strings.CutPrefix(input, "component.")
+		if !component || !validComponentField(rest) {
+			return "", nil, nil, fmt.Errorf("unsupported interpolation expression %q", expression)
+		}
 	}
 	nameEnd := strings.IndexAny(rest, ".[")
 	name := rest
@@ -696,6 +707,9 @@ func parseInputExpression(expression string) (string, []inputSelector, []string,
 	}
 	if !inputNamePattern.MatchString(name) {
 		return "", nil, nil, fmt.Errorf("unsupported interpolation expression %q", expression)
+	}
+	if component {
+		name = "component." + name
 	}
 	var selectors []inputSelector
 	for len(rest) > 0 {

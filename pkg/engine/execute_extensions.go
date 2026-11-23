@@ -12,6 +12,9 @@ var errRunnerCleanup = errors.New("runner allocation cleanup failed")
 
 func (e *engine) executeExtended(ctx context.Context, planned PlannedJob, invocation JobInvocation, output JobOutput, producers []JobIdentity, options RunOptions, workflowName, workflowIdentity string, registry *redactions) (outcome attemptRun, children []RunResult) {
 	job := invocation.Job
+	if job.PipelineStatus != nil {
+		return e.executePipelineStatus(ctx, job), nil
+	}
 	if job.Trigger != nil {
 		options.root.mu.Lock()
 		options.root.children++
@@ -32,6 +35,9 @@ func (e *engine) executeExtended(ctx context.Context, planned PlannedJob, invoca
 			}
 		}
 		childOptions.ApprovedManualJobs = append([]string(nil), options.childApprovals[job.ID]...)
+		// A live approval channel belongs to this run's plan. A child must
+		// not claim a parent's approval or wait for an unreachable controller.
+		childOptions.ManualApprovals = nil
 		childOptions.Retry = nil
 		if options.Retry != nil {
 			childOptions.Retry = options.Retry.Children[job.ID]
@@ -141,7 +147,7 @@ func (e *engine) executeExtended(ctx context.Context, planned PlannedJob, invoca
 	var deploymentID string
 	if job.Environment != nil {
 		deploymentID, err = e.deployments.Start(attemptCtx, Deployment{
-			Identity: invocation.Identity, WorkflowName: workflowName, WorkflowIdentity: workflowIdentity, Environment: *job.Environment,
+			Identity: invocation.Identity, Scope: e.artifactScope, WorkflowName: workflowName, WorkflowIdentity: workflowIdentity, Environment: *job.Environment,
 		})
 		if err != nil {
 			return attemptRun{err: fmt.Errorf("start deployment: %w", err)}, nil
@@ -161,6 +167,9 @@ func (e *engine) executeExtended(ctx context.Context, planned PlannedJob, invoca
 			if ctx.Err() != nil || errors.Is(run.err, context.Canceled) {
 				result.FailureKind = workflow.FailureCanceled
 			}
+		}
+		if result.ExitCode == 0 && result.FailureKind == "" && ctx.Err() != nil {
+			result.FailureKind = workflow.FailureCanceled
 		}
 		if err := e.deployments.Finish(context.WithoutCancel(ctx), deploymentID, result); err != nil {
 			run.err = errors.Join(run.err, fmt.Errorf("finish deployment: %w", err))

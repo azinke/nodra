@@ -12,8 +12,10 @@ import (
 )
 
 type redactions struct {
-	mu     sync.Mutex
-	values [][]byte
+	mu      sync.Mutex
+	values  [][]byte
+	known   map[string]struct{}
+	buckets *[256][][]byte
 }
 
 type redactedError struct {
@@ -103,24 +105,55 @@ func firstSecret(data []byte, values [][]byte, end int) (start, width int) {
 }
 
 func (r *redactions) add(value []byte) {
+	r.addMany([][]byte{value})
+}
+
+func (r *redactions) addMany(values [][]byte) {
+	if len(values) == 0 {
+		return
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for _, existing := range r.values {
-		if bytes.Equal(existing, value) {
-			return
+	if r.known == nil {
+		r.known = make(map[string]struct{}, len(values))
+	}
+	start := len(r.values)
+	for _, value := range values {
+		if len(value) == 0 {
+			continue
+		}
+		if _, exists := r.known[string(value)]; exists {
+			continue
+		}
+		r.values = append(r.values, bytes.Clone(value))
+		r.known[string(value)] = struct{}{}
+	}
+	if len(r.values) != start {
+		sort.Slice(r.values, func(i, j int) bool { return len(r.values[i]) > len(r.values[j]) })
+		if len(r.values) > 16 {
+			buckets := new([256][][]byte)
+			for _, value := range r.values {
+				buckets[value[0]] = append(buckets[value[0]], value)
+			}
+			r.buckets = buckets
 		}
 	}
-	r.values = append(r.values, bytes.Clone(value))
-	sort.Slice(r.values, func(i, j int) bool { return len(r.values[i]) > len(r.values[j]) })
 }
 
 // Keep possible secret prefixes until another write or finalization disambiguates them.
 func (r *redactions) filter(data []byte, final bool) (output, pending []byte) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if len(r.values) == 0 {
+		return data, nil
+	}
 	for len(data) > 0 {
 		matched := 0
-		for _, value := range r.values {
+		values := r.values
+		if r.buckets != nil {
+			values = r.buckets[data[0]]
+		}
+		for _, value := range values {
 			if !final && len(data) < len(value) && bytes.HasPrefix(value, data) {
 				return output, bytes.Clone(data)
 			}

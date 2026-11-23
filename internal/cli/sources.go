@@ -11,7 +11,7 @@ import (
 	"github.com/spf13/cobra"
 )
 
-func (app *application) sourceResolver(cmd *cobra.Command, s settings.Settings) (gitlabfrontend.SourceResolver, error) {
+func (app *application) sourceResolver(cmd *cobra.Command, s settings.Settings) (*gitlabfrontend.HTTPSourceResolver, error) {
 	endpoint, _ := cmd.Flags().GetString("gitlab-url")
 	hosts, _ := cmd.Flags().GetStringArray("source-host")
 	tokenEnv, _ := cmd.Flags().GetString("gitlab-token-env")

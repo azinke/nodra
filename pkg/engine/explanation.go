@@ -9,6 +9,14 @@ type JobExplanation struct {
 	Reason           string            `json:"reason"`
 	MissingVariables []string          `json:"missing_variables,omitempty"`
 	Rules            []RuleExplanation `json:"rules,omitempty"`
+	Variables        []VariableOrigin  `json:"variables,omitempty"`
+}
+
+// VariableOrigin lists contributing definition layers in descending precedence.
+// Runtime-only sources such as artifact reports resolve after planning.
+type VariableOrigin struct {
+	Name    string   `json:"name"`
+	Sources []string `json:"sources"`
 }
 
 // RuleExplanation records a visited rule, including the effective When policy

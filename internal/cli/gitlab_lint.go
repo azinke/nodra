@@ -61,10 +61,6 @@ func (app *application) gitlabLintCommand() *cobra.Command {
 		if err != nil {
 			return app.failure(err, true)
 		}
-		httpResolver, ok := resolver.(*gitlabfrontend.HTTPSourceResolver)
-		if !ok {
-			return app.failure(errors.New("GitLab lint requires HTTP configuration transport"), false)
-		}
 		file, err := os.Open(s.File)
 		if err != nil {
 			return app.failure(fmt.Errorf("read lint workflow: %w", err), true)
@@ -104,7 +100,7 @@ func (app *application) gitlabLintCommand() *cobra.Command {
 		}
 		// Explicitly named command and host authorize uploading this file, even if
 		// local translation rejects syntax the server supports.
-		server, err := httpResolver.Lint(cmd.Context(), project, content, invocation.Ref)
+		server, err := resolver.Lint(cmd.Context(), project, content, invocation.Ref)
 		if err != nil {
 			return app.failure(err, true)
 		}

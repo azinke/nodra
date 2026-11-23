@@ -37,6 +37,45 @@ func (explanation *explanationTrace) report() engine.JobExplanation {
 	return explanation.JobExplanation
 }
 
+func (explanation *explanationTrace) recordVariableOrigins(final map[string]variable, predefined map[string]string, inheritance any,
+	defaults, workflowRules, job, matrix, jobRules, supplied map[string]variable,
+) {
+	inherits := inheritsVariables(inheritance)
+	inherited, restricted := inheritedNames(inheritance, "variables")
+	names := slices.Sorted(maps.Keys(final))
+	explanation.Variables = make([]engine.VariableOrigin, 0, len(names))
+	for _, name := range names {
+		var origins []string
+		_, workflowVariable := workflowRules[name]
+		_, defaultVariable := defaults[name]
+		_, jobVariable := job[name]
+		_, matrixVariable := matrix[name]
+		_, ruleVariable := jobRules[name]
+		_, pipelineVariable := supplied[name]
+		_, predefinedVariable := predefined[name]
+		add := func(condition bool, source string) {
+			if condition {
+				origins = append(origins, source)
+			}
+		}
+		if len(jobRules) == 0 {
+			add(matrixVariable, "parallel")
+		}
+		add(pipelineVariable, "pipeline")
+		add(ruleVariable, "rules:variables")
+		if len(jobRules) != 0 {
+			add(matrixVariable, "parallel")
+		}
+		add(jobVariable, "job:variables")
+		if inherits && (!restricted || inherited[name]) {
+			add(workflowVariable, "workflow:rules:variables")
+			add(defaultVariable, "variables")
+		}
+		add(predefinedVariable || len(origins) == 0, "predefined")
+		explanation.Variables = append(explanation.Variables, engine.VariableOrigin{Name: name, Sources: origins})
+	}
+}
+
 func (explanation *explanationTrace) recordJobPolicy(job map[string]any, policy jobPolicyResult, err error) {
 	explanation.Included = err == nil && policy.included && policy.when != "never"
 	switch {

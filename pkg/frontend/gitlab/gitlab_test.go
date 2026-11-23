@@ -489,8 +489,8 @@ func TestClassifiesGitLabKeywordsByConfigLevel(t *testing.T) {
 	}{
 		{
 			name: "spec must use a supported separated header",
-			yaml: "spec: {component: ./component}\njob:\n  script: echo x\n",
-			code: "gitlab.keyword.unsupported",
+			yaml: "spec: {component: [name]}\njob:\n  script: echo x\n",
+			code: "gitlab.config.invalid",
 		},
 		{
 			name: "other multiple documents remain invalid",

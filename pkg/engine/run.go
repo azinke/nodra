@@ -13,7 +13,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/azinke/nodra/pkg/secret"
 	"github.com/azinke/nodra/pkg/secretfiles"
 	"github.com/azinke/nodra/pkg/workflow"
 )
@@ -220,6 +219,12 @@ func (e *engine) recheckBackends(ctx context.Context, plan *Plan) ([]workflow.Di
 		if planned.blockedReason != "" {
 			continue
 		}
+		if planned.job.PipelineStatus != nil {
+			if e.pipelineStatuses == nil {
+				diagnostics = append(diagnostics, errorDiagnostic("run.pipeline_status.provider", "pipeline status jobs require an online PipelineStatusProvider", planned.job.ID))
+			}
+			continue
+		}
 		if planned.job.Trigger == nil {
 			if planned.runner == "" && len(e.runners) > 0 {
 				diagnostics = append(diagnostics, errorDiagnostic("run.runner.unplanned", "execution requires a plan routed through this engine's runner profiles", planned.job.ID))
@@ -308,6 +313,10 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 	}
 
 	statuses := make(map[string]JobStatus, len(plan.jobs))
+	var waitingManual map[string]bool
+	if options.ManualApprovals != nil {
+		waitingManual = make(map[string]bool)
+	}
 	published := make(map[string]JobIdentity)
 	resultIndex := make(map[string]int, len(plan.jobs))
 	indegree := make(map[string]int, len(plan.jobs))
@@ -318,9 +327,14 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 	for i, planned := range plan.jobs {
 		statuses[planned.job.ID] = StatusPending
 		resultIndex[planned.job.ID] = i
+		environment := planned.job.Environment
+		if environment != nil {
+			metadata := *environment
+			environment = &metadata
+		}
 		result.Jobs[i] = JobRunResult{
 			Runner:             planned.runner,
-			Environment:        planned.job.Environment,
+			Environment:        environment,
 			JobID:              planned.job.ID,
 			Description:        planned.job.Description,
 			BlockedReason:      planned.blockedReason,
@@ -490,6 +504,7 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 		return firstErr
 	}
 	finish := func(jobID string, status JobStatus, attempt, exitCode int, failure workflow.FailureKind, allowed bool) {
+		delete(waitingManual, jobID)
 		statuses[jobID] = status
 		jobResult := &result.Jobs[resultIndex[jobID]]
 		jobResult.Status = status
@@ -560,7 +575,10 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 			}
 			finish(retryJob.JobID, StatusReused, 0, 0, "", retryJob.AllowedFailure)
 		case StatusFailed, StatusManual:
-			continue
+			if !retryJob.keepTerminal {
+				continue
+			}
+			fallthrough
 		default:
 			resultJob := &result.Jobs[resultIndex[retryJob.JobID]]
 			resultJob.BlockedReason = retryJob.BlockedReason
@@ -620,7 +638,11 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 		})
 		wrappedOutput, coverage := coverageOutput(planned.job.Coverage, wrappedOutput)
 		wrappedOutput, finalizeOutput := registry.wrap(wrappedOutput)
-		secretFileSet, err := secretfiles.New(secrets, planned.job.SecretFiles)
+		usesVariableProvider := e.variables != nil && planned.job.Trigger == nil && planned.job.PipelineStatus == nil
+		var secretFileSet *secretfiles.Set
+		if !usesVariableProvider {
+			secretFileSet, err = secretfiles.New(secrets, planned.job.SecretFiles)
+		}
 		if err != nil {
 			slot.release()
 			releaseResource(lease)
@@ -651,16 +673,6 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 		jobCancels[jobID] = jobCancel
 		backend := e.backends[planned.backend]
 		identity := JobIdentity{RunID: runID, JobID: jobID, Attempt: attempt}
-		fileDestinations := make(map[string]bool, len(planned.job.SecretFiles))
-		for _, name := range planned.job.SecretFiles {
-			fileDestinations[name] = true
-		}
-		backendSecrets := make(map[string]secret.Value, len(secrets)-len(fileDestinations))
-		for name, value := range secrets {
-			if !fileDestinations[name] {
-				backendSecrets[name] = value
-			}
-		}
 		var diagnosticMu sync.Mutex
 		var diagnosticFlushes []func()
 		invocation := JobInvocation{
@@ -672,7 +684,7 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 				}
 			},
 			Job: cloneWorkflowJob(planned.job), Attempt: attempt, Identity: identity,
-			Secrets: backendSecrets, SecretFilePaths: secretFileSet.Paths(),
+			Secrets: environmentSecrets(secrets, planned.job.SecretFiles), SecretFilePaths: secretFileSet.Paths(),
 		}
 		producers, inputErr := e.files.producers(planned.job, published, options.upstream)
 		jobOptions := options
@@ -689,7 +701,19 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 				run.result.FailureKind = workflow.FailureRunnerSystem
 				run.warn("%v", inputErr)
 			} else {
-				run, children = e.executeExtended(jobCtx, planned, invocation, output, producers, jobOptions, plan.Name(), plan.identity, registry)
+				if usesVariableProvider {
+					run.err = e.attemptVariables(jobCtx, &invocation.Job, secrets, registry)
+					if run.err == nil {
+						secretFileSet, run.err = secretfiles.New(secrets, invocation.Job.SecretFiles)
+					}
+					if run.err == nil {
+						invocation.Secrets = environmentSecrets(secrets, invocation.Job.SecretFiles)
+						invocation.SecretFilePaths = secretFileSet.Paths()
+					}
+				}
+				if run.err == nil {
+					run, children = e.executeExtended(jobCtx, planned, invocation, output, producers, jobOptions, plan.Name(), plan.identity, registry)
+				}
 			}
 			diagnosticMu.Lock()
 			flushes := diagnosticFlushes
@@ -731,6 +755,30 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 	}
 
 	runDone := runCtx.Done()
+	manualApprovals := options.ManualApprovals
+	linkedStops := plan.linkedEnvironmentStops
+	receiveApproval := func(id string, open bool) {
+		if !open {
+			manualApprovals = nil
+			for _, job := range plan.jobs {
+				if waitingManual[job.job.ID] {
+					ready = append(ready, job.job.ID)
+				}
+			}
+			clear(waitingManual)
+			return
+		}
+		_, alreadyApproved := approved[id]
+		if planned, exists := plannedByID[id]; exists && planned.job.Manual && !linkedStops[id] && statuses[id] == StatusPending && !alreadyApproved {
+			approved[id] = struct{}{}
+			result.LiveApprovals = append(result.LiveApprovals, id)
+			recordError(emit(Event{Type: EventJobApproved, JobID: id, Status: StatusPending}))
+			if waitingManual[id] {
+				delete(waitingManual, id)
+				ready = append(ready, id)
+			}
+		}
+	}
 	for terminalCount < len(plan.jobs) || slots.count() > 0 || pendingGrants.Load() > 0 {
 		if runCtx.Err() != nil {
 			cancelPending(StatusCanceled)
@@ -760,6 +808,12 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 				}
 				if planned.job.Manual {
 					if _, isApproved := approved[id]; !isApproved {
+						if manualApprovals != nil && !linkedStops[id] {
+							waitingManual[id] = true
+							recordError(emit(Event{Type: EventJobWaiting, JobID: id, Status: StatusManual,
+								ManualConfirmation: planned.job.ManualConfirmation}))
+							continue
+						}
 						finishWithoutAttempt(id, StatusManual)
 						continue
 					}
@@ -814,8 +868,38 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 		if terminalCount == len(plan.jobs) && slots.count() == 0 && pendingGrants.Load() == 0 {
 			break
 		}
+		if len(waitingManual) != 0 && len(ready) == 0 && running == 0 &&
+			len(delays) == 0 && len(waitingResources) == 0 && pendingGrants.Load() == 0 {
+			blocking := false
+			for id := range waitingManual {
+				if !plannedByID[id].job.AllowFailure {
+					blocking = true
+					break
+				}
+			}
+			if !blocking {
+				select {
+				case id, open := <-manualApprovals:
+					receiveApproval(id, open)
+					continue
+				default:
+				}
+				// Optional jobs can be played while other work is active,
+				// but never keep an otherwise finished run alive.
+				for _, job := range plan.jobs {
+					id := job.job.ID
+					if waitingManual[id] && statuses[id] == StatusPending {
+						finishWithoutAttempt(id, StatusManual)
+					}
+				}
+				clear(waitingManual)
+				continue
+			}
+		}
 		timerC := resetDelayTimer()
 		select {
+		case id, open := <-manualApprovals:
+			receiveApproval(id, open)
 		case execution := <-executions:
 			running--
 			if cancelJob := jobCancels[execution.jobID]; cancelJob != nil {
@@ -893,6 +977,14 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 		recordError(fmt.Errorf("unregister local run coordination: %w", err))
 	}
 	result.Outcome = outcomeFor(result.Jobs, ctx.Err() != nil, getError() != nil)
+	if result.Outcome == OutcomeSuccess && len(plan.environmentStops) != 0 {
+		for _, job := range result.Jobs {
+			if plan.environmentStops[job.JobID] && job.Status != StatusSuccess {
+				result.Outcome = OutcomeFailed
+				break
+			}
+		}
+	}
 	if err := emit(Event{Type: EventRunFinished, Outcome: result.Outcome}); err != nil {
 		recordError(err)
 		result.Outcome = OutcomeFailed
@@ -947,6 +1039,11 @@ func processExecution(
 	case execution.canceled:
 		status = StatusCanceled
 		failure = workflow.FailureCanceled
+	case execution.result.pipelineStatus != "":
+		status = execution.result.pipelineStatus
+		if status == StatusCanceled {
+			failure = workflow.FailureCanceled
+		}
 	case failure != "" || execution.result.ExitCode != 0:
 		status = StatusFailed
 		if failure != workflow.FailureScript && failure != workflow.FailureJobTimeout &&

@@ -53,7 +53,7 @@ func (app *application) logCommand() *cobra.Command {
 			if err != nil {
 				return app.failure(err, true)
 			}
-			if interactive && (effective.Settings.Format == "json" || effective.Settings.NonInteractive ||
+			if interactive && (effective.Settings.Format != "text" || effective.Settings.NonInteractive ||
 				!ui.IsTerminal(app.options.Stdout) || !ui.IsTerminal(app.options.Stdin)) {
 				return app.failure(fmt.Errorf("--interactive requires terminal input/output, text format, and interactive mode"), true)
 			}

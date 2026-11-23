@@ -102,8 +102,11 @@ values. A job may set `secret_files` to the destination names of approved
 `secrets` bindings that should be injected as files instead of environment
 values. File-secret jobs require a backend that supports file secrets.
 A JSON command may specify `image` and optional `image++_++entrypoint` for an
-explicit OCI runner. Without an OCI runner, an image-backed JSON job is rejected
-rather than run on the host.
+explicit OCI runner. The optional `image++_++options` object accepts an ordered
+`pull++_++policy` array, `platform`, `user`, and `shell++_++stdin`. With
+`shell++_++stdin: true`, the OCI runner passes the command path as the shell
+and streams the script from arguments of the form `[-e] -c SCRIPT`.
+Without an OCI runner, an image-backed JSON job is rejected.
 
 Select `--frontend gitlab --file .gitlab-ci.yml` (or set `frontend: gitlab` in
 settings) to load GitLab CI YAML. Keyword scope is compared with GitLab's editor
@@ -115,13 +118,43 @@ Loading and merge::
 Local includes and opt-in remote sources; see source resolution below.
 
 Inputs::
-A separated `spec:inputs` header supports `string`, `number`, `boolean`, and `array` types, required/default values, options, regex, and descriptions (up to 20 inputs per file). `include:inputs` is scoped to that include occurrence. `$++[[++ inputs.name ++]]++` preserves a whole value's type and splices array inputs in lists; embedded interpolation produces strings. The supported functions are `expand++_++vars` and `truncate(offset, length)`. Conditional input `rules` select the first matching condition's options/default, with an optional final fallback; conditions reference other inputs. Job-level `inputs` support typed, validated defaults and explicit `--job-input JOB/NAME=YAML++_++VALUE` overrides using `${{ job.inputs.NAME }}` in scripts, artifacts, cache, image, and services. No interactive input prompt is fabricated. Component contexts and `run`-step inputs remain unsupported.
+A separated `spec:inputs` header supports `string`, `number`, `boolean`, and `array` types, required/default values, options, regex, and descriptions (up to 20 inputs per file). `include:inputs` is scoped to that include occurrence. `$++[[++ inputs.name ++]]++` preserves a whole value's type and splices array inputs in lists; embedded interpolation produces strings. The supported functions are `expand++_++vars` and `truncate(offset, length)`. Conditional input `rules` select the first matching condition's options/default, with an optional final fallback; conditions reference other inputs. Job-level `inputs` support typed, validated defaults and explicit `--job-input JOB/NAME=YAML++_++VALUE` overrides using `${{ job.inputs.NAME }}` in scripts, artifacts, cache, image, and services. `spec:include` shares input definitions, and `spec:component` exposes selected component metadata. `run`-step inputs remain unsupported.
 
 Defaults and variables::
 `default` keys `image`, `services`, `before++_++script`, `after++_++script`, `retry`, `timeout`, `interruptible`, `cache`, and `artifacts` (root `cache` and `services` are accepted as legacy global defaults); `inherit:default` and `inherit:variables` independently accept booleans or lists to select inherited defaults and top-level variables. Explicit job keywords and supplied pipeline variables are preserved. Root variables support `value`, `description`, `options`, and `expand`; job variables support `value` and `expand`. Scalar YAML values are converted to strings. `--env NAME=VALUE` supplies higher-precedence pipeline variables. `default:variables`, scalar `inherit` selectors, and rule variable `+{value: ...}+` mappings are Nodra extensions.
 
+Private runtime variables::
+`nod run --vars FILE` loads a list of environment-scoped values from a
+private YAML file outside the workspace. Exact scopes take precedence over
+wildcards within each source, and an omitted scope matches every job.
+`file: true` writes an attempt-owned file and sets the variable to its path.
+Set `protected: true` to require the operator's `--protected-ref` opt-in.
+The GitLab variable source reads project, selected parent group and optional
+instance variables with explicit credentials. Private source values override
+dotenv and YAML bindings, while explicit pipeline variables and secret grants
+take precedence. Values resolve at attempt time and are filtered from logs.
+Source loading, rule evaluation and plan output use the variables available
+before the attempt.
+
+[source,yaml]
+----
+variables:
+  - name: RELEASE_CONFIG
+    scope: staging/*
+    file: true
+    protected: true
+    value: local settings
+----
+
+Local release and package publication::
+For local shell runs, `nod run --publish` provides a loopback GitLab-compatible
+publication API. The release operation runs after a successful main script and
+before the job's after-script. Generic package uploads and downloads use the
+job's local API URL, project ID, and token. Records persist in private
+workspace-scoped storage. A second publication at the same key fails.
+
 Pipeline and jobs::
-`stages`, `workflow:name`, `workflow:rules`, `workflow:auto++_++cancel`, job `description`, `stage`, `script`, `before++_++script`, `after++_++script`, `image`/`image:name`/`image:entrypoint`, `extends`, `variables`, `parallel`/`parallel:matrix`, `resource++_++group`, and `interruptible`. Script and stage arrays can be nested up to 10 levels (including the outer array), with at most 100,000 values. `extends` supports up to 11 inheritance links. The default stages are `.pre`, `build`, `test`, `deploy`, `.post`.
+`stages`, `workflow:name`, `workflow:rules`, `workflow:auto++_++cancel`, job `description`, `stage`, `script`, `before++_++script`, `after++_++script`, `image`, `extends`, `variables`, `parallel`/`parallel:matrix`, `resource++_++group`, and `interruptible`. Script and stage arrays can be nested up to 10 levels (including the outer array), with at most 100,000 values. `extends` supports up to 11 inheritance links. The default stages are `.pre`, `build`, `test`, `deploy`, `.post`.
 
 Parallel jobs use GitLab-style names: `job 1/3` for numbered jobs and
 `+job: [value1, value2]+` for matrix jobs, with values separated by comma-space.
@@ -151,6 +184,17 @@ job's matrix does not define.
 
 Eligibility and graph::
 Ordered first-match job `rules` with `if`, `exists`, `changes`, `needs`, `when`, boolean `allow++_++failure`, `variables`, `start++_++in`, and `interruptible`; `rules:needs` replaces job-level needs (including with `++[]++`). Workflow rules also support targeted `auto++_++cancel` overrides. `needs` lists, `optional`, `needs: ++[]++`, and `needs:artifacts` remain supported, along with implicit prior-stage barriers. `rules:if` supports variables, parentheses, `!`, `&&`, `++||++`, `==`, `!=`, `=~`, and `!~`.
++
+`rules:exists` accepts `paths` with an optional full GitLab `project` and
+`ref` (branch, tag, or commit). An omitted ref selects the project's
+`HEAD`. A path ending in `/` matches a directory. Include rules default
+to the project and immutable revision containing the include, while
+job and workflow rules default to the running checkout. Remote checks
+use the trusted configuration source connection, pin the revision, and
+read filenames from the repository tree. Up to 16 remote repository
+queries and 10,000 entries per tree are supported in a load. Offline
+checks require a previously cached revision and tree.
+
 
 Undefined variables in include, workflow, job, and legacy
 `only/except:variables` conditions evaluate as unset. An unset variable is false
@@ -185,8 +229,7 @@ artifacts from a job of an ancestor pipeline: the parent, or any pipeline above
 it in a local trigger chain. `pipeline` must expand to that pipeline's
 `CI++_++PIPELINE++_++ID`, typically passed down as a trigger variable
 (`PARENT++_++PIPELINE++_++ID: $CI++_++PIPELINE++_++ID`); unrelated or sibling
-pipelines, the current pipeline, and `needs:pipeline` without `job` are
-rejected. The producer must be among the transitive dependencies (`needs`, or
+pipelines and the current pipeline are rejected. The producer must be among the transitive dependencies (`needs`, or
 earlier stages when the trigger has no `needs`) of the trigger job that leads
 to the child, so it is finished when the child starts; unless `optional`, it
 must exist and not be excluded by rules, and jobs that run with `parallel` or
@@ -201,7 +244,49 @@ while their configured retention permits (24 hours by default). These references
 child (a `needs` list of only such entries starts the job at once, like
 `needs: ++[]++`) and are downloaded before the child's own producers. They
 cannot be used in trigger jobs, with `artifacts: false`, or together with
-`dependencies`. `cache` accepts a mapping or up to 4 mappings with `key`
+`dependencies`.
++
+A job with `needs: {pipeline: GROUP/PROJECT}` mirrors the latest pipeline on
+that GitLab project's default branch. A short project name resolves against
+the current project namespace when available. The job follows local stage
+ordering and has no script or runner. It requires the configured online
+GitLab artifact provider. Planning does not read the pipeline status. On
+execution, Nodra follows the selected pipeline ID for up to two minutes and
+uses its success, failure, skipped, canceled, or manual status. This read
+does not create, cancel, or approve a GitLab pipeline.
++
+`needs:project` downloads artifacts from a named job and ref in another
+GitLab project. Each entry requires a full `project` path, `job`, `ref`, and
+`artifacts: true`. The first three fields accept job variables. Up to five
+entries are supported per job. They do not add local ordering dependencies or
+wait for remote jobs. A job with only project needs can start immediately.
+Trigger jobs cannot import project artifacts. Isolated workspaces restore
+project archives after caches and before ancestor and same-pipeline artifacts.
++
+Enable the GitLab artifact provider with `--artifact-source gitlab` and reference
+an API access token with `--artifact-token-env` or `--artifact-token-ref`.
+For self-managed GitLab, select its origin with `--artifact-url`. Save these
+settings with `nod config set` for repeated use.
+See xref:nodra-config.5.adoc[NODRA-CONFIG(5)]. `--offline` disables artifact
+downloads. To run offline with recorded inputs, use `--artifact-from RUN-ID`.
+Validate and plan do not contact GitLab for these references. At execution,
+Nodra searches up to 1,000 successful jobs returned for the requested ref by
+descending job ID and pins the first matching job and ref for the invocation.
+Downloads use that job ID. Fresh online runs resolve the reference again. An absent job
+or failed archive transfer is a runner system failure before the job script.
+Each reference has a two-minute deadline for lookup, download and extraction.
+Archives can redirect to the provider origin or HTTPS hosts trusted with
+`--artifact-host`. The GitLab token is omitted from redirected requests.
+ZIP imports obey the configured artifact
+limits and allow up to 16 MiB of ZIP overhead. They import regular files and
+reject unsafe paths, links, and Git metadata. GitLab 19.4 and later can also
+provide a producer's dotenv report by job ID, including jobs that publish only
+that report. On older versions project restores use the archive when present.
+Project dotenv variables have job-runtime precedence over YAML variables, while
+same-pipeline dotenv reports and supplied pipeline variables retain precedence.
+Go callers can supply another source through `engine.Options.ProjectArtifacts`.
++
+`cache` accepts a mapping or up to 4 mappings with `key`
 (default `default`), `key:files` (up to 2 files) with optional `key:prefix`,
 `paths`, `policy`, `when`, and `fallback++_++keys`; `unprotect` is ignored and
 `untracked: true` is rejected. `key:files` hashes file contents (GitLab uses
@@ -216,13 +301,21 @@ Local coordination::
 Image execution::
 With the legacy backend, `image` names run as OCI containers using the first available `podman` or `docker` on the explicitly configured `PATH`. Explicit shell and OCI runner profiles select their executors and options independently; see xref:nodra-engine.7.adoc[NODRA-ENGINE(7)]. Each container is named, labeled `nod.run=++<++run ID++>++`, and force-removed after the attempt. The job's workspace (the attempt copy when isolated) is mounted read-write at `/workspace`; on hosts enforcing SELinux it is mounted with the shared `z` relabel option (`--volume`) so containers can access it, unless `--security-opt label=disable` is given. `--offline` disables image pulls.
 
-`image:entrypoint` accepts an array of strings; `+[""]+` resets the image
-entrypoint. Other overrides receive the job command and its arguments; wrappers
-must run that command. Recognized shell entrypoints accept no arguments or
-`-c` and receive the command as a quoted `-c` expression instead. Unlike GitLab Runner, Nodra does not stream the job
-script to the entrypoint's stdin. Entrypoint values are not variable-expanded.
-Without an override, Nodra retains its existing behavior of starting the shell
-directly rather than using the image's default entrypoint.
+The job script is streamed to a POSIX shell through container stdin. The
+image's entrypoint receives the shell command and must start it with stdin
+available. `image:entrypoint` supplies an explicit entrypoint as an array of
+literal strings. Use `+[""]+` to reset the entrypoint and start the shell
+directly.
+
+`image:pull++_++policy` accepts `always`, `if-not-present`, `never`, or an
+ordered list of these values. Nodra tries the next policy if the current one
+cannot provide the image. With no policy, the selected runtime uses its default.
+An explicit `nod pull` prefetches images for a later offline run.
+`image:docker:platform` selects the OCI platform for pulls and job containers,
+including architecture shorthand such as `arm64/v8`. `image:docker:user`
+selects the container user and accepts an optional group, for example
+`1000:1000`. Both settings support CI variable interpolation. The selected
+user needs the usual read or write permissions for the mounted workspace files.
 
 Service containers::
 `services` accepts up to 100 image strings or mappings with `name`, optional
@@ -331,7 +424,7 @@ as jobs; executable jobs must still use supported keywords after inheritance.
 |Local capabilities |Routing, selection, inline steps, child runs, hooks, secrets and coverage below.
 |Local capabilities (opt-in) |Pages deployment with `--pages`, served by `nod pages serve`.
 |Service-gated |Release publication, identity issuance/federation, DAST and external secrets.
-|Unsupported |Component contexts, `run`-step inputs and other custom YAML tags.
+|Unsupported |`run`-step inputs and other custom YAML tags.
 |===
 
 The root `retry` and `timeout` keywords, `default:variables`, and rule
@@ -341,9 +434,24 @@ above. A mapping-valued `timeout`, or a
 `retry` mapping containing job fields, is classified as a job with that name;
 the root extension forms remain available.
 
-The `spec` header is accepted only as a separated first YAML document containing
-`spec:inputs`; other header keys (including `spec:component` and `spec:include`)
-are rejected. Conditional `spec:inputs:rules` cannot be combined with top-level
+The first YAML document can contain a `spec` header with `inputs`, `include`,
+or `component`. `spec:include` loads local, project, or remote YAML files
+containing a single `inputs` mapping. Input names must be unique across the
+included files and inline definitions. Local paths resolve at the declaring
+source's repository revision. The same source trust, offline cache, file,
+and byte limits apply as for normal includes. Components cannot use
+`spec:include`.
+
+In a file loaded by `include:component`, declare fields in `spec:component`
+to interpolate `$++[[++ component.name ++]]++`,
+`$++[[++ component.reference ++]]++`, `$++[[++ component.sha ++]]++`, and
+`$++[[++ component.version ++]]++`. The original ref and resolved commit
+are distinct. Only Catalog releases provide a version. The built-in remote
+resolver supports exact versions, partial versions and `~latest` through
+the GitLab Catalog API. Catalog resolutions can be reused from the offline
+source cache.
+
+Conditional `spec:inputs:rules` cannot be combined with top-level
 `default` or `options`. Rules with options require a default in that list, and a
 final unconditional fallback must define options. A matching `default: null`
 requires an explicit input value. Inputs are evaluated in the file
@@ -601,78 +709,55 @@ Timeouts accept values such as `30s` or `5m`; zero disables the timeout.
 
 === Registry context and image publication
 
-Nodra does not automatically provide `CI++_++REGISTRY`,
-`CI++_++REGISTRY++_++IMAGE`, `CI++_++REGISTRY++_++USER`,
-`CI++_++REGISTRY++_++PASSWORD`, `CI++_++JOB++_++TOKEN` or
-`CI++_++PIPELINE++_++IID`. In GitLab, registry values depend on the instance
-and project configuration, and the registry password and job token are
-job-scoped credentials issued by GitLab. Nodra cannot create those credentials
-or infer a registry address reliably from a Git remote.
+Set `--registry HOST:PORT` to the registry address reachable from the job.
+`--registry-image PATH` selects the OCI repository path, which defaults to
+the current project path when known. These options provide
+`CI++_++REGISTRY` and `CI++_++REGISTRY++_++IMAGE`. The corresponding neutral
+names are `NODRA++_++REGISTRY` and `NODRA++_++REGISTRY++_++IMAGE`.
+Use `nod registry serve` for a persistent loopback registry or configure
+a Distribution service on the job network.
 
-For local runs, supply non-secret values in YAML or with repeatable
-`--env NAME=VALUE` flags. For example, `CI++_++REGISTRY` is a host with an
-optional port and `CI++_++REGISTRY++_++IMAGE` includes that host and the image
-repository path. Do not put credentials in YAML or `--env`: these are
-non-secret channels. Use a scoped registry credential and an explicit per-job
-secret grant instead. For example, adapt a GitLab job with the Nodra-specific
-`secrets:nodra` extension:
+For an authenticated registry, pass the operator environment variable names
+with `--registry-user-env` and `--registry-password-env`. The job receives
+`CI++_++REGISTRY++_++USER` and `CI++_++REGISTRY++_++PASSWORD`, with matching
+`NODRA++_++REGISTRY++_++USER` and `NODRA++_++REGISTRY++_++PASSWORD` aliases.
+For example, a job with a working Docker client and daemon can use these
+bindings to publish an image.
 
 [source,yaml]
 ----
 publish:
-  secrets:
-    CI_REGISTRY_PASSWORD:
-      nodra: registry-password
-      file: false
   script:
     - printf '%s' "$CI_REGISTRY_PASSWORD" | docker login "$CI_REGISTRY" --username "$CI_REGISTRY_USER" --password-stdin
     - docker build -t "$CI_REGISTRY_IMAGE:local" .
     - docker push "$CI_REGISTRY_IMAGE:local"
 ----
 
-With `REGISTRY++_++PASSWORD` set securely in the invoking environment, and a
-usable Docker client and daemon in the job environment:
+Set `REGISTRY++_++USER` and `REGISTRY++_++PASSWORD` in the invoking
+environment and run the job.
 
 [source,sh]
 ----
 nod run --frontend gitlab --file .gitlab-ci.yml \
-  --env CI_REGISTRY=registry.example.com \
-  --env CI_REGISTRY_IMAGE=registry.example.com/group/project \
-  --env CI_REGISTRY_USER=my-user \
-  --secret-provider env \
-  --secret-env default/registry-password=REGISTRY_PASSWORD \
-  --secret-grant publish/registry-password=default/registry-password \
+  --registry registry.example.com:443 \
+  --registry-image group/project \
+  --registry-user-env REGISTRY_USER \
+  --registry-password-env REGISTRY_PASSWORD \
   publish
 ----
 
-This example pushes an image: use a disposable destination when testing. The
-secret mapping reads the value only for the approved job, not from a command
-argument. Docker login can persist credentials in its client configuration or
-credential helper; the secret provider does not clean those files. Use a
-scoped, expiring credential and manage the client's credential storage
-separately. The YAML extension is not a GitLab hosted secret provider; an
-existing pipeline needs a local adaptation. Secrets are resolved immediately
-before execution, so they cannot supply load-time rules or image selection.
-For keyring and environment-provider configuration, see
+Registry password and username values are resolved during job execution and
+are excluded from plans and service environments. The runtime needs its own
+authentication for private job and service image pulls. To grant a credential
+to an individual job, use the `secrets:nodra` extension and a secret grant.
+Docker login can write credentials to its client configuration or credential
+helper. For keyring and environment-provider configuration, see
 xref:nodra-secrets.7.adoc[NODRA-SECRETS(7)].
 
-Running a job in an image does not itself provide a builder or Docker daemon.
-Host tools, a builder in the job image, a remote builder, or an explicitly
-configured socket or service are different operational choices. An explicit
-shell runner rejects image-backed jobs. Socket access can grant control over
-the host daemon; a job's privileged setting, mounts and devices are not
-inherited by its services, so a GitLab privileged Docker-in-Docker setup is not
-automatically reproduced. Configure the OCI runtime's own registry
-authentication separately for private job-image pulls, which happen before
-job secrets are injected. Services do not receive approved job secrets. See
-xref:nodra-engine.7.adoc[NODRA-ENGINE(7)] for runner configuration and trust
-boundaries.
-
-Inspect `nod plan` with the intended non-secret context before running. Missing
-variables can cause rules to select different jobs or change an image name
-without an error; a successful local run is not proof of GitLab equivalence.
-Referenced GitLab `run` steps still require a step runner even when all registry
-variables are supplied.
+For Docker-in-Docker, use the Docker CLI job image and its daemon service on
+an explicit OCI runner. Set `oci.privileged++_++services` to the daemon's
+exact image reference and select the runner using job tags. See
+xref:nodra-engine.7.adoc[NODRA-ENGINE(7)] for a job-network registry example.
 
 == SEE ALSO
 

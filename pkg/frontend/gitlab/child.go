@@ -18,21 +18,24 @@ const (
 )
 
 type pipelineCompiler struct {
-	explain      bool
-	explanations []engine.JobExplanation
-	projects     map[string]ProjectWorkspace
-	history      GitHistory
-	deferred     *childLoader
-	jobInputs    map[string]map[string]any
-	loader       *sourceLoader
-	files        fs.FS
-	shell        string
-	root         string
-	active       map[string]bool
-	depth        int
-	children     int
-	diagnostics  []workflow.Diagnostic
-	sourceErr    error
+	explain         bool
+	explanations    []engine.JobExplanation
+	projects        map[string]ProjectWorkspace
+	checkoutProject ProjectCheckout
+	remoteWorkspace bool
+	history         GitHistory
+	deferred        *childLoader
+	jobInputs       map[string]map[string]any
+	localPublish    string
+	loader          *sourceLoader
+	files           fs.FS
+	shell           string
+	root            string
+	active          map[string]bool
+	depth           int
+	children        int
+	diagnostics     []workflow.Diagnostic
+	sourceErr       error
 	// pipelineIDs assigns each child its own run ID, exposed as CI_PIPELINE_ID
 	// unless an explicitly supplied value is forwarded. generatedIDs tells
 	// those generated values apart from supplied ones.
@@ -72,6 +75,8 @@ func (compiler *pipelineCompiler) compile(config map[string]any, variables map[s
 	}
 	metadata.predefined = compiler.predefined
 	metadata.jobInputs = compiler.jobInputs
+	metadata.remoteRuleIndex = compiler.loader.remoteRuleIndex
+	metadata.localPublish = compiler.localPublish
 	metadata.trigger = func(name string, raw any, env map[string]string, yamlVariables, pipelineVariables map[string]string) (*workflow.Trigger, error) {
 		return compiler.loadChild(name, raw, env, yamlVariables, pipelineVariables, invocation, locate(name).file)
 	}
@@ -129,6 +134,7 @@ func (compiler *pipelineCompiler) loadChild(trigger string, raw any, environment
 		return nil, errors.New("local child pipelines exceed the limit of 8 levels or 128 pipelines")
 	}
 	workspace := ""
+	var checkout ProjectWorkspace
 	if spec.Project != "" {
 		spec.Project, err = expandStringBounded(spec.Project, environment)
 		if err != nil {
@@ -138,13 +144,13 @@ func (compiler *pipelineCompiler) loadChild(trigger string, raw any, environment
 		if err != nil {
 			return nil, err
 		}
-		project, restore, err := compiler.useProject(spec.Project, spec.Branch)
+		binding, project, restore, err := compiler.useProject(spec.Project, spec.Branch)
 		if err != nil {
 			return nil, err
 		}
 		defer restore()
-		workspace = spec.Project
-		origin = filepath.Join(project.Directory, ".gitlab-ci.yml")
+		workspace, checkout = binding, project
+		origin = filepath.Join(project.Directory, filepath.FromSlash(project.ConfigPath()))
 	}
 	forwarded := make(map[string]string)
 	if spec.YAMLVariables {
@@ -176,8 +182,9 @@ func (compiler *pipelineCompiler) loadChild(trigger string, raw any, environment
 	}
 	invocation.Event = forwarded["CI_PIPELINE_SOURCE"]
 	if workspace != "" {
-		invocation.Ref = compiler.projects[workspace].Predefined["CI_COMMIT_REF_NAME"]
+		invocation.Ref = checkout.Predefined["CI_COMMIT_REF_NAME"]
 		invocation.ChangedPaths, invocation.ChangesByRef = nil, nil
+		invocation.ResolveChanges = nil
 	}
 	childVariables := gitLabVariables(forwarded, invocation)
 	childVariables["CI_PROJECT_DIR"] = workflow.WorkspacePlaceholder

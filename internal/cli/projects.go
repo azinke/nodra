@@ -2,6 +2,8 @@ package cli
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -69,16 +71,28 @@ func childWorkspaceBindings(ctx context.Context, s settings.Settings, projects m
 	for name, project := range projects {
 		childSettings := s
 		childSettings.Workspace = project.Directory
+		if project.Origin != "" && childSettings.WorkspaceSeed == "git" {
+			childSettings.WorkspaceSeed = "copy"
+		}
 		workspaces, err := workspaceProvider(childSettings, workflow.Workflow{}, hasOCI || s.Frontend == "gitlab", poolRoot)
 		if err != nil {
 			return nil, err
 		}
 		binding := engine.ChildWorkspace{
-			Identity: filepath.Join(project.Directory, ".gitlab-ci.yml"), Scope: storeScope(childSettings), Workspaces: workspaces,
+			Identity: filepath.Join(project.Directory, filepath.FromSlash(project.ConfigPath())), Scope: storeScope(childSettings), Workspaces: workspaces,
 		}
-		binding.CoordinationScope, binding.Supersession, err = localProjectCoordination(ctx, project.Directory, engine.SupersessionContext{})
-		if err != nil {
-			return nil, err
+		if project.Origin == "" {
+			binding.CoordinationScope, binding.Supersession, err = localProjectCoordination(ctx, project.Directory, engine.SupersessionContext{})
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			hash := sha256.Sum256([]byte(project.Origin))
+			binding.Identity = project.Origin + "/" + project.ConfigPath()
+			binding.Scope = "remote-project:" + hex.EncodeToString(hash[:])
+			binding.CoordinationScope = binding.Scope
+			binding.Supersession.Ref = project.Ref
+			binding.Supersession.Commit = project.Commit
 		}
 		binding.Supersession.NewCommit = binding.Supersession.Ref != "" && binding.Supersession.Commit != ""
 		if sources, ok := workspaces.(engine.SourcePreparer); ok && s.WorkspaceSeed != "empty" {

@@ -738,7 +738,7 @@ func TestRulesExistsObjectUsesRepositoryGlobAndRejectsEscapes(t *testing.T) {
 	write(t, root, ".gitlab-ci.yml", `directory:
   rules:
     - exists:
-        paths: [docs]
+        paths: [docs/]
   script: echo directory
 glob:
   rules:

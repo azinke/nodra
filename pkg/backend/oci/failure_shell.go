@@ -12,6 +12,7 @@ import (
 )
 
 const failureMarker = "/nodra-failed-command"
+const failureScript = "/nodra-job-script"
 
 const failureWrapper = `
 "$@" </dev/null
@@ -33,6 +34,7 @@ exit "$nodra_exit_code"
 
 type failureShell struct {
 	path    string
+	script  string
 	input   *os.File
 	release *os.File
 	shell   string
@@ -57,7 +59,31 @@ func newFailureShell(shell string, wait time.Duration) (*failureShell, error) {
 	if err != nil {
 		return nil, errors.Join(err, os.RemoveAll(dir))
 	}
-	return &failureShell{marker, input, release, shell, wait}, nil
+	return &failureShell{path: marker, input: input, release: release, shell: shell, wait: wait}, nil
+}
+
+func (debug *failureShell) stageScript(script string, keepAttached bool) error {
+	file := filepath.Join(filepath.Dir(debug.path), "script")
+	if err := os.WriteFile(file, []byte(script), 0600); err != nil {
+		return err
+	}
+	if err := os.Chmod(file, 0o444); err != nil {
+		return err
+	}
+	debug.script = file
+	// Leave the host pipe open for the release signal. The small wrapper is
+	// sent through the image entrypoint's stdin; the child shell receives
+	// the full script through the read-only mount.
+	_, err := debug.release.WriteString(failureStdinWrapper(keepAttached))
+	return err
+}
+
+func failureStdinWrapper(keepAttached bool) string {
+	// Parse the whole wrapper before executing its read, so it can only
+	// consume the release signal and never a line of the wrapper itself.
+	wrapper := "{\n" + failureWrapperText(keepAttached) + "}\n"
+	wrapper = strings.Replace(wrapper, `"$@"`, `"$0"`, 1)
+	return strings.Replace(wrapper, "/dev/null", failureScript, 1)
 }
 
 func (debug *failureShell) failed() bool {
@@ -94,18 +120,33 @@ func (debug *failureShell) close() error {
 }
 
 func (debug *failureShell) arguments(args []string, jobArgs []string, image string, relabel, keepAttached bool) []string {
+	args = debug.mounts(args, relabel)
+	args = append(args, "--entrypoint", debug.shell, image, "-c", failureWrapperText(keepAttached), "nodra-shell-wrapper")
+	return append(args, jobArgs...)
+}
+
+func (debug *failureShell) mounts(args []string, relabel bool) []string {
 	mount := []string{"--mount", "type=bind,source=" + debug.path + ",target=" + failureMarker}
 	if relabel && !strings.Contains(debug.path, ":") {
 		mount = []string{"--volume", debug.path + ":" + failureMarker + ":z"}
 	}
 	args = append(args, "--interactive")
 	args = append(args, mount...)
-	wrapper := failureWrapper
-	if keepAttached {
-		wrapper = retentionWrapper
+	if debug.script != "" {
+		if relabel && !strings.Contains(debug.script, ":") {
+			args = append(args, "--volume", debug.script+":"+failureScript+":ro,z")
+		} else {
+			args = append(args, "--mount", "type=bind,source="+debug.script+",target="+failureScript+",readonly")
+		}
 	}
-	args = append(args, "--entrypoint", debug.shell, image, "-c", wrapper, "nodra-shell-wrapper")
-	return append(args, jobArgs...)
+	return args
+}
+
+func failureWrapperText(keepAttached bool) string {
+	if keepAttached {
+		return retentionWrapper
+	}
+	return failureWrapper
 }
 
 func failureShellNotice(output io.Writer, attemptID string, wait time.Duration) {

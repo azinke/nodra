@@ -339,21 +339,21 @@ default:
   hooks: {pre_get_sources_script: ["export PREPARED=yes", 'test "$PREPARED" = yes']}
 job:
   script: echo ok
-  variables: {TARGET: staging}
+  variables: {TARGET: staging, STOP_JOB: cleanup}
   coverage: '/Coverage:\s+([0-9.]+)%/'
   environment:
     name: review/$TARGET
     url: https://$TARGET.example.test
     action: prepare
-    on_stop: cleanup
+    on_stop: $STOP_JOB
     auto_stop_in: 2 hours
 `, nil, engine.InvocationContext{}, shell)
 	if len(diagnostics) != 0 || len(jobs) != 1 {
 		t.Fatalf("jobs=%v diagnostics=%v", jobs, diagnostics)
 	}
 	job := jobs[0]
-	want := &workflow.Environment{Name: "review/staging", URL: "https://staging.example.test", Action: "prepare", OnStop: "cleanup", AutoStopIn: 2 * time.Hour}
-	if !reflect.DeepEqual(job.Environment, want) || job.Coverage != `Coverage:\s+([0-9.]+)%` || len(job.Requirements) != 2 || job.Hooks == nil {
+	want := &workflow.Environment{Name: "review/staging", URL: "https://staging.example.test", Action: "prepare", OnStop: "cleanup", AutoStopIn: 2 * time.Hour, DeploymentTier: "development"}
+	if !reflect.DeepEqual(job.Environment, want) || job.Coverage != `Coverage:\s+([0-9.]+)%` || len(job.Requirements) != 0 || job.Hooks == nil {
 		t.Fatalf("lowered metadata = %#v", job)
 	}
 	for _, pattern := range []any{42, "", "plain", "/[/", "/(?<=x)y/", "/" + strings.Repeat("x", 4096) + "/"} {
@@ -524,29 +524,32 @@ func TestKeywordEnvironmentProvidesDeterministicScriptBindings(t *testing.T) {
 	shell, shellAvailable := findKeywordTestShell()
 	jobs, _, diagnostics := lowerKeywordFixtureWithShell(t, `
 job:
-  variables: {TARGET: staging, SLUG_COPY: "slug-$CI_ENVIRONMENT_SLUG"}
-  resource_group: "$CI_ENVIRONMENT_SLUG"
+  variables: {TARGET: staging, SLUG_COPY: "slug-$CI_ENVIRONMENT_SLUG", TIER_COPY: "$CI_ENVIRONMENT_TIER"}
+  resource_group: "$CI_ENVIRONMENT_SLUG-$CI_ENVIRONMENT_TIER"
   environment:
     name: review/$TARGET
-    url: https://example.test/$CI_ENVIRONMENT_NAME
+    url: https://example.test/$CI_ENVIRONMENT_NAME/$CI_ENVIRONMENT_TIER
     action: verify
+    deployment_tier: $TARGET_TIER
   script:
     - test "$CI_ENVIRONMENT_NAME" = review/staging
-    - test "$CI_ENVIRONMENT_URL" = https://example.test/review/staging
+    - test "$CI_ENVIRONMENT_URL" = https://example.test/review/staging/production
     - test "$CI_ENVIRONMENT_ACTION" = verify
     - test "$CI_ENVIRONMENT_SLUG" = review-staging-idvs3i
-`, nil, engine.InvocationContext{}, shell)
+    - test "$CI_ENVIRONMENT_TIER" = production
+`, map[string]string{"TARGET_TIER": "production"}, engine.InvocationContext{}, shell)
 	if len(diagnostics) != 0 || len(jobs) != 1 {
 		t.Fatalf("jobs=%v diagnostics=%v", jobs, diagnostics)
 	}
 	job := jobs[0]
 	if job.Action.Env["CI_ENVIRONMENT_NAME"] != job.Environment.Name ||
 		job.Action.Env["CI_ENVIRONMENT_URL"] != job.Environment.URL ||
-		job.Action.Env["CI_ENVIRONMENT_ACTION"] != job.Environment.Action {
+		job.Action.Env["CI_ENVIRONMENT_ACTION"] != job.Environment.Action ||
+		job.Action.Env["CI_ENVIRONMENT_TIER"] != "production" || job.Environment.DeploymentTier != "production" {
 		t.Fatalf("environment bindings differ from metadata: %#v", job)
 	}
-	if job.Action.Env["SLUG_COPY"] != "slug-review-staging-idvs3i" || job.ResourceGroup != "review-staging-idvs3i" {
-		t.Fatalf("environment variables unavailable during expansion: SLUG_COPY=%q resource_group=%q", job.Action.Env["SLUG_COPY"], job.ResourceGroup)
+	if job.Action.Env["SLUG_COPY"] != "slug-review-staging-idvs3i" || job.Action.Env["TIER_COPY"] != "production" || job.ResourceGroup != "review-staging-idvs3i-production" {
+		t.Fatalf("environment variables unavailable during expansion: SLUG_COPY=%q TIER_COPY=%q resource_group=%q", job.Action.Env["SLUG_COPY"], job.Action.Env["TIER_COPY"], job.ResourceGroup)
 	}
 	if !shellAvailable {
 		t.Skip("no POSIX shell found on PATH")
@@ -557,6 +560,53 @@ job:
 	}
 	if output, err := command.CombinedOutput(); err != nil {
 		t.Fatalf("environment bindings missing from script: %v %s", err, output)
+	}
+}
+
+func TestKeywordEnvironmentDeploymentTierValidation(t *testing.T) {
+	for _, value := range []string{"17", "''", "Production", "invalid", "$UNDEFINED"} {
+		config := "job:\n  script: echo ok\n  environment:\n    name: production\n    deployment_tier: " + value + "\n"
+		jobs, _, diagnostics := lowerKeywordFixture(t, config, nil, engine.InvocationContext{})
+		if len(jobs) != 0 || len(diagnostics) != 1 || !strings.Contains(diagnostics[0].Message, "environment:deployment_tier") {
+			t.Errorf("tier %q did not fail validation: jobs=%v diagnostics=%v", value, jobs, diagnostics)
+		}
+	}
+	for _, declaration := range []string{"production", "{name: production, deployment_tier: null}"} {
+		config := "job:\n  script: echo ok\n  environment: " + declaration + "\n"
+		jobs, _, diagnostics := lowerKeywordFixture(t, config, nil, engine.InvocationContext{})
+		if len(diagnostics) != 0 || len(jobs) != 1 {
+			t.Fatalf("environment %q: jobs=%v diagnostics=%v", declaration, jobs, diagnostics)
+		}
+		if jobs[0].Action.Env["CI_ENVIRONMENT_TIER"] != "production" || jobs[0].Environment.DeploymentTier != "production" {
+			t.Errorf("environment %q did not infer production: %#v", declaration, jobs[0])
+		}
+	}
+}
+
+func TestKeywordEnvironmentInfersTierInGitLabOrder(t *testing.T) {
+	const config = `
+job:
+  script: echo ok
+  variables: {COPY: "$CI_ENVIRONMENT_TIER"}
+  environment:
+    name: $TARGET
+    url: https://$CI_ENVIRONMENT_TIER.example.test
+`
+	for name, want := range map[string]string{
+		"REVIEW/production": "development",
+		"quality-prod":      "testing",
+		"nonprod":           "staging",
+		"LIVE":              "production",
+		"customer-portal":   "other",
+	} {
+		jobs, _, diagnostics := lowerKeywordFixture(t, config, map[string]string{"TARGET": name}, engine.InvocationContext{})
+		if len(diagnostics) != 0 || len(jobs) != 1 {
+			t.Fatalf("environment %q: jobs=%v diagnostics=%v", name, jobs, diagnostics)
+		}
+		job := jobs[0]
+		if job.Environment.DeploymentTier != want || job.Action.Env["COPY"] != want || job.Environment.URL != "https://"+want+".example.test" {
+			t.Errorf("environment %q should infer %q: %#v", name, want, job)
+		}
 	}
 }
 

@@ -9,8 +9,9 @@ file.
 Set the workspace root; defaults to the current directory.
 
 `--format` _FORMAT_::
-Select the result format: `text` (the default) or `json`. Text displays
-human-readable results; JSON uses the common structured result envelope.
+Select `text` (the default), `json`, or `jsonl`. JSON uses the common
+structured result envelope. JSON Lines adds live run events before the final
+result object.
 The flag overrides the format selected by settings or `NOD++_++FORMAT`.
 
 `--quiet`::

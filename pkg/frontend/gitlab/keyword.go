@@ -15,6 +15,26 @@ const maxKeywordItems = 100
 
 var stepNamePattern = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
 
+// GitLab evaluates these patterns in order when an environment omits its tier.
+var deploymentTierPatterns = []struct {
+	tier    string
+	pattern *regexp.Regexp
+}{
+	{"development", regexp.MustCompile(`(?i)dev|review|trunk`)},
+	{"testing", regexp.MustCompile(`(?i)test|tst|int|ac(ce)?pt|qa|qc|control|quality`)},
+	{"staging", regexp.MustCompile(`(?i)sta?g|mode?l|pre|demo|non`)},
+	{"production", regexp.MustCompile(`(?i)pro?d|live`)},
+}
+
+func inferDeploymentTier(name string) string {
+	for _, candidate := range deploymentTierPatterns {
+		if candidate.pattern.MatchString(name) {
+			return candidate.tier
+		}
+	}
+	return "other"
+}
+
 type keywordError struct {
 	keyword string
 	err     error
@@ -82,14 +102,11 @@ func lowerKeywords(name string, raw map[string]any, env map[string]string, defin
 			env["CI_ENVIRONMENT_NAME"] = job.Environment.Name
 			env["CI_ENVIRONMENT_URL"] = job.Environment.URL
 			env["CI_ENVIRONMENT_ACTION"] = job.Environment.Action
+			if job.Environment.DeploymentTier != "" {
+				env["CI_ENVIRONMENT_TIER"] = job.Environment.DeploymentTier
+			}
 			if _, exists := env["CI_ENVIRONMENT_SLUG"]; !exists {
 				env["CI_ENVIRONMENT_SLUG"] = environmentSlug(job.Environment.Name)
-			}
-			if job.Environment.OnStop != "" {
-				unavailable("environment:on_stop", "a hosted environment stop-job scheduler")
-			}
-			if job.Environment.AutoStopIn > 0 {
-				unavailable("environment:auto_stop_in", "a hosted environment auto-stop scheduler")
 			}
 		}
 	}
@@ -117,13 +134,24 @@ func lowerKeywords(name string, raw map[string]any, env map[string]string, defin
 		}
 		warnings = append(warnings, pagesWarnings...)
 	}
+	var release string
 	for _, keyword := range []string{"release", "id_tokens", "identity", "dast_configuration"} {
 		if value, exists := raw[keyword]; exists {
 			if err := validateUnavailableKeyword(keyword, value); err != nil {
 				return job, warnings, atKeyword(keyword, err)
 			}
-			unavailable(keyword, "the GitLab "+keyword+" service")
+			if keyword != "release" || metadata.localPublish == "" {
+				unavailable(keyword, "the GitLab "+keyword+" service")
+				continue
+			}
+			release, err = localReleaseCommand(metadata.localPublish, value, env)
+			if err != nil {
+				return job, warnings, atKeyword(keyword, err)
+			}
 		}
+	}
+	if release != "" && (raw["run"] != nil || raw["trigger"] != nil) {
+		return job, warnings, atKeyword("release", errors.New("release requires a job script"))
 	}
 	if value, exists := raw["run"]; exists {
 		for _, key := range []string{"script", "before_script", "after_script", "trigger"} {
@@ -139,8 +167,8 @@ func lowerKeywords(name string, raw map[string]any, env map[string]string, defin
 		if references {
 			unavailable("run:step", "a predefined or remote step runner")
 		}
+		job.Action, err = imageValue(raw["image"], env)
 		job.Action.Env = env
-		job.Action.Image, job.Action.ImageEntrypoint, err = imageValue(raw["image"], env)
 		err = atKeyword("image", err)
 	} else if value, exists := raw["trigger"]; exists {
 		if _, err := parseTrigger(value); err != nil {
@@ -152,12 +180,8 @@ func lowerKeywords(name string, raw map[string]any, env map[string]string, defin
 		job.Trigger, err = metadata.trigger(name, value, env, forwarding.YAML, forwarding.Pipeline)
 		err = atKeyword("trigger", err)
 		job.Action.Env = env
-		if err == nil {
-			job.Action.Image, job.Action.ImageEntrypoint, err = imageValue(raw["image"], env)
-			err = atKeyword("image", err)
-		}
 	} else {
-		job.Action, err = lowerCommand(raw, env, shell)
+		job.Action, err = lowerCommandWithRelease(raw, env, shell, release)
 	}
 	if err != nil {
 		return job, warnings, err
@@ -259,16 +283,18 @@ func environmentValue(value any, env map[string]string) (*workflow.Environment, 
 	}
 	result := &workflow.Environment{Action: "start"}
 	for key := range mapping {
-		if !set("name", "url", "action", "on_stop", "auto_stop_in")[key] {
+		switch key {
+		case "name", "url", "action", "on_stop", "auto_stop_in", "deployment_tier":
+		default:
 			return nil, fmt.Errorf("environment keyword %q is not supported", key)
 		}
 	}
-	expansionEnv := make(map[string]string, len(env)+2)
+	expansionEnv := make(map[string]string, len(env)+4)
 	for key, value := range env {
 		expansionEnv[key] = value
 	}
 	expansionEnv["CI_ENVIRONMENT_ACTION"] = result.Action
-	for _, key := range []string{"name", "action", "url", "on_stop", "auto_stop_in"} {
+	for _, key := range []string{"name", "action", "deployment_tier", "url", "on_stop", "auto_stop_in"} {
 		raw, exists := mapping[key]
 		if !exists {
 			continue
@@ -297,6 +323,10 @@ func environmentValue(value any, env map[string]string) (*workflow.Environment, 
 			}
 			result.Name = text
 			expansionEnv["CI_ENVIRONMENT_NAME"] = text
+			if mapping["deployment_tier"] == nil {
+				result.DeploymentTier = inferDeploymentTier(text)
+				expansionEnv["CI_ENVIRONMENT_TIER"] = result.DeploymentTier
+			}
 			if _, exists := expansionEnv["CI_ENVIRONMENT_SLUG"]; !exists {
 				expansionEnv["CI_ENVIRONMENT_SLUG"] = environmentSlug(text)
 			}
@@ -308,15 +338,24 @@ func environmentValue(value any, env map[string]string) (*workflow.Environment, 
 			}
 			result.Action = text
 			expansionEnv["CI_ENVIRONMENT_ACTION"] = text
+		case "deployment_tier":
+			switch text {
+			case "production", "staging", "testing", "development", "other":
+			default:
+				return nil, fmt.Errorf("environment:deployment_tier must be production, staging, testing, development or other, got %q", text)
+			}
+			result.DeploymentTier = text
+			expansionEnv["CI_ENVIRONMENT_TIER"] = text
 		case "on_stop":
 			result.OnStop = text
 		case "auto_stop_in":
 			if text == "never" {
+				result.AutoStopDisabled = true
 				continue
 			}
 			duration, err := timeoutValue(text)
 			if err != nil || duration <= 0 {
-				return nil, errors.New("environment:auto_stop_in must be never or a positive duration of at most 30 days")
+				return nil, errors.New("environment:auto_stop_in must be never or a positive duration")
 			}
 			result.AutoStopIn = duration
 		}
@@ -591,7 +630,7 @@ func validateUnavailableKeyword(keyword string, value any) error {
 		return nil
 	}
 	allowed := map[string]map[string]bool{
-		"release":            set("tag_name", "name", "description", "ref", "milestones", "released_at", "assets"),
+		"release":            set("tag_name", "tag_message", "name", "description", "ref", "milestones", "released_at", "assets"),
 		"pages":              set("publish", "path_prefix", "expire_in"),
 		"dast_configuration": set("site_profile", "scanner_profile"),
 	}

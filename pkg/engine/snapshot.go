@@ -40,16 +40,21 @@ type JobSnapshot struct {
 	Dependencies  []workflow.Dependency `json:"dependencies,omitempty"`
 	// Upstream lists the ancestor-run jobs whose artifacts the job consumes.
 	Upstream              []workflow.UpstreamProducer `json:"upstream,omitempty"`
+	ProjectArtifacts      []workflow.ProjectArtifact  `json:"project_artifacts,omitempty"`
+	PipelineStatus        *workflow.PipelineStatus    `json:"pipeline_status,omitempty"`
 	AllowFailure          bool                        `json:"allow_failure,omitempty"`
 	AllowFailureExitCodes []int                       `json:"allow_failure_exit_codes,omitempty"`
 	Manual                bool                        `json:"manual,omitempty"`
 	ManualConfirmation    string                      `json:"manual_confirmation,omitempty"`
+	Environment           *workflow.Environment       `json:"environment,omitempty"`
+	LinkedEnvironmentStop bool                        `json:"linked_environment_stop,omitempty"`
 	Retries               int                         `json:"retries,omitempty"`
 	RetryPolicy           *workflow.RetryPolicy       `json:"retry_policy,omitempty"`
 	Delay                 time.Duration               `json:"delay_ns,omitempty"`
 	Interruptible         bool                        `json:"interruptible,omitempty"`
 	Backend               string                      `json:"backend"`
 	Image                 string                      `json:"image,omitempty"`
+	ImageOptions          *workflow.ImageOptions      `json:"image_options,omitempty"`
 	// Child is the display-only plan of a trigger job's child workflow.
 	Child    *PlanSnapshot `json:"child,omitempty"`
 	Deferred bool          `json:"deferred,omitempty"`
@@ -70,14 +75,16 @@ func NewPlanSnapshot(plan *Plan) PlanSnapshot {
 	for _, planned := range jobs {
 		job := planned.Job()
 		item := JobSnapshot{
-			ID: job.ID, Description: job.Description, BlockedReason: planned.blockedReason, Group: job.Group, Dependencies: job.Dependencies,
+			LinkedEnvironmentStop: plan.linkedEnvironmentStops[job.ID],
+			ID:                    job.ID, Description: job.Description, BlockedReason: planned.blockedReason, Group: job.Group, Dependencies: job.Dependencies,
 			AllowFailure: job.AllowFailure, AllowFailureExitCodes: job.AllowFailureExitCodes,
-			Manual: job.Manual, ManualConfirmation: job.ManualConfirmation, Retries: job.Retries,
+			Manual: job.Manual, ManualConfirmation: job.ManualConfirmation, Environment: job.Environment, Retries: job.Retries,
 			RetryPolicy: job.RetryPolicy, Delay: job.Delay, Interruptible: job.Interruptible,
-			Backend: planned.Backend(), Image: job.Action.Image,
+			Backend: planned.Backend(), Image: job.Action.Image, ImageOptions: job.Action.ImageOptions, PipelineStatus: job.PipelineStatus,
 		}
 		if job.Artifacts != nil {
 			item.Upstream = job.Artifacts.Upstream
+			item.ProjectArtifacts = job.Artifacts.Projects
 		}
 		if child := planned.Child(); child != nil {
 			childSnapshot := NewPlanSnapshot(child)

@@ -162,7 +162,7 @@ func localWorkingPaths(ctx context.Context, dir string) ([]string, error) {
 func localDiffPaths(ctx context.Context, dir, base, source string, working []string) ([]string, error) {
 	output, err := localContextGit(ctx, dir, "diff", "--no-ext-diff", "--name-only", "--no-renames", "-z", base, source, "--")
 	if err != nil {
-		return nil, fmt.Errorf("--mr committed changes: %w", err)
+		return nil, fmt.Errorf("read committed changes: %w", err)
 	}
 	return appendGitPaths(slices.Clone(working), output)
 }

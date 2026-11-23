@@ -45,7 +45,14 @@ func atYAMLNode(err error, node *yaml.Node) error {
 
 var yamlErrorLine = regexp.MustCompile(`(?:^| )line ([0-9]+):`)
 
-func parseSourceDocuments(data []byte) (*yaml.Node, map[string]inputDefinition, error) {
+type sourceSpec struct {
+	inputs      map[string]any
+	includes    []any
+	includeNode *yaml.Node
+	component   []string
+}
+
+func parseSourceDocuments(data []byte) (*yaml.Node, *sourceSpec, error) {
 	decoder := yaml.NewDecoder(strings.NewReader(string(data)))
 	var documents []*yaml.Node
 	for len(documents) < 3 {
@@ -86,7 +93,7 @@ func parseSourceDocuments(data []byte) (*yaml.Node, map[string]inputDefinition, 
 			}
 			return &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}, definitions, nil
 		}
-		return root, make(map[string]inputDefinition), nil
+		return root, nil, nil
 	}
 	if len(documents) != 2 {
 		return nil, nil, errors.New("file must contain either one document or a spec header followed by one body document")
@@ -108,9 +115,12 @@ func parseSourceDocuments(data []byte) (*yaml.Node, map[string]inputDefinition, 
 	return documents[1].Content[0], definitions, nil
 }
 
-func parseSpecHeader(header *yaml.Node) (definitions map[string]inputDefinition, resultErr error) {
+func parseSpecHeader(header *yaml.Node) (result *sourceSpec, resultErr error) {
 	specNode := mappingValue(header, "spec")
 	defer func() { resultErr = atYAMLNode(resultErr, specNode) }()
+	if specNode != nil && specNode.Kind == yaml.ScalarNode && specNode.Tag == "!!null" {
+		return &sourceSpec{}, nil
+	}
 	if specNode == nil || specNode.Kind != yaml.MappingNode {
 		return nil, errors.New("spec header must contain a mapping")
 	}
@@ -119,15 +129,30 @@ func parseSpecHeader(header *yaml.Node) (definitions map[string]inputDefinition,
 		return nil, fmt.Errorf("decode spec header: %w", err)
 	}
 	spec := configMap(specValue)
+	parsed := &sourceSpec{}
 	for key := range spec {
-		if key != "inputs" {
+		switch key {
+		case "inputs":
+			parsed.inputs = configMap(spec[key])
+			if parsed.inputs == nil {
+				return nil, errors.New("spec:inputs must be a mapping")
+			}
+		case "include":
+			var ok bool
+			if parsed.includes, ok = spec[key].([]any); !ok || len(parsed.includes) == 0 {
+				return nil, errors.New("spec:include must be a non-empty array")
+			}
+			parsed.includeNode = mappingValue(specNode, key)
+		case "component":
+			parsed.component, err = componentFields(spec[key])
+			if err != nil {
+				return nil, err
+			}
+		default:
 			return nil, &unsupportedTopLevelKeywordError{keyword: "spec." + key}
 		}
 	}
-	if rawInputs, exists := spec["inputs"]; exists && rawInputs == nil {
-		return nil, errors.New("spec:inputs must be a mapping")
-	}
-	return parseInputDefinitions(spec["inputs"])
+	return parsed, nil
 }
 
 func mappingValue(mapping *yaml.Node, name string) *yaml.Node {

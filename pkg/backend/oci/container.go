@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/azinke/nodra/pkg/engine"
+	"github.com/azinke/nodra/pkg/workflow"
 )
 
 // runLabel marks every job container with its run ID, so containers of
@@ -36,7 +37,7 @@ func containerName(runID string) (string, error) {
 
 // cleanup removes all containers before restoring ownership of their shared
 // workspace. An attempt workspace whose containers may still run is busy.
-func (backend *Backend) cleanup(runtimePath, name, image, workspace string, isolated bool, environment []string, resources serviceResources, attached ...bool) error {
+func (backend *Backend) cleanup(runtimePath, name string, action workflow.Command, workspace string, isolated bool, environment []string, resources serviceResources, attached ...bool) error {
 	ctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
 	defer cancel()
 	containerErr := removeContainers(ctx, runtimePath, environment, name)
@@ -65,14 +66,14 @@ func (backend *Backend) cleanup(runtimePath, name, image, workspace string, isol
 	// Restoring the owner of the mount point itself is correct for rootful
 	// runtimes (the host user) and rootless ones (container root is the user).
 	args := []string{"run", "--rm", "--pull=never", "--user", "0"}
-	if backend.platform != "" {
-		args = append(args, "--platform", backend.platform)
+	if platform := backend.commandPlatform(action); platform != "" {
+		args = append(args, "--platform", platform)
 	}
 	args = appendLimits(args, backend.limits)
 	args = backend.appendSecurity(args)
 	args = append(args, backend.workspaceMount(workspace)...)
 	args = append(args,
-		"--entrypoint", "sh", image, "-c", `chown -R "$(stat -c %u:%g "$1")" "$1"`, "sh", containerWorkspace,
+		"--entrypoint", "sh", action.Image, "-c", `chown -R "$(stat -c %u:%g "$1")" "$1"`, "sh", containerWorkspace,
 	)
 	command := exec.CommandContext(ctx, runtimePath, args...)
 	command.Env = environment

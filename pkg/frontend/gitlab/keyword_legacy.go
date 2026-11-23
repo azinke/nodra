@@ -113,7 +113,7 @@ func legacyMatch(definition map[string]any, env map[string]string, invocation en
 		matched := false
 		if key == "changes" {
 			var err error
-			matched, err = changesMatch(raw, invocation, checks)
+			matched, err = changesMatch(raw, invocation, checks, env)
 			if err != nil {
 				missingErrors = append(missingErrors, err)
 				continue

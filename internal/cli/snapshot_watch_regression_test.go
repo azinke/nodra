@@ -176,9 +176,9 @@ func TestStagedSnapshotBeforeFirstCommitHasBranchWithoutInventingSHA(t *testing.
 
 func TestSnapshotInvocationSettingsUseWorkingCheckout(t *testing.T) {
 	dir, git, write := mrRepository(t)
-	write(".nod.yaml", "version: 1\nfrontend: gitlab\nfile: .gitlab-ci.yml\n")
-	write(".gitlab-ci.yml", "job: {script: echo staged}\n")
-	git("add", ".nod.yaml", ".gitlab-ci.yml")
+	write(".nod.yaml", "version: 1\nfrontend: gitlab\nfile: custom-ci.yml\n")
+	write("custom-ci.yml", "job: {script: echo staged}\n")
+	git("add", ".nod.yaml", "custom-ci.yml")
 	git("commit", "--quiet", "-m", "workflow settings")
 	write(".nod.yaml", "version: [\n")
 	code, output, _ := configInvocation(t, dir, filepath.Join(dir, "user.yaml"), nil, "validate", "--commit", "HEAD", "--format", "json", "--runners=")

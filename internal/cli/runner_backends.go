@@ -118,9 +118,10 @@ func (app *application) executionBackends(s settings.Settings, environment map[s
 			hasOCI = true
 			options := oci.Options{
 				Workspace: s.Workspace, Environment: baseEnv, Offline: s.Offline, RequireImage: true,
-				Runtime: profile.OCI.Runtime, DefaultImage: profile.OCI.DefaultImage,
+				Runtime: profile.OCI.Runtime, DefaultImage: profile.OCI.DefaultImage, DefaultImageShellStdin: s.Frontend == "gitlab",
 				Platform: profile.OCI.Platform, Privileged: profile.OCI.Privileged,
-				Limits: ociLimits(profile.Limits), ServiceLimits: ociLimits(profile.ServiceLimits),
+				PrivilegedServices: profile.OCI.PrivilegedServices,
+				Limits:             ociLimits(profile.Limits), ServiceLimits: ociLimits(profile.ServiceLimits),
 				RuntimeEnvironment: app.ociRuntimeEnvironment(baseEnv),
 				SecurityOptions:    append(append([]string(nil), profile.OCI.SecurityOptions...), app.securityOptions...),
 				Attach:             app.attach, KeepAttachedShell: app.keepAttachedShell, FailureShell: app.failureShell, FailureShellWait: app.failureShellWait, OnFailureShell: app.openFailureShell,

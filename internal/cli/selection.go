@@ -7,6 +7,7 @@ import (
 
 	"github.com/azinke/nodra/pkg/engine"
 	"github.com/azinke/nodra/pkg/storage"
+	storelocal "github.com/azinke/nodra/pkg/storage/local"
 	"github.com/spf13/cobra"
 )
 
@@ -37,22 +38,39 @@ func reuseFingerprintPlan(ctx context.Context, runner engine.Engine, request eng
 	if err != nil {
 		return nil, fmt.Errorf("read reuse source: %w", err)
 	}
-	request.Jobs = nil
-	for _, job := range source.Plan.Jobs {
-		request.Jobs = append(request.Jobs, job.ID)
+	request, err = recordedPlanRequest(request, source)
+	if err != nil {
+		return nil, err
 	}
-	if len(request.Jobs) == 0 {
-		return nil, errors.New("reuse source has no planned jobs")
-	}
-	request.Stages, request.JobPatterns, request.JobRegexps, request.ExcludeJobs, request.From, request.Until = nil, nil, nil, nil, nil, nil
 	planned, err := runner.Plan(ctx, request)
 	if err != nil {
 		return nil, err
 	}
 	if planned.Plan == nil || diagnosticErrors(planned.Diagnostics) {
-		return nil, errors.New("reuse source plan cannot be reproduced from the current workflow")
+		return nil, errors.New("source run plan cannot be reproduced from the current workflow")
 	}
 	return planned.Plan, nil
+}
+
+func recordedPlanRequest(request engine.PlanRequest, source engine.RunSnapshot) (engine.PlanRequest, error) {
+	if len(source.Plan.Jobs) == 0 {
+		return request, errors.New("source run has no planned jobs")
+	}
+	request.Jobs = make([]string, 0, len(source.Plan.Jobs))
+	for _, job := range source.Plan.Jobs {
+		request.Jobs = append(request.Jobs, job.ID)
+	}
+	request.Stages, request.JobPatterns, request.JobRegexps, request.ExcludeJobs, request.From, request.Until = nil, nil, nil, nil, nil, nil
+	return request, nil
+}
+
+func readEnvironmentStopSource(root, id string) (engine.RunSnapshot, error) {
+	store, err := storelocal.Open(root)
+	if err != nil {
+		return engine.RunSnapshot{}, err
+	}
+	source, err := readRunSnapshot(store, id)
+	return source, errors.Join(err, store.Close())
 }
 
 func reuseState(snapshot engine.RunSnapshot, plan *engine.Plan, rerun []string) (*engine.RetryState, error) {

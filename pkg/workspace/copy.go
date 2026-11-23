@@ -148,11 +148,52 @@ func removeAll(path string) error {
 	return os.RemoveAll(path)
 }
 
-// gitFiles selects tracked and untracked, non-ignored files of source.
-// Submodules and nested repositories are skipped.
+// gitFiles selects tracked and untracked, non-ignored files, including those
+// of initialized submodules. Untracked nested repositories are skipped.
 func gitFiles(ctx context.Context, source string) (func(string, bool) bool, error) {
+	files, directories := map[string]bool{}, map[string]bool{}
+	count := 0
+	if err := listGitFiles(ctx, source, "", 0, &count, files, directories); err != nil {
+		return nil, err
+	}
+	return func(rel string, dir bool) bool {
+		if dir {
+			return directories[rel]
+		}
+		return files[rel]
+	}, nil
+}
+
+// CopyGitTree copies selected working tree files into a new target directory.
+// The target's parent must already exist. Repository metadata is excluded.
+func CopyGitTree(ctx context.Context, source, target string) error {
+	include, err := gitFiles(ctx, source)
+	if err != nil {
+		return err
+	}
+	return copyNewTree(ctx, source, target, include)
+}
+
+// CopySourceTree copies a prepared source tree into a new target directory.
+func CopySourceTree(ctx context.Context, source, target string) error {
+	return copyNewTree(ctx, source, target, nil)
+}
+
+func copyNewTree(ctx context.Context, source, target string, include func(string, bool) bool) (err error) {
+	if err := os.Mkdir(target, 0700); err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, os.RemoveAll(target))
+		}
+	}()
+	return copyTree(ctx, source, target, nil, include)
+}
+
+func gitFileList(ctx context.Context, source string, args ...string) (string, error) {
 	var stdout, stderr bytes.Buffer
-	command := exec.CommandContext(ctx, "git", "-C", source, "-c", "core.fsmonitor=false", "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+	command := exec.CommandContext(ctx, "git", append([]string{"-C", source, "-c", "core.fsmonitor=false", "ls-files", "-z"}, args...)...)
 	// Source selection belongs to source, including when the caller is a hook
 	// with a temporary index or repository environment. The staged-input adapter
 	// has already frozen that explicit index into its own checkout.
@@ -167,23 +208,59 @@ func gitFiles(ctx context.Context, source string) (func(string, bool) bool, erro
 	command.Env = append(command.Env, "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0", "GIT_NO_LAZY_FETCH=1")
 	command.Stdout, command.Stderr = &stdout, &stderr
 	if err := command.Run(); err != nil {
-		return nil, fmt.Errorf("list git files in %s: %w: %s", source, err, strings.TrimSpace(stderr.String()))
+		return "", fmt.Errorf("list git files in %s: %w: %s", source, err, strings.TrimSpace(stderr.String()))
 	}
-	files, directories := map[string]bool{}, map[string]bool{}
-	for _, name := range strings.Split(stdout.String(), "\x00") {
-		if name == "" || strings.HasSuffix(name, "/") {
-			continue
-		}
-		rel := filepath.FromSlash(name)
+	return stdout.String(), nil
+}
+
+func listGitFiles(ctx context.Context, source, prefix string, depth int, count *int, files, directories map[string]bool) error {
+	selected, err := gitFileList(ctx, source, "--cached", "--others", "--exclude-standard")
+	if err != nil {
+		return err
+	}
+	markFile := func(rel string) {
 		files[rel] = true
 		for parent := filepath.Dir(rel); parent != "." && !directories[parent]; parent = filepath.Dir(parent) {
 			directories[parent] = true
 		}
 	}
-	return func(rel string, dir bool) bool {
-		if dir {
-			return directories[rel]
+	for name := range strings.SplitSeq(selected, "\x00") {
+		if name == "" || strings.HasSuffix(name, "/") {
+			continue
 		}
-		return files[rel]
-	}, nil
+		name = filepath.FromSlash(name)
+		markFile(filepath.Join(prefix, name))
+	}
+	if info, err := os.Lstat(filepath.Join(source, ".gitmodules")); err != nil || !info.Mode().IsRegular() {
+		return nil
+	}
+	staged, err := gitFileList(ctx, source, "--stage")
+	if err != nil {
+		return err
+	}
+	for entry := range strings.SplitSeq(staged, "\x00") {
+		if !strings.HasPrefix(entry, "160000 ") {
+			continue
+		}
+		mode, name, ok := strings.Cut(entry, "\t")
+		name = filepath.FromSlash(name)
+		if !ok || !strings.HasSuffix(mode, " 0") || !filepath.IsLocal(name) {
+			continue
+		}
+		child := filepath.Join(source, name)
+		if info, err := os.Lstat(filepath.Join(child, ".git")); err != nil || !info.IsDir() && !info.Mode().IsRegular() {
+			continue
+		}
+		if depth >= 8 || *count >= 128 {
+			return errors.New("git source exceeds its submodule count or nesting limit")
+		}
+		(*count)++
+		if resolved, err := filepath.EvalSymlinks(child); err != nil || resolved != child {
+			return fmt.Errorf("git submodule %q must be a real directory inside its source", name)
+		}
+		if err := listGitFiles(ctx, child, filepath.Join(prefix, name), depth+1, count, files, directories); err != nil {
+			return err
+		}
+	}
+	return nil
 }

@@ -33,6 +33,12 @@ For a dependency diagram, use xref:nodra-graph.1.adoc[NODRA-GRAPH(1)].
 
 == OPTIONS
 
+`--merged`::
+Print resolved GitLab YAML, including merged includes, filled inputs,
+inherited job configuration and resolved references. This view does not
+select jobs or require an execution backend. With `--format json`, read
+`data.content` and `data.media_type`.
+
 `--explain` _JOB_::
 Retain and display GitLab eligibility decisions for the named job, including
 jobs omitted from the executable workflow by their rules. Use `*` to show all
@@ -44,7 +50,9 @@ or workflow clause. Traces list missing variable names from visited `rules:if`
 expressions and job image names. For included jobs, image references use the
 same job context as image expansion, including variables set by rules and the
 environment keyword. For excluded jobs, the image check uses the context
-available during eligibility evaluation. Traces show variable references by name.
+available during eligibility evaluation. Each job trace lists variable names
+and contributing definition layers in precedence order. Runtime-only variables
+from private sources and artifact reports become available during execution.
 Workflow-level rule decisions use an empty job ID in JSON. The trace covers
 frontend eligibility. Go callers opt in with
 `engine.LoadRequest.Explain` and read `engine.LoadResult.Explanations`.

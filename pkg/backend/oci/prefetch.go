@@ -46,12 +46,15 @@ func (backend *Backend) Prefetch(ctx context.Context, job workflow.Job, seen map
 		image := command.Image
 		if image == "" {
 			image = job.Action.Image
+			if command.ImageOptions == nil {
+				command.ImageOptions = job.Action.ImageOptions
+			}
 		}
 		if image == "" {
 			image = backend.defaultImage
 		}
 		if image != "" {
-			images = append(images, request{ImagePull{Image: image, Platform: backend.platform}, environment})
+			images = append(images, request{ImagePull{Image: image, Platform: backend.commandPlatform(command)}, environment})
 		}
 		for _, service := range job.Services {
 			platform := service.Platform

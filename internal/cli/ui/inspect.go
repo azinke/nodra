@@ -44,6 +44,23 @@ func (reporter *Reporter) writeInspect(content InspectContent) error {
 	if content.Job.Image != "" {
 		field("Image", content.Job.Image)
 	}
+	if status := content.Job.PipelineStatus; status != nil {
+		field("Upstream pipeline project", status.Project)
+	}
+	if options := content.Job.ImageOptions; options != nil {
+		if options.Platform != "" {
+			field("Image platform", options.Platform)
+		}
+		if options.User != "" {
+			field("Image user", options.User)
+		}
+		if len(options.PullPolicy) > 0 {
+			field("Image pull policy", strings.Join(options.PullPolicy, ", "))
+		}
+		if options.ShellStdin {
+			field("Image script input", "stdin")
+		}
+	}
 	if content.Job.Group != nil {
 		field("Group", content.Job.Group.Name)
 	}

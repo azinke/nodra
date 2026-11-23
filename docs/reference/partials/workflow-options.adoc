@@ -15,9 +15,21 @@ both JSON and GitLab workflows. The checkout uses detached commit context.
 Project settings and trusted runner settings
 come from the invocation. Relative runner paths use the original workspace.
 Explicit project-workspace mappings remain separate
-checkouts. Submodules are unsupported by commit and staged snapshots. This
-option cannot be combined with `--ref`, `--mr`, shared or empty workspaces.
+checkouts. In commit and staged snapshots, `GIT_SUBMODULE_STRATEGY` is evaluated
+for each job. `none` leaves submodules empty, `normal` uses the top-level
+submodules, and `recursive` includes nested submodules. GitLab jobs default to
+`none`, and JSON jobs default to `recursive`. Local checkouts supply pinned
+Gitlink commits when available. This option cannot be combined with `--ref`,
+`--mr`, shared or empty workspaces.
 Newer-run supersession notices are suppressed for snapshot runs.
+
+`--submodule-host` _HOST_::
+Allow a commit or staged snapshot to fetch a missing pinned submodule commit
+from an absolute HTTPS URL in the frozen `.gitmodules`. Repeat for each exact
+host or host and port. Local objects take precedence. Anonymous fetches run in
+temporary checkouts with certificate verification, redirects disabled, and an
+isolated credential configuration. `--offline` keeps all submodule resolution
+local.
 
 `--frontend` _FORMAT_::
 Select the workflow format: `json` or `gitlab`.
@@ -38,7 +50,7 @@ Set the GitLab HTTPS instance URL; defaults to `https://gitlab.com`.
 This does not by itself trust configuration sources.
 
 `--source-host` _HOST_::
-Explicitly trust an HTTPS configuration-source host; may be repeated.
+Trust an HTTPS host for GitLab configuration sources. May be repeated.
 
 `--project-workspace` _PROJECT=PATH_::
 Explicitly trust a local checkout for `trigger:project`; may be repeated.
@@ -47,14 +59,45 @@ Relative paths use the parent workspace. Jobs use the mapped project's
 An explicit `trigger:branch` must match that checkout; no fetch or checkout
 is performed. `trigger:inputs` supplies its declared pipeline inputs.
 
+`--remote-project` _GROUP/PROJECT_::
+Authorize a GitLab project for source download by `trigger:project`. May be
+repeated. Requires the online GitLab artifact provider and an API access
+token. Nodra pins the requested branch to a commit and runs its files locally
+in an isolated child workspace. A local `--project-workspace` mapping for the
+same name takes precedence.
+
 `--gitlab-token-env` _NAME_::
 Name the environment variable containing the GitLab source credential.
+
+`--artifact-source` _NAME_::
+Select a remote artifact provider independently of the workflow format.
+The `gitlab` provider supports GitLab CI `needs:project` and
+`needs:pipeline` and JSON `artifacts.projects` and `pipeline_status`.
+Planning checks those references without querying GitLab. A
+`--remote-project` checkout fetches configuration and files during planning.
+Use `none` to disable the
+provider. Save a default with `nod config set artifact_source NAME`.
+
+`--artifact-url` _ORIGIN_::
+Set and trust the provider's HTTPS origin. The `gitlab` provider defaults to
+`https://gitlab.com`.
+
+`--artifact-token-env` _NAME_::
+Read the artifact provider token from this environment variable. The `gitlab`
+provider requires a token with API read access.
+
+`--artifact-token-ref` _SCOPE/NAME_::
+Read the artifact provider token from the OS keyring. Use one credential flag
+per invocation.
+
+`--artifact-host` _HOST_::
+Trust an additional HTTPS artifact redirect host. May be repeated.
 
 `--gitlab-template-ref` _SHA_::
 Pin bundled GitLab CI templates to a commit SHA.
 
 `--offline`::
-Forbid fetching remote sources. JSON workflows always use local input.
+Forbid fetching remote configuration and artifacts.
 
 `--secret-provider` _PROVIDER_::
 Select `keyring` or `env` for workflow secrets; providers do not fall back to
@@ -109,7 +152,12 @@ base plus staged, unstaged, and untracked (not ignored) working-tree paths,
 including deletions and both sides of renames. Target `compare++_++to` diffs
 are supplied automatically using the target tip rather than the merge base.
 `--env`, `--event`, `--changed-path`, and per-ref `--compare-to-changes`
-override automatic defaults. Without `--mr`, existing diff behavior is unchanged.
+override automatic defaults. Ordinary push runs resolve diffs using local Git
+when a rule needs them. `CI++_++COMMIT++_++BEFORE++_++SHA`, the branch's tracking tip,
+or the first parent supplies the base, in that order. Changes in the current
+working tree are included when its `HEAD` is the selected source. A `compare++_++to`
+ref resolves from local Git unless an explicit diff was supplied for it.
+Git objects are never fetched for this comparison.
 
 `--changed-path` _PATH_::
 Supply a changed repository path for GitLab `rules:changes`; may be repeated.
@@ -141,6 +189,28 @@ Set the local base URL exposed as GitLab's `CI++_++PAGES++_++URL`; the default
 is `http://localhost:8080/`, matching `nod pages serve`. For a custom listener
 or base path (including HTTPS), set this to the corresponding URL.
 `CI++_++PAGES++_++HOSTNAME` is derived from its host.
+
+`--registry` _HOST:PORT_::
+Set the OCI registry address reachable from the job. Provides
+`NODRA++_++REGISTRY` and `NODRA++_++REGISTRY++_++IMAGE` plus GitLab's
+`CI++_++REGISTRY` and `CI++_++REGISTRY++_++IMAGE`. Use the address from
+`nod registry serve` for host jobs or a registry service alias for
+container jobs. This option sets job metadata for a registry you start or
+configure separately.
+
+`--registry-image` _PATH_::
+Set the repository path used in the registry image variables, for example
+`group/project`. The default is the GitLab project path when known and a
+local repository path derived from the workspace otherwise.
+
+`--registry-user-env` _NAME_, `--registry-password-env` _NAME_::
+Supply operator environment variable names for an authenticated registry
+endpoint. Use both options with `--registry`. Nodra reads the values during
+job execution and redacts them from logs. Jobs receive
+`NODRA++_++REGISTRY++_++USER` and `NODRA++_++REGISTRY++_++PASSWORD`; GitLab
+jobs also receive `CI++_++REGISTRY++_++USER` and
+`CI++_++REGISTRY++_++PASSWORD`. Use these bindings in the job's login
+command. The values are excluded from plans and service environments.
 
 `--pages`::
 Deploy GitLab Pages (or JSON `pages`) jobs locally after a successful attempt,

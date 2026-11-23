@@ -208,6 +208,9 @@ func (reporter *Reporter) writeResultText(data any) (bool, error) {
 					text.field("  "+condition.Kind, condition.Matched)
 				}
 			}
+			for _, variable := range explanation.Variables {
+				text.field(variable.Name, strings.Join(variable.Sources, " > "))
+			}
 			text.indent = ""
 		}
 		text.optional("Workflow", result.Name)

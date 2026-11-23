@@ -340,12 +340,48 @@ cleanup containers, before any `run --security-opt` values). Mount
 sources and targets must be absolute; mounts default to read-only. Devices
 require a pool, use absolute paths, and default to `rw` permissions and the
 same target path. Device source paths are resolved before planning and the
-resolved device is reserved across pools during execution. Explicit job mounts,
-devices and privileged mode are *not* inherited by service or cleanup
-containers. Profiles with privileged mode, devices, security options, or
-writable mounts cannot
-run untagged jobs. The runtime may refuse requested options; nod does not
-fall back to another executor.
+resolved device is reserved across pools during execution. Job mounts, devices
+and privileges apply only to job containers. A runner can separately list
+exact service image references in `oci.privileged++_++services`. The runtime
+passes `--privileged` only to matching service containers. Profiles with
+privileged jobs or services, devices, security options, or writable mounts
+require job tags. A failed runtime option fails the job.
+
+For Docker-in-Docker, configure a tagged OCI runner with the exact Docker
+daemon image reference in `privileged++_++services`. The job uses the Docker
+CLI image, declares that daemon as a service with alias `docker`, and sends
+commands to its job-network endpoint. Here is a local pipeline with a
+per-job Distribution registry.
+
+[source,yaml]
+----
+build:
+  tags: [local-dind]
+  image: docker.io/library/docker:28-cli
+  variables:
+    DOCKER_HOST: tcp://docker:2375
+    DOCKER_TLS_CERTDIR: ""
+  services:
+    - name: docker.io/library/docker:28-dind
+      alias: docker
+      command: ["--insecure-registry=registry:5000"]
+      variables:
+        HEALTHCHECK_TCP_PORT: "2375"
+    - name: docker.io/library/registry:3
+      alias: registry
+      variables:
+        HEALTHCHECK_TCP_PORT: "5000"
+  script:
+    - docker build -t "$CI_REGISTRY_IMAGE:$CI_COMMIT_SHORT_SHA" .
+    - docker push "$CI_REGISTRY_IMAGE:$CI_COMMIT_SHORT_SHA"
+----
+
+Configure the runner with tag `local-dind` and
+`oci.privileged++_++services: [docker.io/library/docker:28-dind]`.
+Run with `--registry registry:5000 --registry-image local/example`.
+The daemon and registry ports belong to the per-job network. The
+service-container registry is removed at the end of the job. For a persistent
+registry accessible to host jobs, use `nod registry serve` and its named volume.
 
 `limits` apply per job container; `service++_++limits` apply separately to
 each service container. CPU values have at most three decimal places; memory
@@ -548,16 +584,22 @@ configuration artifacts fail explicitly. Child plans are added to retained
 run graphs when resolved. Source loading uses the same include/input rules
 and budgets as static children.
 
-`trigger:project` (including string shorthand) executes a local checkout only
-when explicitly authorized with `--project-workspace PROJECT=PATH`. The
-checkout's `.gitlab-ci.yml`, files and Git history are used, with isolated
-workspaces and its own artifact/cache scope. `trigger:inputs` supplies that
-project's typed configuration inputs. An explicit `trigger:branch` must match
-the checkout's ref; nod never fetches or switches the checkout. Omitted
-branches use the explicitly mapped checkout. Runner restrictions use its
-canonical workflow file. Local nested children retain that project's source
-binding; secrets and approvals still require direct authorization. No GitLab
-pipeline API, project permissions, or hosted pipeline status is emulated.
+`trigger:project` (including string shorthand) runs a project in an isolated
+child workspace with its own artifact/cache scope. With
+`--project-workspace PROJECT=PATH`, the child uses the local checkout's
+configuration, files and Git history. An explicit `trigger:branch` must match
+the checkout's ref. With `--remote-project GROUP/PROJECT` and a configured
+online GitLab artifact provider, the child reads the requested branch, or the
+default branch when omitted, and uses a private source snapshot at its
+resolved commit. A local mapping for the same project takes precedence.
+Remote snapshots use the project's repository-local CI configuration, with
+repository history, submodules, LFS blobs and symbolic links unavailable.
+A generated child can use preconfigured local project workspaces. Downloaded
+checkouts are discovered while compiling static configuration.
+`trigger:inputs` supplies the project's typed configuration inputs. Local
+nested children retain that project's source binding. Secrets and approvals
+still require direct authorization. Triggers run locally and never create
+hosted pipelines.
 
 `needs:pipeline:job` can restore successful ancestor artifacts into children;
 see xref:nodra-frontends.7.adoc[NODRA-FRONTENDS(7)] for ordering and identity
@@ -609,16 +651,26 @@ Source-cache eviction is not automatic; account for it when sizing local storage
 
 ==== Environments and unavailable services
 
-Local environment operations use `engine.DeploymentProvider`; they are not
-GitLab deployment records. Environment names, URLs and supported actions are
-retained in local run results. Automatic stop timers and `on++_++stop` job scheduling
-remain unavailable and prevent execution when requested.
+Local environment operations use `engine.DeploymentProvider`. Environment
+names, URLs, and actions are retained in local run results. `on++_++stop` links a
+deployment to a job with the same environment name and `action: stop`.
+Use `nod env stop NAME RUN-ID` for explicit local
+teardown, or `Plan.PlanEnvironmentStop` in the Go API with a verified source
+result. The CLI schedules cleanup in its private storage. Custom engine hosts
+can supply a `TimedDeploymentProvider` to enable timed environment metadata.
 Scripts receive `CI++_++ENVIRONMENT++_++NAME`, `CI++_++ENVIRONMENT++_++URL`,
 `CI++_++ENVIRONMENT++_++ACTION`, and `CI++_++ENVIRONMENT++_++SLUG`; job variables and keywords
 such as `resource++_++group` can reference them. The slug uses GitLab's
 deterministic algorithm (at most 24 characters, with a hash suffix when the name is
 changed) unless a value is supplied; `environment:name` can reference the slug only
 when it is supplied, because the derived slug depends on the name.
+In GitLab CI, `environment:deployment++_++tier` accepts `production`, `staging`,
+`testing`, `development`, or `other`, including a CI/CD variable that expands to
+one of those values. The tier appears in plans, retained run results, and
+deployment-provider input. The resolved tier also supplies
+`CI++_++ENVIRONMENT++_++TIER` for variable expansion and scripts.
+When the tier is omitted, the GitLab frontend infers it from the environment
+name using GitLab's precedence and falls back to `other`.
 
 `release`, `id++_++tokens`, `identity`, `dast++_++configuration`, and external
 secret providers are recognized but require real service adapters. Locally
@@ -648,7 +700,18 @@ JSON commands may also specify `image` and `image++_++entrypoint` when routed
 to an explicit OCI runner.
 An embedded trigger has `strategy` and `workflow` containing a version-1 JSON
 workflow. JSON command timeouts and environment `auto++_++stop++_++in` accept values such
-as `30s` or `5m`.
+as `30s` or `5m`. In neutral JSON and the Go API, an explicit deployment tier
+is nonblank UTF-8 text of at most 255 bytes without control characters.
+
+JSON `artifacts.projects` accepts entries with `project`, `ref`, and `job`.
+They add no job dependencies. Each artifact provider interprets these
+identifiers when restoring the artifact. Go callers provide the
+same references in `workflow.ArtifactSpec.Projects` and supply an
+`engine.ProjectArtifactRestorer` through `engine.Options.ProjectArtifacts`.
+The optional `engine.ProjectArtifactVariablesRestorer` returns runtime report
+variables alongside successful file restoration. The engine applies them to the
+consumer before overlaying same-pipeline dotenv values and preserves any
+protected environment variables.
 
 === Execution and cancellation
 

@@ -124,6 +124,10 @@ func TestInspectRetainsConfiguredImage(t *testing.T) {
 image:
   name: "alpine:$ALPINE_VERSION"
   entrypoint: [""]
+  pull_policy: never
+  docker:
+    platform: arm64/v8
+    user: "1000:1000"
 image-info:
   script: echo example
 `
@@ -154,6 +158,11 @@ image-info:
 		if len(graph.Data.Plan.Jobs) != 1 || graph.Data.Plan.Jobs[0].Image != "alpine:3.20" {
 			t.Fatalf("graph image = %s", output)
 		}
+		options := graph.Data.Plan.Jobs[0].ImageOptions
+		if options == nil || options.Platform != "arm64/v8" || options.User != "1000:1000" ||
+			!options.ShellStdin || len(options.PullPolicy) != 1 || options.PullPolicy[0] != "never" {
+			t.Fatalf("graph image options = %+v", options)
+		}
 	}
 	code, stdout, stderr := invoke("graph", "--frontend", "gitlab", "--file", path, "--format", "json")
 	if code != 0 || stderr != "" {
@@ -161,7 +170,7 @@ image-info:
 	}
 	checkGraph(stdout)
 
-	code, stdout, stderr = invoke("run", "--frontend", "gitlab", "--file", path, "--format", "json")
+	code, stdout, stderr = invoke("run", "--frontend", "gitlab", "--file", path, "--offline", "--format", "json")
 	if code != 0 || stderr != "" {
 		t.Fatalf("run: %d %q %q", code, stdout, stderr)
 	}
@@ -179,7 +188,8 @@ image-info:
 		t.Fatal(err)
 	}
 	code, stdout, stderr = logInvocation(t, dir, "inspect", attemptID)
-	if code != 0 || stderr != "" || !strings.Contains(stdout, "\nImage: alpine:3.20\n") {
+	if code != 0 || stderr != "" || !strings.Contains(stdout, "\nImage: alpine:3.20\n") ||
+		!strings.Contains(stdout, "\nImage user: 1000:1000\n") || !strings.Contains(stdout, "\nImage pull policy: never\n") {
 		t.Fatalf("text inspect: %d %q %q", code, stdout, stderr)
 	}
 	code, stdout, stderr = logInvocation(t, dir, "inspect", attemptID, "--format", "json")

@@ -64,6 +64,7 @@ type JobInvocation struct {
 }
 
 type JobResult struct {
+	pipelineStatus     JobStatus
 	Tests              *TestSummary
 	childOutcome       RunOutcome
 	childBlockedReason string
@@ -85,9 +86,13 @@ type RunOptions struct {
 	// be unique among runs; empty generates a fresh identity.
 	RunID              string
 	ApprovedManualJobs []string
-	Retry              *RetryState
-	Concurrency        int
-	Coordinator        *Coordinator
+	// ManualApprovals keeps eligible manual jobs available for approval.
+	// Blocking jobs wait until approved or the channel closes. Optional jobs
+	// remain available while other work is active. Requests are run-scoped.
+	ManualApprovals <-chan string
+	Retry           *RetryState
+	Concurrency     int
+	Coordinator     *Coordinator
 	// CoordinationScope separates resource and supersession namespaces.
 	// Reuse a coordinator for in-process coordination. An external coordinator
 	// uses a trusted project scope to coordinate separate instances/processes.
@@ -110,6 +115,8 @@ type RetryState struct {
 
 // RetryJob is the retained state of one job in the source run.
 type RetryJob struct {
+	// Focused environment stops retain allowed failures and unplayed optional jobs.
+	keepTerminal       bool
 	Tests              *TestSummary
 	JobID              string
 	Status             JobStatus
@@ -143,6 +150,8 @@ type EventType string
 
 const (
 	EventRunStarted         EventType = "run_started"
+	EventJobWaiting         EventType = "job_waiting"
+	EventJobApproved        EventType = "job_approved"
 	EventJobStarted         EventType = "job_started"
 	EventJobAttemptFinished EventType = "job_attempt_finished"
 	EventJobFinished        EventType = "job_finished"
@@ -201,6 +210,8 @@ type JobRunResult struct {
 }
 
 type RunResult struct {
+	Simulated       bool                          `json:"simulated,omitempty"`
+	LiveApprovals   []string                      `json:"live_approvals,omitempty"`
 	ParentRunID     string                        `json:"parent_run_id,omitempty"`
 	ParentJobID     string                        `json:"parent_job_id,omitempty"`
 	Children        []RunResult                   `json:"children,omitempty"`

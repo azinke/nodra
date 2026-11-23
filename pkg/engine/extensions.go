@@ -25,8 +25,15 @@ type DeploymentProvider interface {
 	Finish(context.Context, string, JobResult) error
 }
 
+// TimedDeploymentProvider manages the expiration of deployed environments.
+type TimedDeploymentProvider interface {
+	DeploymentProvider
+	SupportsEnvironmentTimers() bool
+}
+
 type Deployment struct {
 	Identity         JobIdentity
+	Scope            string
 	WorkflowName     string
 	WorkflowIdentity string
 	Environment      workflow.Environment
@@ -251,6 +258,11 @@ func inheritedCommand(defaults, command workflow.Command) workflow.Command {
 		if command.ImageEntrypoint == nil {
 			command.ImageEntrypoint = append([]string(nil), defaults.ImageEntrypoint...)
 		}
+		if command.ImageOptions == nil && defaults.ImageOptions != nil {
+			options := *defaults.ImageOptions
+			options.PullPolicy = append([]string(nil), options.PullPolicy...)
+			command.ImageOptions = &options
+		}
 	}
 	if command.Dir == "" {
 		command.Dir = defaults.Dir
@@ -291,8 +303,8 @@ func (e *engine) checkJob(ctx context.Context, backend Backend, job workflow.Job
 		diagnostics = append(diagnostics, errorDiagnostic("plan.services.unsupported", "service containers cannot be combined with steps or pre-source hooks", job.ID))
 	}
 	if env := job.Environment; env != nil {
-		if env.OnStop != "" || env.AutoStopIn != 0 {
-			diagnostics = append(diagnostics, errorDiagnostic("plan.environment.unsupported", "on-stop jobs and auto-stop timers are unavailable", job.ID))
+		if provider, ok := e.deployments.(TimedDeploymentProvider); env.AutoStopIn != 0 && (!ok || !provider.SupportsEnvironmentTimers()) {
+			diagnostics = append(diagnostics, errorDiagnostic("plan.environment.unsupported", "environment auto-stop timers are unavailable", job.ID))
 		}
 		if e.deployments == nil {
 			diagnostics = append(diagnostics, errorDiagnostic("plan.environment.provider", "environment operations require a DeploymentProvider", job.ID))

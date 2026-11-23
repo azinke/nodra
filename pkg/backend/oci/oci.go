@@ -45,10 +45,13 @@ type Options struct {
 	// RequireImage disables the legacy fallback to the local backend.
 	RequireImage bool
 	DefaultImage string
-	Platform     string
-	Privileged   bool
-	Mounts       []Mount
-	Devices      []Device
+	// DefaultImageShellStdin streams shell command scripts when using DefaultImage.
+	DefaultImageShellStdin bool
+	Platform               string
+	Privileged             bool
+	PrivilegedServices     []string
+	Mounts                 []Mount
+	Devices                []Device
 	// SecurityOptions are passed to every container as --security-opt.
 	SecurityOptions []string
 	Limits          Limits
@@ -79,25 +82,27 @@ type Device struct {
 }
 
 type Backend struct {
-	attach           *liveattach.Server
-	failureShell     string
-	failureShellWait time.Duration
-	onFailureShell   func(context.Context, engine.JobIdentity)
-	local            engine.Backend
-	workspace        string
-	runtime          string
-	environment      map[string]string
-	runtimeEnv       map[string]string
-	offline          bool
-	requireImage     bool
-	defaultImage     string
-	platform         string
-	privileged       bool
-	mounts           []Mount
-	devices          []Device
-	limits           Limits
-	serviceLimits    Limits
-	security         []string
+	attach                 *liveattach.Server
+	failureShell           string
+	failureShellWait       time.Duration
+	onFailureShell         func(context.Context, engine.JobIdentity)
+	local                  engine.Backend
+	workspace              string
+	runtime                string
+	environment            map[string]string
+	runtimeEnv             map[string]string
+	offline                bool
+	requireImage           bool
+	defaultImage           string
+	defaultImageShellStdin bool
+	platform               string
+	privileged             bool
+	privilegedServices     map[string]bool
+	mounts                 []Mount
+	devices                []Device
+	limits                 Limits
+	serviceLimits          Limits
+	security               []string
 	// relabel shares the workspace SELinux label with containers (:z).
 	relabel bool
 
@@ -160,8 +165,8 @@ func New(local engine.Backend, options Options) (*Backend, error) {
 		environment:  cloneEnvironment(options.Environment),
 		runtimeEnv:   cloneEnvironment(options.RuntimeEnvironment),
 		offline:      options.Offline,
-		requireImage: options.RequireImage, defaultImage: options.DefaultImage,
-		platform: options.Platform, privileged: options.Privileged,
+		requireImage: options.RequireImage, defaultImage: options.DefaultImage, defaultImageShellStdin: options.DefaultImageShellStdin,
+		platform: options.Platform, privileged: options.Privileged, privilegedServices: servicePrivileges(options.PrivilegedServices),
 		mounts:  append([]Mount(nil), options.Mounts...),
 		devices: append([]Device(nil), options.Devices...),
 		limits:  options.Limits, serviceLimits: options.ServiceLimits,
@@ -233,10 +238,13 @@ func validateOptions(options Options) error {
 		strings.HasPrefix(options.DefaultImage, "-") || strings.ContainsAny(options.DefaultImage, "\x00\r\n\t ")) {
 		return errors.New("default image requires an explicit OCI runner and a valid image name")
 	}
-	if !options.RequireImage && (options.Platform != "" || options.Privileged ||
+	if !options.RequireImage && (options.Platform != "" || options.Privileged || len(options.PrivilegedServices) > 0 ||
 		len(options.Mounts) != 0 || len(options.Devices) != 0 ||
 		options.Limits != (Limits{}) || options.ServiceLimits != (Limits{})) {
 		return errors.New("OCI runner options require image-only execution")
+	}
+	if err := validatePrivilegedServices(options.PrivilegedServices); err != nil {
+		return err
 	}
 	for _, option := range options.SecurityOptions {
 		if option == "" || strings.TrimSpace(option) != option || strings.HasPrefix(option, "-") ||
@@ -299,6 +307,9 @@ func validateOptions(options Options) error {
 func (backend *Backend) imageJob(job workflow.Job) workflow.Job {
 	if job.Action.Image == "" && backend.defaultImage != "" {
 		job.Action.Image = backend.defaultImage
+		if backend.defaultImageShellStdin && job.Action.ImageOptions == nil {
+			job.Action.ImageOptions = &workflow.ImageOptions{ShellStdin: true}
+		}
 	}
 	return job
 }
@@ -345,8 +356,33 @@ func (backend *Backend) check(ctx context.Context, job workflow.Job, workspace s
 	if strings.ContainsAny(job.Action.Image, "\x00\r\n") || strings.TrimSpace(job.Action.Image) == "" {
 		add("oci.image.invalid", "container image name must be non-empty and contain no control characters")
 	}
-	if backend.requireImage && (strings.HasPrefix(job.Action.Image, "-") || strings.ContainsAny(job.Action.Image, "\t ")) {
+	if (backend.requireImage || job.Action.ImageOptions != nil) && (strings.HasPrefix(job.Action.Image, "-") || strings.ContainsAny(job.Action.Image, "\t ")) {
 		add("oci.image.invalid", "container image name must not contain whitespace or start with a dash")
+	}
+	shellStdin := false
+	if options := job.Action.ImageOptions; options != nil {
+		shellStdin = options.ShellStdin
+		if options.Platform != "" && !validImagePlatform(options.Platform) {
+			add("oci.image.platform", "image platform must be an architecture or an OCI os/architecture[/variant]")
+		}
+		if len(options.User) > 255 || strings.HasPrefix(options.User, "-") || strings.ContainsAny(options.User, "\x00\r\n\t ") {
+			add("oci.image.user", "image user must not contain spaces or controls or start with a dash")
+		}
+		if len(options.PullPolicy) > 100 {
+			add("oci.image.pull_policy", "an image can specify at most 100 pull policies")
+		}
+		for _, policy := range options.PullPolicy {
+			switch policy {
+			case "always", "if-not-present", "never":
+			default:
+				add("oci.image.pull_policy", "image pull policy must be always, if-not-present or never")
+			}
+		}
+		if shellStdin {
+			if _, _, ok := imageShellScript(job.Action.Args); !ok {
+				add("oci.image.shell_stdin", "image shell stdin requires a shell command of the form [-e] -c SCRIPT")
+			}
+		}
 	}
 	for index, service := range job.Services {
 		if strings.TrimSpace(service.Image) == "" || strings.HasPrefix(service.Image, "-") ||
@@ -383,7 +419,7 @@ func (backend *Backend) check(ctx context.Context, job workflow.Job, workspace s
 		if job.Action.ImageEntrypoint[0] == "" && len(job.Action.ImageEntrypoint) != 1 {
 			add("oci.image.entrypoint", "an empty container entrypoint must be the only entry")
 		}
-		if shellEntrypoint(job.Action.ImageEntrypoint[0]) &&
+		if !shellStdin && shellEntrypoint(job.Action.ImageEntrypoint[0]) &&
 			len(job.Action.ImageEntrypoint) > 1 &&
 			(len(job.Action.ImageEntrypoint) != 2 || job.Action.ImageEntrypoint[1] != "-c") {
 			add("oci.image.entrypoint", "shell entrypoints support only an optional -c argument")
@@ -491,6 +527,11 @@ func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvoca
 		setEnvironment(environment, key, value)
 		setForwarded(forwarded, key)
 	}
+	var pullEnvironment []string
+	options := job.Action.ImageOptions
+	if options != nil && len(options.PullPolicy) > 0 && !backend.offline {
+		pullEnvironment = environmentList(backend.jobClientEnvironment(environment))
+	}
 	if err := secretfiles.Validate(invocation.SecretFilePaths, job.SecretFiles); err != nil {
 		return engine.JobResult{}, fmt.Errorf("prepare file-backed secrets: %w", err)
 	}
@@ -562,6 +603,25 @@ func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvoca
 		runContext, cancel = context.WithTimeout(ctx, job.Action.Timeout)
 	}
 	defer cancel()
+	if options != nil && len(options.PullPolicy) > 0 && !backend.offline {
+		if err := pullImage(runContext, runtimePath, job.Action.Image, backend.commandPlatform(job.Action), true, options.PullPolicy, pullEnvironment, output.Stderr); err != nil {
+			if ctx.Err() != nil {
+				return engine.JobResult{}, fmt.Errorf("pull OCI job image: %w", ctx.Err())
+			}
+			if errors.Is(runContext.Err(), context.DeadlineExceeded) {
+				return engine.JobResult{ExitCode: timeoutExitCode, FailureKind: workflow.FailureJobTimeout}, nil
+			}
+			if writer := diagnosticOutput(output); writer != nil {
+				_, _ = fmt.Fprintf(writer, "pull job image %q: %v\n", job.Action.Image, err)
+			}
+			return engine.JobResult{FailureKind: workflow.FailureRunnerSystem}, nil
+		}
+	}
+	var script string
+	if options != nil && options.ShellStdin {
+		body, strict, _ := imageShellScript(job.Action.Args)
+		script = stdinShellCommand(body, strict)
+	}
 	var debug *failureShell
 	if shell := backend.wrapperShell(job.Action); backend.attach != nil && shell != "" {
 		debug, err = newFailureShell(shell, backend.failureShellWait)
@@ -569,6 +629,11 @@ func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvoca
 			return engine.JobResult{}, fmt.Errorf("prepare OCI shell wrapper: %w", err)
 		}
 		defer func() { resultErr = errors.Join(resultErr, debug.close()) }()
+		if script != "" {
+			if err := debug.stageScript(script, backend.keepAttachedShell); err != nil {
+				return engine.JobResult{}, fmt.Errorf("prepare OCI job script stdin: %w", err)
+			}
+		}
 	}
 	var resources serviceResources
 	var shellAttached atomic.Bool
@@ -576,7 +641,7 @@ func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvoca
 		if cancelRead := readMissingServiceLogs(runContext, runtimePath, resources, resultErr != nil || result.ExitCode != 0 || result.FailureKind != ""); cancelRead != nil {
 			defer cancelRead()
 		}
-		if err := backend.cleanup(runtimePath, name, job.Action.Image, workspace, invocation.Workspace != "", runtimeEnvironment, resources, shellAttached.Load()); err != nil {
+		if err := backend.cleanup(runtimePath, name, job.Action, workspace, invocation.Workspace != "", runtimeEnvironment, resources, shellAttached.Load()); err != nil {
 			if errors.Is(resultErr, context.Canceled) || errors.Is(resultErr, context.DeadlineExceeded) {
 				resultErr = fmt.Errorf("OCI job interrupted (%v); cleanup: %w", resultErr, err)
 			} else {
@@ -620,6 +685,8 @@ func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvoca
 	command.Stderr = output.Stderr
 	if debug != nil {
 		command.Stdin = debug.input
+	} else if script != "" {
+		command.Stdin = strings.NewReader(script)
 	}
 	runErr := backend.runAttachable(runContext, command, runtimePath, runtimeEnvironment, name, containerDirectory, invocation.Identity, &shellAttached, debug, output.Stderr)
 	if err := runErr; err != nil {
@@ -670,6 +737,7 @@ type container struct {
 func (backend *Backend) containerArguments(job workflow.Job, target container, variables []string) []string {
 	args := []string{"run", "--rm", "--init"}
 	entrypoint := job.Action.ImageEntrypoint
+	options := job.Action.ImageOptions
 	if target.name != "" {
 		args = append(args, "--name", target.name)
 	}
@@ -681,11 +749,14 @@ func (backend *Backend) containerArguments(job workflow.Job, target container, v
 	}
 	args = append(args, backend.workspaceMount(target.workspace)...)
 	args = append(args, "--workdir", target.directory)
-	if backend.offline {
+	if backend.offline || options != nil && len(options.PullPolicy) > 0 {
 		args = append(args, "--pull=never")
 	}
-	if backend.platform != "" {
-		args = append(args, "--platform", backend.platform)
+	if platform := backend.commandPlatform(job.Action); platform != "" {
+		args = append(args, "--platform", platform)
+	}
+	if options != nil && options.User != "" {
+		args = append(args, "--user", options.User)
 	}
 	if backend.privileged {
 		args = append(args, "--privileged")
@@ -711,6 +782,19 @@ func (backend *Backend) containerArguments(job workflow.Job, target container, v
 	}
 	for _, name := range variables {
 		args = append(args, "--env", name)
+	}
+	if options != nil && options.ShellStdin {
+		if target.failureShell != nil {
+			args = target.failureShell.mounts(args, backend.relabel)
+		} else {
+			args = append(args, "--interactive")
+		}
+		if len(entrypoint) == 0 {
+			return append(args, job.Action.Image, job.Action.Path)
+		}
+		args = append(args, "--entrypoint", entrypoint[0], job.Action.Image)
+		args = append(args, entrypoint[1:]...)
+		return append(args, job.Action.Path)
 	}
 	command := append([]string{job.Action.Path}, job.Action.Args...)
 	if len(entrypoint) > 0 {
@@ -778,6 +862,9 @@ func (backend *Backend) wrapperShell(command workflow.Command) string {
 	if backend.failureShell != "" {
 		return backend.failureShell
 	}
+	if options := command.ImageOptions; options != nil && options.ShellStdin {
+		return command.Path
+	}
 	name := command.Path
 	entrypoint := command.ImageEntrypoint
 	if len(entrypoint) > 0 && entrypoint[0] == "" {
@@ -802,19 +889,24 @@ func shellCommand(command workflow.Command) string {
 }
 
 func (backend *Backend) runtimePath() (string, error) {
-	if backend.runtime != "" && filepath.IsAbs(backend.runtime) {
-		if executable(backend.runtime) {
-			return backend.runtime, nil
-		}
-		return "", fmt.Errorf("OCI runtime %q is not an executable file", backend.runtime)
-	}
-	candidates := []string{backend.runtime}
-	if backend.runtime == "" {
-		candidates = []string{"podman", "docker"}
-	}
 	path, ok := lookupEnvironment(backend.runtimeEnv, "PATH")
 	if !ok {
 		path, _ = lookupEnvironment(backend.environment, "PATH")
+	}
+	return FindRuntime(backend.runtime, path)
+}
+
+// FindRuntime locates an installed OCI command. An empty name tries Podman then Docker.
+func FindRuntime(runtime, path string) (string, error) {
+	if runtime != "" && filepath.IsAbs(runtime) {
+		if executable(runtime) {
+			return runtime, nil
+		}
+		return "", fmt.Errorf("OCI runtime %q is not an executable file", runtime)
+	}
+	candidates := []string{runtime}
+	if runtime == "" {
+		candidates = []string{"podman", "docker"}
 	}
 	for _, candidate := range candidates {
 		if candidate == "" {
@@ -835,8 +927,8 @@ func (backend *Backend) runtimePath() (string, error) {
 			}
 		}
 	}
-	if backend.runtime != "" {
-		return "", fmt.Errorf("OCI runtime %q is not available on the configured PATH", backend.runtime)
+	if runtime != "" {
+		return "", fmt.Errorf("OCI runtime %q is not available on the configured PATH", runtime)
 	}
 	return "", errors.New("neither podman nor docker is available on the configured PATH")
 }

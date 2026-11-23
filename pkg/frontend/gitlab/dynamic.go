@@ -13,22 +13,24 @@ import (
 )
 
 type deferredChild struct {
-	spec       triggerDefinition
-	trigger    string
-	origin     string
-	root       string
-	shell      string
-	depth      int
-	variables  map[string]string
-	predefined map[string]string
-	invocation engine.InvocationContext
-	frames     []*pipelineFrame
-	contexts   map[string]sourceContext
-	projects   map[string]ProjectWorkspace
-	history    GitHistory
-	resolver   SourceResolver
-	offline    bool
-	jobInputs  map[string]map[string]any
+	spec            triggerDefinition
+	trigger         string
+	origin          string
+	root            string
+	shell           string
+	depth           int
+	variables       map[string]string
+	predefined      map[string]string
+	invocation      engine.InvocationContext
+	frames          []*pipelineFrame
+	contexts        map[string]sourceContext
+	projects        map[string]ProjectWorkspace
+	history         GitHistory
+	remoteWorkspace bool
+	resolver        SourceResolver
+	offline         bool
+	jobInputs       map[string]map[string]any
+	localPublish    string
 }
 
 type childLoader struct {
@@ -68,8 +70,9 @@ func (loader *childLoader) register(compiler *pipelineCompiler, trigger string, 
 		shell: compiler.shell, depth: compiler.depth + 1,
 		variables: cloneStringMap(variables), predefined: cloneStringMap(compiler.predefined),
 		invocation: invocation, frames: append([]*pipelineFrame(nil), compiler.frames...),
-		contexts: contexts, projects: compiler.projects, history: compiler.history,
+		contexts: contexts, projects: compiler.projects, history: compiler.history, remoteWorkspace: compiler.remoteWorkspace,
 		resolver: compiler.loader.resolver, offline: compiler.loader.offline, jobInputs: compiler.jobInputs,
+		localPublish: compiler.localPublish,
 	}
 	return workflow.ChildSource{Identity: identity, Artifacts: files}
 }
@@ -155,9 +158,10 @@ func (loader *childLoader) LoadChild(ctx context.Context, source workflow.ChildS
 		active: make(map[string]bool), depth: entry.depth, children: loader.children + 1,
 		pipelineIDs: true, generatedIDs: map[string]bool{runID: true},
 		predefined: entry.predefined, frames: frames, projects: entry.projects,
-		history: entry.history, deferred: loader, jobInputs: entry.jobInputs,
+		history: entry.history, remoteWorkspace: entry.remoteWorkspace, deferred: loader, jobInputs: entry.jobInputs,
+		localPublish: entry.localPublish,
 	}
-	if compiler.history != nil {
+	if compiler.history != nil && !compiler.remoteWorkspace {
 		compiler.files = historyFileSystem{FS: compiler.files, ctx: ctx, root: entry.root, history: compiler.history}
 	}
 	jobVariables := gitLabVariables(variables, entry.invocation)

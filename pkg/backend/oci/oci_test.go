@@ -379,7 +379,7 @@ func TestOCICleanupUsesPlatformAndResourceLimits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := backend.cleanup(runtimePath, "container", "image", workspace, true, nil, serviceResources{}); err != nil {
+	if err := backend.cleanup(runtimePath, "container", workflow.Command{Image: "image"}, workspace, true, nil, serviceResources{}); err != nil {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(trace)

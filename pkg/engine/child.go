@@ -55,12 +55,17 @@ func (e *engine) childEngine(binding string) (*engine, error) {
 	// Runner admission and output remain shared; only file/source lifecycle
 	// changes to the controller's explicitly authorized project.
 	child := &engine{
-		runnerNames: e.runnerNames, runners: e.runners, allocator: e.allocator,
+		pipelineStatuses: e.pipelineStatuses,
+		runnerNames:      e.runnerNames, runners: e.runners, allocator: e.allocator,
 		runnerWake: e.runnerWake, sources: workspace.Sources, deployments: e.deployments,
 		backends: e.backends, events: e.events, output: e.output, secrets: e.secrets,
+		variables: e.crossProjectVariables, crossProjectVariables: e.crossProjectVariables,
 		childLoader: e.childLoader, childWorkspaces: e.childWorkspaces,
 		artifactScope: workspace.Scope,
-		files:         &fileTransfer{workspaces: workspace.Workspaces, sources: workspace.Sources, files: workspace.Files, pages: e.files.pages},
+		files: &fileTransfer{
+			workspaces: workspace.Workspaces, sources: workspace.Sources, files: workspace.Files,
+			projectArtifacts: e.files.projectArtifacts, pages: e.files.pages,
+		},
 	}
 	// Unpooled runner reservations must use the original engine's mutex too.
 	child.runnerParent = e

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/azinke/nodra/pkg/engine"
@@ -54,7 +55,7 @@ func validateRuleDefinitions(rules []any, workflowRule bool) error {
 			}
 		}
 		if rawExists, exists := rule["exists"]; exists {
-			if _, err := existencePatterns(rawExists); err != nil {
+			if _, err := existenceRule(rawExists); err != nil {
 				return err
 			}
 		}
@@ -123,9 +124,8 @@ func validateRuleDefinitions(rules []any, workflowRule bool) error {
 func jobPolicy(
 	job map[string]any,
 	env map[string]string,
-	workspace string,
 	invocation engine.InvocationContext,
-	index func() (*repositoryIndex, error),
+	index ruleTreeIndex,
 	globChecks *pathglob.Budget,
 	explanation *explanationTrace,
 ) (jobPolicyResult, error) {
@@ -190,7 +190,7 @@ func jobPolicy(
 	for ruleIndex, rawRule := range rules {
 		rule := configMap(rawRule)
 		trace := explanation.addRule(ruleIndex + 1)
-		matched, err := evaluateRuleConditions(rule, env, workspace, invocation, index, globChecks, explanation, trace)
+		matched, err := evaluateRuleConditions(rule, env, invocation, index, globChecks, explanation, trace)
 		if trace != nil {
 			trace.Matched = matched && err == nil
 		}
@@ -240,9 +240,8 @@ func jobPolicy(
 func evaluateRules(
 	rules []any,
 	env map[string]string,
-	workspace string,
 	invocation engine.InvocationContext,
-	index func() (*repositoryIndex, error),
+	index ruleTreeIndex,
 	globChecks *pathglob.Budget,
 	explanation *explanationTrace,
 ) (bool, map[string]variable, *workflow.AutoCancelPolicy, error) {
@@ -252,7 +251,7 @@ func evaluateRules(
 	for ruleIndex, raw := range rules {
 		rule := configMap(raw)
 		trace := explanation.addRule(ruleIndex + 1)
-		matched, err := evaluateRuleConditions(rule, env, workspace, invocation, index, globChecks, explanation, trace)
+		matched, err := evaluateRuleConditions(rule, env, invocation, index, globChecks, explanation, trace)
 		if trace != nil {
 			trace.Matched = matched && err == nil
 		}
@@ -293,9 +292,8 @@ func evaluateRules(
 func evaluateRuleConditions(
 	rule map[string]any,
 	env map[string]string,
-	_ string,
 	invocation engine.InvocationContext,
-	index func() (*repositoryIndex, error),
+	index ruleTreeIndex,
 	globChecks *pathglob.Budget,
 	explanation *explanationTrace,
 	trace *engine.RuleExplanation,
@@ -325,16 +323,39 @@ func evaluateRuleConditions(
 		}
 	}
 	if condition, exists := rule["exists"]; exists {
-		patterns, err := existencePatterns(condition)
+		rule, err := existenceRule(condition)
 		if err != nil {
 			return false, err
 		}
-		repository, err := index()
+		var project, ref string
+		if rule.project != "" {
+			project, err = expandRulePath(rule.project, env)
+			if err != nil {
+				return false, err
+			}
+			if !validProjectPath(project) {
+				return false, errors.New("rules:exists:project must expand to a full project path")
+			}
+		}
+		if rule.ref != "" {
+			ref, err = expandRulePath(rule.ref, env)
+			if err != nil {
+				return false, err
+			}
+			if !validProjectRef(ref) {
+				return false, errors.New("rules:exists:ref must expand to a valid ref")
+			}
+		}
+		repository, err := index(project, ref)
 		if err != nil {
 			return false, err
 		}
 		matched := false
-		for _, pattern := range patterns {
+		for _, pattern := range rule.paths {
+			pattern, err = expandRulePath(pattern, env)
+			if err != nil {
+				return false, err
+			}
 			exists, err := repository.exists(pattern, globChecks)
 			if err != nil {
 				return false, err
@@ -350,7 +371,7 @@ func evaluateRuleConditions(
 		}
 	}
 	if condition, exists := rule["changes"]; exists {
-		matched, err := changesMatch(condition, invocation, globChecks)
+		matched, err := changesMatch(condition, invocation, globChecks, env)
 		record("changes", matched && err == nil)
 		if err != nil || !matched {
 			return matched, err
@@ -359,33 +380,52 @@ func evaluateRuleConditions(
 	return true, nil
 }
 
-func existencePatterns(value any) ([]string, error) {
+type existsRule struct {
+	paths   []string
+	project string
+	ref     string
+}
+
+func existenceRule(value any) (result existsRule, err error) {
 	if mapping := configMap(value); mapping != nil {
-		for key := range mapping {
-			if key != "paths" && key != "project" && key != "ref" {
-				return nil, fmt.Errorf("rules:exists keyword %q is not supported", key)
+		for key, field := range mapping {
+			switch key {
+			case "paths":
+			case "project", "ref":
+				text, ok := field.(string)
+				if !ok || !validProjectRef(text) {
+					return result, fmt.Errorf("rules:exists:%s must be a bounded non-empty string", key)
+				}
+				if key == "project" {
+					result.project = text
+				} else {
+					result.ref = text
+				}
+			default:
+				return result, fmt.Errorf("rules:exists keyword %q is not supported", key)
 			}
-			if key == "project" || key == "ref" {
-				return nil, fmt.Errorf("rules:exists:%s requires remote repository context, which is not supported", key)
-			}
+		}
+		if result.ref != "" && result.project == "" {
+			return result, errors.New("rules:exists:ref requires rules:exists:project")
 		}
 		value = mapping["paths"]
 	}
 	patterns, err := stringList(value, "exists")
 	if err != nil {
-		return nil, err
+		return result, err
 	}
 	if len(patterns) == 0 || len(patterns) > 100 {
-		return nil, errors.New("rules:exists must contain from 1 to 100 paths")
+		return result, errors.New("rules:exists must contain from 1 to 100 paths")
 	}
 	for i, pattern := range patterns {
 		pattern = filepathToSlash(pattern)
 		if _, err := pathglob.Compile(pattern); err != nil {
-			return nil, fmt.Errorf("rules:exists: %w", err)
+			return result, fmt.Errorf("rules:exists: %w", err)
 		}
 		patterns[i] = pattern
 	}
-	return patterns, nil
+	result.paths = patterns
+	return result, nil
 }
 
 func changeDefinition(value any) ([]string, string, error) {
@@ -422,29 +462,54 @@ func changeDefinition(value any) ([]string, string, error) {
 	return patterns, compareTo, nil
 }
 
-func changesMatch(value any, invocation engine.InvocationContext, globChecks *pathglob.Budget) (bool, error) {
+func expandRulePath(value string, env map[string]string) (string, error) {
+	return substituteVariables(value, func(name string) (string, bool, error) {
+		value, exists := env[name]
+		return value, exists, nil
+	}, false, false)
+}
+
+func changesMatch(value any, invocation engine.InvocationContext, globChecks *pathglob.Budget, env map[string]string) (bool, error) {
 	patterns, compareTo, err := changeDefinition(value)
 	if err != nil {
 		return false, err
 	}
 	paths := invocation.ChangedPaths
 	if compareTo != "" {
-		var ok bool
-		paths, ok = invocation.ChangesByRef[compareTo]
-		if !ok || paths == nil {
-			return false, fmt.Errorf("rules:changes compare_to %q requires explicit diff context", compareTo)
+		compareTo, err = expandRulePath(compareTo, env)
+		if err != nil || compareTo == "" || len(compareTo) > 1024 || strings.ContainsRune(compareTo, 0) {
+			return false, errors.New("rules:changes compare_to must expand to a non-empty ref of at most 1024 bytes without NUL")
 		}
-	} else if paths == nil {
-		return false, errors.New("rules:changes requires explicit changed-path context")
+		paths = invocation.ChangesByRef[compareTo]
 	}
-	globChecks.ScaleForEntries(len(paths))
 	globs := make([]pathglob.Pattern, len(patterns))
 	for i, pattern := range patterns {
+		pattern, err = expandRulePath(pattern, env)
+		if err != nil {
+			return false, err
+		}
 		globs[i], err = pathglob.Compile(filepathToSlash(pattern))
 		if err != nil {
 			return false, err
 		}
 	}
+	if paths == nil && invocation.ResolveChanges != nil {
+		set, err := invocation.ResolveChanges(compareTo)
+		if err != nil {
+			return false, err
+		}
+		if set.All {
+			return true, nil
+		}
+		paths = set.Paths
+	}
+	if paths == nil {
+		if compareTo != "" {
+			return false, fmt.Errorf("rules:changes compare_to %q requires explicit diff context", compareTo)
+		}
+		return false, errors.New("rules:changes requires explicit changed-path context")
+	}
+	globChecks.ScaleForEntries(len(paths))
 	for _, changed := range paths {
 		candidate := filepathToSlash(changed)
 		if err := validateChangedPath(changed); err != nil {

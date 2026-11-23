@@ -32,7 +32,7 @@ func TestProjectEditorSchemaInventoryAndExamples(t *testing.T) {
 	}
 	want := []string{"version", "environment", "environment_merge"}
 	for _, field := range fields {
-		if slices.Contains([]string{"storage.root", "scratch_root", "secret_provider"}, field.key) {
+		if userOnlySetting(field.key) {
 			continue
 		}
 		want = append(want, field.key)

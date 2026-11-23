@@ -34,13 +34,14 @@ type RemoteOptions struct {
 }
 
 type HTTPSourceResolver struct {
-	endpoint *url.URL
-	trusted  map[string]bool
-	tokens   map[string]string
-	options  RemoteOptions
-	client   *http.Client
-	refs     map[string]string
-	mu       sync.Mutex
+	endpoint   *url.URL
+	trusted    map[string]bool
+	tokens     map[string]string
+	options    RemoteOptions
+	client     *http.Client
+	refs       map[string]string
+	components map[string]componentRevision
+	mu         sync.Mutex
 }
 
 var commitSHA = regexp.MustCompile(`^[0-9a-f]{40}$`)
@@ -88,7 +89,7 @@ func NewHTTPSourceResolver(options RemoteOptions) (*HTTPSourceResolver, error) {
 		client: &http.Client{Timeout: timeout, CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		}},
-		refs: make(map[string]string),
+		refs: make(map[string]string), components: make(map[string]componentRevision),
 	}
 	if options.CacheDir != "" {
 		root, err := resolver.openCache()
@@ -112,7 +113,7 @@ func sourceDigest(data []byte) string {
 func (resolver *HTTPSourceResolver) NewSession() SourceResolver {
 	return &HTTPSourceResolver{
 		endpoint: resolver.endpoint, trusted: resolver.trusted, tokens: resolver.tokens,
-		options: resolver.options, client: resolver.client, refs: make(map[string]string),
+		options: resolver.options, client: resolver.client, refs: make(map[string]string), components: make(map[string]componentRevision),
 	}
 }
 
@@ -139,7 +140,7 @@ func (resolver *HTTPSourceResolver) Resolve(ctx context.Context, request SourceR
 		options.Offline = true
 		cached := &HTTPSourceResolver{
 			endpoint: resolver.endpoint, trusted: resolver.trusted, tokens: resolver.tokens,
-			options: options, client: resolver.client, refs: resolver.refs,
+			options: options, client: resolver.client, refs: resolver.refs, components: resolver.components,
 		}
 		return cached.Resolve(ctx, request)
 	}
@@ -148,6 +149,7 @@ func (resolver *HTTPSourceResolver) Resolve(ctx context.Context, request SourceR
 	}
 	var result ResolvedSource
 	var cacheIdentity string
+	var componentVersion string
 	if request.Template != "" {
 		if request.URL != "" || request.Project != "" || resolver.options.TemplateRef == "" {
 			return result, invalidConfig(errors.New("include:template requires a configured pinned GitLab template ref"))
@@ -196,13 +198,21 @@ func (resolver *HTTPSourceResolver) Resolve(ctx context.Context, request SourceR
 		if ref == "" {
 			ref = "HEAD"
 		}
-		sha, err := resolver.resolveRef(ctx, origin.String(), request.Project, ref)
+		var revision componentRevision
+		if request.Component != "" {
+			revision, err = resolver.resolveComponentRef(ctx, origin.String(), request.Project, ref)
+		} else {
+			revision.SHA, err = resolver.resolveRef(ctx, origin.String(), request.Project, ref)
+		}
 		if err != nil {
 			return result, err
 		}
+		sha := revision.SHA
+		componentVersion = revision.Version
 		identity := "gitlab+" + origin.String() + "/" + request.Project + "@" + sha + "/" + request.File
 		cacheIdentity = identity
 		if found, err := resolver.readSourceCache(identity); err == nil {
+			found.ComponentVersion = revision.Version
 			return found, nil
 		} else if resolver.options.Offline || !errors.Is(err, ErrCacheMiss) {
 			return result, err
@@ -218,6 +228,7 @@ func (resolver *HTTPSourceResolver) Resolve(ctx context.Context, request SourceR
 	if err := resolver.writeCache("source:"+cacheIdentity, result); err != nil {
 		return ResolvedSource{}, err
 	}
+	result.ComponentVersion = componentVersion
 	return result, nil
 }
 
@@ -268,12 +279,17 @@ func (resolver *HTTPSourceResolver) resolveRef(ctx context.Context, origin, proj
 }
 
 func (resolver *HTTPSourceResolver) get(ctx context.Context, address string, api bool) ([]byte, error) {
+	data, _, err := resolver.getWithHeaders(ctx, address, api)
+	return data, err
+}
+
+func (resolver *HTTPSourceResolver) getWithHeaders(ctx context.Context, address string, api bool) ([]byte, http.Header, error) {
 	if resolver.options.Offline {
-		return nil, ErrCacheMiss
+		return nil, nil, ErrCacheMiss
 	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
 	if err != nil {
-		return nil, errors.New("invalid remote configuration request")
+		return nil, nil, errors.New("invalid remote configuration request")
 	}
 	if token := resolver.tokens[strings.ToLower(request.URL.Host)]; token != "" && api {
 		request.Header.Set("PRIVATE-TOKEN", token)
@@ -282,30 +298,36 @@ func (resolver *HTTPSourceResolver) get(ctx context.Context, address string, api
 	if err != nil {
 		// Avoid echoing transport errors containing credential-bearing URLs.
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return nil, nil, ctx.Err()
 		}
-		return nil, errors.New("remote configuration HTTP request failed")
+		return nil, nil, errors.New("remote configuration HTTP request failed")
 	}
 	defer response.Body.Close()
 	if response.StatusCode == http.StatusNotFound {
-		return nil, ErrSourceNotFound
+		return nil, nil, ErrSourceNotFound
 	}
 	if response.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("remote configuration HTTP status %d (redirects are not followed)", response.StatusCode)
+		return nil, nil, fmt.Errorf("remote configuration HTTP status %d (redirects are not followed)", response.StatusCode)
 	}
 	limit := int64(MaxSourceBytes)
 	if api && strings.Contains(request.URL.Path, "/repository/commits/") {
 		limit = 64 << 10
 	}
+	if api && strings.HasSuffix(request.URL.Path, "/repository/tree") {
+		limit = 2 << 20
+	}
+	if request.URL.Path == "/api/graphql" {
+		limit = 1 << 20
+	}
 	if response.ContentLength > limit {
-		return nil, invalidConfig(errors.New("remote configuration exceeds response size budget"))
+		return nil, nil, invalidConfig(errors.New("remote configuration exceeds response size budget"))
 	}
 	data, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
 	if err != nil {
-		return nil, errors.New("read remote configuration response failed")
+		return nil, nil, errors.New("read remote configuration response failed")
 	}
 	if int64(len(data)) > limit {
-		return nil, invalidConfig(errors.New("remote configuration exceeds response size budget"))
+		return nil, nil, invalidConfig(errors.New("remote configuration exceeds response size budget"))
 	}
-	return data, nil
+	return data, response.Header, nil
 }

@@ -27,7 +27,9 @@ import (
 
 type retryFingerprintInput struct {
 	Frontend         string
-	MappedWorkspaces map[string]string `json:",omitempty"`
+	MappedWorkspaces map[string]string       `json:",omitempty"`
+	ProjectArtifacts *projectArtifactConfig  `json:",omitempty"`
+	RuntimeVariables *variableSourceIdentity `json:",omitempty"`
 	WorkflowIdentity string
 	SourceDigest     string
 	WorkspaceDigest  string
@@ -89,7 +91,10 @@ func executionFingerprint(
 	workspaceHash string,
 	securityOptions []string,
 	s settings.Settings,
-	mapped ...map[string]string,
+	mapped map[string]string,
+	projectArtifacts *projectArtifactConfig,
+	runtimeVariables *variableSourceIdentity,
+	publicationEndpoint string,
 ) (string, error) {
 	var sourceDigest string
 	if file != "" {
@@ -125,7 +130,9 @@ func executionFingerprint(
 	childGrants = cloneSortedGrants(childGrants)
 	input := retryFingerprintInput{
 		Frontend: frontend, WorkflowIdentity: workflowIdentity,
-		SourceDigest: sourceDigest, WorkspaceDigest: workspaceHash, RunnerDigest: runnerDigest,
+		RuntimeVariables: runtimeVariables,
+		MappedWorkspaces: mapped,
+		SourceDigest:     sourceDigest, WorkspaceDigest: workspaceHash, RunnerDigest: runnerDigest,
 		Sources: sources, Plan: engine.NewPlanSnapshot(plan),
 		ExecutionPlan: executionPlan,
 		Environment:   environment, Predefined: predefined, Inputs: inputs,
@@ -135,8 +142,8 @@ func executionFingerprint(
 		SecretMappings: s.SecretEnv, Shell: shell,
 		SecurityOptions: append([]string(nil), securityOptions...),
 	}
-	if len(mapped) > 0 {
-		input.MappedWorkspaces = mapped[0]
+	if projectArtifacts != nil && mayUseProjectArtifacts(input.Plan) {
+		input.ProjectArtifacts = projectArtifacts
 	}
 	normalizeRunIDs(&input.Plan)
 	input.Settings.Backend = s.Backend
@@ -157,6 +164,9 @@ func executionFingerprint(
 	encoded, err := json.Marshal(input)
 	if err != nil {
 		return "", fmt.Errorf("encode retry validation data: %w", err)
+	}
+	if publicationEndpoint != "" {
+		encoded = bytes.ReplaceAll(encoded, []byte(publicationEndpoint), []byte("nod:local-publication"))
 	}
 	key, err := retryFingerprintKey(store, scope)
 	if err != nil {
@@ -416,8 +426,19 @@ func nestedRunIDs(plan *engine.Plan) []string {
 	return result
 }
 
+func mayUseProjectArtifacts(plan engine.PlanSnapshot) bool {
+	for _, job := range plan.Jobs {
+		if len(job.ProjectArtifacts) != 0 || job.Deferred || job.Child != nil && mayUseProjectArtifacts(*job.Child) {
+			return true
+		}
+	}
+	return false
+}
+
 func normalizeRunIDs(plan *engine.PlanSnapshot) {
 	for i := range plan.Jobs {
+		// This live-control field does not change how a foreground retry runs.
+		plan.Jobs[i].LinkedEnvironmentStop = false
 		for j := range plan.Jobs[i].Upstream {
 			plan.Jobs[i].Upstream[j].RunID = ""
 		}
@@ -508,27 +529,32 @@ func selectRetrySource(
 	if err != nil {
 		return engine.RunSnapshot{}, fmt.Errorf("read retry source run %s: %w", record.ID, err)
 	}
-	if snapshot.Scope != scope || snapshot.Project != project || snapshot.Frontend != frontend ||
-		snapshot.WorkflowIdentity != workflowIdentity {
-		return engine.RunSnapshot{}, errors.New("retry source belongs to a different workspace or workflow")
+	if err := validateRetrySource(snapshot, scope, project, frontend, workflowIdentity, fingerprint); err != nil {
+		return engine.RunSnapshot{}, err
 	}
-	if snapshot.ExecutionFingerprint == "" || snapshot.ExecutionFingerprint != fingerprint {
-		return engine.RunSnapshot{}, errors.New("retry source workflow or execution context changed; start a fresh run")
+	if len(allowSuccessful) > 0 && allowSuccessful[0] {
+		return snapshot, nil
 	}
-	if snapshot.Result == nil {
-		return engine.RunSnapshot{}, errors.New("latest matching run has not completed; wait or use --retry-from RUN-ID to select a completed run")
-	}
-	retryable := false
 	for _, job := range snapshot.Result.Jobs {
 		if job.Status == engine.StatusFailed || job.Status == engine.StatusManual {
-			retryable = true
-			break
+			return snapshot, nil
 		}
 	}
-	if !retryable && !(len(allowSuccessful) > 0 && allowSuccessful[0]) {
-		return engine.RunSnapshot{}, errors.New("retry source has no failed or manual jobs")
+	return engine.RunSnapshot{}, errors.New("retry source has no failed or manual jobs")
+}
+
+func validateRetrySource(snapshot engine.RunSnapshot, scope, project, frontend, workflowIdentity, fingerprint string) error {
+	if snapshot.Scope != scope || snapshot.Project != project || snapshot.Frontend != frontend ||
+		snapshot.WorkflowIdentity != workflowIdentity {
+		return errors.New("retry source belongs to a different workspace or workflow")
 	}
-	return snapshot, nil
+	if snapshot.ExecutionFingerprint == "" || snapshot.ExecutionFingerprint != fingerprint {
+		return errors.New("retry source workflow or execution context changed; start a fresh run")
+	}
+	if snapshot.Result == nil {
+		return errors.New("latest matching run has not completed; wait or use --retry-from RUN-ID to select a completed run")
+	}
+	return nil
 }
 
 // selectRetrySourceWithApprovals additionally permits an explicitly approved

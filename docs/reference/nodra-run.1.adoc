@@ -12,6 +12,12 @@ nodra-run - execute a workflow or selected jobs.
 [source,text]
 ----
 nod run [JOB-NAME...] [OPTIONS]
+nod run --detach [JOB-NAME...] [OPTIONS]
+nod ps [RUN-ID]
+nod cancel RUN-ID
+nod approve RUN-ID JOB
+nod env stop NAME RUN-ID [OPTIONS]
+nod env reap [--wait] [OPTIONS]
 ----
 
 == DESCRIPTION
@@ -23,6 +29,57 @@ The legacy backend uses Podman or Docker for GitLab image jobs and local
 processes otherwise. Explicit runner profiles can select shell or OCI execution
 for either frontend. Local commands and OCI containers run with caller-controlled
 permissions, without sandboxing.
+
+=== Detached runs
+
+`nod run --detach` (`-d`) starts a worker and prints its run ID. The worker
+continues when the launching terminal closes. It uses the same workspace,
+configuration, environment, and retained storage as a foreground run.
+`nod ps` lists active detached run IDs. Add a run ID to see running jobs and
+their attempt IDs, waiting manual jobs, and optional jobs left unplayed.
+Use `nod shell ATTEMPT-ID` to attach to an eligible running job.
+`nod cancel RUN-ID` requests cancellation
+and lets the worker retain the result and logs after cleanup. Use `nod runs`,
+`nod graph RUN-ID`, and `nod log` to inspect retained results and job output.
+
+`nod approve RUN-ID JOB` approves a manual job in the active top-level plan.
+Blocking manual jobs wait once their dependencies resolve. Optional manual
+jobs can be approved while the run has other work. Use `nod graph RUN-ID` to
+read confirmation messages. Use the run's `--approve` flag for child job paths.
+Linked stop jobs use `nod env stop`. Both control commands
+accept an unambiguous run ID prefix.
+If the run uses `--storage-root`, pass the same storage root to the control and
+inspection commands.
+
+=== Environment stop
+
+`nod env stop NAME RUN-ID` runs the stop jobs linked by successful deployments
+of the named environment. An unambiguous run ID prefix is accepted. Use the
+same workflow, workspace contents, and execution settings as the retained run.
+The source plan must include the linked stop jobs. The command approves those
+manual jobs, reuses successful prerequisites and their retained artifacts, and
+preserves allowed failures and optional manual jobs.
+
+For example, `nod env stop review/example a13b72d9` creates a new cleanup run.
+If a stop job fails, pass the cleanup run ID to retry it and reuse the stop jobs
+that already succeeded. Passing the original deployment run ID again requests
+its cleanup anew.
+
+An environment can schedule local cleanup with `auto_stop_in`. A successful
+deployment updates its deadline and linked stop jobs. A successful `prepare`
+or `access` renews the latest deployment's lifetime when the action omits a
+duration. `verify` changes the deadline only when it declares a duration.
+Use `never` to clear a deadline. Automatic cleanup re-resolves the workflow
+and authenticates the original deployment like an explicit stop. It uses the
+retained deployment to reuse eligible prerequisites and artifacts.
+
+A background worker handles deadlines while the host is running. `nod env reap`
+checks durable deadlines for the current workspace after a restart or when
+the worker needs invocation-specific options. `--wait` also waits for future
+deadlines. Supply the original trusted settings and overrides when required.
+If cleanup started and failed, use `nod env stop` to retry it explicitly.
+Automatic cleanup that runs linked stop jobs requires a retained top-level
+deployment with those jobs in the source plan.
 
 === Output and interaction
 
@@ -142,6 +199,34 @@ xref:nodra-graph.1.adoc[NODRA-GRAPH(1)].
 
 == OPTIONS
 
+`--simulate`::
+Exercise the selected job graph, manual approvals, delays, and local file
+transfers using placeholder artifacts, caches, and reports. The simulation
+does not execute job commands, start OCI containers, use real job secrets,
+contact external artifact sources, or deploy environments or Pages. Source
+resolution still follows the workflow's configured source policy. Inspect
+simulation runs by pointing `--storage-root` at the `simulation` directory
+under the usual storage root.
+
+`--vars` _FILE_::
+Load scoped runtime variables from a private YAML file outside all workspaces
+used by the run. Repeat for multiple files, highest precedence first.
+
+`--vars-from` _SOURCE_::
+Load variables from an authorized provider. For GitLab use
+`gitlab:GROUP/PROJECT` with `--vars-token-env NAME`. Use
+`--vars-url ORIGIN` for a different HTTPS instance, repeat
+`--vars-group GROUP` for selected parent groups, and use
+`--vars-instance` with an administrator credential to include instance
+variables. `--protected-ref` explicitly enables protected entries.
+
+`--publish`::
+Start a private loopback emulation of the GitLab release and generic
+packages API for local shell jobs. It supplies `CI_API_V4_URL`,
+`CI_PROJECT_ID`, and a per-run `CI_JOB_TOKEN`. A `release:` job needs
+`curl`, and a release description loaded from a file also needs `realpath`.
+Use `nod publish serve` to read the same workspace's retained data.
+
 === Job selection
 
 include::partials/selection-options.adoc[]
@@ -247,6 +332,16 @@ read-only workspace: normal isolation and workspace-seed behavior remain
 unchanged, and jobs can generate files. It does not require a branch, so a
 clean detached `HEAD` is accepted. It works with either frontend and with
 `--mr`; omission preserves normal working-tree runs.
+
+`--record-project-artifacts`::
+Retain the exact external project files and inherited report variables used
+during this online run. The private records expire after 24 hours. Subsequent
+consumers of the same reference in this invocation share its recorded input.
+
+`--artifact-from` _RUN-ID_::
+Restore project artifacts recorded by a completed run in the same workspace.
+Supply the full run ID. A missing or expired record fails the consuming job.
+Artifact replay needs no remote credential and can be used with `--offline`.
 
 `--supersession-ref` _REF_::
 Override the ref used for local new-commit coordination. Defaults to explicit

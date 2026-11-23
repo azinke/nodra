@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/azinke/nodra/pkg/artifact"
 	"github.com/azinke/nodra/pkg/pathglob"
@@ -79,6 +80,17 @@ type Command struct {
 	Timeout         time.Duration     `json:"timeout_ns,omitempty"`
 	Image           string            `json:"image,omitempty"`
 	ImageEntrypoint []string          `json:"image_entrypoint,omitempty"`
+	ImageOptions    *ImageOptions     `json:"image_options,omitempty"`
+}
+
+// ImageOptions configures container execution independently of the source format.
+type ImageOptions struct {
+	PullPolicy []string `json:"pull_policy,omitempty"`
+	Platform   string   `json:"platform,omitempty"`
+	User       string   `json:"user,omitempty"`
+	// ShellStdin sends the script in a shell command of the form [-e] -c SCRIPT
+	// through stdin, preserving the image entrypoint unless explicitly overridden.
+	ShellStdin bool `json:"shell_stdin,omitempty"`
 }
 
 // Service describes an auxiliary container. Aliases are its effective
@@ -131,6 +143,9 @@ type ArtifactSpec struct {
 	// run only after the producer finished. Their artifacts are restored
 	// before those of Producers.
 	Upstream []UpstreamProducer `json:"upstream,omitempty"`
+	// Projects names artifact inputs supplied by a project artifact restorer.
+	// They do not add ordering dependencies to the workflow.
+	Projects []ProjectArtifact `json:"projects,omitempty"`
 }
 
 // UpstreamProducer names a job of an ancestor run whose artifacts a job
@@ -179,6 +194,11 @@ func BindWorkspace(command Command, root string) Command {
 	for index, arg := range command.ImageEntrypoint {
 		command.ImageEntrypoint[index] = bind(arg)
 	}
+	if command.ImageOptions != nil {
+		options := *command.ImageOptions
+		options.PullPolicy = append([]string(nil), options.PullPolicy...)
+		command.ImageOptions = &options
+	}
 	if command.Env != nil {
 		env := make(map[string]string, len(command.Env))
 		for name, value := range command.Env {
@@ -190,34 +210,40 @@ func BindWorkspace(command Command, root string) Command {
 }
 
 type Job struct {
-	Tags                  []string      `json:"tags,omitempty"`
-	Steps                 []Step        `json:"steps,omitempty"`
-	Trigger               *Trigger      `json:"trigger,omitempty"`
-	Environment           *Environment  `json:"environment,omitempty"`
-	Pages                 *Pages        `json:"pages,omitempty"`
-	Coverage              string        `json:"coverage,omitempty"`
-	Hooks                 *Hooks        `json:"hooks,omitempty"`
-	Requirements          []string      `json:"requirements,omitempty"`
-	ID                    string        `json:"id"`
-	Description           string        `json:"description,omitempty"`
-	Action                Command       `json:"command"`
-	Group                 *Group        `json:"group,omitempty"`
-	Dependencies          []Dependency  `json:"dependencies,omitempty"`
-	AllowFailure          bool          `json:"allow_failure,omitempty"`
-	AllowFailureExitCodes []int         `json:"allow_failure_exit_codes,omitempty"`
-	Manual                bool          `json:"manual,omitempty"`
-	Retries               int           `json:"retries,omitempty"`
-	RetryPolicy           *RetryPolicy  `json:"retry_policy,omitempty"`
-	Delay                 time.Duration `json:"delay_ns,omitempty"`
-	ManualConfirmation    string        `json:"manual_confirmation,omitempty"`
-	ResourceGroup         string        `json:"resource_group,omitempty"`
-	Interruptible         bool          `json:"interruptible,omitempty"`
+	Tags                  []string        `json:"tags,omitempty"`
+	Steps                 []Step          `json:"steps,omitempty"`
+	Trigger               *Trigger        `json:"trigger,omitempty"`
+	PipelineStatus        *PipelineStatus `json:"pipeline_status,omitempty"`
+	Environment           *Environment    `json:"environment,omitempty"`
+	Pages                 *Pages          `json:"pages,omitempty"`
+	Coverage              string          `json:"coverage,omitempty"`
+	Hooks                 *Hooks          `json:"hooks,omitempty"`
+	Requirements          []string        `json:"requirements,omitempty"`
+	ID                    string          `json:"id"`
+	Description           string          `json:"description,omitempty"`
+	Action                Command         `json:"command"`
+	Group                 *Group          `json:"group,omitempty"`
+	Dependencies          []Dependency    `json:"dependencies,omitempty"`
+	AllowFailure          bool            `json:"allow_failure,omitempty"`
+	AllowFailureExitCodes []int           `json:"allow_failure_exit_codes,omitempty"`
+	Manual                bool            `json:"manual,omitempty"`
+	Retries               int             `json:"retries,omitempty"`
+	RetryPolicy           *RetryPolicy    `json:"retry_policy,omitempty"`
+	Delay                 time.Duration   `json:"delay_ns,omitempty"`
+	ManualConfirmation    string          `json:"manual_confirmation,omitempty"`
+	ResourceGroup         string          `json:"resource_group,omitempty"`
+	Interruptible         bool            `json:"interruptible,omitempty"`
 	// Secrets maps logical binding names to destination environment variable names.
 	Secrets     map[string]string `json:"secrets,omitempty"`
 	SecretFiles []string          `json:"secret_files,omitempty"`
 	Artifacts   *ArtifactSpec     `json:"artifacts,omitempty"`
 	Caches      []CacheSpec       `json:"caches,omitempty"`
 	Services    []Service         `json:"services,omitempty"`
+}
+
+// PipelineStatus reads the latest pipeline on a project’s default branch.
+type PipelineStatus struct {
+	Project string `json:"project"`
 }
 
 type Step struct {
@@ -251,11 +277,13 @@ func ValidRunID(id string) bool {
 }
 
 type Environment struct {
-	Name       string        `json:"name"`
-	URL        string        `json:"url,omitempty"`
-	Action     string        `json:"action,omitempty"`
-	OnStop     string        `json:"on_stop,omitempty"`
-	AutoStopIn time.Duration `json:"auto_stop_in_ns,omitempty"`
+	Name             string        `json:"name"`
+	URL              string        `json:"url,omitempty"`
+	Action           string        `json:"action,omitempty"`
+	OnStop           string        `json:"on_stop,omitempty"`
+	AutoStopIn       time.Duration `json:"auto_stop_in_ns,omitempty"`
+	AutoStopDisabled bool          `json:"auto_stop_disabled,omitempty"`
+	DeploymentTier   string        `json:"deployment_tier,omitempty"`
 }
 
 type Hooks struct {
@@ -408,7 +436,7 @@ func validateJobs(jobs []Job) []Diagnostic {
 			continue
 		}
 		byID[job.ID] = job
-		if strings.TrimSpace(job.Action.Path) == "" && len(job.Steps) == 0 && job.Trigger == nil {
+		if strings.TrimSpace(job.Action.Path) == "" && len(job.Steps) == 0 && job.Trigger == nil && job.PipelineStatus == nil {
 			diagnostics = append(diagnostics, diagnostic("workflow.command.path.empty", "command path must not be empty", job.ID))
 		}
 		diagnostics = append(diagnostics, validateExtensions(job)...)
@@ -493,6 +521,9 @@ func validateJobs(jobs []Job) []Diagnostic {
 			if err := validateUpstream(spec.Upstream, len(spec.Producers)); err != nil {
 				diagnostics = append(diagnostics, diagnostic("workflow.artifact.upstream", err.Error(), job.ID))
 			}
+			if err := validateProjectArtifacts(job); err != nil {
+				diagnostics = append(diagnostics, diagnostic("workflow.artifact.project", err.Error(), job.ID))
+			}
 		}
 		diagnostics = append(diagnostics, validateCaches(job)...)
 		diagnostics = append(diagnostics, validateServices(job)...)
@@ -532,6 +563,17 @@ func validateJobs(jobs []Job) []Diagnostic {
 	}
 
 	for _, job := range jobs {
+		if env := job.Environment; env != nil && env.OnStop != "" {
+			stop, exists := byID[env.OnStop]
+			switch {
+			case env.Action != "" && env.Action != "start":
+				diagnostics = append(diagnostics, diagnostic("workflow.environment.stop", "on_stop requires a start environment action", job.ID))
+			case !exists:
+				diagnostics = append(diagnostics, diagnostic("workflow.environment.stop", fmt.Sprintf("environment stop job %q is missing from the workflow", env.OnStop), job.ID))
+			case stop.Environment == nil || stop.Environment.Action != "stop" || stop.Environment.Name != env.Name:
+				diagnostics = append(diagnostics, diagnostic("workflow.environment.stop", fmt.Sprintf("environment stop job %q must stop the same environment", env.OnStop), job.ID))
+			}
+		}
 		seenDependencies := make(map[string]struct{}, len(job.Dependencies))
 		for _, dependency := range job.Dependencies {
 			if _, duplicate := seenDependencies[dependency.JobID]; duplicate {
@@ -837,6 +879,10 @@ func cloneJobGraph(job Job, seen map[*Workflow]*Workflow) Job {
 		pages := *job.Pages
 		job.Pages = &pages
 	}
+	if job.PipelineStatus != nil {
+		status := *job.PipelineStatus
+		job.PipelineStatus = &status
+	}
 	if job.Trigger != nil {
 		trigger := *job.Trigger
 		if trigger.Source != nil {
@@ -874,6 +920,7 @@ func cloneJobGraph(job Job, seen map[*Workflow]*Workflow) Job {
 		spec.DotenvProtected = append([]string(nil), spec.DotenvProtected...)
 		spec.Producers = append([]string(nil), spec.Producers...)
 		spec.Upstream = append([]UpstreamProducer(nil), spec.Upstream...)
+		spec.Projects = append([]ProjectArtifact(nil), spec.Projects...)
 		job.Artifacts = &spec
 	}
 
@@ -988,6 +1035,19 @@ func validateExtensions(job Job) []Diagnostic {
 			checkCommand(command)
 		}
 	}
+	if status := job.PipelineStatus; status != nil {
+		if strings.TrimSpace(status.Project) != status.Project || status.Project == "" || len(status.Project) > 1024 ||
+			strings.ContainsAny(status.Project, "\x00\r\n\t") {
+			invalid("pipeline status requires a bounded non-empty project identifier")
+		}
+		if job.Trigger != nil || job.Action.Path != "" || len(job.Steps) > 0 || len(job.Tags) > 0 ||
+			len(job.Secrets) > 0 || len(job.SecretFiles) > 0 || job.Artifacts != nil || len(job.Caches) > 0 || len(job.Services) > 0 ||
+			job.Hooks != nil || job.Environment != nil || job.Pages != nil || job.Coverage != "" ||
+			len(job.Action.Args) > 0 || len(job.Action.Env) > 0 || job.Action.Image != "" || len(job.Action.ImageEntrypoint) > 0 ||
+			job.Action.ImageOptions != nil || job.Action.Dir != "" {
+			invalid("pipeline status jobs cannot execute a command or trigger, or own runner tags, secrets, files, services, hooks, environments, Pages, or coverage")
+		}
+	}
 	if job.Trigger != nil {
 		if (job.Trigger.Workflow == nil) == (job.Trigger.Source == nil) {
 			invalid("trigger requires exactly one embedded workflow or deferred source")
@@ -1005,7 +1065,8 @@ func validateExtensions(job Job) []Diagnostic {
 		}
 		if len(job.Tags) > 0 || len(job.Secrets) > 0 || len(job.SecretFiles) > 0 || job.Artifacts != nil || len(job.Caches) > 0 || len(job.Services) > 0 ||
 			job.Hooks != nil || job.Environment != nil || job.Pages != nil || job.Coverage != "" ||
-			len(job.Action.Args) > 0 || len(job.Action.Env) > 0 || job.Action.Image != "" || len(job.Action.ImageEntrypoint) > 0 || job.Action.Dir != "" {
+			len(job.Action.Args) > 0 || len(job.Action.Env) > 0 || job.Action.Image != "" || len(job.Action.ImageEntrypoint) > 0 ||
+			job.Action.ImageOptions != nil || job.Action.Dir != "" {
 			invalid("trigger jobs cannot own runner tags, secrets, artifacts, caches, services, hooks, environments, Pages, coverage, or command arguments/environment/image/directory; declare these on child jobs")
 		}
 		switch job.Trigger.Strategy {
@@ -1033,10 +1094,17 @@ func validateExtensions(job Job) []Diagnostic {
 		if strings.TrimSpace(env.Name) == "" || strings.ContainsAny(env.Name+env.URL+env.OnStop, "\x00") || env.AutoStopIn < 0 {
 			invalid("environment requires a name, NUL-free metadata and nonnegative auto-stop duration")
 		}
+		if env.AutoStopDisabled && env.AutoStopIn > 0 || env.Action == "stop" && (env.AutoStopDisabled || env.AutoStopIn > 0) {
+			invalid("environment stop settings conflict with the action or duration")
+		}
 		switch env.Action {
 		case "", "start", "prepare", "stop", "verify", "access":
 		default:
 			invalid("unknown environment action")
+		}
+		if tier := env.DeploymentTier; tier != "" && (len(tier) > 255 || strings.TrimSpace(tier) == "" ||
+			!utf8.ValidString(tier) || strings.ContainsFunc(tier, unicode.IsControl)) {
+			invalid("environment deployment tier must be nonblank UTF-8 text of at most 255 bytes without control characters")
 		}
 	}
 	if pages := job.Pages; pages != nil {

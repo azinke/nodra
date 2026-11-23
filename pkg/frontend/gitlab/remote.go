@@ -27,7 +27,9 @@ type OfflineSourceResolver interface {
 
 type SourceRequest struct {
 	URL, Host, Project, Ref, File, Template string
-	Offline                                 bool
+	// Component names the CI/CD component when File is a component template.
+	Component string
+	Offline   bool
 }
 
 // RepositoryContext keeps nested local includes at the same immutable revision.
@@ -40,11 +42,14 @@ type ResolvedSource struct {
 	Data       []byte
 	Digest     string
 	Repository *RepositoryContext
+	// ComponentVersion is the resolved Catalog release, when applicable.
+	ComponentVersion string
 }
 
 type sourceContext struct {
 	repository *RepositoryContext
 	remote     bool
+	template   bool
 }
 
 type remoteTransportError struct{ err error }
@@ -149,11 +154,47 @@ func (loader *sourceLoader) loadInclude(value any) (map[string]any, error) {
 		}
 		return merged, nil
 	}
+	request, files, err := loader.includeSourceRequest(kind, text, entry)
+	if err != nil {
+		return nil, err
+	}
+	merged := make(map[string]any)
+	for _, file := range files {
+		request.File = file
+		source, err := loader.resolveSource(request)
+		if kind == "component" && errors.Is(err, ErrSourceNotFound) {
+			request.File = strings.TrimSuffix(file, ".yml") + "/template.yml"
+			source, err = loader.resolveSource(request)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("include:%s: %w", kind, err)
+		}
+		var component *componentContext
+		if kind == "component" {
+			component = &componentContext{
+				name: request.Component, reference: request.Ref, version: source.ComponentVersion,
+			}
+			if source.Repository != nil {
+				component.sha = source.Repository.Ref
+			}
+		}
+		origin := sourceContext{repository: source.Repository, remote: true, template: kind == "template"}
+		child, err := loader.loadSource(source.Identity, source.Data, inputs, origin, component)
+		if err != nil {
+			return nil, err
+		}
+		deepMerge(merged, child)
+	}
+	return merged, nil
+}
+
+func (loader *sourceLoader) includeSourceRequest(kind, text string, entry map[string]any) (SourceRequest, []string, error) {
 	request := SourceRequest{}
+	var ok bool
 	switch kind {
 	case "local":
 		if loader.repository == nil {
-			return nil, errors.New("include:local in a remote URL has no repository context")
+			return request, nil, errors.New("include:local in a remote URL has no repository context")
 		}
 		request.Host, request.Project, request.Ref = loader.repository.Host, loader.repository.Project, loader.repository.Ref
 		request.File = text
@@ -167,7 +208,7 @@ func (loader *sourceLoader) loadInclude(value any) (map[string]any, error) {
 		if ref, exists := entry["ref"]; exists {
 			request.Ref, ok = ref.(string)
 			if !ok || request.Ref == "" {
-				return nil, errors.New("include:ref must be a non-empty string")
+				return request, nil, errors.New("include:ref must be a non-empty string")
 			}
 		}
 	case "template":
@@ -176,16 +217,21 @@ func (loader *sourceLoader) loadInclude(value any) (map[string]any, error) {
 			request.Host = loader.repository.Host
 		}
 	case "component":
-		address, ref, found := strings.Cut(text, "@")
+		expanded, err := expandStringBounded(text, loader.variables)
+		if err != nil {
+			return request, nil, err
+		}
+		address, ref, found := strings.Cut(expanded, "@")
 		parts := strings.Split(address, "/")
 		if !found || ref == "" || len(parts) < 4 || strings.Contains(ref, "@") {
-			return nil, errors.New("include:component requires host/project/component@ref")
+			return request, nil, errors.New("include:component requires host/project/component@ref")
 		}
 		request.Host, request.Project, request.Ref = parts[0], strings.Join(parts[1:len(parts)-1], "/"), ref
 		name := parts[len(parts)-1]
 		if name == "" || name == "." || name == ".." {
-			return nil, errors.New("invalid component name")
+			return request, nil, errors.New("invalid component name")
 		}
+		request.Component = name
 		request.File = "templates/" + name + ".yml"
 	}
 	files := []string{request.File}
@@ -198,35 +244,18 @@ func (loader *sourceLoader) loadInclude(value any) (map[string]any, error) {
 			for _, item := range raw {
 				file, ok := item.(string)
 				if !ok {
-					return nil, errors.New("include:file entries must be strings")
+					return request, nil, errors.New("include:file entries must be strings")
 				}
 				files = append(files, file)
 			}
 		default:
-			return nil, errors.New("include:project requires file string or list")
+			return request, nil, errors.New("include:project requires file string or list")
 		}
 		if len(files) == 0 {
-			return nil, errors.New("include:file must not be empty")
+			return request, nil, errors.New("include:file must not be empty")
 		}
 	}
-	merged := make(map[string]any)
-	for _, file := range files {
-		request.File = file
-		source, err := loader.resolveSource(request)
-		if kind == "component" && errors.Is(err, ErrSourceNotFound) {
-			request.File = strings.TrimSuffix(file, ".yml") + "/template.yml"
-			source, err = loader.resolveSource(request)
-		}
-		if err != nil {
-			return nil, fmt.Errorf("include:%s: %w", kind, err)
-		}
-		child, err := loader.loadData(source.Identity, source.Data, inputs, source.Repository, true)
-		if err != nil {
-			return nil, err
-		}
-		deepMerge(merged, child)
-	}
-	return merged, nil
+	return request, files, nil
 }
 
 func (loader *sourceLoader) resolveSource(request SourceRequest) (ResolvedSource, error) {

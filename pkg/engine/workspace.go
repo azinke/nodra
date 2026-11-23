@@ -64,6 +64,21 @@ type FileStore interface {
 	SaveCache(ctx context.Context, spec workflow.CacheSpec, root string) error
 }
 
+// ProjectArtifactRestorer supplies artifact archives for explicitly configured
+// projects. Implementations must be safe for concurrent use and keep writes
+// inside the attempt workspace passed as root.
+type ProjectArtifactRestorer interface {
+	RestoreProjectArtifacts(ctx context.Context, source workflow.ProjectArtifact, root string) error
+}
+
+// ProjectArtifactVariablesRestorer optionally supplies dotenv variables along
+// with the restored files. It may restore reports even when the source has no
+// archive. The engine applies these variables only to the consuming job.
+type ProjectArtifactVariablesRestorer interface {
+	ProjectArtifactRestorer
+	RestoreProjectArtifactsWithVariables(ctx context.Context, source workflow.ProjectArtifact, root string) (map[string]string, error)
+}
+
 // PagesPublisher is an optional FileStore capability. It deploys the Pages
 // site of a succeeded attempt from the artifacts that attempt published,
 // replacing the previous deployment with the same path prefix.

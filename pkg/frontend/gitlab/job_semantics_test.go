@@ -113,7 +113,7 @@ func TestLowerCommandExposesJobStatusToAfterScript(t *testing.T) {
 
 func TestImageNameBoundsVariableExpansion(t *testing.T) {
 	image := strings.Repeat("x", MaxSourceBytes+1)
-	if _, _, err := imageValue("$IMAGE", map[string]string{"IMAGE": image}); err == nil {
+	if _, err := imageValue("$IMAGE", map[string]string{"IMAGE": image}); err == nil {
 		t.Fatal("image variable expansion exceeded the configured size bound")
 	}
 }
@@ -121,14 +121,14 @@ func TestImageNameBoundsVariableExpansion(t *testing.T) {
 func TestImageNameRejectsEmptyExpansion(t *testing.T) {
 	for _, value := range []any{"$IMAGE", map[string]any{"name": "$IMAGE"}} {
 		for _, replacement := range []string{"", "  "} {
-			if _, _, err := imageValue(value, map[string]string{"IMAGE": replacement}); err == nil {
+			if _, err := imageValue(value, map[string]string{"IMAGE": replacement}); err == nil {
 				t.Fatal("an empty expanded image must not select local execution")
 			}
-			if _, _, err := imageValue("$MISSING", nil); err == nil {
+			if _, err := imageValue("$MISSING", nil); err == nil {
 				t.Fatal("an unresolved image must not select local execution")
 			}
-			if got, _, err := imageValue("registry/$MISSING:tag", nil); err != nil || got != "registry/:tag" {
-				t.Fatalf("image with undefined variable = %q, %v", got, err)
+			if got, err := imageValue("registry/$MISSING:tag", nil); err != nil || got.Image != "registry/:tag" {
+				t.Fatalf("image with undefined variable = %q, %v", got.Image, err)
 			}
 		}
 	}
@@ -153,14 +153,36 @@ func TestImageEntrypointParsing(t *testing.T) {
 		{name: "unknown option", value: map[string]any{"name": "alpine", "entrypoint": []any{""}, "docker": "x"}, wantErr: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			name, entrypoint, err := imageValue(test.value, map[string]string{"LITERAL": "expanded"})
+			command, err := imageValue(test.value, map[string]string{"LITERAL": "expanded"})
 			if (err != nil) != test.wantErr {
 				t.Fatalf("error = %v, wantErr %t", err, test.wantErr)
 			}
-			if !test.wantErr && (name != "alpine" || !reflect.DeepEqual(entrypoint, test.entrypoint)) {
-				t.Fatalf("image = %q, entrypoint = %#v", name, entrypoint)
+			if !test.wantErr && (command.Image != "alpine" || !reflect.DeepEqual(command.ImageEntrypoint, test.entrypoint)) {
+				t.Fatalf("image = %q, entrypoint = %#v", command.Image, command.ImageEntrypoint)
 			}
 		})
+	}
+}
+
+func TestImageDockerOptionsAndOrderedPullPolicy(t *testing.T) {
+	command, err := imageValue(map[string]any{
+		"name": "alpine:$TAG", "pull_policy": []any{"always", "if-not-present", "never"},
+		"docker": map[string]any{"platform": "$ARCH/v8", "user": "$UID:$GID"},
+	}, map[string]string{"TAG": "3", "ARCH": "arm64", "UID": "1000", "GID": "1001"})
+	if err != nil || command.Image != "alpine:3" || command.ImageOptions == nil {
+		t.Fatalf("image = %+v, %v", command, err)
+	}
+	options := command.ImageOptions
+	if options.Platform != "arm64/v8" || options.User != "1000:1001" || !options.ShellStdin ||
+		!reflect.DeepEqual(options.PullPolicy, []string{"always", "if-not-present", "never"}) {
+		t.Fatalf("options = %+v", options)
+	}
+	for key, value := range map[string]any{
+		"pull_policy": "if-needed", "docker": map[string]any{"platform": 42}, "kubernetes": map[string]any{"user": "1000"},
+	} {
+		if _, err := imageValue(map[string]any{"name": "alpine", key: value}, nil); err == nil {
+			t.Errorf("accepted invalid option %s", key)
+		}
 	}
 }
 

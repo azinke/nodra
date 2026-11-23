@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 
 	"github.com/azinke/nodra/pkg/artifact"
 	"github.com/azinke/nodra/pkg/workflow"
@@ -15,10 +16,11 @@ import (
 // decides ordering, conditions and failure classification; the FileStore
 // only moves files.
 type fileTransfer struct {
-	sources    SourcePreparer
-	workspaces WorkspaceProvider
-	files      FileStore
-	pages      bool
+	sources          SourcePreparer
+	workspaces       WorkspaceProvider
+	files            FileStore
+	projectArtifacts ProjectArtifactRestorer
+	pages            bool
 }
 
 func transfersFiles(job workflow.Job) bool {
@@ -30,6 +32,9 @@ func transfersFiles(job workflow.Job) bool {
 
 // check rejects jobs whose artifacts, caches or Pages cannot be honored.
 func (transfer *fileTransfer) check(job workflow.Job) (workflow.Diagnostic, bool) {
+	if item, ok := transfer.checkProjectArtifacts(job); ok {
+		return item, true
+	}
 	if job.Trigger != nil && job.Trigger.Source != nil {
 		if _, ok := transfer.files.(ArtifactReader); !ok {
 			return errorDiagnostic("run.trigger.files", "deferred child workflows require an artifact-reading file store", job.ID), true
@@ -42,6 +47,19 @@ func (transfer *fileTransfer) check(job workflow.Job) (workflow.Diagnostic, bool
 		if _, ok := transfer.files.(PagesPublisher); !ok {
 			return errorDiagnostic("run.pages.store", "Pages deployment requires a file store that publishes Pages", job.ID), true
 		}
+	}
+	return workflow.Diagnostic{}, false
+}
+
+func (transfer *fileTransfer) checkProjectArtifacts(job workflow.Job) (workflow.Diagnostic, bool) {
+	if job.Artifacts == nil || len(job.Artifacts.Projects) == 0 {
+		return workflow.Diagnostic{}, false
+	}
+	if transfer.workspaces == nil {
+		return errorDiagnostic("plan.artifact.project.isolation", "project artifacts require isolated workspaces", job.ID), true
+	}
+	if transfer.projectArtifacts == nil {
+		return errorDiagnostic("plan.artifact.project.provider", "project artifacts require a configured restorer", job.ID), true
 	}
 	return workflow.Diagnostic{}, false
 }
@@ -233,27 +251,56 @@ func (transfer *fileTransfer) run(ctx context.Context, backend Backend, invocati
 
 func (transfer *fileTransfer) prepareInputs(ctx context.Context, invocation *JobInvocation, producers []JobIdentity, root string, run *attemptRun) error {
 	transfer.restoreCaches(ctx, invocation.Job, root, run)
+	spec := invocation.Job.Artifacts
+	var inherited map[string]string
+	if spec != nil && len(spec.Projects) > 0 {
+		withVariables, supported := transfer.projectArtifacts.(ProjectArtifactVariablesRestorer)
+		for _, source := range spec.Projects {
+			var err error
+			if supported {
+				var variables map[string]string
+				variables, err = withVariables.RestoreProjectArtifactsWithVariables(ctx, source, root)
+				if len(variables) > 0 {
+					if inherited == nil {
+						inherited = make(map[string]string, len(variables))
+					}
+					maps.Copy(inherited, variables)
+				}
+			} else {
+				err = transfer.projectArtifacts.RestoreProjectArtifacts(ctx, source, root)
+			}
+			if err != nil {
+				return fmt.Errorf("restore project artifact %q of %q on ref %q: %w", source.JobID, source.Project, source.Ref, err)
+			}
+		}
+	}
 	if err := transfer.materialize(ctx, producers, root); err != nil {
 		return err
 	}
-	if invocation.Job.Artifacts == nil {
+	if spec == nil {
 		return nil
 	}
-	return applyDotenv(ctx, root, invocation.Job.Artifacts.DotenvInputs,
-		invocation.Job.Artifacts.DotenvProtected, &invocation.Job.Action.Env)
+	return applyDotenv(ctx, root, spec.DotenvInputs, spec.DotenvProtected, inherited, &invocation.Job.Action.Env)
 }
 
-func applyDotenv(ctx context.Context, root string, patterns, protected []string, environment *map[string]string) error {
-	if len(patterns) == 0 {
+func applyDotenv(ctx context.Context, root string, patterns, protected []string, variables map[string]string, environment *map[string]string) error {
+	if len(patterns) > 0 {
+		local, err := artifact.ReadDotenvReports(ctx, root, patterns)
+		if err != nil {
+			return err
+		}
+		if variables == nil {
+			variables = local
+		} else {
+			maps.Copy(variables, local)
+		}
+	}
+	if len(variables) == 0 {
 		return nil
 	}
 	protectedNames := make(map[string]bool, len(protected))
 	for _, name := range protected {
 		protectedNames[name] = true
-	}
-	variables, err := artifact.ReadDotenvReports(ctx, root, patterns)
-	if err != nil {
-		return err
 	}
 	if *environment == nil {
 		*environment = make(map[string]string)
@@ -302,7 +349,7 @@ func (transfer *fileTransfer) publish(ctx context.Context, identity JobIdentity,
 	if spec == nil {
 		return false, nil
 	}
-	includePaths := conditionMatches(spec.When, condition)
+	includePaths := len(spec.Paths) > 0 && conditionMatches(spec.When, condition)
 	if !includePaths && len(spec.DotenvReports) == 0 && len(spec.Reports) == 0 {
 		return false, nil
 	}

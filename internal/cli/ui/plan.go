@@ -30,6 +30,16 @@ func (text *textFields) command(label string, command workflow.Command) {
 	if len(command.ImageEntrypoint) > 0 {
 		text.list("Image entrypoint", command.ImageEntrypoint)
 	}
+	if options := command.ImageOptions; options != nil {
+		text.optional("Image platform", options.Platform)
+		text.optional("Image user", options.User)
+		if len(options.PullPolicy) > 0 {
+			text.list("Image pull policy", options.PullPolicy)
+		}
+		if options.ShellStdin {
+			text.field("Image script input", "stdin")
+		}
+	}
 	text.indent = indent
 }
 
@@ -45,7 +55,14 @@ func (text *textFields) job(job workflow.Job) {
 	if len(job.Requirements) > 0 {
 		text.list("Requirements", job.Requirements)
 	}
-	text.command("Command", job.Action)
+	if status := job.PipelineStatus; status != nil {
+		text.field("Upstream pipeline project", status.Project)
+		if job.Action.Timeout != 0 {
+			text.field("Timeout", job.Action.Timeout)
+		}
+	} else {
+		text.command("Command", job.Action)
+	}
 	indent := text.indent
 	for index, step := range job.Steps {
 		text.field("Step", index+1)
@@ -105,6 +122,7 @@ func (text *textFields) job(job workflow.Job) {
 		text.indent = indent + "  "
 		text.optional("URL", job.Environment.URL)
 		text.optional("Action", job.Environment.Action)
+		text.optional("Deployment tier", job.Environment.DeploymentTier)
 		text.optional("On stop", job.Environment.OnStop)
 		if job.Environment.AutoStopIn != 0 {
 			text.field("Auto stop in", job.Environment.AutoStopIn)
@@ -135,6 +153,11 @@ func (text *textFields) job(job workflow.Job) {
 			text.field("Upstream run", upstream.RunID)
 			text.field("Upstream job", upstream.JobID)
 			text.field("Optional", upstream.Optional)
+		}
+		for _, source := range spec.Projects {
+			text.field("Artifact project", source.Project)
+			text.field("Artifact ref", source.Ref)
+			text.field("Artifact job", source.JobID)
 		}
 		text.indent = indent
 	}

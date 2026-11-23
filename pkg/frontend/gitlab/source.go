@@ -33,25 +33,27 @@ func invalidConfig(err error) error {
 }
 
 type sourceLoader struct {
-	ctx        context.Context
-	root       string
-	rootFS     *os.Root
-	variables  map[string]string
-	invocation engine.InvocationContext
-	bytesRead  int64
-	filesRead  int
-	stack      map[string]bool
-	sources    map[string]engine.Source
-	origins    map[string]sourceMark
-	sourceTree *sourceTree
-	capture    *[]markedSource
-	index      *repositoryIndex
-	globChecks pathglob.Budget
-	resolver   SourceResolver
-	repository *RepositoryContext
-	remote     bool
-	contexts   map[string]sourceContext
-	offline    bool
+	ctx             context.Context
+	root            string
+	rootFS          *os.Root
+	variables       map[string]string
+	invocation      engine.InvocationContext
+	bytesRead       int64
+	filesRead       int
+	stack           map[string]bool
+	sources         map[string]engine.Source
+	origins         map[string]sourceMark
+	sourceTree      *sourceTree
+	capture         *[]markedSource
+	index           *repositoryIndex
+	ruleTrees       map[RepositoryContext]*repositoryIndex
+	ruleTreeLookups int
+	globChecks      pathglob.Budget
+	resolver        SourceResolver
+	repository      *RepositoryContext
+	remote          bool
+	contexts        map[string]sourceContext
+	offline         bool
 }
 
 type sourceMark struct {
@@ -95,85 +97,120 @@ func withSource(err error, file string, node *yaml.Node) error {
 }
 
 func (loader *sourceLoader) load(path string, providedInputs map[string]any) (map[string]any, error) {
-	if err := loader.ctx.Err(); err != nil {
+	resolved, data, err := loader.readLocalSource(path)
+	if err != nil {
 		return nil, err
+	}
+	return loader.loadData(resolved, data, providedInputs, nil, false)
+}
+
+func (loader *sourceLoader) readLocalSource(path string) (string, []byte, error) {
+	if err := loader.ctx.Err(); err != nil {
+		return "", nil, err
 	}
 	path, err := filepath.Abs(path)
 	if err != nil {
-		return nil, fmt.Errorf("resolve included workflow: %w", err)
+		return "", nil, fmt.Errorf("resolve included workflow: %w", err)
 	}
 	path, err = filepath.EvalSymlinks(path)
 	if err != nil {
-		return nil, fmt.Errorf("resolve GitLab CI source: %w", err)
+		return "", nil, fmt.Errorf("resolve GitLab CI source: %w", err)
 	}
 	if !within(loader.root, path) {
-		return nil, invalidConfig(fmt.Errorf("GitLab CI source %q escapes the workspace", path))
+		return "", nil, invalidConfig(fmt.Errorf("GitLab CI source %q escapes the workspace", path))
 	}
 	relativePath, err := filepath.Rel(loader.root, path)
 	if err != nil {
-		return nil, invalidConfig(fmt.Errorf("GitLab CI source %q escapes the workspace", path))
+		return "", nil, invalidConfig(fmt.Errorf("GitLab CI source %q escapes the workspace", path))
 	}
 	if loader.stack[path] {
-		return nil, invalidConfig(fmt.Errorf("GitLab include cycle at %q", path))
+		return "", nil, invalidConfig(fmt.Errorf("GitLab include cycle at %q", path))
 	}
 	if loader.filesRead >= maxIncludeFiles {
-		return nil, invalidConfig(fmt.Errorf("GitLab configuration exceeds %d source files", maxIncludeFiles))
+		return "", nil, invalidConfig(fmt.Errorf("GitLab configuration exceeds %d source files", maxIncludeFiles))
 	}
 	info, err := loader.rootFS.Stat(relativePath)
 	if err != nil {
-		return nil, fmt.Errorf("inspect GitLab CI source %q: %w", path, err)
+		return "", nil, fmt.Errorf("inspect GitLab CI source %q: %w", path, err)
 	}
 	if !info.Mode().IsRegular() {
-		return nil, invalidConfig(fmt.Errorf("GitLab CI source %q must be a regular file", path))
+		return "", nil, invalidConfig(fmt.Errorf("GitLab CI source %q must be a regular file", path))
 	}
 	if info.Size() > MaxSourceBytes || loader.bytesRead+info.Size() > MaxSourceBytes {
-		return nil, invalidConfig(errors.New("GitLab configuration exceeds 8 MiB"))
+		return "", nil, invalidConfig(errors.New("GitLab configuration exceeds 8 MiB"))
 	}
 	file, err := loader.rootFS.Open(relativePath)
 	if err != nil {
-		return nil, fmt.Errorf("open GitLab CI source %q: %w", path, err)
+		return "", nil, fmt.Errorf("open GitLab CI source %q: %w", path, err)
 	}
 	remaining := int64(MaxSourceBytes) - loader.bytesRead
 	data, readErr := io.ReadAll(io.LimitReader(file, remaining+1))
 	closeErr := file.Close()
 	if err := errors.Join(readErr, closeErr); err != nil {
-		return nil, fmt.Errorf("read GitLab CI source %q: %w", path, err)
+		return "", nil, fmt.Errorf("read GitLab CI source %q: %w", path, err)
 	}
 	if int64(len(data)) > remaining {
-		return nil, invalidConfig(errors.New("GitLab configuration exceeds 8 MiB"))
+		return "", nil, invalidConfig(errors.New("GitLab configuration exceeds 8 MiB"))
 	}
-	return loader.loadData(path, data, providedInputs, nil, false)
+	return path, data, nil
 }
 
-func (loader *sourceLoader) loadData(path string, data []byte, providedInputs map[string]any, repository *RepositoryContext, remote bool) (map[string]any, error) {
+func (loader *sourceLoader) addSource(path string, data []byte) error {
 	if err := loader.ctx.Err(); err != nil {
-		return nil, err
+		return err
 	}
 	if loader.stack[path] {
-		return nil, invalidConfig(fmt.Errorf("GitLab include cycle at %q", path))
+		return invalidConfig(fmt.Errorf("GitLab include cycle at %q", path))
 	}
 	if loader.filesRead >= maxIncludeFiles {
-		return nil, invalidConfig(fmt.Errorf("GitLab configuration exceeds %d source files", maxIncludeFiles))
+		return invalidConfig(fmt.Errorf("GitLab configuration exceeds %d source files", maxIncludeFiles))
 	}
 	if int64(len(data)) > int64(MaxSourceBytes)-loader.bytesRead {
-		return nil, invalidConfig(errors.New("GitLab configuration exceeds 8 MiB"))
+		return invalidConfig(errors.New("GitLab configuration exceeds 8 MiB"))
 	}
 	loader.bytesRead += int64(len(data))
 	loader.filesRead++
 	sum := sha256.Sum256(data)
 	loader.sources[path] = engine.Source{Identity: path, Digest: hex.EncodeToString(sum[:])}
+	return nil
+}
+
+func (loader *sourceLoader) loadData(path string, data []byte, providedInputs map[string]any, repository *RepositoryContext, remote bool) (map[string]any, error) {
+	return loader.loadSource(path, data, providedInputs, sourceContext{repository: repository, remote: remote}, nil)
+}
+
+func (loader *sourceLoader) loadSource(path string, data []byte, providedInputs map[string]any, origin sourceContext, component *componentContext) (map[string]any, error) {
+	if err := loader.addSource(path, data); err != nil {
+		return nil, err
+	}
 	if loader.contexts == nil {
 		loader.contexts = make(map[string]sourceContext)
 	}
-	loader.contexts[path] = sourceContext{repository: repository, remote: remote}
+	loader.contexts[path] = origin
 
-	bodyNode, definitions, err := parseSourceDocuments(data)
+	bodyNode, spec, err := parseSourceDocuments(data)
 	if err != nil {
 		return nil, invalidConfig(withSource(fmt.Errorf("parse GitLab CI source %q: %w", path, err), path, nil))
+	}
+	loader.stack[path] = true
+	defer delete(loader.stack, path)
+	previousRepository, previousRemote := loader.repository, loader.remote
+	loader.repository, loader.remote = origin.repository, origin.remote
+	defer func() { loader.repository, loader.remote = previousRepository, previousRemote }()
+	definitions, err := loader.inputDefinitions(path, spec, component, origin.template)
+	if err != nil {
+		return nil, err
 	}
 	inputs, err := resolveInputs(definitions, providedInputs)
 	if err != nil {
 		return nil, invalidConfig(withSource(fmt.Errorf("resolve inputs in %q: %w", path, err), path, nil))
+	}
+	componentValues, err := componentInterpolationValues(component, spec)
+	if err != nil {
+		return nil, invalidConfig(withSource(err, path, nil))
+	}
+	for key, value := range componentValues {
+		inputs[key] = value
 	}
 	value, err := decodeYAMLNodeFromSource(bodyNode, make(map[*yaml.Node]bool), path)
 	if err != nil {
@@ -188,11 +225,6 @@ func (loader *sourceLoader) loadData(path string, data []byte, providedInputs ma
 		return nil, invalidConfig(withSource(fmt.Errorf("interpolate GitLab CI source %q: %w", path, err), path, nil))
 	}
 	mapping = value.(map[string]any)
-	loader.stack[path] = true
-	defer delete(loader.stack, path)
-	previousRepository, previousRemote := loader.repository, loader.remote
-	loader.repository, loader.remote = repository, remote
-	defer func() { loader.repository, loader.remote = previousRepository, previousRemote }()
 
 	merged, marks, err := loader.loadIncludesWithMarks(mapping["include"])
 	if err != nil {

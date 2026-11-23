@@ -25,7 +25,7 @@ func TestPrefetchCoalescesImagesByRuntimeAndPlatform(t *testing.T) {
 	backend.defaultImage = "default:latest"
 	backend.platform = "linux/amd64"
 	job := workflow.Job{
-		Action: workflow.Command{Image: "job:latest"},
+		Action: workflow.Command{Image: "job:latest", ImageOptions: &workflow.ImageOptions{Platform: "arm64/v8"}},
 		Steps:  []workflow.Step{{Command: workflow.Command{Image: "builder:latest"}}, {Command: workflow.Command{}}},
 		Services: []workflow.Service{
 			{Image: "builder:latest"},
@@ -36,7 +36,7 @@ func TestPrefetchCoalescesImagesByRuntimeAndPlatform(t *testing.T) {
 	first, err := backend.Prefetch(context.Background(), job, seen)
 	inherited := false
 	for _, image := range first {
-		inherited = inherited || image.Image == "job:latest"
+		inherited = inherited || image.Image == "job:latest" && image.Platform == "linux/arm64/v8"
 	}
 	if err != nil || len(first) != 3 || !inherited {
 		t.Fatalf("pulls = %+v, %v", first, err)

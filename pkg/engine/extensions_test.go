@@ -875,11 +875,45 @@ func TestEnvironmentProviderLifecycleAndUnavailableRequirements(t *testing.T) {
 	for _, job := range []workflow.Job{
 		{ID: "unsupported", Action: workflow.Command{Path: "run"}, Requirements: []string{"id_tokens"}},
 		{ID: "trigger", Trigger: &workflow.Trigger{Workflow: &child, Strategy: "mirror"}, Requirements: []string{"id_tokens"}},
-		{ID: "stop", Action: workflow.Command{Path: "run"}, Environment: &workflow.Environment{Name: "review", OnStop: "destroy"}},
+		{ID: "auto-stop", Action: workflow.Command{Path: "run"}, Environment: &workflow.Environment{Name: "review", AutoStopIn: time.Hour}},
 	} {
 		rejected, err := runner.Plan(context.Background(), PlanRequest{Workflow: newWorkflow(t, job), Backend: "fake"})
 		if err != nil || rejected.Plan != nil || !hasErrors(rejected.Diagnostics) {
 			t.Fatalf("unavailable operation accepted %#v %v", rejected, err)
 		}
+	}
+}
+
+func TestPlanEnvironmentStopChecksSourceEnvironmentMetadata(t *testing.T) {
+	ctx := context.Background()
+	runner := extensionEngine(t, &fakeBackend{}, Options{Deployments: NewLocalDeployments()})
+	graph := newWorkflow(t,
+		workflow.Job{ID: "deploy", Action: workflow.Command{Path: "deploy"},
+			Environment: &workflow.Environment{Name: "review", OnStop: "cleanup", DeploymentTier: "canary"}},
+		workflow.Job{ID: "cleanup", Action: workflow.Command{Path: "cleanup"}, Manual: true, AllowFailure: true,
+			Dependencies: []workflow.Dependency{{JobID: "deploy", Condition: workflow.OnSuccess}},
+			Environment:  &workflow.Environment{Name: "review", Action: "stop"}},
+	)
+	planned := plan(t, runner, graph)
+	source, err := runner.Run(ctx, planned, RunOptions{})
+	if err != nil || source.Outcome != OutcomeSuccess {
+		t.Fatalf("deployment outcome = %q, error = %v", source.Outcome, err)
+	}
+	if _, err := planned.PlanEnvironmentStop("review", source); err != nil {
+		t.Fatalf("matching deployment result: %v", err)
+	}
+
+	source.Jobs[0].Environment.DeploymentTier = "different"
+	if tier := planned.Jobs()[0].Job().Environment.DeploymentTier; tier != "canary" {
+		t.Fatalf("modifying result changed planned deployment tier to %q", tier)
+	}
+	if _, err := planned.PlanEnvironmentStop("review", source); err == nil || !strings.Contains(err.Error(), `environment metadata for deployment job "deploy"`) {
+		t.Fatalf("mismatched deployment error = %v", err)
+	}
+
+	source.Jobs[0].Environment.DeploymentTier = "canary"
+	source.Jobs[1].Environment = nil
+	if _, err := planned.PlanEnvironmentStop("review", source); err == nil || !strings.Contains(err.Error(), `environment metadata for stop job "cleanup"`) {
+		t.Fatalf("missing stop metadata error = %v", err)
 	}
 }

@@ -79,11 +79,10 @@ func configValues(document *yaml.Node, project bool) (map[string]string, error) 
 			key = "storage.root"
 			valueNode = valueNode.Content[1]
 		}
+		if project && userOnlySetting(key) {
+			return nil, invalidf("project configuration cannot set %s", key)
+		}
 		switch key {
-		case "secret_provider", "secret_env", "secret_grants", "scratch_root":
-			if project {
-				return nil, invalidf("project configuration cannot set %s", key)
-			}
 		case "environment_merge":
 			if !project {
 				return nil, invalidf("user configuration cannot set %s", key)
@@ -110,6 +109,17 @@ func configValues(document *yaml.Node, project bool) (map[string]string, error) 
 			}
 			values[key] = value
 			continue
+		case "artifact_hosts":
+			value, err := artifactHostsJSON(valueNode)
+			if err != nil {
+				return nil, err
+			}
+			var validation Settings
+			if err := assign(&validation, key, value, "."); err != nil {
+				return nil, err
+			}
+			values[key] = value
+			continue
 		}
 		tag := "!!str"
 		switch key {
@@ -124,7 +134,7 @@ func configValues(document *yaml.Node, project bool) (map[string]string, error) 
 		case "offline", "quiet", "no_color", "non_interactive", "keep_failed_workspaces", "no_git_context", "pages":
 			tag = "!!bool"
 		case "workspace", "frontend", "file", "backend", "format", "storage.root", "grace_period", "secret_provider",
-			"isolation", "workspace_seed", "scratch_root":
+			"isolation", "workspace_seed", "scratch_root", "artifact_source", "artifact_url", "artifact_token_env", "artifact_token_ref":
 		default:
 			return nil, invalidf("unknown setting %q", key)
 		}
@@ -149,6 +159,16 @@ func configValues(document *yaml.Node, project bool) (map[string]string, error) 
 		return nil, invalidf("version is required (expected 1)")
 	}
 	return values, nil
+}
+
+func userOnlySetting(key string) bool {
+	switch key {
+	case "storage.root", "scratch_root", "secret_provider", "secret_env", "secret_grants",
+		"artifact_source", "artifact_url", "artifact_token_env", "artifact_token_ref", "artifact_hosts":
+		return true
+	default:
+		return false
+	}
 }
 
 // Set atomically updates one non-secret setting in the user configuration,
@@ -303,6 +323,8 @@ func set(userConfig, key, value, dir string, validate func(*yaml.Node) error) (e
 		}
 	case "scratch_root":
 		value = setting.ScratchRoot
+	case "artifact_url":
+		value = setting.ArtifactURL
 	}
 	path, err := userConfigPath(userConfig, dir)
 	if err != nil {
@@ -377,6 +399,12 @@ func set(userConfig, key, value, dir string, validate func(*yaml.Node) error) (e
 			return fmt.Errorf("encode %s setting: %w", field, err)
 		}
 		put(mapping, field, &fieldNode)
+	} else if key == "artifact_hosts" {
+		var fieldNode yaml.Node
+		if err := fieldNode.Encode(setting.ArtifactHosts); err != nil {
+			return fmt.Errorf("encode artifact_hosts: %w", err)
+		}
+		put(mapping, key, &fieldNode)
 	} else if key == "storage.root" {
 		storage := lookupNode(mapping, "storage")
 		if storage == nil {
@@ -393,6 +421,21 @@ func set(userConfig, key, value, dir string, validate func(*yaml.Node) error) (e
 		}
 	}
 	return writeConfigDocument(path, document)
+}
+
+func artifactHostsJSON(node *yaml.Node) (string, error) {
+	if node.Kind != yaml.SequenceNode {
+		return "", invalidf("artifact_hosts must be a sequence of strings")
+	}
+	hosts := make([]string, 0, len(node.Content))
+	for _, host := range node.Content {
+		if host.Kind != yaml.ScalarNode || host.Tag != "!!str" {
+			return "", invalidf("artifact_hosts must be a sequence of strings")
+		}
+		hosts = append(hosts, host.Value)
+	}
+	encoded, err := json.Marshal(hosts)
+	return string(encoded), err
 }
 
 func stringMappingJSON(field string, node *yaml.Node) (string, error) {

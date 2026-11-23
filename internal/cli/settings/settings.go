@@ -19,6 +19,11 @@ import (
 	"github.com/azinke/nodra/pkg/pages"
 )
 
+// ValidFormat reports whether the CLI supports the requested output format.
+func ValidFormat(value string) bool {
+	return value == "text" || value == "json" || value == "jsonl"
+}
+
 // Settings contains only non-secret settings supported by schema version 1.
 type Settings struct {
 	Version        int    `json:"version"`
@@ -48,6 +53,11 @@ type Settings struct {
 	ArtifactMaxFiles     int               `json:"artifact_max_files"`
 	ArtifactMaxFileSize  int64             `json:"artifact_max_file_size"`
 	ArtifactMaxTotalSize int64             `json:"artifact_max_total_size"`
+	ArtifactSource       string            `json:"artifact_source,omitempty"`
+	ArtifactURL          string            `json:"artifact_url,omitempty"`
+	ArtifactTokenEnv     string            `json:"artifact_token_env,omitempty"`
+	ArtifactTokenRef     string            `json:"artifact_token_ref,omitempty"`
+	ArtifactHosts        []string          `json:"artifact_hosts,omitempty"`
 	PagesMaxSiteSize     int64             `json:"pages_max_site_size"`
 	GracePeriod          time.Duration     `json:"grace_period"`
 	Environment          map[string]string `json:"environment"`
@@ -131,6 +141,16 @@ func (e Effective) UserSettingResult(key string) (bool, any, bool) {
 		value = s.ArtifactMaxFileSize
 	case "artifact_max_total_size":
 		value = s.ArtifactMaxTotalSize
+	case "artifact_source":
+		value = s.ArtifactSource
+	case "artifact_url":
+		value = s.ArtifactURL
+	case "artifact_token_env":
+		value = s.ArtifactTokenEnv
+	case "artifact_token_ref":
+		value = s.ArtifactTokenRef
+	case "artifact_hosts":
+		value = s.ArtifactHosts
 	case "pages_max_site_size":
 		value = s.PagesMaxSiteSize
 	case "grace_period":
@@ -193,6 +213,11 @@ var fields = []struct{ key, env string }{
 	{"artifact_max_files", "NOD_ARTIFACT_MAX_FILES"},
 	{"artifact_max_file_size", "NOD_ARTIFACT_MAX_FILE_SIZE"},
 	{"artifact_max_total_size", "NOD_ARTIFACT_MAX_TOTAL_SIZE"},
+	{"artifact_source", "NOD_ARTIFACT_SOURCE"},
+	{"artifact_url", "NOD_ARTIFACT_URL"},
+	{"artifact_token_env", "NOD_ARTIFACT_TOKEN_ENV"},
+	{"artifact_token_ref", "NOD_ARTIFACT_TOKEN_REF"},
+	{"artifact_hosts", "NOD_ARTIFACT_HOSTS"},
 	{"pages_max_site_size", "NOD_PAGES_MAX_SITE_SIZE"},
 	{"grace_period", "NOD_GRACE_PERIOD"},
 	{"secret_provider", "NOD_SECRET_PROVIDER"},
@@ -350,11 +375,11 @@ func load(opts Options, candidate *candidateUserConfig) (Effective, error) {
 		effective.Sources[field.key] = "default"
 	}
 	fail := func(err error) (Effective, error) {
-		if format, ok := lookup("NOD_FORMAT"); ok && (format == "text" || format == "json") {
+		if format, ok := lookup("NOD_FORMAT"); ok && ValidFormat(format) {
 			effective.Settings.Format = format
 			effective.Sources["format"] = "env"
 		}
-		if format, ok := opts.Overrides["format"]; ok && (format == "text" || format == "json") {
+		if format, ok := opts.Overrides["format"]; ok && ValidFormat(format) {
 			effective.Settings.Format = format
 			effective.Sources["format"] = "flag"
 		}
@@ -482,8 +507,8 @@ func load(opts Options, candidate *candidateUserConfig) (Effective, error) {
 			return fail(err)
 		}
 	}
-	if effective.Sources["file"] == "default" {
-		effective.Settings.File = filepath.Join(effective.Settings.Workspace, "nod.workflow.json")
+	if err := effective.DiscoverWorkflow(effective.Settings.Workspace); err != nil {
+		return fail(err)
 	}
 	if err := validateStorage(effective.Settings.StorageRoot); err != nil {
 		return fail(err)
@@ -692,8 +717,8 @@ func assign(s *Settings, key, value, dir string) error {
 	case "backend":
 		s.Backend = value
 	case "format":
-		if value != "text" && value != "json" {
-			return invalidf("unsupported format %q (expected text or json)", value)
+		if !ValidFormat(value) {
+			return invalidf("unsupported format %q (expected text, json, or jsonl)", value)
 		}
 		s.Format = value
 	case "concurrency":
@@ -722,6 +747,8 @@ func assign(s *Settings, key, value, dir string) error {
 		} else {
 			s.ArtifactMaxTotalSize = size
 		}
+	case "artifact_source", "artifact_url", "artifact_token_env", "artifact_token_ref", "artifact_hosts":
+		return assignArtifactSource(s, key, value)
 	case "pages_max_site_size":
 		size, err := parseByteSize(value)
 		if err != nil || size > pages.MaxSiteBytesCeiling {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -42,8 +43,15 @@ type Options struct {
 	Backends        map[string]Backend
 	Events          EventSink
 	// Output may be called concurrently across runs and jobs.
-	Output  func(context.Context, JobIdentity) (JobOutput, error)
-	Secrets secret.Provider
+	Output    func(context.Context, JobIdentity) (JobOutput, error)
+	Secrets   secret.Provider
+	Variables VariableProvider
+	// CrossProjectVariables are separately authorized bindings for child
+	// pipelines that execute in a different project's workspace.
+	CrossProjectVariables VariableProvider
+	// VariableOverrides lists caller-defined names that take precedence over
+	// the runtime variable provider.
+	VariableOverrides []string
 	// Workspaces gives every attempt its own workspace. Without it, all jobs
 	// share each backend's configured workspace and artifacts and caches are
 	// not transferred, because jobs already see each other's files.
@@ -51,6 +59,10 @@ type Options struct {
 	// Files keeps artifacts and caches between workspaces. Running jobs that
 	// declare artifacts or caches requires it when Workspaces is set.
 	Files FileStore
+	// ProjectArtifacts restores cross-project artifact inputs before local ones.
+	ProjectArtifacts ProjectArtifactRestorer
+	// PipelineStatuses resolves status-only pipeline jobs.
+	PipelineStatuses PipelineStatusProvider
 	// Pages enables local deployment of successful Pages jobs. Without it,
 	// those jobs run without deploying. Deployment also requires Workspaces
 	// and, when running, Files implementing PagesPublisher.
@@ -63,22 +75,26 @@ type Engine interface {
 }
 
 type engine struct {
-	childLoader     ChildLoader
-	childWorkspaces map[string]ChildWorkspace
-	artifactScope   string
-	runnerParent    *engine
-	runnerNames     []string
-	runnerMu        sync.Mutex
-	runnerWake      chan struct{}
-	runners         map[string]*runnerState
-	allocator       RunnerAllocator
-	sources         SourcePreparer
-	deployments     DeploymentProvider
-	backends        map[string]Backend
-	events          EventSink
-	output          func(context.Context, JobIdentity) (JobOutput, error)
-	secrets         secret.Provider
-	files           *fileTransfer
+	pipelineStatuses      PipelineStatusProvider
+	childLoader           ChildLoader
+	childWorkspaces       map[string]ChildWorkspace
+	artifactScope         string
+	runnerParent          *engine
+	runnerNames           []string
+	runnerMu              sync.Mutex
+	runnerWake            chan struct{}
+	runners               map[string]*runnerState
+	allocator             RunnerAllocator
+	sources               SourcePreparer
+	deployments           DeploymentProvider
+	backends              map[string]Backend
+	events                EventSink
+	output                func(context.Context, JobIdentity) (JobOutput, error)
+	secrets               secret.Provider
+	variables             VariableProvider
+	crossProjectVariables VariableProvider
+	variableOverrides     map[string]bool
+	files                 *fileTransfer
 }
 
 // New validates and copies backend bindings for an engine instance.
@@ -86,7 +102,7 @@ func New(options Options) (Engine, error) {
 	if options.Sources != nil && options.Workspaces == nil {
 		return nil, errors.New("source preparation requires an isolated workspace provider")
 	}
-	if len(options.Backends) == 0 {
+	if len(options.Backends) == 0 && options.PipelineStatuses == nil {
 		return nil, errors.New("at least one execution backend is required")
 	}
 	backends := make(map[string]Backend, len(options.Backends))
@@ -125,17 +141,26 @@ func New(options Options) (Engine, error) {
 		runnerNames = append(runnerNames, name)
 	}
 	sort.Strings(runnerNames)
+	overrides := make(map[string]bool, len(options.VariableOverrides))
+	for _, name := range options.VariableOverrides {
+		overrides[strings.ToUpper(name)] = true
+	}
 	return &engine{
-		childLoader: options.ChildLoader, childWorkspaces: cloneChildWorkspaces(options.ChildWorkspaces),
+		pipelineStatuses: options.PipelineStatuses,
+		childLoader:      options.ChildLoader, childWorkspaces: cloneChildWorkspaces(options.ChildWorkspaces),
 		runnerNames: runnerNames,
 		runnerWake:  make(chan struct{}),
 		runners:     runners, allocator: options.RunnerAllocator,
 		sources: options.Sources, deployments: options.Deployments,
-		backends: backends,
-		events:   options.Events,
-		output:   options.Output,
-		secrets:  options.Secrets,
-		files:    &fileTransfer{workspaces: options.Workspaces, files: options.Files, sources: options.Sources, pages: options.Pages},
+		backends:  backends,
+		events:    options.Events,
+		output:    options.Output,
+		secrets:   options.Secrets,
+		variables: options.Variables, crossProjectVariables: options.CrossProjectVariables, variableOverrides: overrides,
+		files: &fileTransfer{
+			workspaces: options.Workspaces, files: options.Files, sources: options.Sources,
+			projectArtifacts: options.ProjectArtifacts, pages: options.Pages,
+		},
 	}, nil
 }
 
@@ -145,7 +170,9 @@ func (e *engine) Plan(ctx context.Context, request PlanRequest) (PlanResult, err
 	if len(jobs) == 0 {
 		diagnostics = append(diagnostics, errorDiagnostic("plan.workflow.empty", "workflow must contain at least one job", ""))
 	}
-	if strings.TrimSpace(request.Backend) == "" && len(e.runners) == 0 {
+	if strings.TrimSpace(request.Backend) == "" && len(e.runners) == 0 && slices.ContainsFunc(jobs, func(job workflow.Job) bool {
+		return job.PipelineStatus == nil
+	}) {
 		diagnostics = append(diagnostics, errorDiagnostic("plan.backend.empty", "default backend must not be empty", ""))
 	}
 	if len(diagnostics) > 0 {
@@ -172,6 +199,22 @@ func (e *engine) Plan(ctx context.Context, request PlanRequest) (PlanResult, err
 	for _, job := range ordered {
 		if err := ctx.Err(); err != nil {
 			return PlanResult{}, err
+		}
+		if item, ok := e.files.checkProjectArtifacts(job); ok {
+			diagnostics = append(diagnostics, item)
+			continue
+		}
+		if job.PipelineStatus != nil {
+			if e.pipelineStatuses == nil {
+				diagnostics = append(diagnostics, errorDiagnostic("plan.pipeline_status.provider", "pipeline status jobs require an online PipelineStatusProvider", job.ID))
+			}
+			if len(job.Requirements) > 0 {
+				for _, requirement := range job.Requirements {
+					diagnostics = append(diagnostics, errorDiagnostic("plan.capability.unavailable", "unavailable execution capability: "+requirement, job.ID))
+				}
+			}
+			planned = append(planned, PlannedJob{job: cloneWorkflowJob(job)})
+			continue
 		}
 		backendName := request.Backend
 		override, overridden := request.BackendOverrides[job.ID]
@@ -304,8 +347,20 @@ func (e *engine) Plan(ctx context.Context, request PlanRequest) (PlanResult, err
 	if hasErrors(diagnostics) {
 		return PlanResult{Diagnostics: diagnostics}, nil
 	}
+	var linkedStops map[string]bool
+	for _, job := range jobs {
+		if env := job.Environment; env != nil && env.OnStop != "" {
+			if linkedStops == nil {
+				linkedStops = make(map[string]bool)
+			}
+			linkedStops[env.OnStop] = true
+		}
+	}
 	return PlanResult{
-		Plan:        &Plan{identity: request.WorkflowIdentity, name: request.Workflow.Name(), variables: request.Workflow.Variables(), policies: request.Workflow.Policies(), jobs: planned},
+		Plan: &Plan{
+			identity: request.WorkflowIdentity, name: request.Workflow.Name(), variables: request.Workflow.Variables(),
+			policies: request.Workflow.Policies(), jobs: planned, linkedEnvironmentStops: linkedStops,
+		},
 		Diagnostics: append([]workflow.Diagnostic(nil), diagnostics...),
 	}, nil
 }
