@@ -689,7 +689,7 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 				run.result.FailureKind = workflow.FailureRunnerSystem
 				run.warn("%v", inputErr)
 			} else {
-				run, children = e.executeExtended(jobCtx, planned, invocation, output, producers, jobOptions, plan.Name(), plan.identity)
+				run, children = e.executeExtended(jobCtx, planned, invocation, output, producers, jobOptions, plan.Name(), plan.identity, registry)
 			}
 			diagnosticMu.Lock()
 			flushes := diagnosticFlushes
@@ -713,15 +713,6 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 				}
 			}
 			var coverageValue *float64
-			if run.result.Tests != nil {
-				for index := range run.result.Tests.Failures {
-					failure := &run.result.Tests.Failures[index]
-					redact := func(value string) string { text, _ := registry.filter([]byte(value), true); return string(text) }
-					failure.Class = redact(failure.Class)
-					failure.Name = redact(failure.Name)
-					failure.Message = redact(failure.Message)
-				}
-			}
 			if coverage != nil {
 				var err error
 				coverageValue, err = coverage.finish()

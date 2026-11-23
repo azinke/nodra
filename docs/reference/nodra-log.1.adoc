@@ -24,9 +24,13 @@ Browse retained job output or maintain the private store.
 === show ATTEMPT-ID
 
 Displays a job-attempt log by its full attempt ID or an unambiguous hexadecimal
-prefix. Logs are complete, secret-redacted and terminal-sanitized, and are
-persisted for every attempt, including empty logs, failures, retries, and
-cancellation. Logs are retained for 30 days by default.
+prefix. Logs are secret-redacted and terminal-sanitized, and are persisted for
+every attempt, including empty logs, failures, retries, and cancellation. Logs
+are retained for 30 days by default.
+OCI service sections identify the image and its network aliases. Service
+logs are collected on a best-effort basis and capped at 1 MiB per service and
+8 MiB per attempt. See xref:nodra-engine.7.adoc[NODRA-ENGINE(7)] for capture and
+cleanup behavior.
 Child job attempt IDs are accepted. Each retry has a distinct attempt ID.
 Text output on an interactive terminal uses a pager; redirected output streams
 the log. `--interactive` selects a scrollable full-log viewer instead.

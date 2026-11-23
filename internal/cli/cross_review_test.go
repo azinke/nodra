@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
@@ -27,6 +28,11 @@ func TestStagedSnapshotUsesInheritedTemporaryIndex(t *testing.T) {
 			write("base.txt", "hook-only staged content")
 			git("add", "base.txt")
 			write("base.txt", "unstaged content")
+			before, err := os.ReadFile(index)
+			if err != nil {
+				t.Fatal(err)
+			}
+			objects := git("cat-file", "--batch-all-objects", "--batch-check=%(objectname)")
 			snapshot, err := newGitSnapshot(context.Background(), dir, "", true)
 			if err != nil {
 				t.Fatal(err)
@@ -35,6 +41,13 @@ func TestStagedSnapshotUsesInheritedTemporaryIndex(t *testing.T) {
 			content, err := os.ReadFile(filepath.Join(snapshot.root, "base.txt"))
 			if err != nil || string(content) != "hook-only staged content" {
 				t.Fatalf("snapshot=%q err=%v", content, err)
+			}
+			after, err := os.ReadFile(index)
+			if err != nil || !bytes.Equal(before, after) {
+				t.Fatalf("hook index changed: %v", err)
+			}
+			if got := git("cat-file", "--batch-all-objects", "--batch-check=%(objectname)"); got != objects {
+				t.Fatal("snapshot wrote objects to the source repository")
 			}
 			t.Setenv("GIT_INDEX_FILE", filepath.Join(dir, ".git", "index"))
 			if mainIndex := git("show", ":base.txt"); mainIndex != "base" {

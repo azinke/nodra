@@ -136,6 +136,43 @@ func TestGitLabValidationReportsSourceLocations(t *testing.T) {
 	}
 }
 
+func TestPlanExplainShowsMatchedWorkflowWhen(t *testing.T) {
+	dir := t.TempDir()
+	config := "workflow:\n  rules:\n    - when: never\njob:\n  script: echo okay\n"
+	if err := os.WriteFile(filepath.Join(dir, ".gitlab-ci.yml"), []byte(config), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, format := range []string{"text", "json"} {
+		t.Run(format, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			code := Execute(context.Background(), []string{
+				"plan", "--frontend", "gitlab", "--file", ".gitlab-ci.yml", "--explain", "job", "--format", format,
+			}, Options{Dir: dir, UserConfig: filepath.Join(dir, "user.yaml"), Stdout: &stdout, Stderr: &stderr})
+			if code != 2 {
+				t.Fatalf("code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+			}
+			if format == "text" {
+				if !strings.Contains(stdout.String(), "Rule 1 matched: true\n    when: never\n") {
+					t.Fatalf("explanation: stdout=%q stderr=%q", stdout.String(), stderr.String())
+				}
+				return
+			}
+			var outcome struct {
+				Data struct {
+					Explanations []engine.JobExplanation `json:"explanations"`
+				} `json:"data"`
+			}
+			if err := json.Unmarshal(stdout.Bytes(), &outcome); err != nil {
+				t.Fatal(err)
+			}
+			explanations := outcome.Data.Explanations
+			if len(explanations) != 1 || explanations[0].Included || explanations[0].JobID != "" || len(explanations[0].Rules) != 1 || !explanations[0].Rules[0].Matched || explanations[0].Rules[0].When != "never" {
+				t.Fatalf("explanations: %#v", explanations)
+			}
+		})
+	}
+}
+
 func TestGitLabValidationWarnsForIgnoredRetryReasons(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, ".gitlab-ci.yml")

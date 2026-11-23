@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -24,6 +25,10 @@ type gitSnapshot struct {
 }
 
 func snapshotGit(ctx context.Context, dir string, extra []string, args ...string) (string, error) {
+	return snapshotGitWithDiagnostics(ctx, dir, extra, nil, args...)
+}
+
+func snapshotGitWithDiagnostics(ctx context.Context, dir string, extra []string, diagnostics io.Writer, args ...string) (string, error) {
 	var output boundedGitOutput
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
 	for _, env := range gitContextEnvironment() {
@@ -37,10 +42,75 @@ func snapshotGit(ctx context.Context, dir string, extra []string, args ...string
 	cmd.Env = append(cmd.Env, "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_SYSTEM="+os.DevNull)
 	cmd.Env = append(cmd.Env, extra...)
 	cmd.Stdout = &output
+	cmd.Stderr = diagnostics
 	if err := cmd.Run(); err != nil {
 		return "", fmt.Errorf("git %s: %w", args[0], errors.Join(ctx.Err(), err))
 	}
 	return output.buffer.String(), nil
+}
+
+func copySnapshotIndexFile(source, destination string) error {
+	original, err := os.Open(source)
+	if err != nil {
+		return err
+	}
+	copyFile, err := os.OpenFile(destination, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return errors.Join(err, original.Close())
+	}
+	_, copyErr := io.Copy(copyFile, original)
+	return errors.Join(copyErr, copyFile.Close(), original.Close())
+}
+
+// Git reports the exact base it could not open when reading a split index.
+// Only use its validated basename, with paths resolved from the source repo.
+func missingSplitIndexBase(diagnostics string) string {
+	for line := range strings.SplitSeq(diagnostics, "\n") {
+		marker := strings.LastIndex(line, ": index file open failed")
+		if marker < 0 {
+			continue
+		}
+		filename := line[:marker]
+		basename := filename[strings.LastIndexAny(filename, "/\\")+1:]
+		oid, found := strings.CutPrefix(basename, "sharedindex.")
+		if found && (len(oid) == 40 || len(oid) == 64) {
+			if _, err := hex.DecodeString(oid); err == nil {
+				return basename
+			}
+		}
+	}
+	return ""
+}
+
+func writeSnapshotIndexTree(ctx context.Context, source, repo, originalIndex, index string) (string, error) {
+	indexEnv := []string{"GIT_INDEX_FILE=" + index}
+	var diagnostics boundedGitOutput
+	tree, err := snapshotGitWithDiagnostics(ctx, repo, append(indexEnv, "LC_ALL=C"), &diagnostics, "write-tree")
+	if err == nil || ctx.Err() != nil {
+		return tree, err
+	}
+	base := missingSplitIndexBase(diagnostics.buffer.String())
+	if base == "" {
+		return "", err
+	}
+	gitDir, err := snapshotGit(ctx, source, nil, "rev-parse", "--absolute-git-dir")
+	if err != nil {
+		return "", err
+	}
+	// Git looks in the repository's Git directory, then beside an inherited
+	// index. Copy by name so neither directory needs to be listed. Reading the
+	// original through Git instead would refresh the base's timestamp.
+	repoBase := filepath.Join(strings.TrimSuffix(gitDir, "\n"), base)
+	destination := filepath.Join(repo, ".git", base)
+	err = copySnapshotIndexFile(repoBase, destination)
+	indexBase := filepath.Join(filepath.Dir(originalIndex), base)
+	if errors.Is(err, os.ErrNotExist) && indexBase != repoBase {
+		err = copySnapshotIndexFile(indexBase, destination)
+	}
+	if err != nil {
+		return "", fmt.Errorf("copy Git split index base: %w", err)
+	}
+	return snapshotGit(ctx, repo, indexEnv, "write-tree")
 }
 
 func newGitSnapshot(ctx context.Context, source, ref string, staged bool) (_ gitSnapshot, resultErr error) {
@@ -125,21 +195,10 @@ func newGitSnapshot(ctx context.Context, source, ref string, staged bool) (_ git
 			return gitSnapshot{}, err
 		}
 		index := filepath.Join(temp, "index")
-		original, err := os.Open(originalIndex)
-		if err != nil {
-			return gitSnapshot{}, fmt.Errorf("read staging index: %w", err)
+		if err := copySnapshotIndexFile(originalIndex, index); err != nil {
+			return gitSnapshot{}, fmt.Errorf("copy staging index: %w", err)
 		}
-		copyIndex, err := os.OpenFile(index, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-		if err != nil {
-			_ = original.Close()
-			return gitSnapshot{}, err
-		}
-		_, copyErr := io.Copy(copyIndex, original)
-		if err := errors.Join(copyErr, copyIndex.Close(), original.Close()); err != nil {
-			return gitSnapshot{}, err
-		}
-		indexEnv := []string{"GIT_INDEX_FILE=" + index}
-		tree, err = snapshotGit(ctx, source, indexEnv, "write-tree")
+		tree, err = writeSnapshotIndexTree(ctx, source, repo, originalIndex, index)
 		if err != nil {
 			return gitSnapshot{}, fmt.Errorf("snapshot staging index: %w", err)
 		}
@@ -147,9 +206,9 @@ func newGitSnapshot(ctx context.Context, source, ref string, staged bool) (_ git
 		// Compare the frozen staged tree against the frozen HEAD.
 		var paths string
 		if commit == "" {
-			paths, err = snapshotGit(ctx, source, nil, "ls-tree", "-r", "--name-only", "-z", tree)
+			paths, err = snapshotGit(ctx, repo, nil, "ls-tree", "-r", "--name-only", "-z", tree)
 		} else {
-			paths, err = snapshotGit(ctx, source, nil, "diff-tree", "--no-commit-id", "--name-only", "--no-renames", "-r", "-z", commit, tree, "--")
+			paths, err = snapshotGit(ctx, repo, nil, "diff-tree", "--no-commit-id", "--name-only", "--no-renames", "-r", "-z", commit, tree, "--")
 		}
 		if err != nil {
 			return gitSnapshot{}, err

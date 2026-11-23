@@ -422,7 +422,7 @@ func (backend *Backend) check(ctx context.Context, job workflow.Job, workspace s
 	return diagnostics, nil
 }
 
-func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvocation, output engine.JobOutput) (_ engine.JobResult, resultErr error) {
+func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvocation, output engine.JobOutput) (result engine.JobResult, resultErr error) {
 	job := backend.imageJob(invocation.Job)
 	if job.Action.Image == "" {
 		if backend.requireImage {
@@ -573,6 +573,9 @@ func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvoca
 	var resources serviceResources
 	var shellAttached atomic.Bool
 	defer func() {
+		if cancelRead := readMissingServiceLogs(runContext, runtimePath, resources, resultErr != nil || result.ExitCode != 0 || result.FailureKind != ""); cancelRead != nil {
+			defer cancelRead()
+		}
 		if err := backend.cleanup(runtimePath, name, job.Action.Image, workspace, invocation.Workspace != "", runtimeEnvironment, resources, shellAttached.Load()); err != nil {
 			if errors.Is(resultErr, context.Canceled) || errors.Is(resultErr, context.DeadlineExceeded) {
 				resultErr = fmt.Errorf("OCI job interrupted (%v); cleanup: %w", resultErr, err)

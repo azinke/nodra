@@ -209,8 +209,10 @@ change the run's outcome.
 
 `--staged`::
 Load workflow files and seed isolated attempts from the current Git index.
-Unstaged and untracked files are excluded. GitLab `rules:changes` receives
-the staged paths unless `--changed-path` supplies an explicit override.
+Nodra copies the index and its referenced split-index base, if present. New Git
+tree objects are created inside the temporary snapshot repository. Unstaged and
+untracked files are excluded. GitLab `rules:changes` receives the staged paths
+unless `--changed-path` supplies an explicit override.
 The current branch is preserved for GitLab rule context. Before the first
 commit its branch name is available, while commit SHA and commit metadata remain
 unavailable. Project `.nod.yaml`/`.nod.yml` still comes from the working checkout,

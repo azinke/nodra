@@ -200,10 +200,15 @@ New backends run the same contract suite, not a forked scheduler.
 After each OCI service starts, a runtime `logs --follow --tail 10000` client
 collects its application stdout and stderr into a bounded buffer while readiness
 checks and the job execute. Capture is best effort, limited to 1 MiB per service
-and 8 MiB across services in that invocation. Followers are canceled at the byte
-limit, job cancellation, or container cleanup, and their processes are reaped
-without waiting for daemon retrieval before publishing artifacts. A very short
-service can finish before its log stream arrives.
+and 8 MiB across services in that invocation. If a follower has captured no
+output when the attempt fails or readiness inspection finds an exited service,
+Nodra tries a final read while the service still exists. Final reads share a
+500 ms deadline. With an attempt deadline, they run alongside container
+cleanup, which may remove the service before the read finishes. Cancellation
+skips the final read. The follower stays active through cleanup and its output
+takes precedence if both reads capture data. Followers are canceled at the
+byte limit, job cancellation, or container cleanup, and their processes are
+reaped.
 
 Buffered logs are redacted and retained with attempt output through
 `engine.JobOutput.Diagnostics`, which bypasses command coverage extraction.

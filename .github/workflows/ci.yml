@@ -46,6 +46,40 @@ jobs:
       - name: Run documented CLI example
         run: go run ./cmd/nod run report --file examples/workflow.json --format json
 
+  linux-oci:
+    name: Linux OCI / ${{ matrix.runtime }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        runtime: [docker, podman]
+    env:
+      CGO_ENABLED: '0'
+      GOFLAGS: '-mod=readonly -trimpath -ldflags=-s'
+      NODRA_TEST_OCI_RUNTIME: ${{ matrix.runtime }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.26.x'
+          cache-dependency-path: go.sum
+      - name: Provision Podman
+        if: matrix.runtime == 'podman'
+        run: |
+          if ! command -v podman >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y podman
+          fi
+      - name: Verify runtime
+        run: "$NODRA_TEST_OCI_RUNTIME info"
+      - name: Pull images and verify offline execution, service logs, and cleanup
+        run: go test -v -count=1 -timeout 4m ./internal/cli -run '^TestOCIWorkflowRuntime$'
+      - name: Verify the OCI failure shell
+        run: go test -v -count=1 -timeout 1m ./internal/cli -run '^TestOCIFailureShellRuntime$'
+
   windows-live-shell:
     name: Windows live shell
     runs-on: windows-latest

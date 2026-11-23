@@ -10,7 +10,7 @@ import (
 
 var errRunnerCleanup = errors.New("runner allocation cleanup failed")
 
-func (e *engine) executeExtended(ctx context.Context, planned PlannedJob, invocation JobInvocation, output JobOutput, producers []JobIdentity, options RunOptions, workflowName, workflowIdentity string) (outcome attemptRun, children []RunResult) {
+func (e *engine) executeExtended(ctx context.Context, planned PlannedJob, invocation JobInvocation, output JobOutput, producers []JobIdentity, options RunOptions, workflowName, workflowIdentity string, registry *redactions) (outcome attemptRun, children []RunResult) {
 	job := invocation.Job
 	if job.Trigger != nil {
 		options.root.mu.Lock()
@@ -147,7 +147,7 @@ func (e *engine) executeExtended(ctx context.Context, planned PlannedJob, invoca
 			return attemptRun{err: fmt.Errorf("start deployment: %w", err)}, nil
 		}
 	}
-	run := e.files.run(attemptCtx, stepsBackend{e.backends[backendName]}, invocation, output, producers)
+	run := e.files.run(attemptCtx, stepsBackend{e.backends[backendName]}, invocation, output, producers, registry)
 	run.runner = runnerName
 	if errors.Is(attemptCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil &&
 		onlyCancellation(run.err) {

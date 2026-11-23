@@ -2,6 +2,7 @@ package gitlab_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -40,10 +41,10 @@ included:
 		t.Fatalf("explanations: %#v", result.Explanations)
 	}
 	excluded, included := result.Explanations[0], result.Explanations[1]
-	if excluded.Included || excluded.JobID != "excluded" || !reflect.DeepEqual(excluded.MissingVariables, []string{"MISSING", "REGISTRY"}) || len(excluded.Rules) != 3 || excluded.Rules[0].Matched || excluded.Rules[1].Matched || !excluded.Rules[2].Matched || len(excluded.Rules[0].Conditions) != 1 {
+	if excluded.Included || excluded.JobID != "excluded" || !reflect.DeepEqual(excluded.MissingVariables, []string{"MISSING", "REGISTRY"}) || len(excluded.Rules) != 3 || excluded.Rules[0].Matched || excluded.Rules[1].Matched || !excluded.Rules[2].Matched || excluded.Rules[2].When != "never" || len(excluded.Rules[0].Conditions) != 1 {
 		t.Fatalf("excluded trace: %#v", excluded)
 	}
-	if !included.Included || len(included.Rules) != 1 || len(included.MissingVariables) != 0 {
+	if !included.Included || len(included.Rules) != 1 || included.Rules[0].When != "on_success" || len(included.MissingVariables) != 0 {
 		t.Fatalf("included trace: %#v", included)
 	}
 	request.Explain = false
@@ -53,12 +54,52 @@ included:
 	}
 }
 
+func TestExplainUsesImageExpansionContext(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, ".gitlab-ci.yml", `workflow:
+  rules:
+    - if: $WORKFLOW_DISABLED
+      when: never
+    - if: $PRESENT
+job:
+  environment: {name: review}
+  image:
+    name: "${REGISTRY}alpine:$CI_ENVIRONMENT_NAME${EMPTY}${UNSET}"
+  script: echo okay
+  rules:
+    - if: $PRESENT
+      variables: {REGISTRY: "private-registry.example/"}
+`)
+	request := engine.LoadRequest{File: ".gitlab-ci.yml", Workspace: root, Offline: true, Explain: true, Variables: map[string]string{"PRESENT": "private-value", "EMPTY": ""}}
+	result, err := (frontend.Frontend{}).Load(context.Background(), request)
+	if err != nil || len(result.Diagnostics) != 0 || len(result.Explanations) != 2 {
+		t.Fatalf("load: %v %#v", err, result)
+	}
+	if jobs := result.Workflow.Jobs(); len(jobs) != 1 || jobs[0].Action.Image != "private-registry.example/alpine:review" {
+		t.Fatalf("expanded image: %#v", jobs)
+	}
+	pipeline, job := result.Explanations[0], result.Explanations[1]
+	if !pipeline.Included || len(pipeline.Rules) != 2 || pipeline.Rules[0].When != "" || pipeline.Rules[1].When != "always" {
+		t.Fatalf("workflow trace: %#v", pipeline)
+	}
+	if !job.Included || !reflect.DeepEqual(job.MissingVariables, []string{"UNSET"}) {
+		t.Fatalf("job trace: %#v", job)
+	}
+	encoded, err := json.Marshal(result.Explanations)
+	if err != nil || strings.Contains(string(encoded), "private-") {
+		t.Fatalf("unexpected explanation JSON: %s (error: %v)", encoded, err)
+	}
+}
+
 func TestExplainWorkflowExclusionSurvivesDiagnostics(t *testing.T) {
 	root := t.TempDir()
 	write(t, root, ".gitlab-ci.yml", "workflow:\n  rules:\n    - if: $UNKNOWN\njob:\n  script: true\n")
 	result, err := (frontend.Frontend{}).Load(context.Background(), engine.LoadRequest{File: ".gitlab-ci.yml", Workspace: root, Explain: true})
 	if err != nil || len(result.Diagnostics) == 0 || len(result.Explanations) != 1 || result.Explanations[0].Included || !reflect.DeepEqual(result.Explanations[0].MissingVariables, []string{"UNKNOWN"}) {
 		t.Fatalf("workflow exclusion lost: %v %#v", err, result)
+	}
+	if explanation := result.Explanations[0]; explanation.Reason != "no workflow rule matched" || len(explanation.Rules) != 1 || explanation.Rules[0].Matched || explanation.Rules[0].When != "" {
+		t.Fatalf("unexpected workflow rule trace: %#v", explanation)
 	}
 }
 

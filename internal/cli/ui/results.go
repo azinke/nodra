@@ -203,6 +203,7 @@ func (reporter *Reporter) writeResultText(data any) (bool, error) {
 			}
 			for _, rule := range explanation.Rules {
 				text.field(fmt.Sprintf("Rule %d matched", rule.Index), rule.Matched)
+				text.optional("  when", rule.When)
 				for _, condition := range rule.Conditions {
 					text.field("  "+condition.Kind, condition.Matched)
 				}

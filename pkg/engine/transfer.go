@@ -133,9 +133,10 @@ func (run *attemptRun) warn(format string, args ...any) {
 // run executes an attempt in its own workspace. Workspace preparation errors
 // are infrastructure errors. Artifact transfer errors fail only the attempt,
 // as runner system failures. Cache and cleanup errors are warnings.
-func (transfer *fileTransfer) run(ctx context.Context, backend Backend, invocation JobInvocation, output JobOutput, producers []JobIdentity) attemptRun {
+func (transfer *fileTransfer) run(ctx context.Context, backend Backend, invocation JobInvocation, output JobOutput, producers []JobIdentity, registry *redactions) attemptRun {
 	if transfer.workspaces == nil {
 		result, err := backend.Execute(ctx, invocation, output)
+		registry.testSummary(result.Tests)
 		return attemptRun{result: result, err: err, backendInvoked: !errors.Is(err, ErrExecutionNotStarted)}
 	}
 	var run attemptRun
@@ -186,6 +187,7 @@ func (transfer *fileTransfer) run(ctx context.Context, backend Backend, invocati
 		}
 	}
 
+	registry.testSummary(run.result.Tests)
 	condition := attemptCondition(run.result, run.err, ctx.Err() != nil)
 	if condition != "" {
 		if job.Artifacts != nil {
@@ -197,7 +199,7 @@ func (transfer *fileTransfer) run(ctx context.Context, backend Backend, invocati
 			}
 			if len(patterns) > 0 {
 				var reportErr error
-				run.result.Tests, reportErr = artifact.ReadJUnitReports(ctx, root, patterns)
+				run.result.Tests, reportErr = artifact.ReadJUnitReportsWithTextFilter(ctx, root, patterns, registry.textPrefix)
 				if reportErr != nil {
 					run.warn("JUnit summary: %v", reportErr)
 				}

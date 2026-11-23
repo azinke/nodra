@@ -21,8 +21,7 @@ import (
 type serviceResources struct {
 	network    string
 	containers []string
-	started    []string
-	logs       []*serviceLogCollector
+	logs       []serviceLog
 	logBudget  *serviceLogBudget
 }
 
@@ -134,12 +133,22 @@ func (backend *Backend) startServices(ctx context.Context, runtimePath string, j
 		if err := command.Run(); err != nil {
 			return fmt.Errorf("start service %q: %w", service.Image, err)
 		}
-		resources.started = append(resources.started, name)
 		if diagnosticOutput(output) != nil {
 			if resources.logBudget == nil {
 				resources.logBudget = &serviceLogBudget{remaining: maxTotalServiceLogBytes}
 			}
-			resources.logs = append(resources.logs, startServiceLogs(ctx, runtimePath, environmentList(backend.jobClientEnvironment(serviceEnvironment)), name, resources.logBudget))
+			label := strconv.Quote(service.Image)
+			if len(service.Aliases) > 0 {
+				aliases := make([]string, 0, len(service.Aliases))
+				for _, alias := range service.Aliases {
+					aliases = append(aliases, strconv.Quote(alias))
+				}
+				label += " as " + strings.Join(aliases, ", ")
+			}
+			resources.logs = append(resources.logs, serviceLog{
+				name: name, label: label, environment: command.Env,
+				collector: startServiceLogs(ctx, runtimePath, command.Env, name, true, resources.logBudget),
+			})
 		}
 	}
 	return backend.waitServices(ctx, runtimePath, environment, job.Services, resources, output.Stderr, serviceWaitTimeout)
@@ -247,8 +256,11 @@ func (backend *Backend) pullServiceImage(ctx context.Context, runtimePath string
 }
 
 type serviceInspection struct {
-	ID     string `json:"Id"`
-	State  struct{ Pid int }
+	ID    string `json:"Id"`
+	State struct {
+		Pid    int
+		Status string
+	}
 	Config struct {
 		ExposedPorts map[string]json.RawMessage
 	}
@@ -298,6 +310,9 @@ func (backend *Backend) waitServicesUsing(ctx context.Context, runtimePath strin
 	}
 	checks := make([]check, len(inspections))
 	for index, inspection := range inspections {
+		if index < len(resources.logs) {
+			resources.logs[index].exited = inspection.State.Status == "exited" || inspection.State.Status == "dead"
+		}
 		variables := cloneEnvironment(environment)
 		for name, value := range services[index].Variables {
 			variables[name] = value

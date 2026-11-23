@@ -30,6 +30,20 @@ func TestParseJUnitRejectsMalformedUnsafeAndOversizedXML(t *testing.T) {
 	}
 }
 
+func TestParseJUnitKeepsLaterMessageAfterWhitespace(t *testing.T) {
+	source := `<testsuite>
+<testcase name="attribute"><failure message="  "/><error message="useful details"/></testcase>
+<testcase name="body"><failure>  <![CDATA[  ]]></failure><error message="other details"/></testcase>
+</testsuite>`
+	result, err := ParseJUnit(strings.NewReader(source))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Failures) != 2 || result.Failures[0].Message != "useful details" || result.Failures[1].Message != "other details" {
+		t.Fatalf("failure details: %#v", result.Failures)
+	}
+}
+
 func TestReadJUnitReportsPreservesValidSummariesAndSkipsSymlinks(t *testing.T) {
 	root := t.TempDir()
 	for name, content := range map[string]string{"a.xml": `<testsuite><testcase name="bad"><failure/></testcase></testsuite>`, "b.xml": "invalid"} {

@@ -11,10 +11,12 @@ type JobExplanation struct {
 	Rules            []RuleExplanation `json:"rules,omitempty"`
 }
 
-// RuleExplanation records rules visited before the first matching clause.
+// RuleExplanation records a visited rule, including the effective When policy
+// of the first matching clause.
 type RuleExplanation struct {
 	Index      int             `json:"index"`
 	Matched    bool            `json:"matched"`
+	When       string          `json:"when,omitempty"`
 	Conditions []RuleCondition `json:"conditions,omitempty"`
 }
 

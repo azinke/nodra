@@ -38,14 +38,15 @@ Retain and display GitLab eligibility decisions for the named job, including
 jobs omitted from the executable workflow by their rules. Use `*` to show all
 decisions (quote it in a shell). If parent and static child pipelines have the
 same job name, all matching decisions are shown with their source paths.
-Traces identify the
-visited rule clauses (one-based), condition outcomes actually evaluated before
-short-circuiting, the matching clause's `when` policy, and missing variable
-names referenced by visited `rules:if` expressions or the job image. Variable
-values and expanded image credentials are never included. An unset referenced
-name is not proof that setting it would include the job. Workflow-level rule
-decisions use an empty job ID in JSON. This is frontend eligibility, separate
-from runtime dependency or approval status. Go callers opt in with
+Traces identify the visited rule clauses (one-based), the conditions evaluated
+before short-circuiting, and the effective `when` policy of the matching job
+or workflow clause. Traces list missing variable names from visited `rules:if`
+expressions and job image names. For included jobs, image references use the
+same job context as image expansion, including variables set by rules and the
+environment keyword. For excluded jobs, the image check uses the context
+available during eligibility evaluation. Traces show variable references by name.
+Workflow-level rule decisions use an empty job ID in JSON. The trace covers
+frontend eligibility. Go callers opt in with
 `engine.LoadRequest.Explain` and read `engine.LoadResult.Explanations`.
 
 === Job selection

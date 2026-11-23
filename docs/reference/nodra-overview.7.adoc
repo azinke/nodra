@@ -84,8 +84,9 @@ jobs or resolve secrets, but can fetch declared sources unless `--offline` is
 used. See xref:nodra-engine.7.adoc[NODRA-ENGINE(7)] and
 xref:nodra-secrets.7.adoc[NODRA-SECRETS(7)].
 
-The full automated test suite runs on Linux. A separate Windows CI job covers
-live shell attachment. The full macOS and Windows suites are disabled while
+The full automated test suite runs on Linux, with dedicated Docker and Podman
+integration jobs. A separate Windows CI job covers live shell attachment.
+The full macOS and Windows suites are disabled while
 failures are investigated. Source installation and local builds are documented;
 automated release artifacts, checksums, and signatures are not currently
 provided by the repository's CI.

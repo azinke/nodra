@@ -18,6 +18,7 @@ const (
 	MaxJUnitFiles      = 100
 	MaxJUnitCases      = 100_000
 	MaxJUnitFailures   = 20
+	maxJUnitTextBytes  = 2 << 10
 )
 
 type TestFailure struct {
@@ -37,12 +38,15 @@ type TestSummary struct {
 	Truncated bool          `json:"truncated,omitempty"`
 }
 
-func reportText(value string) string {
-	value = strings.TrimSpace(value)
-	if len(value) > 2048 {
-		return strings.ToValidUTF8(value[:2048], "")
+type junitTextFilter func(value string, limit int) string
+
+func reportText(value string, filter junitTextFilter) string {
+	if filter == nil {
+		value = strings.TrimSpace(value)
+	} else {
+		value = filter(value, maxJUnitTextBytes)
 	}
-	return value
+	return strings.Clone(strings.ToValidUTF8(value[:min(len(value), maxJUnitTextBytes)], ""))
 }
 
 // ParseJUnit accepts testsuite/testsuites XML, bounded in bytes, depth, cases,
@@ -56,16 +60,18 @@ func ParseJUnit(source io.Reader) (*TestSummary, error) {
 	if len(data) > MaxJUnitBytes {
 		return nil, fmt.Errorf("JUnit report exceeds %d bytes", MaxJUnitBytes)
 	}
-	return parseJUnit(data)
+	return parseJUnit(data, nil)
 }
 
-func parseJUnit(data []byte) (*TestSummary, error) {
+func parseJUnit(data []byte, filter junitTextFilter) (*TestSummary, error) {
 	decoder := xml.NewDecoder(bytes.NewReader(data))
 	summary := &TestSummary{}
 	depth, caseDepth, problemDepth := 0, 0, 0
 	rootSeen, rootClosed := false, false
 	var current TestFailure
 	var failed, errored, skipped bool
+	var message strings.Builder
+	var messageHasText, startsProblemText bool
 	for {
 		token, err := decoder.Token()
 		if err == io.EOF {
@@ -97,12 +103,14 @@ func parseJUnit(data []byte) (*TestSummary, error) {
 				}
 				caseDepth = depth
 				current, failed, errored, skipped = TestFailure{}, false, false, false
+				message.Reset()
+				messageHasText = false
 				for _, attribute := range value.Attr {
 					switch attribute.Name.Local {
 					case "name":
-						current.Name = reportText(attribute.Value)
+						current.Name = attribute.Value
 					case "classname":
-						current.Class = reportText(attribute.Value)
+						current.Class = attribute.Value
 					}
 				}
 			} else if caseDepth != 0 && depth == caseDepth+1 {
@@ -111,9 +119,12 @@ func parseJUnit(data []byte) (*TestSummary, error) {
 					failed = failed || value.Name.Local == "failure"
 					errored = errored || value.Name.Local == "error"
 					problemDepth = depth
+					startsProblemText = true
 					for _, attribute := range value.Attr {
-						if attribute.Name.Local == "message" && current.Message == "" {
-							current.Message = reportText(attribute.Value)
+						if attribute.Name.Local == "message" && !messageHasText {
+							message.Reset()
+							message.WriteString(attribute.Value)
+							messageHasText = strings.TrimSpace(attribute.Value) != ""
 						}
 					}
 				case "skipped":
@@ -124,8 +135,15 @@ func parseJUnit(data []byte) (*TestSummary, error) {
 			if depth == 0 && strings.TrimSpace(string(value)) != "" {
 				return nil, errors.New("unexpected text outside JUnit root")
 			}
-			if problemDepth != 0 && len(current.Message) < 2048 {
-				current.Message = reportText(current.Message + " " + string(value))
+			if problemDepth != 0 {
+				// Assemble all character data before filtering so a token
+				// split across XML text and CDATA is still recognized.
+				if startsProblemText && message.Len() != 0 {
+					message.WriteByte(' ')
+				}
+				startsProblemText = false
+				message.Write(value)
+				messageHasText = messageHasText || len(bytes.TrimSpace(value)) != 0
 			}
 		case xml.EndElement:
 			if depth == caseDepth {
@@ -141,6 +159,9 @@ func parseJUnit(data []byte) (*TestSummary, error) {
 				}
 				if failed || errored {
 					if len(summary.Failures) < MaxJUnitFailures {
+						current.Class = reportText(current.Class, filter)
+						current.Name = reportText(current.Name, filter)
+						current.Message = reportText(message.String(), filter)
 						summary.Failures = append(summary.Failures, current)
 					} else {
 						summary.Truncated = true
@@ -166,6 +187,14 @@ func parseJUnit(data []byte) (*TestSummary, error) {
 // ReadJUnitReports parses matching regular workspace files. Invalid files
 // produce an error alongside any summaries from other valid files.
 func ReadJUnitReports(ctx context.Context, root string, patterns []string) (*TestSummary, error) {
+	return ReadJUnitReportsWithTextFilter(ctx, root, patterns, nil)
+}
+
+// ReadJUnitReportsWithTextFilter passes each decoded name, class name, and
+// message to filter with the retained byte limit. The filter may return just
+// the retained prefix of the trimmed, filtered text. A nil filter trims
+// whitespace and otherwise preserves decoded text.
+func ReadJUnitReportsWithTextFilter(ctx context.Context, root string, patterns []string, filter func(value string, limit int) string) (*TestSummary, error) {
 	paths, err := pathglob.Select(ctx, root, patterns, nil, MaxJUnitFiles)
 	if err != nil {
 		return nil, fmt.Errorf("select JUnit reports: %w", err)
@@ -195,7 +224,7 @@ func ReadJUnitReports(ctx context.Context, root string, patterns []string) (*Tes
 			resultErr = errors.Join(resultErr, fmt.Errorf("capture JUnit report %q: %w", name, copyErr))
 			continue
 		}
-		parsed, parseErr := parseJUnit(data.Bytes())
+		parsed, parseErr := parseJUnit(data.Bytes(), filter)
 		if parseErr != nil {
 			resultErr = errors.Join(resultErr, fmt.Errorf("read JUnit report %q: %w", name, parseErr))
 			continue

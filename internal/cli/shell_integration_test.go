@@ -34,8 +34,9 @@ func TestShellIntegrationCLIHelper(t *testing.T) {
 			UserConfig: filepath.Join(os.Getenv("NODRA_SHELL_INTEGRATION_ROOT"), "user.yaml"),
 			Stdin:      os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr,
 			LookupEnv: func(name string) (string, bool) {
-				if name == "PATH" {
-					return os.Getenv(name), true
+				switch name {
+				case "PATH", "HOME", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME":
+					return os.LookupEnv(name)
 				}
 				return "", false
 			},
@@ -562,6 +563,7 @@ func shellIntegrationEnv(root, project, cache string) []string {
 	allowed := map[string]bool{
 		"PATH": true, "HOME": true, "DOCKER_HOST": true, "DOCKER_CONTEXT": true, "DOCKER_CONFIG": true,
 		"DOCKER_CERT_PATH": true, "DOCKER_TLS_VERIFY": true,
+		"XDG_RUNTIME_DIR": true, "XDG_CONFIG_HOME": true, "XDG_DATA_HOME": true,
 	}
 	var environment []string
 	for _, entry := range os.Environ() {
@@ -580,6 +582,15 @@ func shellIntegrationEnv(root, project, cache string) []string {
 }
 
 func TestFailureShellAutomaticallyOpensInFailedWorkspace(t *testing.T) {
+	runFailureShellIntegration(t, "")
+}
+
+func TestOCIFailureShellRuntime(t *testing.T) {
+	runFailureShellIntegration(t, requiredOCIRuntime(t))
+}
+
+func runFailureShellIntegration(t *testing.T, runtimePath string) {
+	t.Helper()
 	root, err := os.MkdirTemp("", "nod-failure-shell-")
 	if err != nil {
 		t.Fatal(err)
@@ -592,17 +603,28 @@ func TestFailureShellAutomaticallyOpensInFailedWorkspace(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	workflow := "job:\n  variables:\n    PS1: '__FAILURE_PROMPT__ '\n    FAILURE_ENV: from-job\n" +
+	runnerArgs := []string{"--runners="}
+	testTimeout := 15 * time.Second
+	workflow := "job:\n"
+	if runtimePath != "" {
+		writeOCITestRunners(t, project, runtimePath)
+		workflow += fmt.Sprintf("  image: %s\n  tags: [oci]\n", ociTestJobImage)
+		runnerArgs = []string{"--runners", "runners.yaml", "--offline"}
+		testTimeout = 30 * time.Second
+	}
+	workflow += "  variables:\n    PS1: '__FAILURE_PROMPT__ '\n    FAILURE_ENV: from-job\n" +
 		"  script: 'printf failed-workspace > marker; exit 17'\n"
 	if err := os.WriteFile(filepath.Join(project, ".gitlab-ci.yml"), []byte(workflow), 0600); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
 	defer cancel()
-	session := startTerminalIntegrationSession(t, ctx, project, root, cache,
+	args := []string{
 		"run", "--frontend", "gitlab", "--file", ".gitlab-ci.yml",
 		"--storage-root", filepath.Join(root, "state"), "--no-git-context",
-		"--shell-on-failure", "--failure-shell-wait", "10s")
+		"--shell-on-failure", "--failure-shell-wait", "10s",
+	}
+	session := startTerminalIntegrationSession(t, ctx, project, root, cache, append(args, runnerArgs...)...)
 	waitForShellTranscript(t, ctx, &session.mu, &session.transcript, "__FAILURE_PROMPT__")
 	if _, err := session.master.Write([]byte("printf 'debug-%s-%s\\n' \"$FAILURE_ENV\" \"$(cat marker)\"; exit\n")); err != nil {
 		t.Fatal(err)

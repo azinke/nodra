@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"slices"
 	"sort"
 	"sync"
+	"unicode"
+	"unicode/utf8"
 )
 
 type redactions struct {
@@ -25,11 +28,78 @@ func (r *redactions) sanitize(err error) error {
 	if err == nil {
 		return nil
 	}
-	message, _ := r.filter([]byte(err.Error()), true)
-	if string(message) == err.Error() {
+	message := r.text(err.Error())
+	if message == err.Error() {
 		return err
 	}
-	return &redactedError{cause: err, message: string(message)}
+	return &redactedError{cause: err, message: message}
+}
+
+func (r *redactions) text(value string) string {
+	filtered, _ := r.filter([]byte(value), true)
+	return string(filtered)
+}
+
+// textPrefix trims and retains at most limit bytes of redacted text. The
+// registry owns immutable copies of the values, so matching only needs a copy
+// of the slice while registrations and output streams continue independently.
+func (r *redactions) textPrefix(value string, limit int) string {
+	r.mu.Lock()
+	values := slices.Clone(r.values)
+	r.mu.Unlock()
+
+	data := []byte(value)
+	leading := len(data) - len(bytes.TrimLeftFunc(data, unicode.IsSpace))
+	if leading > 0 {
+		// A secret can itself include whitespace being trimmed.
+		start, _ := firstSecret(data, values, leading)
+		// A binary secret may start inside a rune. Its unmatched bytes
+		// participate in the retained byte limit before UTF-8 repair.
+		for start > 0 && start < len(data) && !utf8.RuneStart(data[start]) {
+			start--
+		}
+		data = data[start:]
+	}
+	output := make([]byte, 0, min(len(data), limit))
+	for len(data) > 0 && len(output) < limit {
+		end := min(len(data), limit-len(output))
+		// Keep the last rune whole until trailing whitespace is classified.
+		for end < len(data) && !utf8.RuneStart(data[end]) {
+			end++
+		}
+		start, width := firstSecret(data, values, end)
+		output = append(output, data[:start]...)
+		data = data[start:]
+		if width != 0 {
+			output = append(output, "[REDACTED]"...)
+			data = data[width:]
+		}
+	}
+	trimmed := bytes.TrimRightFunc(output, unicode.IsSpace)
+	if len(trimmed) < len(output) && len(bytes.TrimSpace(data)) == 0 {
+		// Trailing whitespace is retained if a later match would emit a
+		// marker. Determine that without building the remaining output.
+		if _, width := firstSecret(data, values, len(data)); width == 0 {
+			output = trimmed
+		}
+	}
+	return string(output[:min(len(output), limit)])
+}
+
+// firstSecret searches starts before end and looks beyond it only far enough
+// to decide complete matches. Values are ordered longest first.
+func firstSecret(data []byte, values [][]byte, end int) (start, width int) {
+	start = end
+	for _, value := range values {
+		if start == 0 {
+			break
+		}
+		lookahead := min(len(data)-start, len(value)-1)
+		if index := bytes.Index(data[:start+lookahead], value); index >= 0 {
+			start, width = index, len(value)
+		}
+	}
+	return start, width
 }
 
 func (r *redactions) add(value []byte) {

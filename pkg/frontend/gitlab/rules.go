@@ -270,6 +270,9 @@ func evaluateRules(
 			}
 			when = value
 		}
+		if trace != nil {
+			trace.When = when
+		}
 		if when == "never" {
 			return false, nil, nil, nil
 		}

@@ -81,8 +81,9 @@ After an isolated attempt succeeds or fails with a script error, Nodra reads
 declared `junit` report paths before releasing the workspace. Text run output
 lists testcase totals, failures, errors, skipped cases, and up to 20 failing
 test names and messages. Structured results expose `tests` on the job and its
-attempt; these diagnostics do not change the script's exit status. Approved
-secret values are redacted from retained test names, class names and messages.
+attempt; these diagnostics do not change the script's exit status. Nodra
+redacts approved secret values from decoded test names, class names and
+messages before truncating those fields.
 Shared workspaces do not produce summaries because the engine does not own
 their backend-specific workspace paths.
 

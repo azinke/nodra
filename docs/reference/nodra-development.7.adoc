@@ -83,6 +83,25 @@ unsupported syntax/capabilities, and offline fixtures requiring no live CI servi
 Use deterministic injected adapters; do not depend on a developer's real credentials.
 Measure cancellation against configured grace periods in backend integration tests.
 
+=== Linux OCI integration
+
+CI tests Docker and rootless Podman in separate jobs. To run the same
+checks locally, set `NODRA_TEST_OCI_RUNTIME` to an available runtime and
+run these commands in order:
+
+[source,sh]
+----
+export NODRA_TEST_OCI_RUNTIME=docker
+go test -v -count=1 -timeout 4m ./internal/cli -run '^TestOCIWorkflowRuntime$'
+go test -v -count=1 -timeout 1m ./internal/cli -run '^TestOCIFailureShellRuntime$'
+----
+
+The first test pulls the fixture job and service images, then verifies offline
+execution, artifact extraction, the retained log from a service startup failure,
+and container and network cleanup after completion and cancellation. The second
+test uses the cached job image to verify that the failure shell inherits the
+job environment and workspace and preserves the command's exit status.
+
 == SEE ALSO
 
 xref:nodra-overview.7.adoc[NODRA-OVERVIEW(7)], xref:nodra-model.7.adoc[NODRA-MODEL(7)], xref:nodra-engine.7.adoc[NODRA-ENGINE(7)], xref:nodra-cli.1.adoc[NODRA-CLI(1)].

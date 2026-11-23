@@ -223,12 +223,14 @@ func lowerWorkflow(
 			matched, ruleVariables, ruleAutoCancel, err := evaluateRules(rules.([]any), workflowEnv, workspace, invocation, repositoryIndex, globChecks, explanation)
 			if explanation != nil {
 				explanation.Included = matched && err == nil
-				explanation.Reason = "workflow rules exclude this pipeline"
-				if matched {
-					explanation.Reason = "workflow rule matched and includes this pipeline"
-				}
-				if err != nil {
+				switch {
+				case err != nil:
 					explanation.Reason = "workflow eligibility evaluation failed; see diagnostics"
+				case len(explanation.Rules) > 0 && explanation.Rules[len(explanation.Rules)-1].Matched:
+					rule := explanation.Rules[len(explanation.Rules)-1]
+					explanation.Reason = fmt.Sprintf("workflow rule %d matched (when: %s)", rule.Index, rule.When)
+				default:
+					explanation.Reason = "no workflow rule matched"
 				}
 				*metadata.explanations = append(*metadata.explanations, explanation.report())
 			}
@@ -584,12 +586,17 @@ func lower(
 			}
 			env := rawVariables(jobDefinitions)
 			var explanation *explanationTrace
+			var explanationIndex int
 			if metadata.explanations != nil {
 				explanation = &explanationTrace{JobExplanation: engine.JobExplanation{JobID: jobID, Source: metadata.origins[name].file}}
+				explanationIndex = len(*metadata.explanations)
 			}
 			policy, err := jobPolicy(resolvedJob, env, workspace, invocation, repositoryIndex, globChecks, explanation)
 			if explanation != nil {
-				completeExplanation(explanation, resolvedJob, env, policy, err)
+				explanation.recordJobPolicy(resolvedJob, policy, err)
+				if !explanation.Included {
+					explanation.recordImageVariables(resolvedJob["image"], env, policy.variables)
+				}
 				*metadata.explanations = append(*metadata.explanations, explanation.report())
 			}
 			if err != nil {
@@ -635,6 +642,10 @@ func lower(
 			env, err = expandVariables(jobDefinitions)
 			if err != nil {
 				return nil, []workflow.Diagnostic{diagnostic("gitlab.variables.invalid", err.Error(), jobID)}
+			}
+			if explanation != nil && resolvedJob["image"] != nil {
+				explanation.recordImageVariables(resolvedJob["image"], env, nil)
+				(*metadata.explanations)[explanationIndex] = explanation.report()
 			}
 			if policy.when != "on_success" && policy.when != "on_failure" && policy.when != "always" && policy.when != "manual" && policy.when != "delayed" {
 				return nil, []workflow.Diagnostic{diagnostic("gitlab.when.unsupported", fmt.Sprintf("when: %q is not supported", policy.when), jobID)}

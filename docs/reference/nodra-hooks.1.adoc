@@ -22,8 +22,10 @@ configured `core.hooksPath` is refused. In a repo using a hook manager, call
 the equivalent `nod run` command from the manager instead.
 
 The pre-commit hook runs against the index Git is committing, including a
-temporary index used by commands such as `git commit --only`. The pre-push
-hook resolves the local objects passed by Git and runs each distinct commit.
+temporary index used by commands such as `git commit --only`. The hook
+uses the same isolated snapshot as `nod run --staged` and supports Git's
+split index. The pre-push hook resolves the local objects passed by Git and
+runs each distinct commit.
 Deletions and objects that do not resolve to a commit are skipped.
 Both hooks use isolated workspaces, non-interactive execution, and disable
 newer-run cancellation notices. A failed run rejects the commit or push.
