@@ -381,7 +381,8 @@ Configure the runner with tag `local-dind` and
 Run with `--registry registry:5000 --registry-image local/example`.
 The daemon and registry ports belong to the per-job network. The
 service-container registry is removed at the end of the job. For a persistent
-registry accessible to host jobs, use `nod registry serve` and its named volume.
+registry accessible to host jobs, use xref:nodra-registry.1.adoc[`nod registry serve`]
+and its named volume.
 
 `limits` apply per job container; `service++_++limits` apply separately to
 each service container. CPU values have at most three decimal places; memory

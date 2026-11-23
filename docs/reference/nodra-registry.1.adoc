@@ -1,0 +1,105 @@
+= nodra-registry(1)
+:doctype: manpage
+:idprefix:
+:idseparator: -
+
+== NAME
+
+nodra-registry - serve a persistent local OCI image registry.
+
+== SYNOPSIS
+
+[source,text]
+----
+nod registry serve [OPTIONS]
+----
+
+== DESCRIPTION
+
+`nod registry serve` starts an OCI Distribution container using Podman or
+Docker. It serves plain HTTP without authentication on a loopback address.
+The published port must be reachable from the process running `nod`.
+Nodra waits up to 30 seconds for the container to run and for `GET /v2/`
+to return HTTP 200 with `Docker-Distribution-API-Version: registry/2.0`.
+
+Keep the command running while clients push or pull images. Ctrl+C stops
+the container. Reuse the same runtime and named volume to access the images
+on a later invocation. The volume belongs to the runtime, outside Nodra's
+artifact and cache storage.
+
+With `--format json`, the command returns `data.endpoint` and `data.volume`
+after serving stops. The startup address and container logs go to stderr,
+including with `--quiet`.
+
+== OPTIONS
+
+`--listen` _HOST:PORT_::
+Publish the registry at a loopback address and a nonzero port. The default
+is `127.0.0.1:5000`. `localhost` resolves to `127.0.0.1`.
+
+`--runtime` _NAME-OR-PATH_::
+Use this OCI executable. By default, Nodra searches for `podman` and then
+`docker` on the invoking user's `PATH`.
+
+`--image` _IMAGE_::
+Use this Distribution image. The default is
+`docker.io/library/registry:3`. A replacement image must serve the registry
+API on container port 5000 and store data under `/var/lib/registry`.
+
+`--volume` _NAME_::
+Use this named runtime volume for image data. The default is
+`nodra-registry`. Choose a different name to keep a separate image store.
+
+`--offline`::
+Start the server from a cached Distribution image without pulling it.
+Clients can still push and pull images against the local server.
+
+=== Global options
+
+include::partials/global-options.adoc[]
+
+== EXAMPLE
+
+Start the registry in one terminal.
+
+[source,sh]
+----
+nod registry serve --listen 127.0.0.1:5001 --volume project-images
+----
+
+From another terminal, check the endpoint. The second command assumes the
+workspace defines a host job named `publish`.
+
+[source,sh]
+----
+curl --fail http://127.0.0.1:5001/v2/
+nod run publish --registry 127.0.0.1:5001 --registry-image local/app
+----
+
+`--registry` and `--registry-image` set the job variables
+`NODRA++_++REGISTRY` and `NODRA++_++REGISTRY++_++IMAGE`. GitLab jobs also
+receive `CI++_++REGISTRY` and `CI++_++REGISTRY++_++IMAGE`. The example sets
+the image base name to `127.0.0.1:5001/local/app`. The job supplies the tag
+and runs its own build and push commands. Its OCI client must allow HTTP
+for the loopback endpoint.
+
+For a container job, choose an endpoint reachable from the job and the
+process that pushes the image. A loopback address inside an isolated
+container refers to that container. A registry service on the job network
+can be addressed by its service alias. See
+xref:nodra-engine.7.adoc[NODRA-ENGINE(7)] for a service example.
+
+For an existing authenticated registry, the workflow options
+`--registry-user-env` and `--registry-password-env` take the names of
+operator environment variables. Use both with `--registry` to supply
+credentials to the job's login command. Configure authentication for job
+and service image pulls on the OCI runtime separately.
+
+== SEE ALSO
+
+xref:nodra-cli.1.adoc[NODRA-CLI(1)],
+xref:nodra-run.1.adoc[NODRA-RUN(1)],
+xref:nodra-pull.1.adoc[NODRA-PULL(1)],
+xref:nodra-engine.7.adoc[NODRA-ENGINE(7)].
+
+include::partials/manual-footer.adoc[]

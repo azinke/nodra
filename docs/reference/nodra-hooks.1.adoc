@@ -29,6 +29,9 @@ runs each distinct commit.
 Deletions and objects that do not resolve to a commit are skipped.
 Both hooks use isolated workspaces, non-interactive execution, and disable
 newer-run cancellation notices. A failed run rejects the commit or push.
+Installed hooks use shared settings and their explicit flags. With a custom
+hook manager, pass `nod run --no-command-defaults` to use the same settings
+precedence.
 Commit or push the intended project workflow alongside the files it tests.
 Project settings are read from the working checkout, not the staged or pushed
 tree. Keep those settings valid and available when invoking the hook. A staged

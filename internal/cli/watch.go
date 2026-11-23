@@ -189,7 +189,7 @@ func changedWatchPaths(before, after map[string]watchedFile) []string {
 }
 
 func watchRunArgs(cmd *cobra.Command, jobs []string) []string {
-	args := []string{"run"}
+	args := []string{"run", "--watch=false"}
 	cmd.Flags().Visit(func(flag *pflag.Flag) {
 		if flag.Name == "watch" || flag.Name == "watch-interval" || flag.Name == "watch-content" {
 			return
@@ -219,7 +219,12 @@ func (app *application) watchRun(cmd *cobra.Command, jobs []string) error {
 	if s.Format != "text" || s.Isolation != "isolated" {
 		return app.failure(errors.New("--watch requires text output and isolated workspaces"), true)
 	}
-	for _, flag := range []string{"commit", "staged", "changed-path", "retry", "retry-from", "reuse-from", "shell-on-failure"} {
+	for _, flag := range []string{"staged", "retry", "shell-on-failure"} {
+		if enabled, _ := cmd.Flags().GetBool(flag); enabled {
+			return app.failure(fmt.Errorf("--watch cannot be used with --%s", flag), true)
+		}
+	}
+	for _, flag := range []string{"commit", "changed-path", "retry-from", "reuse-from"} {
 		if cmd.Flags().Changed(flag) {
 			return app.failure(fmt.Errorf("--watch cannot be used with --%s", flag), true)
 		}

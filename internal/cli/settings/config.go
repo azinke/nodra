@@ -62,6 +62,15 @@ func configValues(document *yaml.Node, project bool) (map[string]string, error) 
 			return nil, invalidf("duplicate setting %q", key)
 		}
 		seen[key] = true
+		if key == "commands" {
+			if project {
+				return nil, invalidf("project configuration cannot set commands")
+			}
+			if err := commandValues(values, CommandPrefix, valueNode); err != nil {
+				return nil, err
+			}
+			continue
+		}
 		if key == "storage.root" {
 			return nil, invalidf("storage.root must be nested under storage")
 		}
@@ -110,7 +119,7 @@ func configValues(document *yaml.Node, project bool) (map[string]string, error) 
 			values[key] = value
 			continue
 		case "artifact_hosts":
-			value, err := artifactHostsJSON(valueNode)
+			value, err := stringSequenceJSON(key, valueNode)
 			if err != nil {
 				return nil, err
 			}
@@ -174,7 +183,7 @@ func userOnlySetting(key string) bool {
 // Set atomically updates one non-secret setting in the user configuration,
 // holding a cross-process lock throughout the read-modify-write transaction.
 func Set(userConfig, key, value, dir string) (err error) {
-	return set(userConfig, key, value, dir, nil)
+	return set(userConfig, key, value, dir, nil, nil)
 }
 
 // SetEffective validates and resolves the candidate while holding the user
@@ -182,7 +191,7 @@ func Set(userConfig, key, value, dir string) (err error) {
 // this update, even if another writer updates the user configuration afterward.
 func SetEffective(opts Options, key, value string) (Effective, error) {
 	var effective Effective
-	err := set(opts.UserConfig, key, value, opts.Dir, func(document *yaml.Node) error {
+	err := set(opts.UserConfig, key, value, opts.Dir, opts.CommandFlags, func(document *yaml.Node) error {
 		values, err := configValues(document, false)
 		if err != nil {
 			return err
@@ -200,21 +209,35 @@ func SetEffective(opts Options, key, value string) (Effective, error) {
 
 // RemoveEffective removes one setting from the user configuration while
 // holding the configuration lock and validates the resulting effective settings.
-func RemoveEffective(opts Options, key string) (wasRemoved bool, err error) {
+func RemoveEffective(opts Options, key string) (bool, error) {
+	removed, _, err := RemoveWithSettings(opts, key)
+	return removed, err
+}
+
+// RemoveWithSettings also returns the settings snapshot used to validate a
+// removal. On a validation error the snapshot may be partial.
+// A saved command option may be removed even if the current CLI no longer knows it.
+func RemoveWithSettings(opts Options, key string) (wasRemoved bool, snapshot *Effective, err error) {
 	dir, err := invocationDir(opts.Dir)
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
 	key = canonicalKey(key)
 	if key == "version" {
-		return false, invalidf("version is not removable")
+		return false, nil, invalidf("version is not removable")
 	}
 	field, name, entry := mapEntryKey(key)
-	if entry {
-		if name == "" {
-			return false, invalidf("setting name is empty")
+	commandKey := strings.HasPrefix(key, CommandPrefix)
+	var missingKeyErr error
+	if commandKey {
+		if _, ok := opts.CommandFlags[key]; !ok {
+			missingKeyErr = invalidf("unknown setting %q", key)
 		}
-	} else if key != "environment" && key != "secret_env" && key != "secret_grants" {
+	} else if entry {
+		if name == "" {
+			return false, nil, invalidf("setting name is empty")
+		}
+	} else if key != "commands" && key != "environment" && key != "secret_env" && key != "secret_grants" {
 		known := key == "storage.root"
 		for _, setting := range fields {
 			if setting.key == key {
@@ -223,39 +246,46 @@ func RemoveEffective(opts Options, key string) (wasRemoved bool, err error) {
 			}
 		}
 		if !known {
-			return false, invalidf("unknown setting %q", key)
+			return false, nil, invalidf("unknown setting %q", key)
 		}
 	}
 	path, err := userConfigPath(opts.UserConfig, dir)
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
 	// A concurrent first write can be ordered after this no-op, so a missing
 	// configuration needs no lock or newly created directory.
 	if _, err := os.Stat(path); os.IsNotExist(err) {
-		return false, nil
+		return false, nil, missingKeyErr
 	} else if err != nil {
-		return false, fmt.Errorf("inspect user configuration %s: %w", path, err)
+		return false, nil, fmt.Errorf("inspect user configuration %s: %w", path, err)
 	}
 	unlock, err := lockUserConfig(path)
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
 	defer func() { err = errors.Join(err, unlock()) }()
 	path, err = userConfigPath(opts.UserConfig, dir)
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
-	_, document, err := readConfig(path, false, false)
+	values, document, err := readConfig(path, false, false)
 	if err != nil {
-		return false, err
+		return false, nil, err
+	}
+	if commandKey {
+		if _, stored := values[key]; !stored {
+			return false, nil, missingKeyErr
+		}
 	}
 	if document == nil {
-		return false, nil
+		return false, nil, nil
 	}
 	mapping := document.Content[0]
 	removed := false
 	switch {
+	case commandKey:
+		removed = removeCommandValue(mapping, strings.Split(key, "."))
 	case entry:
 		fieldNode := lookupNode(mapping, field)
 		if fieldNode != nil && fieldNode.Kind == yaml.MappingNode {
@@ -264,7 +294,7 @@ func RemoveEffective(opts Options, key string) (wasRemoved bool, err error) {
 				removeNode(mapping, field)
 			}
 		}
-	case key == "environment" || key == "secret_env" || key == "secret_grants":
+	case key == "commands" || key == "environment" || key == "secret_env" || key == "secret_grants":
 		removed = removeNode(mapping, key)
 	case key == "storage.root":
 		storage := lookupNode(mapping, "storage")
@@ -278,27 +308,28 @@ func RemoveEffective(opts Options, key string) (wasRemoved bool, err error) {
 		removed = removeNode(mapping, key)
 	}
 	if !removed {
-		return false, nil
+		return false, nil, nil
 	}
-	values, err := configValues(document, false)
+	values, err = configValues(document, false)
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
-	if _, err := load(opts, &candidateUserConfig{
+	effective, err := load(opts, &candidateUserConfig{
 		values: values,
 		project: func() (map[string]string, error) {
 			return configValues(document, true)
 		},
-	}); err != nil {
-		return false, err
+	})
+	if err != nil {
+		return false, &effective, err
 	}
 	if err := writeConfigDocument(path, document); err != nil {
-		return false, err
+		return false, &effective, err
 	}
-	return true, nil
+	return true, &effective, nil
 }
 
-func set(userConfig, key, value, dir string, validate func(*yaml.Node) error) (err error) {
+func set(userConfig, key, value, dir string, commandFlags map[string]string, validate func(*yaml.Node) error) (err error) {
 	dir, err = invocationDir(dir)
 	if err != nil {
 		return err
@@ -308,7 +339,17 @@ func set(userConfig, key, value, dir string, validate func(*yaml.Node) error) (e
 		return invalidf("version is not writable")
 	}
 	var setting Settings
-	if err := assign(&setting, key, value, dir); err != nil {
+	var commandNode *yaml.Node
+	if strings.HasPrefix(key, CommandPrefix) {
+		parsed, err := parseCommandValue(key, commandFlags[key], value, false)
+		if err != nil {
+			return err
+		}
+		commandNode = new(yaml.Node)
+		if err := commandNode.Encode(parsed); err != nil {
+			return fmt.Errorf("encode %s setting: %w", key, err)
+		}
+	} else if err := assign(&setting, key, value, dir); err != nil {
 		return err
 	}
 	switch key {
@@ -377,7 +418,11 @@ func set(userConfig, key, value, dir string, validate func(*yaml.Node) error) (e
 		put(document.Content[0], "version", scalar("version", "1"))
 	}
 	mapping := document.Content[0]
-	if entry {
+	if commandNode != nil {
+		if err := putCommandValue(mapping, strings.Split(key, "."), commandNode); err != nil {
+			return err
+		}
+	} else if entry {
 		fieldNode := lookupNode(mapping, field)
 		if fieldNode == nil {
 			fieldNode = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
@@ -423,18 +468,18 @@ func set(userConfig, key, value, dir string, validate func(*yaml.Node) error) (e
 	return writeConfigDocument(path, document)
 }
 
-func artifactHostsJSON(node *yaml.Node) (string, error) {
+func stringSequenceJSON(key string, node *yaml.Node) (string, error) {
 	if node.Kind != yaml.SequenceNode {
-		return "", invalidf("artifact_hosts must be a sequence of strings")
+		return "", invalidf("%s must be a sequence of strings", key)
 	}
-	hosts := make([]string, 0, len(node.Content))
-	for _, host := range node.Content {
-		if host.Kind != yaml.ScalarNode || host.Tag != "!!str" {
-			return "", invalidf("artifact_hosts must be a sequence of strings")
+	values := make([]string, 0, len(node.Content))
+	for _, item := range node.Content {
+		if item.Kind != yaml.ScalarNode || item.Tag != "!!str" {
+			return "", invalidf("%s must be a sequence of strings", key)
 		}
-		hosts = append(hosts, host.Value)
+		values = append(values, item.Value)
 	}
-	encoded, err := json.Marshal(hosts)
+	encoded, err := json.Marshal(values)
 	return string(encoded), err
 }
 

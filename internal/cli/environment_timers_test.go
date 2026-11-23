@@ -24,6 +24,17 @@ func TestEnvironmentTimerReusesVerifiedDeployment(t *testing.T) {
 	if err := os.WriteFile(path, []byte(config), 0600); err != nil {
 		t.Fatal(err)
 	}
+	user := []byte(`version: 1
+commands:
+  env:
+    reap:
+      commit: missing-snapshot
+    stop:
+      shell-on-failure: true
+`)
+	if err := os.WriteFile(filepath.Join(dir, "user.yaml"), user, 0600); err != nil {
+		t.Fatal(err)
+	}
 	code, run, output := selectionRun(t, dir, stateDir, "run", "--file", path)
 	if code != 0 || run.ID == "" {
 		t.Fatalf("deploy exit=%d: %s", code, output)
@@ -59,14 +70,18 @@ func TestEnvironmentTimerReusesVerifiedDeployment(t *testing.T) {
 	if err := os.WriteFile(path, changed, 0600); err != nil {
 		t.Fatal(err)
 	}
-	code, output, _ = retryInvocation(t, dir, stateDir, "env", "reap", "--file", path, "--format=json")
+	code, output, _ = retryInvocation(t, dir, stateDir, "env", "reap", "--generation="+pending.Generation, "--file", path, "--format=json")
 	if code == 0 || !strings.Contains(output, "workflow or execution context changed") {
 		t.Fatalf("changed-source reap exit=%d: %s", code, output)
 	}
 	if err := os.WriteFile(path, []byte(config), 0600); err != nil {
 		t.Fatal(err)
 	}
-	code, output, _ = retryInvocation(t, dir, stateDir, "env", "reap", "--file", path, "--format=json")
+	code, output, _ = retryInvocation(t, dir, stateDir, "env", "stop", "preview", run.ID, "--format=json")
+	if code != 2 || !strings.Contains(output, "--shell-on-failure requires") {
+		t.Fatalf("manual stop did not use command defaults: exit=%d: %s", code, output)
+	}
+	code, output, _ = retryInvocation(t, dir, stateDir, "env", "reap", "--generation="+pending.Generation, "--file", path, "--format=json")
 	if code != 0 || !strings.Contains(output, `"preview"`) {
 		t.Fatalf("reap exit=%d: %s", code, output)
 	}

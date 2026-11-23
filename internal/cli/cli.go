@@ -49,13 +49,15 @@ type Options struct {
 }
 
 type application struct {
-	options       Options
-	outcome       ui.Outcome
-	reporter      *ui.Reporter
-	root          *cobra.Command
-	failureFormat string
-	forcedFormat  bool
-	cancel        context.CancelFunc
+	options        Options
+	outcome        ui.Outcome
+	reporter       *ui.Reporter
+	root           *cobra.Command
+	commandFlags   map[string]string
+	loadedSettings *settings.Effective
+	failureFormat  string
+	forcedFormat   bool
+	cancel         context.CancelFunc
 	// securityOptions are the --security-opt values of the current command.
 	securityOptions   []string
 	attach            *liveattach.Server
@@ -221,6 +223,10 @@ func (app *application) commands() *cobra.Command {
 			cmd.Example += "\n  nod graph 8cff"
 		}
 		addWorkflowFlags(cmd, operation)
+		if operation == "run" {
+			cmd.Flags().Bool(skipCommandDefaultsFlag, false, "Skip saved command defaults")
+			_ = cmd.Flags().MarkHidden(skipCommandDefaultsFlag)
+		}
 		root.AddCommand(cmd)
 	}
 	root.AddCommand(app.environmentCommand())
@@ -249,7 +255,7 @@ func (app *application) commands() *cobra.Command {
 	show.Flags().Bool("show-origin", false, "Include field origins")
 	config.AddCommand(show, &cobra.Command{
 		Use: "set KEY VALUE", Short: "Atomically update user settings, never project settings", Args: cobra.ExactArgs(2),
-		Example: "  nod config set concurrency 4\n  nod config set storage.root /private/nod\n  nod config set artifact_source gitlab\n  nod config set artifact_token_env GITLAB_TOKEN",
+		Example: "  nod config set concurrency 4\n  nod config set commands.run.verbose true\n  nod config set commands.pages.serve.listen 127.0.0.1:9000",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if _, err := app.configure(cmd); err != nil {
 				return err
@@ -275,10 +281,23 @@ func (app *application) commands() *cobra.Command {
 			"  nod config rm environment.MODE\n" +
 			"  nod config rm storage.root",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if _, err := app.configure(cmd); err != nil {
-				return err
+			commandDefault := args[0] == "commands" || strings.HasPrefix(args[0], settings.CommandPrefix)
+			if !commandDefault {
+				if _, err := app.configure(cmd); err != nil {
+					return err
+				}
 			}
-			removed, err := settings.RemoveEffective(app.settingsOptions(cmd), args[0])
+			removed, snapshot, err := settings.RemoveWithSettings(app.settingsOptions(cmd), args[0])
+			if commandDefault {
+				// An obsolete command key may prevent the original file from loading.
+				// Use the validated replacement to configure the reporter after repair.
+				if snapshot != nil && settings.ValidFormat(snapshot.Settings.Format) {
+					app.loadedSettings = snapshot
+				}
+				if _, reportErr := app.configure(cmd); err == nil && reportErr != nil {
+					return reportErr
+				}
+			}
 			if err != nil {
 				return app.failure(err, settings.IsInvalid(err))
 			}
@@ -315,10 +334,15 @@ func (app *application) commands() *cobra.Command {
 		}
 		return cmd.Help()
 	}
+	app.commandFlags = commandFlagTypes(root)
+	root.PersistentPreRunE = app.applyCommandDefaults
 	return root
 }
 
-func (app *application) configure(cmd *cobra.Command) (settings.Effective, error) {
+func (app *application) loadSettings(cmd *cobra.Command) (settings.Effective, error) {
+	if app.loadedSettings != nil {
+		return *app.loadedSettings, nil
+	}
 	effective, err := settings.Load(app.settingsOptions(cmd))
 	if err != nil {
 		format := effective.Settings.Format
@@ -335,6 +359,15 @@ func (app *application) configure(cmd *cobra.Command) (settings.Effective, error
 			}
 		}
 		return effective, app.failure(err, settings.IsInvalid(err))
+	}
+	app.loadedSettings = &effective
+	return effective, nil
+}
+
+func (app *application) configure(cmd *cobra.Command) (settings.Effective, error) {
+	effective, err := app.loadSettings(cmd)
+	if err != nil {
+		return effective, err
 	}
 	s := effective.Settings
 	var verbose bool
@@ -363,24 +396,22 @@ func (app *application) configure(cmd *cobra.Command) (settings.Effective, error
 func (app *application) settingsOptions(cmd *cobra.Command) settings.Options {
 	overrides := make(map[string]string)
 	cmd.Flags().Visit(func(flag *pflag.Flag) {
-		switch flag.Name {
-		case "workspace", "file", "frontend", "backend", "concurrency", "offline", "format", "quiet", "no-color", "non-interactive", "storage-root", "grace-period", "secret-provider",
-			"isolation", "workspace-seed", "keep-failed-workspaces", "no-git-context", "pages", "artifact-source", "artifact-url", "artifact-token-env", "artifact-token-ref":
-			key := strings.ReplaceAll(flag.Name, "-", "_")
-			if flag.Name == "storage-root" {
-				key = "storage.root"
-			}
-			overrides[key] = flag.Value.String()
-		case "artifact-host":
+		key := sharedFlagSetting(flag.Name)
+		switch key {
+		case "":
+		case "artifact_hosts":
 			hosts, _ := cmd.Flags().GetStringArray(flag.Name)
 			encoded, _ := json.Marshal(hosts)
-			overrides["artifact_hosts"] = string(encoded)
+			overrides[key] = string(encoded)
+		default:
+			overrides[key] = flag.Value.String()
 		}
 	})
 	configPath, _ := cmd.Flags().GetString("config")
 	return settings.Options{
 		Dir: app.options.Dir, UserConfig: app.options.UserConfig, ProjectConfig: configPath,
 		ExplicitConfig: cmd.Flags().Changed("config"), LookupEnv: app.options.LookupEnv, Overrides: overrides,
+		CommandFlags: app.commandFlags,
 	}
 }
 
@@ -429,6 +460,13 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 	projectSettings := s
 	commit, _ := cmd.Flags().GetString("commit")
 	staged, _ := cmd.Flags().GetBool("staged")
+	var requireClean bool
+	if operation == "run" {
+		requireClean, err = cmd.Flags().GetBool("require-clean")
+		if err != nil {
+			return app.failure(err, true)
+		}
+	}
 	submoduleHosts, _ := cmd.Flags().GetStringArray("submodule-host")
 	if len(submoduleHosts) != 0 && !cmd.Flags().Changed("commit") && !staged {
 		return app.failure(errors.New("--submodule-host requires --commit or --staged"), true)
@@ -442,7 +480,7 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 		if commit == "" && !staged || commit != "" && staged || s.Isolation != "isolated" || s.WorkspaceSeed == "empty" {
 			return app.failure(errors.New("use one non-empty --commit or --staged with isolated, seeded workspaces"), true)
 		}
-		if cmd.Flags().Changed("ref") || cmd.Flags().Changed("mr") || staged && cmd.Flags().Changed("require-clean") {
+		if cmd.Flags().Changed("ref") || cmd.Flags().Changed("mr") || staged && requireClean {
 			return app.failure(errors.New("Git snapshot execution is incompatible with --ref, --mr and staged --require-clean"), true)
 		}
 		snapshot, err = newGitSnapshot(cmd.Context(), s.Workspace, commit, staged)
@@ -597,24 +635,18 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 			}
 		}
 	}
-	if operation == "run" {
-		requireClean, err := cmd.Flags().GetBool("require-clean")
-		if err != nil {
+	if requireClean {
+		if err := requireCleanWorkspace(cmd.Context(), projectSettings.Workspace); err != nil {
 			return app.failure(err, true)
 		}
-		if requireClean {
-			if err := requireCleanWorkspace(cmd.Context(), projectSettings.Workspace); err != nil {
-				return app.failure(err, true)
-			}
-			names := make([]string, 0, len(projects))
-			for name := range projects {
-				names = append(names, name)
-			}
-			slices.Sort(names)
-			for _, name := range names {
-				if err := requireCleanWorkspace(cmd.Context(), projects[name].Directory); err != nil {
-					return app.failure(fmt.Errorf("project %q: %w", name, err), true)
-				}
+		names := make([]string, 0, len(projects))
+		for name := range projects {
+			names = append(names, name)
+		}
+		slices.Sort(names)
+		for _, name := range names {
+			if err := requireCleanWorkspace(cmd.Context(), projects[name].Directory); err != nil {
+				return app.failure(fmt.Errorf("project %q: %w", name, err), true)
 			}
 		}
 	}

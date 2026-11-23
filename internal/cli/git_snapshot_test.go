@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -173,6 +174,30 @@ func TestInstalledPreCommitUsesIndexBeingCommitted(t *testing.T) {
 	assertRejected("--only", "--", workflowFile)
 	if got := git("show", ":"+workflowFile); got != strings.TrimSpace(matching) {
 		t.Fatalf("partial commit changed original index: %q", got)
+	}
+
+	write(workflowFile, "check: {script: exit 11}\n")
+	git("add", workflowFile)
+	write("user.yaml", fmt.Sprintf("version: 1\nstorage: {root: %q}\ncommands: {run: {simulate: true, watch: true}}\n", t.TempDir()))
+	hook := filepath.Join(dir, ".git", "hooks", "pre-commit")
+	installed, err := os.ReadFile(hook)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, legacy := range []bool{false, true} {
+		if legacy {
+			script := strings.Replace(string(installed), " --"+skipCommandDefaultsFlag, "", 1)
+			if err := os.WriteFile(hook, []byte(script), 0700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		output, err := exec.Command("git", "-C", dir, "commit", "-m", "candidate").CombinedOutput()
+		if err == nil || !strings.Contains(string(output), "exit 11") {
+			t.Fatalf("hook (legacy=%t) did not execute the failing job: %v, %s", legacy, err, output)
+		}
+		if got := git("rev-parse", "HEAD"); got != head {
+			t.Fatalf("rejected commit changed HEAD to %s", got)
+		}
 	}
 }
 

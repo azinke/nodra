@@ -18,10 +18,15 @@ import (
 )
 
 func (app *application) registryCommand() *cobra.Command {
-	command := &cobra.Command{Use: "registry", Short: "Run a local OCI image registry"}
+	command := &cobra.Command{
+		Use: "registry", Short: "Run a local OCI image registry",
+		Long: "Run a persistent local OCI image registry. See nodra-registry(1) for setup and workflow examples.",
+	}
 	var options registry.Options
 	serve := &cobra.Command{
 		Use: "serve", Short: "Serve a loopback OCI registry until interrupted", Args: cobra.NoArgs,
+		Long: "Serve an HTTP registry on loopback using Podman or Docker. Images persist in the runtime's named volume. " +
+			"Use nod run --registry HOST:PORT to pass the endpoint to jobs. See nodra-registry(1).",
 		Example: "  nod registry serve\n  nod registry serve --listen 127.0.0.1:5001 --volume project-images",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			effective, err := app.configure(cmd)

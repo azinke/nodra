@@ -31,6 +31,7 @@ func workflowUsage(cmd *cobra.Command) string {
 	}{
 		{"Workflow flags", []string{"file", "frontend", "backend", "runners", "offline", "env", "commit", "submodule-host"}},
 		{"Artifact flags", []string{"artifact-source", "artifact-url", "artifact-token-env", "artifact-token-ref", "artifact-host", "record-project-artifacts", "artifact-from"}},
+		{"Registry flags", []string{"registry", "registry-image", "registry-user-env", "registry-password-env"}},
 		{"GitLab flags", []string{"shell", "gitlab-url", "source-host", "project-workspace", "remote-project", "gitlab-token-env", "gitlab-template-ref", "input", "job-input", "ref", "mr", "event", "changed-path", "compare-to-changes", "no-git-context"}},
 		{"Secret flags", []string{"secret-provider", "secret-env", "secret-grant", "child-secret-grant"}},
 		{"Selection flags", []string{"stage", "job-pattern", "job-regex", "exclude", "from", "until", "explain"}},

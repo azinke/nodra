@@ -184,6 +184,45 @@ The command reports `key` and whether a user value was removed; removing an
 absent setting succeeds with `removed: false`. Project, environment, and flag
 values are not changed and may still supply the effective setting afterward.
 
+=== Command defaults
+
+Command defaults are saved in the user configuration under `commands`.
+Use the full command path and the long option name, joined by dots.
+For example, `nod config set commands.storage.prune.dry-run true` saves
+`--dry-run` for `nod storage prune`. Command aliases use the same default.
+An explicit flag replaces the saved value, including `false` for a boolean
+and the full list for a repeatable option. Use `nod config remove KEY` to
+restore the option's built-in default. Relative paths for these options resolve
+as they do when passed on the command line. Saved `--runners` and
+`--project-workspace` paths require absolute paths to identify the same
+trusted file or checkout across workspaces.
+
+For repeatable options, pass a JSON array of strings to `config set`. For
+example, `nod config set commands.plan.job-pattern '["test-*","lint-*"]'`.
+The equivalent user YAML uses a sequence:
+
+[source,yaml]
+----
+version: 1
+commands:
+  plan:
+    job-pattern:
+      - test-*
+      - lint-*
+  storage:
+    prune:
+      dry-run: true
+----
+
+Shared settings such as `concurrency`, `format`, and `storage.root` keep
+their existing keys and precedence. Command defaults are user-only.
+Help, version, project-config selection, hidden options, and
+per-invocation approvals and confirmations such as `--approve`, `--yes`,
+`--confirm-stopped`, and `--protected-ref` are supplied on the command line.
+Secret input via `--stdin` also requires an invocation flag.
+Installed Git hooks and automatic environment timer workers use shared settings
+and their invocation flags.
+
 === Editor assistance
 
 The repository ships `schemas/nod-project.schema.json` for project `.nod.yaml`

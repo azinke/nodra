@@ -60,14 +60,8 @@ xref:nodra-shell.1.adoc[`shell`]::
 Open a shell in a running job or a job paused after a command failure. Alias `debug`.
 xref:nodra-pull.1.adoc[`pull`]::
 Prefetch OCI job and service images.
-`registry serve`::
-Serve the OCI Distribution registry on the runtime host until interrupted.
-The default listener is `127.0.0.1:5000` and the default persistent volume
-is `nodra-registry`. Use `--listen HOST:PORT` to choose a loopback listener,
-`--volume NAME` to select a different volume, and `--runtime PATH` to
-select Podman or Docker. `--image IMAGE` selects a Distribution image,
-and `--offline` uses a cached image. The command reports the actual
-registry address after startup.
+xref:nodra-registry.1.adoc[`registry serve`]::
+Serve a persistent, loopback OCI image registry using Podman or Docker.
 xref:nodra-hooks.1.adoc[`hooks`]::
 Install an optional Git hook for staged or exact-commit checks.
 xref:nodra-init.1.adoc[`init`]::

@@ -64,6 +64,7 @@ type Settings struct {
 	SecretProvider       string            `json:"secret_provider"`
 	SecretEnv            map[string]string `json:"secret_env"`
 	SecretGrants         map[string]string `json:"secret_grants"`
+	CommandDefaults      map[string]any    `json:"commands,omitempty"`
 }
 
 // MarshalJSON renders durations using the same human-readable syntax as YAML.
@@ -99,6 +100,10 @@ func (e Effective) UserSettingResult(key string) (bool, any, bool) {
 		isEffective = e.mergedUserEnvironmentWhole
 	}
 	s := e.Settings
+	if path, ok := strings.CutPrefix(key, CommandPrefix); ok {
+		value, present := s.CommandDefaults[path]
+		return isEffective, value, present
+	}
 	var value any
 	switch key {
 	case "workspace":
@@ -172,6 +177,7 @@ type Options struct {
 	ExplicitConfig bool
 	LookupEnv      func(string) (string, bool)
 	Overrides      map[string]string
+	CommandFlags   map[string]string // Canonical command setting keys and their flag types.
 }
 
 // InvalidError identifies invalid settings rather than infrastructure failures.
@@ -224,6 +230,9 @@ var fields = []struct{ key, env string }{
 }
 
 func canonicalKey(key string) string {
+	if path, ok := strings.CutPrefix(key, CommandPrefix); ok {
+		return CommandPrefix + strings.ReplaceAll(path, "_", "-")
+	}
 	if field, name, ok := strings.Cut(key, "."); ok {
 		field = strings.ReplaceAll(field, "-", "_")
 		switch field {
@@ -391,11 +400,25 @@ func load(opts Options, candidate *candidateUserConfig) (Effective, error) {
 	}
 	var user map[string]string
 	if candidate != nil {
-		user = candidate.values
+		user = maps.Clone(candidate.values)
 	} else {
 		user, _, err = readConfig(userPath, false, false)
 		if err != nil {
 			return fail(err)
+		}
+	}
+	for key, value := range user {
+		if path, ok := strings.CutPrefix(key, CommandPrefix); ok {
+			parsed, err := parseCommandValue(key, opts.CommandFlags[key], value, true)
+			if err != nil {
+				return fail(err)
+			}
+			if effective.Settings.CommandDefaults == nil {
+				effective.Settings.CommandDefaults = make(map[string]any)
+			}
+			effective.Settings.CommandDefaults[path] = parsed
+			effective.Sources[key] = "user"
+			delete(user, key)
 		}
 	}
 	if err := apply(&effective, user, filepath.Dir(userPath), "user"); err != nil {

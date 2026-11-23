@@ -714,7 +714,7 @@ Set `--registry HOST:PORT` to the registry address reachable from the job.
 the current project path when known. These options provide
 `CI++_++REGISTRY` and `CI++_++REGISTRY++_++IMAGE`. The corresponding neutral
 names are `NODRA++_++REGISTRY` and `NODRA++_++REGISTRY++_++IMAGE`.
-Use `nod registry serve` for a persistent loopback registry or configure
+Use xref:nodra-registry.1.adoc[`nod registry serve`] for a persistent loopback registry or configure
 a Distribution service on the job network.
 
 For an authenticated registry, pass the operator environment variable names

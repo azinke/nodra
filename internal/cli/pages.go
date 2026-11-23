@@ -17,7 +17,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/azinke/nodra/internal/cli/settings"
 	"github.com/azinke/nodra/internal/cli/ui"
 	"github.com/azinke/nodra/pkg/pages"
 	"github.com/azinke/nodra/pkg/storage"
@@ -251,9 +250,9 @@ func (app *application) pagesPruneCommand() *cobra.Command {
 			return app.failure(fmt.Errorf("read Pages prune dry-run flag: %w", err), false)
 		}
 		if !dryRun {
-			effective, err := settings.Load(app.settingsOptions(cmd))
+			effective, err := app.loadSettings(cmd)
 			if err != nil {
-				return app.failure(err, settings.IsInvalid(err))
+				return err
 			}
 			store, err := storelocal.Open(effective.Settings.StorageRoot)
 			if err != nil {
@@ -271,9 +270,9 @@ func (app *application) pagesPruneCommand() *cobra.Command {
 		if !ok || result.Canceled {
 			return nil
 		}
-		effective, err := settings.Load(app.settingsOptions(cmd))
+		effective, err := app.loadSettings(cmd)
 		if err != nil {
-			return app.failure(err, settings.IsInvalid(err))
+			return err
 		}
 		store, err := storelocal.Open(effective.Settings.StorageRoot)
 		if err != nil {

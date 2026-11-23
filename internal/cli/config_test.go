@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -314,6 +315,117 @@ func TestConfigSetRejectsShowOrigin(t *testing.T) {
 	}
 	if _, err := os.Stat(user); !os.IsNotExist(err) {
 		t.Fatalf("rejected flag changed user config: %v", err)
+	}
+}
+
+func TestCommandDefaultsRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	user := filepath.Join(dir, "user.yaml")
+	invoke := func(args ...string) map[string]any {
+		t.Helper()
+		args = append(args, "--format=json", "--storage-root="+filepath.Join(dir, "state"))
+		code, output, stderr := configInvocation(t, dir, user, nil, args...)
+		if code != 0 {
+			t.Fatalf("%v: code=%d output=%s stderr=%s", args, code, output, stderr)
+		}
+		return document(t, output, code)["data"].(map[string]any)
+	}
+	for key, value := range map[string]string{
+		"commands.storage.prune.dry_run":   "true",
+		"commands.storage.prune.kind":      `["log","run"]`,
+		"commands.config.show.show-origin": "true",
+		"commands.run.watch-interval":      "1s",
+		"commands.runs.trends.limit":       "2",
+		"commands.secret.list.scope":       "deploy",
+	} {
+		if result := invoke("config", "set", key, value); result["effective"] != true {
+			t.Fatalf("setting %s: %v", key, result)
+		}
+	}
+	if got := invoke("storage", "prune")["dry_run"]; got != true {
+		t.Fatalf("saved dry-run = %v", got)
+	}
+	if got := invoke("storage", "prune", "--dry-run=false")["dry_run"]; got != false {
+		t.Fatalf("explicit dry-run = %v", got)
+	}
+	if got := invoke("secret", "ls")["scope"]; got != "deploy" {
+		t.Fatalf("saved scope through alias = %v", got)
+	}
+	shown := invoke("config", "show")
+	defaults := shown["settings"].(map[string]any)["commands"].(map[string]any)
+	if defaults["run.watch-interval"] != "1s" || defaults["runs.trends.limit"] != float64(2) ||
+		shown["sources"].(map[string]any)["commands.storage.prune.dry-run"] != "user" {
+		t.Fatalf("unexpected saved defaults: %v", shown)
+	}
+	if _, showOrigin := invoke("config", "show", "--show-origin=false")["sources"]; showOrigin {
+		t.Fatal("explicit false did not override saved --show-origin")
+	}
+	if got := invoke("config", "rm", "commands.storage.prune.dry-run")["removed"]; got != true {
+		t.Fatalf("remove = %v", got)
+	}
+	if got := invoke("storage", "prune")["dry_run"]; got != false {
+		t.Fatalf("dry-run after removal = %v", got)
+	}
+}
+
+func TestCommandDefaultsReplaceRepeatableOptions(t *testing.T) {
+	dir := t.TempDir()
+	user := filepath.Join(dir, "user.yaml")
+	command := testCommand(t, "success")
+	workflow := fmt.Sprintf(`{"version":1,"jobs":[{"id":"test-one","command":%s},{"id":"lint","command":%s}]}`, command, command)
+	if err := os.WriteFile(filepath.Join(dir, "nod.workflow.json"), []byte(workflow), 0600); err != nil {
+		t.Fatal(err)
+	}
+	code, output, stderr := configInvocation(t, dir, user, nil,
+		"config", "set", "commands.plan.job-regex", `["^(test-one|[a,b])$","^test-"]`)
+	if code != 0 {
+		t.Fatalf("set: code=%d output=%s stderr=%s", code, output, stderr)
+	}
+	for _, test := range []struct {
+		flags []string
+		job   string
+	}{
+		{job: "test-one"},
+		{flags: []string{"--job-regex=^lint$"}, job: "lint"},
+	} {
+		args := append([]string{"plan", "--format=json"}, test.flags...)
+		code, output, stderr := configInvocation(t, dir, user, nil, args...)
+		if code != 0 {
+			t.Fatalf("%v: code=%d output=%s stderr=%s", args, code, output, stderr)
+		}
+		data := document(t, output, code)["data"].(map[string]any)
+		jobs := data["jobs"].([]any)
+		if len(jobs) != 1 || jobs[0].(map[string]any)["job"].(map[string]any)["id"] != test.job {
+			t.Fatalf("%v: expected only %q, got %v", args, test.job, jobs)
+		}
+	}
+}
+
+func TestCommandDefaultsRejectInvalidSettings(t *testing.T) {
+	dir := t.TempDir()
+	user := filepath.Join(dir, "user.yaml")
+	for _, test := range []struct{ key, value string }{
+		{"commands.storage.prune.dry-run", "maybe"},
+		{"commands.plan.job-pattern", `["build",null]`},
+		{"commands.run.watch-interval", "eventually"},
+		{"commands.run.does-not-exist", "true"},
+		{"commands.storage.prune.yes", "true"},
+	} {
+		code, out, stderr := configInvocation(t, dir, user, nil, "config", "set", test.key, test.value)
+		if code != 2 || !strings.Contains(stderr, test.key) {
+			t.Fatalf("%s: code=%d output=%s stderr=%s", test.key, code, out, stderr)
+		}
+	}
+	if _, err := os.Stat(user); !os.IsNotExist(err) {
+		t.Fatalf("invalid values changed user config: %v", err)
+	}
+	project := filepath.Join(dir, ".nod.yaml")
+	if err := os.WriteFile(project, []byte("version: 1\ncommands: {run: {security-opt: [label=disable]}}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	code, output, stderr := configInvocation(t, dir, user, nil, "config", "show")
+	if code != 2 || !strings.Contains(stderr, "project configuration cannot set commands") {
+		t.Fatalf("project config: code=%d output=%s stderr=%s", code, output, stderr)
 	}
 }
 

@@ -1,6 +1,12 @@
 package ui
 
-import "fmt"
+import (
+	"fmt"
+	"maps"
+	"slices"
+
+	"github.com/azinke/nodra/internal/cli/settings"
+)
 
 func (text *textFields) config(content ConfigShow) {
 	s := content.Settings
@@ -66,5 +72,9 @@ func (text *textFields) config(content ConfigShow) {
 		{"secret_grants", s.SecretGrants},
 	} {
 		text.stringMap(field.key+origin(field.key), field.value)
+	}
+	for _, path := range slices.Sorted(maps.Keys(s.CommandDefaults)) {
+		key := settings.CommandPrefix + path
+		text.field(key, fmt.Sprint(s.CommandDefaults[path])+origin(key))
 	}
 }

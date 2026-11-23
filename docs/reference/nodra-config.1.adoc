@@ -33,6 +33,8 @@ the displayed settings reflect that precedence.
 Default text output lists setting names and values; `--show-origin` adds the
 origin of each setting. Use `--format json` for structured settings and,
 when requested, their origins.
+Saved command defaults appear under `settings.commands` in JSON, keyed by
+the command and option path without the `commands.` prefix.
 
 === set KEY VALUE
 
@@ -46,6 +48,12 @@ If a higher-priority scalar value overrides it, the effective value is also
 shown. Higher-priority map values are not echoed. JSON reports the same result
 using `key`, `value`, `updated`, `effective`, and an optional `effective_value`.
 
+To save a command option, use `commands.COMMAND.OPTION`. For subcommands,
+include each command name, as in `commands.pages.serve.listen`. Use the
+canonical command name and the long option name without `--`. Options with
+existing shared settings, such as `concurrency`, keep their original keys.
+A repeatable option takes a JSON array of strings.
+
 === remove KEY (rm)
 
 Removes a setting from the user configuration without changing project
@@ -55,6 +63,10 @@ configuration, environment variables, or command-line flags. For map settings,
 last entry. The command reports whether a user-configured value was removed;
 it succeeds when the setting was not present. The `rm` alias is equivalent to
 `remove`.
+
+Use `nod config remove commands.COMMAND.OPTION` to remove a saved option,
+including one that the current CLI no longer recognizes. Use
+`nod config remove commands` to clear all saved command options in one update.
 
 == OPTIONS
 
@@ -79,6 +91,16 @@ Set the user-default parallel job limit:
 [source,sh]
 ----
 nod config set concurrency 4
+----
+
+Save and remove defaults for individual commands:
+
+[source,sh]
+----
+nod config set commands.run.verbose true
+nod config set commands.plan.job-pattern '["test-*","lint-*"]'
+nod config set commands.pages.serve.listen 127.0.0.1:9000
+nod config remove commands.run.verbose
 ----
 
 Set the private storage location, then check effective origins:

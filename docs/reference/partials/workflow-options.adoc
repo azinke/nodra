@@ -194,7 +194,7 @@ or base path (including HTTPS), set this to the corresponding URL.
 Set the OCI registry address reachable from the job. Provides
 `NODRA++_++REGISTRY` and `NODRA++_++REGISTRY++_++IMAGE` plus GitLab's
 `CI++_++REGISTRY` and `CI++_++REGISTRY++_++IMAGE`. Use the address from
-`nod registry serve` for host jobs or a registry service alias for
+xref:nodra-registry.1.adoc[`nod registry serve`] for host jobs or a registry service alias for
 container jobs. This option sets job metadata for a registry you start or
 configure separately.
 

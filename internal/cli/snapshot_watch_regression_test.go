@@ -13,6 +13,55 @@ import (
 	"github.com/azinke/nodra/pkg/engine"
 )
 
+func TestWatchCommandDefaultsRespectFalseOverrides(t *testing.T) {
+	dir := t.TempDir()
+	user := filepath.Join(dir, "user.yaml")
+	config := "version: 1\ncommands: {run: {watch: true, staged: false, retry: true, shell-on-failure: false}}\n"
+	if err := os.WriteFile(user, []byte(config), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name  string
+		flags []string
+		want  string
+	}{
+		{"saved retry", nil, "--watch cannot be used with --retry"},
+		{"disabled retry", []string{"--retry=false"}, "--watch-interval must be at least 100ms"},
+		{"explicit changed paths", []string{"--retry=false", "--changed-path=a"}, "--watch cannot be used with --changed-path"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			// Stop at the next validation so the test never starts a watch loop.
+			args := append([]string{"run", "--watch-interval=1ms"}, test.flags...)
+			code, output, stderr := configInvocation(t, dir, user, nil, args...)
+			if code != 2 || !strings.Contains(stderr, test.want) {
+				t.Fatalf("watch exit=%d stdout=%s stderr=%s", code, output, stderr)
+			}
+		})
+	}
+}
+
+func TestStagedRunCommandDefaultsRespectDisabledRequireClean(t *testing.T) {
+	dir, git, write := mrRepository(t)
+	git("checkout", "--quiet", "--orphan", "first-commit")
+	write("nod.workflow.json", testSource(t, "success"))
+	git("add", "nod.workflow.json")
+	private := t.TempDir()
+	user := filepath.Join(private, "user.yaml")
+	config := "version: 1\ncommands: {run: {require-clean: true}}\n"
+	if err := os.WriteFile(user, []byte(config), 0600); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"run", "--staged", "--simulate", "--storage-root", filepath.Join(private, "state"), "--format=json"}
+	code, output, stderr := configInvocation(t, dir, user, nil, args...)
+	if code != 2 || !strings.Contains(output, "incompatible with --ref, --mr and staged --require-clean") {
+		t.Fatalf("staged with saved require-clean exit=%d stdout=%s stderr=%s", code, output, stderr)
+	}
+	code, output, stderr = configInvocation(t, dir, user, nil, append(args, "--require-clean=false")...)
+	if code != 0 || !strings.Contains(output, `"outcome":"success"`) {
+		t.Fatalf("staged with disabled require-clean exit=%d stdout=%s stderr=%s", code, output, stderr)
+	}
+}
+
 func TestWatchSymlinkWorkspaceAndCanonicalStorageExclusions(t *testing.T) {
 	for _, gitMode := range []bool{false, true} {
 		t.Run(map[bool]string{false: "plain", true: "git"}[gitMode], func(t *testing.T) {
