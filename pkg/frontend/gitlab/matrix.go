@@ -32,7 +32,7 @@ type MatrixConfig struct {
 type MatrixEntry struct {
 	Index int            // sequential index of this entry
 	Total int            // total number of entries
-	Vars  map[string]any // matrix.* variable values for this entry
+	Vars  map[string]any // values keyed by axis name
 	Names []string       // axis names in declaration order, used for job naming
 }
 
@@ -382,13 +382,13 @@ func (entry MatrixEntry) NameSuffix(config *MatrixConfig) string {
 	return ": [" + strings.Join(parts, ", ") + "]"
 }
 
-// CINodeVariables returns the CI_NODE_* environment variables for this entry.
+// CINodeVariables returns the CI_NODE_* and CI_MATRIX_* variables for this entry.
 func (entry MatrixEntry) CINodeVariables(config *MatrixConfig) map[string]string {
 	env := make(map[string]string)
 	env["CI_NODE_INDEX"] = fmt.Sprintf("%d", entry.Index+1) // GitLab uses 1-based indexing
 	env["CI_NODE_TOTAL"] = fmt.Sprintf("%d", entry.Total)
 
-	// Add matrix.* variables (skip synthetic numeric parallel axis with empty name)
+	// Add CI_MATRIX_* aliases for named axes.
 	if config != nil {
 		for _, axis := range config.Axes {
 			if axis.Name == "" {

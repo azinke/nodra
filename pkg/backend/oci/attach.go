@@ -171,17 +171,22 @@ func (backend *Backend) runAttachable(ctx context.Context, command *exec.Cmd, ru
 }
 
 func waitContainerReady(ctx context.Context, runtimePath string, environment []string, name string, ready chan<- struct{}) {
-	ticker := time.NewTicker(25 * time.Millisecond)
-	defer ticker.Stop()
+	delay := 25 * time.Millisecond
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-timer.C:
 			if containerRunning(ctx, runtimePath, environment, name) {
 				close(ready)
 				return
 			}
+			// A cold image can take minutes. Back off while the runtime is
+			// starting the container, with fast detection for warm images.
+			delay = min(2*delay, 500*time.Millisecond)
+			timer.Reset(delay)
 		}
 	}
 }

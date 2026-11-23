@@ -693,6 +693,56 @@ func TestSuccessfulJobClearsOnlyItsOutputWhileOtherJobsRun(t *testing.T) {
 	}
 }
 
+func TestGroupedRunShowsPreparationAndImagePullProgress(t *testing.T) {
+	reporter, err := newReporter(Options{Terminal: true, NoColor: true}, func(io.Writer) (bool, func() error, error) {
+		return true, nil, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reporter.Close() })
+	display := func() string {
+		reporter.mu.Lock()
+		defer reporter.mu.Unlock()
+		return strings.Join(reporter.displayLines(), "\n")
+	}
+	if err := reporter.StartPreparation(); err != nil {
+		t.Fatal(err)
+	}
+	if got := display(); !strings.Contains(got, "Preparing jobs") {
+		t.Fatalf("preparation display = %q", got)
+	}
+	stage := &workflow.Group{Name: "test"}
+	if err := reporter.SetPlan(graphPlan(t, workflow.Job{ID: "container", Group: stage, Action: workflow.Command{Image: "alpine"}})); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	identity := engine.JobIdentity{RunID: "run", JobID: "container", Attempt: 1}
+	for _, kind := range []engine.EventType{engine.EventRunStarted, engine.EventJobStarted} {
+		if err := reporter.Emit(ctx, engine.Event{Type: kind, RunID: identity.RunID, JobID: identity.JobID, Attempt: identity.Attempt}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	output, err := reporter.Output(ctx, identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range []string{"Trying to pull docker.io/library/alpine...", "Unable to find image 'alpine:latest' locally", "db49bbfb61a8: Downloading"} {
+		if _, err := io.WriteString(output.Stderr, line+"\n"); err != nil {
+			t.Fatal(err)
+		}
+		if got := display(); !strings.Contains(got, "Image pull · "+line) || strings.Contains(got, "Preparing jobs") {
+			t.Fatalf("image pull display = %q", got)
+		}
+	}
+	if _, err := io.WriteString(output.Stdout, "ordinary script output\n"); err != nil {
+		t.Fatal(err)
+	}
+	if got := display(); !strings.Contains(got, "container  Running") || strings.Contains(got, "Image pull") || strings.Contains(got, "ordinary script output") {
+		t.Fatalf("script display = %q", got)
+	}
+}
+
 func TestOnlyFailedJobTailIsPermanentAndPrintedOnce(t *testing.T) {
 	for _, status := range []engine.JobStatus{engine.StatusSuccess, engine.StatusFailed} {
 		t.Run(string(status), func(t *testing.T) {

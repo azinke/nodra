@@ -18,6 +18,33 @@ import (
 	"github.com/azinke/nodra/pkg/liveattach"
 )
 
+func TestWaitContainerReadyBacksOff(t *testing.T) {
+	runtimePath := filepath.Join(t.TempDir(), "runtime")
+	script := `#!/bin/sh
+printf '.\n' >> "$0.calls"
+if read -r first && read -r second && read -r third && read -r fourth; then
+  echo true
+fi < "$0.calls"
+`
+	if err := os.WriteFile(runtimePath, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ready := make(chan struct{})
+	started := time.Now()
+	waitContainerReady(ctx, runtimePath, nil, "container", ready)
+	select {
+	case <-ready:
+	default:
+		t.Fatal("container readiness was not detected")
+	}
+	const minimum = (25 + 50 + 100 + 200) * time.Millisecond
+	if elapsed := time.Since(started); elapsed < minimum {
+		t.Fatalf("four probes took %v, want at least %v", elapsed, minimum)
+	}
+}
+
 func TestOCICommandExitWaitsForAttachedShell(t *testing.T) {
 	root, err := os.MkdirTemp(".", "attach-test-")
 	if err != nil {

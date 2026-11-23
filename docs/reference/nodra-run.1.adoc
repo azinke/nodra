@@ -48,7 +48,8 @@ children are not rendered. Navigation keeps the selected viewport stable as job
 statuses change instead of continuing to follow running jobs automatically.
 Stage groups show membership, not execution barriers: explicit `needs` still
 controls eligibility independently of stage grouping. Grouped live views show
-status rows rather than inline log tails; select a job and use F2 for its full output.
+job status and image pull progress reported by Docker or Podman. Select a job
+and press F2 for its full output.
 Final summaries retain failed-job output, the latest attempt's warnings (such as
 artifact publication failures), and log commands. Warnings shown in the summary
 are not repeated on stderr; they remain in the structured run diagnostics.

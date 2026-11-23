@@ -404,19 +404,24 @@ func (store *Store) pruneLocked(now time.Time, options storage.PruneOptions) (st
 	totalRefs := make(map[string]int)
 	selectedRefs := make(map[string]int)
 	selected := make([]pruneCandidate, 0)
+	retained := make(map[string]bool)
+	var retainedLogs [][]byte
 	for _, item := range records {
 		record := item.record
 		if options.DryRun {
 			totalRefs[record.Blob]++
 		}
 		expired := !record.Expires.IsZero() && !now.Before(record.Expires)
-		if record.Retain && !expired {
-			continue
-		}
 		kind := logicalKind(record.Kind)
-		ageSelected := !options.Before.IsZero() && record.Created.Before(options.Before) &&
+		ageSelected := !record.Retain && !options.Before.IsZero() && record.Created.Before(options.Before) &&
 			(allKinds || selectedKinds[kind])
 		if !expired && !ageSelected {
+			if !options.DryRun {
+				retained[record.Blob] = true
+				if record.Kind == "logs" {
+					retainedLogs = append(retainedLogs, []byte(record.ID))
+				}
+			}
 			continue
 		}
 		selected = append(selected, pruneCandidate{recordFile: item, expired: expired})
@@ -475,40 +480,14 @@ func (store *Store) pruneLocked(now time.Time, options storage.PruneOptions) (st
 		return result, fmt.Errorf("prune removed %d record(s) before failing: %w",
 			result.ExpiredRecords+result.OlderRecords, errors.Join(removeErrors...))
 	}
-	if err := store.collectLocked(now, &result); err != nil {
+	if err := store.collectLocked(now, retained, retainedLogs, &result); err != nil {
 		return result, fmt.Errorf("prune removed records and reclaimed %d blob byte(s) before failing: %w",
 			result.ReclaimedBlobBytes, err)
 	}
 	return result, nil
 }
 
-func (store *Store) collectLocked(now time.Time, result *storage.PruneResult) error {
-	kinds, err := store.entries("records")
-	if err != nil {
-		return err
-	}
-	retained := make(map[string]bool)
-	var retainedLogs [][]byte
-	for _, kind := range kinds {
-		if !validKind(kind.Name()) {
-			return fmt.Errorf("unexpected storage namespace %q", kind.Name())
-		}
-		records, err := store.entries(filepath.Join("records", kind.Name()))
-		if err != nil {
-			return err
-		}
-		for _, entry := range records {
-			id := strings.TrimSuffix(entry.Name(), ".json")
-			record, err := store.record(kind.Name(), id)
-			if err != nil {
-				return err
-			}
-			retained[record.Blob] = true
-			if record.Kind == "logs" {
-				retainedLogs = append(retainedLogs, []byte(record.ID))
-			}
-		}
-	}
+func (store *Store) collectLocked(now time.Time, retained map[string]bool, retainedLogs [][]byte, result *storage.PruneResult) error {
 	// The log index is derived; a failed sync leaves it stale, and the next
 	// prefix lookup rebuilds it or reports the problem.
 	_ = store.syncLogIndexLocked(retainedLogs)

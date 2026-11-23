@@ -67,6 +67,7 @@ type Reporter struct {
 	err             error
 	closed          bool
 	finished        bool
+	preparing       bool
 	finishErr       error
 	renderedLines   int
 	windowFrame     []string
@@ -198,6 +199,21 @@ func IsTerminal(stream any) bool {
 	return ok && term.IsTerminal(int(file.Fd()))
 }
 
+// StartPreparation reports the work before the engine starts the first run.
+func (reporter *Reporter) StartPreparation() error {
+	reporter.mu.Lock()
+	defer reporter.mu.Unlock()
+	if reporter.options.Quiet || reporter.format == "json" || reporter.err != nil {
+		return reporter.err
+	}
+	if !reporter.tty {
+		return reporter.writeProgress("Preparing jobs")
+	}
+	reporter.preparing = true
+	reporter.render()
+	return reporter.err
+}
+
 // Emit reports a workflow engine event.
 func (reporter *Reporter) Emit(_ context.Context, event engine.Event) error {
 	reporter.mu.Lock()
@@ -248,6 +264,7 @@ func (reporter *Reporter) Emit(_ context.Context, event engine.Event) error {
 
 	switch event.Type {
 	case engine.EventRunStarted:
+		reporter.preparing = false
 		reporter.spinner = 0
 	case engine.EventJobStarted:
 		for key, existing := range reporter.jobs {
@@ -597,7 +614,7 @@ func (reporter *Reporter) animate() {
 					}
 				}
 				reporter.spinner = (reporter.spinner + 1) % len(spinnerFrames)
-				if reporter.pendingRender || reporter.hasActiveJobs() || reporter.viewer != nil {
+				if reporter.preparing || reporter.pendingRender || reporter.hasActiveJobs() || reporter.viewer != nil {
 					reporter.render()
 				}
 			}
@@ -983,6 +1000,9 @@ func (reporter *Reporter) clearWindow() {
 }
 
 func (reporter *Reporter) displayLines() []string {
+	if reporter.preparing && !reporter.finished {
+		return []string{spinnerFrames[reporter.spinner] + " Preparing jobs"}
+	}
 	if reporter.graph != nil && !reporter.finished {
 		var lines []string
 		if reporter.runID != "" {

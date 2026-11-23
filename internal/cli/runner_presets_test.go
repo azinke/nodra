@@ -129,6 +129,34 @@ func TestCLIJSONImageUsesExplicitOCIRunner(t *testing.T) {
 	}
 }
 
+func TestCLIGitLabMatrixPlansOnOCIRunner(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake OCI runtime uses a POSIX executable")
+	}
+	dir, execute := capabilityFixture(t, map[string]string{
+		".gitlab-ci.yml": `matrix:
+  image: alpine:3
+  parallel:
+    matrix:
+      - COMPONENT: [api, worker]
+        MODE: [fast, full]
+  script: echo "$COMPONENT $MODE"
+`,
+	})
+	runtimePath := filepath.Join(dir, "runtime")
+	if err := os.WriteFile(runtimePath, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	config := fmt.Sprintf("runners:\n  container:\n    executor: oci\n    concurrency: 1\n    run_untagged: true\n    oci: {runtime: %q}\n", runtimePath)
+	if err := os.WriteFile(filepath.Join(dir, "runners.yaml"), []byte(config), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, output, stderr := execute("plan", "--runners", "runners.yaml")
+	if code != 0 || bytes.Count(output, []byte(`"runner":"container"`)) != 4 {
+		t.Fatalf("matrix plan: code=%d output=%s stderr=%s", code, output, stderr)
+	}
+}
+
 func TestCLIOCIRunnerUsesOperatorRuntimeContext(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("fake OCI runtime uses a POSIX executable")

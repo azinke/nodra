@@ -439,6 +439,11 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 		return err
 	}
 	s := effective.Settings
+	if operation == "run" {
+		if err := app.reporter.StartPreparation(); err != nil {
+			return app.failure(err, false)
+		}
+	}
 	projectSettings := s
 	commit, _ := cmd.Flags().GetString("commit")
 	staged, _ := cmd.Flags().GetBool("staged")

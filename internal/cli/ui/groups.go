@@ -393,8 +393,12 @@ func (graph *runGraph) groupedLines(reporter *Reporter, final, output bool) []st
 			}
 			continue
 		}
+		state := graph.jobState(job)
+		if !final && output {
+			state = reporter.withPullProgress(job, state)
+		}
 		line := prefix + reporter.jobIcon(job.status, job.allowFailure) + " " +
-			fmt.Sprintf("%-*s  %s", width, safeInline(job.id), graph.jobState(job))
+			fmt.Sprintf("%-*s  %s", width, safeInline(job.id), state)
 		if job.description != "" {
 			line += " · " + safeInline(job.description)
 		}
@@ -435,4 +439,49 @@ func (graph *runGraph) groupedLines(reporter *Reporter, final, output bool) []st
 		lines = append(lines, "  "+label)
 	}
 	return lines
+}
+
+// withPullProgress surfaces the latest runtime pull message from the sanitized
+// job log without adding a registry request or changing a runtime's pull policy.
+func (reporter *Reporter) withPullProgress(job *graphJob, state string) string {
+	if !job.ociImage || job.status != string(engine.StatusRunning) {
+		return state
+	}
+	view := reporter.jobs[jobKey(engine.JobIdentity{RunID: job.run.runID, JobID: job.id, Attempt: job.attempt})]
+	if view == nil {
+		return state
+	}
+	line := strings.TrimSpace(string(view.current))
+	for i := len(view.lines) - 1; line == "" && i >= 0; i-- {
+		line = strings.TrimSpace(view.lines[i])
+	}
+	if isImagePullProgress(line) {
+		return "Image pull · " + line + strings.TrimPrefix(state, "Running")
+	}
+	return state
+}
+
+func isImagePullProgress(line string) bool {
+	// Podman reports the image reference and the copy steps on a cold run.
+	if strings.HasPrefix(line, "Trying to pull ") || line == "Getting image source signatures" ||
+		strings.HasPrefix(line, "Copying blob ") || strings.HasPrefix(line, "Copying config ") {
+		return true
+	}
+	// Docker reports the image miss, then progress scoped to the tag or layer.
+	if strings.HasPrefix(line, "Unable to find image ") && strings.HasSuffix(line, " locally") {
+		return true
+	}
+	id, status, ok := strings.Cut(line, ": ")
+	if !ok {
+		return false
+	}
+	if strings.HasPrefix(status, "Pulling from ") {
+		return true
+	}
+	if len(id) != 12 || strings.Trim(id, "0123456789abcdef") != "" {
+		return false
+	}
+	return status == "Pulling fs layer" || status == "Waiting" || status == "Verifying Checksum" ||
+		status == "Download complete" || status == "Pull complete" || status == "Already exists" ||
+		strings.HasPrefix(status, "Downloading") || strings.HasPrefix(status, "Extracting")
 }

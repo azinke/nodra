@@ -44,6 +44,7 @@ type graphJob struct {
 	attemptID          string
 	dependencies       []workflow.Dependency
 	allowFailure       bool
+	ociImage           bool
 	status             string
 	attempt            int
 	exitCode           int
@@ -145,6 +146,7 @@ func graphForPlanTree(plan engine.PlanSnapshot) *runGraph {
 	for _, job := range plan.Jobs {
 		if graph.jobs[job.ID] != nil {
 			graph.jobs[job.ID].trigger = job.Child != nil || job.Deferred
+			graph.jobs[job.ID].ociImage = job.Image != "" || strings.HasPrefix(job.Backend, "oci/")
 		}
 		if job.BlockedReason != "" && graph.jobs[job.ID] != nil {
 			graph.jobs[job.ID].status = string(engine.StatusBlocked)
@@ -560,8 +562,12 @@ func collectDescendants(job *graphJob) []nestedJob {
 // nestedLine renders a child-pipeline job; dependencies are shown unless output is set.
 func (graph *runGraph) nestedLine(reporter *Reporter, nested nestedJob, final, output bool) string {
 	job := nested.job
+	state := job.run.jobState(job)
+	if !final && output && len(graph.groups) > 0 {
+		state = reporter.withPullProgress(job, state)
+	}
 	line := reporter.dim(nested.prefix) + reporter.jobIcon(job.status, job.allowFailure) + " " +
-		fmt.Sprintf("%-*s  %s", job.run.nameWidth(), safeInline(job.id), job.run.jobState(job))
+		fmt.Sprintf("%-*s  %s", job.run.nameWidth(), safeInline(job.id), state)
 	if job.description != "" {
 		line += " · " + safeInline(job.description)
 	}
