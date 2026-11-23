@@ -38,7 +38,7 @@ func (app *application) pagesCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			store, err := app.openLogStore(effective.Settings.StorageRoot)
+			store, err := storelocal.Open(effective.Settings.StorageRoot)
 			if err != nil {
 				return app.failure(err, false)
 			}
@@ -75,7 +75,7 @@ func (app *application) pagesCommand() *cobra.Command {
 			return nil
 		},
 	}
-	command.AddCommand(list, app.pagesServeCommand(), remove, app.pagesPruneCommand())
+	command.AddCommand(list, app.pagesServeCommand(), remove)
 	return command
 }
 
@@ -238,108 +238,38 @@ func selfSignedCertificate(address net.Addr) (tls.Certificate, error) {
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}, nil
 }
 
-// pagesPruneCommand prunes expired deployments like storage prune --kind
-// pages, then removes superseded deployments of every workspace.
-func (app *application) pagesPruneCommand() *cobra.Command {
-	command := app.storagePruneCommand("prune", []string{"pages"})
-	command.Short = "Remove superseded and expired Pages deployments"
-	prune := command.RunE
-	command.RunE = func(cmd *cobra.Command, args []string) error {
-		dryRun, err := cmd.Flags().GetBool("dry-run")
-		if err != nil {
-			return app.failure(fmt.Errorf("read Pages prune dry-run flag: %w", err), false)
-		}
-		if !dryRun {
-			effective, err := app.loadSettings(cmd)
-			if err != nil {
-				return err
-			}
-			store, err := storelocal.Open(effective.Settings.StorageRoot)
-			if err != nil {
-				return app.failure(err, false)
-			}
-			err = errors.Join(pages.EnsureGenerations(store, store.Now()), store.Close())
-			if err != nil {
-				return app.failure(err, false)
-			}
-		}
-		if err := prune(cmd, args); err != nil {
-			return err
-		}
-		result, ok := app.outcome.Data.(ui.StoragePrune)
-		if !ok || result.Canceled {
-			return nil
-		}
-		effective, err := app.loadSettings(cmd)
-		if err != nil {
-			return err
-		}
-		store, err := storelocal.Open(effective.Settings.StorageRoot)
-		if err != nil {
-			return app.failure(err, false)
-		}
-		superseded, err := pages.Superseded(store, store.Now())
-		if err == nil && !result.DryRun {
-			now := store.Now()
-			err = expireSuperseded(store, superseded, now)
-			if err == nil {
-				var additional storage.PruneResult
-				additional, err = store.PruneSelected(store.Now(), storage.PruneOptions{Kinds: []string{"pages"}})
-				if err == nil {
-					result.ExpiredRecords += additional.ExpiredRecords
-					result.OlderRecords += additional.OlderRecords
-					result.ReclaimedBlobBytes += additional.ReclaimedBlobBytes
-					result.ReclaimedBlobs += additional.ReclaimedBlobs
-					for kind, count := range additional.RecordsByKind {
-						result.RecordsByKind[kind] += count
-					}
-				}
-			}
-		}
-		if err := errors.Join(err, store.Close()); err != nil {
-			return app.failure(err, false)
-		}
-		result.SupersededRecords = len(superseded)
-		app.outcome.Data = result
-		return nil
+func retiredPagesRecords(store *storelocal.Store, now time.Time, persistGenerations bool) (map[string][]string, error) {
+	superseded, err := pages.Superseded(store, now)
+	if err != nil {
+		return nil, fmt.Errorf("list retired Pages deployments: %w", err)
 	}
-	return command
-}
-
-func expireSuperseded(store *storelocal.Store, superseded []pages.Deployment, now time.Time) error {
+	if persistGenerations {
+		// Persist generations after selecting candidates. A concurrent
+		// publication may have committed a site since an earlier scan.
+		if err := pages.EnsureGenerations(store, now); err != nil {
+			return nil, fmt.Errorf("record Pages generations before cleanup: %w", err)
+		}
+	}
+	ids := make([]string, 0, len(superseded))
 	for _, deployment := range superseded {
-		if err := store.ExpireRecord(pages.Kind, deployment.ID, now); err != nil {
-			if errors.Is(err, storage.ErrNotFound) {
-				continue
-			}
-			return fmt.Errorf("expire superseded Pages deployment %s: %w", deployment.ID, err)
-		}
+		ids = append(ids, deployment.ID)
 	}
-	return nil
+	return map[string][]string{pages.Kind: ids}, nil
 }
 
-// removeSupersededPages expires stale deployments after a run, then prunes
-// expired Pages records without requiring an exclusive maintenance lease.
+// removeSupersededPages cleans up Pages archives after a run without requiring
+// an exclusive maintenance lease.
 func removeSupersededPages(store *storelocal.Store, enabled bool) error {
 	if !enabled {
 		return nil
 	}
 	now := store.Now()
-	if err := pages.EnsureGenerations(store, now); err != nil {
-		return fmt.Errorf("record Pages generations before cleanup: %w", err)
-	}
-	if _, err := store.PruneSelected(now, storage.PruneOptions{Kinds: []string{pages.Kind}}); err != nil {
-		return fmt.Errorf("prune expired Pages deployments: %w", err)
-	}
-	superseded, err := pages.Superseded(store, store.Now())
+	retired, err := retiredPagesRecords(store, now, true)
 	if err != nil {
-		return fmt.Errorf("list superseded Pages deployments: %w", err)
-	}
-	if err := expireSuperseded(store, superseded, store.Now()); err != nil {
 		return err
 	}
-	if _, err := store.PruneSelected(store.Now(), storage.PruneOptions{Kinds: []string{pages.Kind}}); err != nil {
-		return fmt.Errorf("prune superseded Pages deployments: %w", err)
+	if _, err := store.PruneSelected(now, storage.PruneOptions{Kinds: []string{pages.Kind}, Retired: retired}); err != nil {
+		return fmt.Errorf("prune Pages deployments: %w", err)
 	}
 	return nil
 }

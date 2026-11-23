@@ -146,7 +146,7 @@ func New(local engine.Backend, options Options) (*Backend, error) {
 			}
 		}
 	}
-	if err := validateOptions(options); err != nil {
+	if err := ValidateOptions(options); err != nil {
 		return nil, err
 	}
 	if options.FailureShellWait > 0 && options.FailureShell == "" {
@@ -224,14 +224,21 @@ func (backend *Backend) appendSecurity(args []string) []string {
 	return args
 }
 
-func validateOptions(options Options) error {
-	if strings.ContainsAny(options.Runtime, "\x00\r\n") ||
-		strings.TrimSpace(options.Runtime) != options.Runtime {
+func validateRuntimeName(runtime string, runner bool) error {
+	if strings.ContainsAny(runtime, "\x00\r\n") || strings.TrimSpace(runtime) != runtime {
 		return errors.New("OCI runtime must not contain controls or surrounding whitespace")
 	}
-	if options.RequireImage && options.Runtime != "" && !filepath.IsAbs(options.Runtime) &&
-		strings.ContainsAny(options.Runtime, `/\`) {
+	if runner && !filepath.IsAbs(runtime) && strings.ContainsAny(runtime, `/\`) {
 		return errors.New("OCI runner runtime must be an executable name or absolute path")
+	}
+	return nil
+}
+
+// ValidateOptions checks the structural OCI configuration without inspecting the
+// host or contacting the container runtime.
+func ValidateOptions(options Options) error {
+	if err := validateRuntimeName(options.Runtime, options.RequireImage); err != nil {
+		return err
 	}
 	if options.DefaultImage != "" && (!options.RequireImage ||
 		strings.TrimSpace(options.DefaultImage) != options.DefaultImage ||
@@ -894,6 +901,14 @@ func (backend *Backend) runtimePath() (string, error) {
 		path, _ = lookupEnvironment(backend.environment, "PATH")
 	}
 	return FindRuntime(backend.runtime, path)
+}
+
+// FindRunnerRuntime validates and locates the OCI executable for a runner profile.
+func FindRunnerRuntime(runtime, path string) (string, error) {
+	if err := validateRuntimeName(runtime, true); err != nil {
+		return "", err
+	}
+	return FindRuntime(runtime, path)
 }
 
 // FindRuntime locates an installed OCI command. An empty name tries Podman then Docker.

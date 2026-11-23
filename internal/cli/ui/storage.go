@@ -45,8 +45,8 @@ type StoragePrune struct {
 	ReclaimedBlobBytes        int64          `json:"reclaimed_blob_bytes"`
 	ReclaimedBlobs            int            `json:"reclaimed_blobs"`
 	RemovedTemporaryFiles     int            `json:"removed_temporary_files"`
-	// SupersededRecords counts Pages deployments replaced by newer ones.
-	SupersededRecords int `json:"superseded_records,omitempty"`
+	// RetiredPages counts archives whose Pages site has expired or been replaced.
+	RetiredPages int `json:"retired_pages,omitempty"`
 }
 
 func (reporter *Reporter) writeStorageStats(content StorageStats) error {
@@ -91,12 +91,12 @@ func (reporter *Reporter) writeStoragePrune(content StoragePrune) error {
 			content.ExpiredRecords, content.OlderRecords, byteCount(content.ReclaimedBlobBytes),
 			content.ReclaimedBlobs, content.RemovedTemporaryFiles)
 	}
-	if content.SupersededRecords > 0 {
+	if content.RetiredPages > 0 {
 		verb := "Removed"
 		if content.DryRun {
 			verb = "Would remove"
 		}
-		fmt.Fprintf(&output, "%s %d superseded Pages deployment(s)\n", verb, content.SupersededRecords)
+		fmt.Fprintf(&output, "%s %d retired Pages deployment(s)\n", verb, content.RetiredPages)
 	}
 	kinds := make([]string, 0, len(content.RecordsByKind))
 	for kind, count := range content.RecordsByKind {

@@ -241,11 +241,23 @@ loads runner profiles from the project directory.
 `--runners FILE` replaces the default with an explicitly trusted file; a
 relative path is resolved from the workspace. `--runners=""` disables runner
 profiles for that invocation. An explicitly named file must exist. Without
-profiles, untagged jobs use the legacy backend and tagged jobs cannot be planned.
+profiles, untagged jobs use the automatic executor and tagged jobs cannot be planned.
 Use `nod runners list` (alias `ls`) to inspect the selected profiles; it accepts
 the same `--runners` option.
 
-For example:
+A named automatic profile can apply tags and concurrency to both host and
+GitLab image jobs.
+
+[source,yaml]
+----
+runners:
+  local:
+    executor: auto
+    run_untagged: true
+    concurrency: 2
+----
+
+The following profiles use separate executors and share a resource pool.
 
 [source,yaml]
 ----
@@ -319,6 +331,10 @@ also limits jobs in that run tree, defaulting to `GOMAXPROCS`, but does not
 limit the CPU used by their processes. Without a pool, runner concurrency is
 shared only among runs in the same engine.
 
+`executor: auto` runs GitLab image jobs in OCI containers and other supported
+jobs on the host. The same runner's concurrency and queue limits apply to both.
+Use a shell or OCI executor to configure a resource pool or executor-specific
+options.
 `executor: shell` runs on the host and rejects image-backed jobs and services.
 `executor: oci` requires a job image, or `oci.default++_++image`; it never
 falls back to the host. It works with both GitLab and JSON workflows. Set
@@ -446,9 +462,6 @@ command arguments, separate from the host runtime environment. These values
 may therefore be visible to other host processes; use secret bindings for
 secrets. Secret destinations cannot use OCI-client control names such as
 `PATH`, `HOME`, or `DOCKER_*`.
-Legacy `backend: local` profiles retain automatic GitLab image/host behavior and
-cannot be combined with the new executor or resource options.
-
 Legacy `only` and `except` support a bounded set of ref, event, variable and
 changed-path selectors. They cannot be combined with job `rules`. Supply the
 necessary context using `--ref`, `--event`, `--env` and `--changed-path`.
@@ -736,7 +749,7 @@ environment variables are passed to services, with service-specific variables ta
 precedence; approved secret bindings
 are passed only to the job container. Service-specific overrides and secret bindings on
 service jobs cannot set OCI-client control variables (such as `PATH`, `HOME`, `DOCKER_*`,
-`CONTAINER_*`, or `XDG_*`) when using the legacy backend. Explicit OCI profiles
+`CONTAINER_*`, or `XDG_*`) when using the automatic executor. Explicit OCI profiles
 allow job and service variables with these names, but still reject them as secret
 destinations. Services
 require a job image and cannot be combined with inline steps or pre-source hooks.
@@ -777,7 +790,7 @@ writes. Files move between jobs only through declared artifacts and caches:
   <job>-a<N>-<random>/      attempt workspace copied from the seed
 ----
 
-`scratch++_++root` defaults to `++<++storage.root++>++/workspaces` and may only be set in user
+`scratch++_++root` defaults to `++<++storage_root++>++/workspaces` and may only be set in user
 configuration. `workspace++_++seed` (`--workspace-seed`) selects the snapshot:
 
 [cols=",",options="header",]

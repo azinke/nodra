@@ -36,14 +36,11 @@ func addArtifactSourceFlags(cmd *cobra.Command) {
 	flags.String("artifact-token-env", "", "Environment variable holding the artifact token")
 	flags.String("artifact-token-ref", "", "OS keyring reference for the artifact token (SCOPE/NAME)")
 	flags.StringArray("artifact-host", nil, "Trust an artifact redirect host (repeatable)")
-	flags.Bool("gitlab-project-artifacts", false, "Legacy GitLab artifact opt-in")
-	_ = flags.MarkHidden("gitlab-project-artifacts")
 }
 
 func (app *application) projectArtifacts(cmd *cobra.Command, effective settings.Effective) (engine.ProjectArtifactRestorer, *projectArtifactConfig, error) {
 	s := effective.Settings
 	flags := cmd.Flags()
-	legacy, _ := flags.GetBool("gitlab-project-artifacts")
 	record, _ := flags.GetBool("record-project-artifacts")
 	explicit := flags.Changed("artifact-source") || flags.Changed("artifact-url") || flags.Changed("artifact-token-env") ||
 		flags.Changed("artifact-token-ref") || flags.Changed("artifact-host")
@@ -52,37 +49,19 @@ func (app *application) projectArtifacts(cmd *cobra.Command, effective settings.
 		if !workflow.ValidRunID(source) {
 			return nil, nil, errors.New("--artifact-from requires a complete run ID")
 		}
-		if explicit || legacy || record {
+		if explicit || record {
 			return nil, nil, errors.New("--artifact-from cannot be combined with remote artifact flags or --record-project-artifacts")
 		}
 		return unboundRecordedArtifacts{}, &projectArtifactConfig{Provider: "recorded", RecordedRun: source}, nil
 	}
-	if record && !legacy && (s.ArtifactSource == "" || s.ArtifactSource == "none" || s.Offline) {
+	if record && (s.ArtifactSource == "" || s.ArtifactSource == "none" || s.Offline) {
 		return nil, nil, errors.New("--record-project-artifacts requires an online artifact source")
 	}
-	if !legacy && !explicit && (s.ArtifactSource == "" || s.ArtifactSource == "none" || s.Offline) {
+	if s.ArtifactSource == "none" || !explicit && (s.ArtifactSource == "" || s.Offline) {
 		return nil, nil, nil
-	}
-	limits := artifact.Limits{Files: s.ArtifactMaxFiles, FileBytes: s.ArtifactMaxFileSize, TotalBytes: s.ArtifactMaxTotalSize}
-	if legacy {
-		if explicit {
-			return nil, nil, errors.New("use --artifact-source or --gitlab-project-artifacts")
-		}
-		resolver, err := app.sourceResolver(cmd, s)
-		if err != nil {
-			return nil, nil, err
-		}
-		restorer, err := resolver.NewProjectArtifacts(limits)
-		endpoint, _ := flags.GetString("gitlab-url")
-		hosts, _ := flags.GetStringArray("source-host")
-		tokenEnv, _ := flags.GetString("gitlab-token-env")
-		return restorer, &projectArtifactConfig{Endpoint: endpoint, TrustedHosts: artifactHosts(hosts), TokenEnvironment: tokenEnv}, err
 	}
 	if s.ArtifactSource == "" {
 		return nil, nil, errors.New("remote artifact options require --artifact-source")
-	}
-	if s.ArtifactSource == "none" {
-		return nil, nil, nil
 	}
 	if s.Offline {
 		return nil, nil, errors.New("remote artifacts are unavailable in offline mode")
@@ -96,6 +75,7 @@ func (app *application) projectArtifacts(cmd *cobra.Command, effective settings.
 	}
 	switch s.ArtifactSource {
 	case "gitlab":
+		limits := artifact.Limits{Files: s.ArtifactMaxFiles, FileBytes: s.ArtifactMaxFileSize, TotalBytes: s.ArtifactMaxTotalSize}
 		if config.Endpoint == "" {
 			config.Endpoint = "https://gitlab.com"
 		}
@@ -105,7 +85,7 @@ func (app *application) projectArtifacts(cmd *cobra.Command, effective settings.
 		}
 		origin.Host = strings.ToLower(origin.Host)
 		config.Endpoint = origin.String()
-		config.TrustedHosts = artifactHosts(append(slices.Clone(config.TrustedHosts), origin.Host))
+		config.TrustedHosts = sortedArtifactHosts(config.TrustedHosts, origin.Host)
 		if config.TokenEnvironment == "" && config.TokenRef == "" {
 			if explicit || record {
 				return nil, nil, errors.New("the GitLab artifact source requires --artifact-token-env or --artifact-token-ref")
@@ -238,11 +218,8 @@ func (app *application) artifactToken(ctx context.Context, config *projectArtifa
 	return string(buffer), nil
 }
 
-func artifactHosts(hosts []string) []string {
-	hosts = slices.Clone(hosts)
-	for i, host := range hosts {
-		hosts[i] = strings.ToLower(host)
-	}
+func sortedArtifactHosts(hosts []string, providerHost string) []string {
+	hosts = append(slices.Clone(hosts), providerHost)
 	slices.Sort(hosts)
 	return slices.Compact(hosts)
 }

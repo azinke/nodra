@@ -25,28 +25,30 @@ func TestRunnerConfiguration(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	write("runners:\n  shell:\n    backend: local\n    tags: [linux]\n    run_untagged: true\n    concurrency: 2\n    queue_limit: 4\n    queue_timeout: 3s\n    workflows: [test]\n")
+	write("runners:\n  shell:\n    executor: auto\n    tags: [linux]\n    run_untagged: true\n    concurrency: 2\n    queue_limit: 4\n    queue_timeout: 3s\n    workflows: [test]\n")
 	config, err := loadRunners(dir, "runners.yaml")
 	if err != nil {
 		t.Fatal(err)
 	}
 	profile := config.profiles()["shell"]
-	if profile.QueueTimeout != 3*time.Second || profile.Concurrency != 2 || !profile.RunUntagged || len(profile.Tags) != 1 {
+	if profile.Backend != "local" || profile.QueueTimeout != 3*time.Second ||
+		profile.Concurrency != 2 || !profile.RunUntagged || len(profile.Tags) != 1 {
 		t.Fatalf("profile = %#v", profile)
 	}
 	for name, data := range map[string]string{
-		"unknown":         "runners:\n  shell: {backend: local, command: touch}\n",
-		"duplicate":       "runners:\n  shell: {backend: local}\n  shell: {backend: local}\n",
-		"duplicate key":   "runners:\n  shell: {backend: local, backend: local}\n",
-		"negative":        "runners:\n  shell: {backend: local, concurrency: -1}\n",
-		"bad timeout":     "runners:\n  shell: {backend: local, concurrency: 1, queue_timeout: later}\n",
-		"number timeout":  "runners:\n  shell: {backend: local, concurrency: 1, queue_timeout: 2}\n",
-		"extra document":  "runners:\n  shell: {backend: local}\n---\n{}\n",
-		"empty":           "{}",
-		"unknown backend": "runners:\n  shell: {backend: absent}\n",
-		"duplicate tags":  "runners:\n  shell: {backend: local, concurrency: 1, tags: [linux, linux]}\n",
-		"unbounded queue": "runners:\n  shell: {backend: local, concurrency: 1, queue_limit: 2}\n",
-		"oversize":        strings.Repeat(" ", maxRunnerConfigBytes+1),
+		"unknown":          "runners:\n  shell: {executor: auto, command: touch}\n",
+		"duplicate":        "runners:\n  shell: {executor: auto}\n  shell: {executor: auto}\n",
+		"duplicate key":    "runners:\n  shell: {executor: auto, executor: auto}\n",
+		"negative":         "runners:\n  shell: {executor: auto, concurrency: -1}\n",
+		"bad timeout":      "runners:\n  shell: {executor: auto, concurrency: 1, queue_timeout: later}\n",
+		"number timeout":   "runners:\n  shell: {executor: auto, concurrency: 1, queue_timeout: 2}\n",
+		"extra document":   "runners:\n  shell: {executor: auto}\n---\n{}\n",
+		"empty":            "{}",
+		"unknown executor": "runners:\n  shell: {executor: absent}\n",
+		"unsupported key":  "runners:\n  shell: {backend: local, concurrency: 1}\n",
+		"duplicate tags":   "runners:\n  shell: {executor: auto, concurrency: 1, tags: [linux, linux]}\n",
+		"unbounded queue":  "runners:\n  shell: {executor: auto, concurrency: 1, queue_limit: 2}\n",
+		"oversize":         strings.Repeat(" ", maxRunnerConfigBytes+1),
 	} {
 		t.Run(name, func(t *testing.T) {
 			write(data)
@@ -54,6 +56,41 @@ func TestRunnerConfiguration(t *testing.T) {
 				t.Fatal("invalid configuration accepted")
 			}
 		})
+	}
+}
+
+func TestAutomaticRunnerPlansHostAndImageJobs(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fixture requires a Unix executable path")
+	}
+	dir := t.TempDir()
+	fixtures := map[string]string{
+		"runners.yaml":   "runners: {mixed: {executor: auto, tags: [local], concurrency: 1}}\n",
+		".gitlab-ci.yml": "host: {tags: [local], script: echo host}\ncontainer: {tags: [local], image: alpine:latest, script: echo container}\n",
+	}
+	for name, contents := range fixtures {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(contents), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "podman"), []byte("must never be executed"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := strings.Join([]string{dir, os.Getenv("PATH")}, string(os.PathListSeparator))
+	code, output, stderr := configInvocation(t, dir, filepath.Join(dir, "user.yaml"), map[string]string{"PATH": path},
+		"plan", "--runners", "runners.yaml", "--format=json")
+	if code != 0 || stderr != "" {
+		t.Fatalf("plan: code=%d stdout=%s stderr=%s", code, output, stderr)
+	}
+	jobs := document(t, output, code)["data"].(map[string]any)["jobs"].([]any)
+	if len(jobs) != 2 {
+		t.Fatalf("expected both jobs in plan: %s", output)
+	}
+	for _, job := range jobs {
+		entry := job.(map[string]any)
+		if entry["runner"] != "mixed" || entry["executor"] != "auto" || entry["backend"] != "local" {
+			t.Fatalf("automatic runner not selected: %s", output)
+		}
 	}
 }
 
@@ -163,7 +200,7 @@ runners:
     run_untagged: true
     oci: {runtime: no-such-container-runtime}
   alpha:
-    backend: local
+    executor: auto
     concurrency: 1
   middle:
     executor: shell
@@ -184,7 +221,6 @@ runners:
 	}
 	type runner struct {
 		Name        string   `json:"name"`
-		Backend     string   `json:"backend"`
 		Executor    string   `json:"executor"`
 		Tags        []string `json:"tags"`
 		RunUntagged bool     `json:"run_untagged"`
@@ -200,7 +236,7 @@ runners:
 		t.Fatal(err)
 	}
 	want := []runner{
-		{Name: "alpha", Backend: "local", Concurrency: 1},
+		{Name: "alpha", Executor: "auto", Concurrency: 1},
 		{Name: "middle", Executor: "shell", Concurrency: 2, Pool: "shared"},
 		{Name: "zulu", Executor: "oci", Tags: []string{"linux", "container"}, RunUntagged: true, Concurrency: 3},
 	}
@@ -223,9 +259,9 @@ runners:
 		name   string
 		values []string
 	}{
-		{"alpha", []string{"backend=local", "executor=-", "tags=-", "untagged=false", "concurrency=1", "pool=-"}},
-		{"middle", []string{"backend=-", "executor=shell", "tags=-", "untagged=false", "concurrency=2", "pool=shared"}},
-		{"zulu", []string{"backend=-", "executor=oci", "tags=linux, container", "untagged=true", "concurrency=3", "pool=-"}},
+		{"alpha", []string{"executor=auto", "tags=-", "untagged=false", "concurrency=1", "pool=-"}},
+		{"middle", []string{"executor=shell", "tags=-", "untagged=false", "concurrency=2", "pool=shared"}},
+		{"zulu", []string{"executor=oci", "tags=linux, container", "untagged=true", "concurrency=3", "pool=-"}},
 	} {
 		fields := strings.Fields(lines[i])
 		if len(fields) == 0 || fields[0] != row.name {
@@ -297,7 +333,7 @@ func TestCLIRunnersListConfigSelection(t *testing.T) {
 	if err := os.Chmod(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	defaultConfig := "runners:\n  default: {backend: local, concurrency: 1}\n"
+	defaultConfig := "runners:\n  default: {executor: auto, concurrency: 1}\n"
 	if err := os.WriteFile(filepath.Join(dir, "runners.yaml"), []byte(defaultConfig), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -351,7 +387,7 @@ func TestDefaultRunnerYMLSelectionAndTrust(t *testing.T) {
 	yaml := filepath.Join(dir, "runners.yaml")
 	write := func(path, name string) {
 		t.Helper()
-		if err := os.WriteFile(path, []byte("runners:\n  "+name+": {backend: local, concurrency: 1}\n"), 0600); err != nil {
+		if err := os.WriteFile(path, []byte("runners:\n  "+name+": {executor: auto, concurrency: 1}\n"), 0600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -418,7 +454,7 @@ func TestCLIRunnersListTextSanitizesControlSequences(t *testing.T) {
 	path := filepath.Join(dir, "runners.yaml")
 	config := `runners:
   "runner name\x1b[31mred":
-    backend: local
+    executor: auto
     tags: ["tag value\x1b[31mred"]
     concurrency: 1
 `
@@ -481,7 +517,7 @@ func TestCLIRunnersListErrors(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		return
 	}
-	if err := os.WriteFile(config, []byte("runners: {valid: {backend: local, concurrency: 1}}"), 0644); err != nil {
+	if err := os.WriteFile(config, []byte("runners: {valid: {executor: auto, concurrency: 1}}"), 0644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Chmod(config, 0644); err != nil {

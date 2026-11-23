@@ -12,7 +12,7 @@ import (
 func assignArtifactSource(s *Settings, key, value string) error {
 	switch key {
 	case "artifact_source":
-		if value != "gitlab" && value != "none" {
+		if !slices.Contains(SettingChoices(key), value) {
 			return invalidf("artifact_source must be gitlab or none")
 		}
 		s.ArtifactSource = value

@@ -101,10 +101,9 @@ them for additional failures or other report types.
 The implemented storage slice provides `pkg/storage` blob/record contracts and
 `pkg/storage/local`, wired to a CLI log recorder after engine redaction. Attempt
 IDs are distinct from content digests; each retry has its own record. Log records
-expire 30 days after completion, with automatic cleanup when most CLI commands
-open the private store and explicit `nod log prune` or `nod storage prune`.
-`nod log show` checks expiry without performing cleanup. Pruning also removes other expired
-records and unreferenced content; it is not limited to logs. The terminal clears
+expire 30 days after completion. Inspection commands check expiry without
+pruning. Use `nod storage prune` to reclaim expired records and unreferenced
+content. The terminal clears
 successful job windows and retains failed job tails, with full output in the F2
 viewer (for the selected job in grouped views) or `nod log show ID`. Redacted display
 plans and run results share the content-addressed store; `nod graph` resolves
@@ -124,7 +123,7 @@ Configuration, keyring inventory, and transient terminal-viewer files have separ
 and are not content-store records.
 
 Use an injected storage port for source caches, persisted redacted logs, and artifacts.
-The CLI wires a local adapter rooted at `storage.root`; embedding applications inject their
+The CLI wires a local adapter rooted at `storage++_++root`; embedding applications inject their
 own store and the library never discovers a root or environment variable. The local adapter
 uses Git-inspired content-addressed immutable blobs, not a Git repository or a dependency on
 the Git executable. It stores versioned metadata records separately, scoped by data kind,
@@ -202,19 +201,18 @@ not filesystem allocation estimates; lookup indexes and lock files are excluded.
 `storage stats` does not run expiration
 cleanup, though opening a store can perform a legacy blob-layout migration.
 
-`nod storage prune` removes expired records of every kind and collects
-unreferenced blobs and abandoned temporary files. This is the same expiration
-cleanup already performed automatically when most CLI commands open the store;
-there is no background cleanup service. `nod log prune` remains a compatibility
-alias and has the same global expiration behavior.
-`nod log show` skips this global cleanup so reading one log does not incur work
-proportional to the number of stored records.
+`nod storage prune` removes expired records and retired Pages deployments whose
+sites expired or were replaced.
+`nod run` cleans up expired records when opening the store for a new run.
+Inspection commands exclude expired records from their results and leave
+reclamation to cleanup.
 
 `--older-than 4w` additionally selects live records whose creation time is
 strictly older than the cutoff. Positive Go durations are accepted along with
-`d` (24 hours) and `w` (7 days). `--kind` can be repeated to restrict only this
-age-based selection to `log`, `run`, `artifact`, `cache`, or `pages`; expiration cleanup
-is always global, even through `nod artifact prune`, `nod cache prune`, and `nod pages prune`.
+`d` (24 hours) and `w` (7 days). Repeat `--kind` to restrict all cleanup to
+`log`, `run`, `artifact`, `cache`, or `pages`. A scoped prune reclaims blobs
+only when their last referencing record is removed. Unfiltered pruning also
+collects orphan blobs and abandoned temporary files.
 Artifact pruning selects both manifest and file records. Run and log records
 are independent: removing either can break `inspect`, `graph`, or
 `artifact extract` while related records remain. `cache remove KEY` removes a
@@ -223,7 +221,7 @@ execution is active.
 
 Unexpired records with `retain: true` are excluded from age-based pruning;
 they remain eligible for expiration cleanup. Pages uses this for the current
-site archive until a replacement or Pages prune retires it, and for small
+site archive until a replacement retires it, and for small
 durable generation records whose removal could make an older deployment active
 again.
 
@@ -237,14 +235,14 @@ interrupted, a retained generation record per workspace and prefix keeps older
 deployments hidden even after the newer deployment expires or is removed. These
 small records are deliberately preserved by expiration and age-based pruning.
 Superseded site archives are removed by the next `--pages` run or
-`nod pages prune`.
+`nod storage prune --kind pages`.
 
 Age-based pruning requires `--yes` in non-interactive mode when it finds live
 records to remove, and takes an exclusive storage activity lease before
 deleting them. `nod run` holds a shared lease through final run persistence,
 so age-based deletion refuses to proceed during a run. Expired cleanup remains
-allowed while a run is active. `--dry-run` lists selected
-counts, eligible abandoned temporary files, and estimates reclaimable blob
+allowed while a run is active. `--dry-run` reports candidate counts,
+eligible abandoned temporary files for unfiltered cleanup, and reclaimable blob
 bytes without pruning records or content. Opening the store may initialize its
 directories or migrate a legacy blob layout. Actual reclamation may be lower
 while a blob is leased by a reader. An extraction
@@ -336,10 +334,8 @@ the source artifacts within their retention window (24 hours by default), and ch
 are not yet supported.
 
 Logs expire *30 days after the attempt finishes*; run snapshots are retained
-for 30 days after run start. Expired records cannot be read;
-cleanup runs automatically before `run`, `runs`, and stored `graph` queries.
-`log show` rejects expired logs without cleaning up the store. `nod log prune` also
-performs cleanup explicitly. This is lazy expiration, not a background daemon:
+for 30 days after run start. Lookups reject expired records. Cleanup runs
+automatically before `run` and on demand with `nod storage prune`. With lazy expiration,
 active leases protect long-running attempts. Owner-only permissions are enforced
 on Unix, and owner-restricted ACLs on Windows. Unsafe storage paths are rejected.
 No automatic size quota is imposed within the retention window; ensure sufficient
@@ -367,7 +363,7 @@ recomputes keys from current inputs; it cannot recover keys built from per-run
 values such as `CI_PIPELINE_ID` or from changed variables or key files.
 
 New blob files use Git-style two-character sharding:
-`++<++storage.root++>++/store/blobs/++<++first-two-hex-characters++>++/++<++remaining-62-characters++>++`.
+`++<++storage++_++root++>++/store/blobs/++<++first-two-hex-characters++>++/++<++remaining-62-characters++>++`.
 Only this sharded blob layout is supported. Records live under `store/records`.
 
 For command exit statuses, see xref:nodra-cli.1.adoc[NODRA-CLI(1)].

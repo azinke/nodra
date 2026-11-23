@@ -12,17 +12,6 @@ import (
 	"github.com/spf13/cobra"
 )
 
-func (app *application) openLogStore(root string) (*storelocal.Store, error) {
-	store, err := storelocal.Open(root)
-	if err != nil {
-		return nil, err
-	}
-	if err := store.Prune(time.Now()); err != nil {
-		return nil, errors.Join(err, store.Close())
-	}
-	return store, nil
-}
-
 func (app *application) openRunStore(root string) (*storelocal.Store, func() error, error) {
 	store, err := storelocal.Open(root)
 	if err != nil {
@@ -89,6 +78,6 @@ func (app *application) logCommand() *cobra.Command {
 		},
 	}
 	show.Flags().Bool("interactive", false, "Browse the full log with scrolling (q or Esc closes)")
-	command.AddCommand(show, app.storagePruneCommand("prune", nil))
+	command.AddCommand(show)
 	return command
 }

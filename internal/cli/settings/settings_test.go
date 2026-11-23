@@ -78,8 +78,7 @@ format: json
 quiet: true
 no_color: true
 non_interactive: true
-storage:
-  root: state
+storage_root: state
 grace_period: 3s
 `)
 	project := filepath.Join(opts.Dir, "workspace", ".nod.yaml")
@@ -112,7 +111,7 @@ grace_period: 4s
 	for key, want := range map[string]string{
 		"version": "project", "workspace": "user", "file": "project", "frontend": "user",
 		"backend": "user", "concurrency": "flag", "offline": "flag", "quiet": "env",
-		"no_color": "user", "non_interactive": "user", "storage.root": "user", "grace_period": "flag",
+		"no_color": "user", "non_interactive": "user", "storage_root": "user", "grace_period": "flag",
 	} {
 		if got.Sources[key] != want {
 			t.Errorf("source %s = %q, want %q", key, got.Sources[key], want)
@@ -136,7 +135,7 @@ func TestWorkspaceSelectionAndInvocationPaths(t *testing.T) {
 				want = 2
 			}
 			if source == "flag" {
-				opts.Overrides = map[string]string{"workspace": "flag-workspace", "file": "flag.json", "storage.root": "flag-state"}
+				opts.Overrides = map[string]string{"workspace": "flag-workspace", "file": "flag.json", "storage_root": "flag-state"}
 				want = 3
 			}
 			got, err := Load(opts)
@@ -227,9 +226,8 @@ func TestInvalidYAMLAndProjectTrust(t *testing.T) {
 		"version: 1\nconcurrency: -1\n", "version: 1\nformat: yaml\n",
 		"version: 1\ngrace_period: 0s\n", "version: 1\ngrace_period: 2\n",
 		"version: 1\nfile: null\n", "version: 1\nworkspace: ''\n",
-		"version: 1\nstorage: []\n", "version: 1\nstorage: {root: ''}\n",
-		"version: 1\nstorage: {root: value, secret: value}\n",
-		"version: 1\nstorage.root: value\n",
+		"version: 1\nstorage_root: []\n", "version: 1\nstorage_root: ''\n",
+		"version: 1\nstorage: {root: value}\n",
 	}
 	for i, text := range cases {
 		t.Run(fmt.Sprintf("user-%d", i), func(t *testing.T) {
@@ -241,7 +239,7 @@ func TestInvalidYAMLAndProjectTrust(t *testing.T) {
 		})
 	}
 	for _, setting := range []string{
-		"storage: {root: state}", "storage.root: state", "trust: true",
+		"storage_root: state", "trust: true",
 		"secrets: {}", "secret_provider: keyring", "secret_env: {}", "secret_grants: {}",
 		"keyring_scope: project", "secret_variables: {}",
 	} {
@@ -464,12 +462,12 @@ func TestStorageValidation(t *testing.T) {
 	file := filepath.Join(opts.Dir, "file")
 	writeConfig(t, file, "not a directory")
 	for _, root := range []string{filepath.VolumeName(opts.Dir) + string(filepath.Separator), file} {
-		opts.Overrides = map[string]string{"storage.root": root}
+		opts.Overrides = map[string]string{"storage_root": root}
 		if _, err := Load(opts); !IsInvalid(err) {
 			t.Errorf("unsafe storage root %q accepted: %v", root, err)
 		}
 	}
-	opts.Overrides = map[string]string{"storage.root": filepath.Join(opts.Dir, "missing")}
+	opts.Overrides = map[string]string{"storage_root": filepath.Join(opts.Dir, "missing")}
 	if _, err := Load(opts); err != nil {
 		t.Fatalf("missing storage root should not be created or rejected: %v", err)
 	}
@@ -741,7 +739,7 @@ func TestLoadFailureRetainsTrustedDiagnosticFormat(t *testing.T) {
 		writeConfig(t, filepath.Join(opts.Dir, ".nod.yaml"), "version: 1\nformat: json\n")
 		root := filepath.Join(opts.Dir, "not-directory")
 		writeConfig(t, root, "file")
-		opts.Overrides = map[string]string{"storage.root": root}
+		opts.Overrides = map[string]string{"storage_root": root}
 		effective, err := Load(opts)
 		if !IsInvalid(err) || effective.Settings.Format != "json" || effective.Sources["format"] != "project" {
 			t.Fatalf("final validation lost format: %+v, %v", effective, err)

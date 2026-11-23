@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/azinke/nodra/pkg/engine"
@@ -74,11 +75,11 @@ func TestRunnerResourceConfigurationRejectsAmbiguity(t *testing.T) {
 	dir := t.TempDir()
 	file := filepath.Join(dir, "runners.yaml")
 	for name, data := range map[string]string{
-		"two selectors":     "runners: {x: {backend: local, executor: shell, concurrency: 1}}",
+		"auto OCI options":  "runners: {x: {executor: auto, concurrency: 1, oci: {runtime: podman}}}",
 		"shell limits":      "runners: {x: {executor: shell, concurrency: 1, limits: {cpu: 1}}}",
 		"missing pool":      "runners: {x: {executor: shell, concurrency: 1, pool: absent}}",
-		"bad cpu":           "pools: {p: {capacity: {cpu: 0.0001, memory: 2GiB}}}\nrunners: {x: {backend: local, concurrency: 1}}",
-		"bad memory":        "pools: {p: {capacity: {cpu: 1, memory: 2GB}}}\nrunners: {x: {backend: local, concurrency: 1}}",
+		"bad cpu":           "pools: {p: {capacity: {cpu: 0.0001, memory: 2GiB}}}\nrunners: {x: {executor: auto, concurrency: 1}}",
+		"bad memory":        "pools: {p: {capacity: {cpu: 1, memory: 2GB}}}\nrunners: {x: {executor: auto, concurrency: 1}}",
 		"unpooled device":   "runners: {x: {executor: oci, concurrency: 1, oci: {devices: [{source: /dev/a}]}}}",
 		"elevated untagged": "runners: {x: {executor: oci, concurrency: 1, run_untagged: true, oci: {privileged: true}}}",
 		"untagged security": "runners: {x: {executor: oci, concurrency: 1, run_untagged: true, oci: {security_opt: [label=disable]}}}",
@@ -92,6 +93,35 @@ func TestRunnerResourceConfigurationRejectsAmbiguity(t *testing.T) {
 
 			if _, err := loadRunners(dir, file); err == nil {
 				t.Fatalf("accepted invalid configuration: %s", data)
+			}
+		})
+	}
+}
+
+func TestOCIRunnerStructureValidatedByAllCommands(t *testing.T) {
+	dir := t.TempDir()
+	workflowPath := filepath.Join(dir, "nod.workflow.json")
+	if err := os.WriteFile(workflowPath, []byte(`{"version":1,"jobs":[{"id":"test","command":{"path":"true"}}]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, fixture := range []struct {
+		name, options, diagnostic string
+	}{
+		{"platform", "platform: broken", "OCI platform must have the form os/architecture[/variant]"},
+		{"mount", "mounts: [{source: relative, target: /data}]", "OCI mounts require absolute paths"},
+	} {
+		t.Run(fixture.name, func(t *testing.T) {
+			file := filepath.Join(dir, "runners.yaml")
+			profile := "runners: {container: {executor: oci, concurrency: 1, oci: {" + fixture.options + "}}}\n"
+			if err := os.WriteFile(file, []byte(profile), 0600); err != nil {
+				t.Fatal(err)
+			}
+			for _, command := range [][]string{{"doctor"}, {"runners", "list"}, {"plan"}, {"run", "--simulate"}} {
+				args := append(command, "--runners", file, "--format=json")
+				code, stdout, stderr := configInvocation(t, dir, filepath.Join(dir, "user.yaml"), nil, args...)
+				if code != 2 || stderr != "" || !strings.Contains(stdout, fixture.diagnostic) {
+					t.Errorf("%v exit=%d stdout=%q stderr=%q", command, code, stdout, stderr)
+				}
 			}
 		})
 	}

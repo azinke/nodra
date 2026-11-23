@@ -26,8 +26,9 @@ execution statuses, timings, and the latest attempt's eight-character attempt
 ID, without needing the original workflow file or executables. An unambiguous
 hexadecimal run ID prefix is accepted. Jobs that have not been attempted have
 no execution ID.
-Workflow-specific flags do not affect a stored graph; a warning identifies any
-such flags supplied explicitly. Settings flags can still be validated.
+The stored graph ignores workflow-specific flags and warns when they are
+supplied explicitly. Global options such as `--storage-root` and `--format`
+still apply.
 Both support `--format json`; graph JSON contains a versioned display plan and,
 for an executed run, its result.
 

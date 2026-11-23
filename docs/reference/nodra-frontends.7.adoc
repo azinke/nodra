@@ -299,7 +299,7 @@ Local coordination::
 `resource++_++group` retains FIFO keyed scheduling within an engine `Coordinator`; the CLI also excludes same-user processes through private local leases scoped to the canonical local Git common directory (or the canonical workspace outside Git). Group waiting does not consume runner admission or execution capacity. Runner resource pools remain separate. Newer-run cancellation requires the same project/ref and a different verified commit, never merely a different run ID or another invocation of the same commit; local Git supplies this context and explicit overrides can select it. The older run's `auto++_++cancel` policy still controls which jobs cancel. No daemon, hosted pipeline coordinator, remote Git service, or background Git polling is used. Failed cleanup or process death retains resource-group leases for inspection with `nod runners leases` and explicit recovery after external work stops; inactive supersession registrations are pruned automatically.
 
 Image execution::
-With the legacy backend, `image` names run as OCI containers using the first available `podman` or `docker` on the explicitly configured `PATH`. Explicit shell and OCI runner profiles select their executors and options independently; see xref:nodra-engine.7.adoc[NODRA-ENGINE(7)]. Each container is named, labeled `nod.run=++<++run ID++>++`, and force-removed after the attempt. The job's workspace (the attempt copy when isolated) is mounted read-write at `/workspace`; on hosts enforcing SELinux it is mounted with the shared `z` relabel option (`--volume`) so containers can access it, unless `--security-opt label=disable` is given. `--offline` disables image pulls.
+With the automatic executor, GitLab image jobs run as OCI containers using the first available `podman` or `docker` on the explicitly configured `PATH`. Named runner profiles use their selected executor and options. See xref:nodra-engine.7.adoc[NODRA-ENGINE(7)]. Each container is named, labeled `nod.run=++<++run ID++>++`, and force-removed after the attempt. The job's workspace (the attempt copy when isolated) is mounted read-write at `/workspace`. On hosts enforcing SELinux, the mount uses the shared `z` relabel option (`--volume`) unless `--security-opt label=disable` is given. `--offline` disables image pulls.
 
 The job script is streamed to a POSIX shell through container stdin. The
 image's entrypoint receives the shell command and must start it with stdin
@@ -374,7 +374,7 @@ service's overrides; secret-provider bindings are not forwarded, and references
 to those bindings in service values are rejected. Explicit OCI profiles pass
 non-secret job and service variables in OCI command arguments, which may be
 visible to other host processes. Secret-binding destinations cannot use
-OCI-client control names. With the legacy backend, service-specific variables
+OCI-client control names. With the automatic executor, service-specific variables
 and secret-binding destinations on service jobs cannot use those names
 (case-insensitive): `PATH`, `HOME`, `TMPDIR`, `HTTP++_++PROXY`,
 `HTTPS++_++PROXY`, `ALL++_++PROXY`, `NO++_++PROXY`,

@@ -19,7 +19,12 @@ type environmentLifecycle struct {
 	cleanupName string
 	mu          sync.Mutex
 	attempts    map[string]environmentAttempt
-	timers      map[string]string
+	timers      map[string]environmentTimer
+}
+
+type environmentTimer struct {
+	generation       string
+	linkedDeployment string // This run is the source for the linked stop jobs.
 }
 
 type environmentAttempt struct {
@@ -76,7 +81,11 @@ func (lifecycle *environmentLifecycle) Finish(_ context.Context, id string, resu
 		return nil
 	}
 	if attempt.op.Environment.Action == "stop" {
-		return attempt.lease.Remove()
+		if err := attempt.lease.Remove(); err != nil {
+			return err
+		}
+		lifecycle.updateTimer(attempt.op.Scope, storelocal.EnvironmentState{Name: attempt.op.Environment.Name})
+		return nil
 	}
 	previous, err := attempt.lease.State()
 	if err != nil {
@@ -89,15 +98,28 @@ func (lifecycle *environmentLifecycle) Finish(_ context.Context, id string, resu
 	if err := attempt.lease.Save(state); err != nil {
 		return err
 	}
-	if !state.Deadline.IsZero() && (attempt.op.Scope == "" || attempt.op.Scope == lifecycle.scope) {
-		lifecycle.mu.Lock()
-		if lifecycle.timers == nil {
-			lifecycle.timers = make(map[string]string)
-		}
-		lifecycle.timers[state.Name] = state.Generation
-		lifecycle.mu.Unlock()
-	}
+	lifecycle.updateTimer(attempt.op.Scope, state)
 	return nil
+}
+
+func (lifecycle *environmentLifecycle) updateTimer(scope string, state storelocal.EnvironmentState) {
+	if scope != "" && scope != lifecycle.scope {
+		return
+	}
+	lifecycle.mu.Lock()
+	defer lifecycle.mu.Unlock()
+	if state.Deadline.IsZero() {
+		delete(lifecycle.timers, state.Name)
+		return
+	}
+	if lifecycle.timers == nil {
+		lifecycle.timers = make(map[string]environmentTimer)
+	}
+	timer := environmentTimer{generation: state.Generation}
+	if state.HasStop && state.DeploymentRun == lifecycle.runID {
+		timer.linkedDeployment = state.DeploymentRun
+	}
+	lifecycle.timers[state.Name] = timer
 }
 
 func nextEnvironmentState(state storelocal.EnvironmentState, op engine.Deployment, now time.Time) (storelocal.EnvironmentState, bool, error) {

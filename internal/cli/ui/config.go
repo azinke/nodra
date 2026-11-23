@@ -25,7 +25,7 @@ func (text *textFields) config(content ConfigShow) {
 		{"quiet", s.Quiet},
 		{"no_color", s.NoColor},
 		{"non_interactive", s.NonInteractive},
-		{"storage.root", s.StorageRoot},
+		{"storage_root", s.StorageRoot},
 		{"isolation", s.Isolation},
 		{"workspace_seed", s.WorkspaceSeed},
 		{"keep_failed_workspaces", s.KeepFailedWorkspaces},
@@ -44,24 +44,37 @@ func (text *textFields) config(content ConfigShow) {
 		{"grace_period", s.GracePeriod},
 		{"secret_provider", s.SecretProvider},
 	}
-	origin := func(key string) string {
-		if content.Sources == nil {
-			return ""
-		}
-		if value, ok := (*content.Sources)[key]; ok {
+	originSuffix := func(value string) string {
+		if value != "" {
 			return " (origin: " + safeInline(value) + ")"
 		}
 		return ""
 	}
-	text.WriteString("Settings:\n")
+	origin := func(key string) string {
+		if content.Sources != nil {
+			return originSuffix((*content.Sources)[key])
+		}
+		return ""
+	}
+	if content.UserOnly {
+		text.WriteString("User settings:\n")
+	} else {
+		text.WriteString("Settings:\n")
+	}
 	text.indent = "  "
 	defer func() { text.indent = "" }()
+	if len(content.Files) != 0 {
+		text.stringMap("Configuration files", content.Files)
+	}
 	for _, field := range fields {
 		value := fmt.Sprint(field.value)
 		if value == "" {
 			value = "-"
 		}
 		text.field(field.key, value+origin(field.key))
+	}
+	if s.EnvironmentMerge || origin("environment_merge") != "" {
+		text.field("environment_merge", fmt.Sprint(s.EnvironmentMerge)+origin("environment_merge"))
 	}
 	for _, field := range []struct {
 		key   string
@@ -71,7 +84,16 @@ func (text *textFields) config(content ConfigShow) {
 		{"secret_env", s.SecretEnv},
 		{"secret_grants", s.SecretGrants},
 	} {
-		text.stringMap(field.key+origin(field.key), field.value)
+		if field.key == "environment" && len(content.EnvironmentSources) != 0 {
+			fmt.Fprintf(&text.Builder, "%s%s:\n", text.indent, safeInline(field.key+origin(field.key)))
+			text.indent = "    "
+			for _, name := range slices.Sorted(maps.Keys(field.value)) {
+				text.field(name, field.value[name]+originSuffix(content.EnvironmentSources[name]))
+			}
+			text.indent = "  "
+		} else {
+			text.stringMap(field.key+origin(field.key), field.value)
+		}
 	}
 	for _, path := range slices.Sorted(maps.Keys(s.CommandDefaults)) {
 		key := settings.CommandPrefix + path

@@ -7,8 +7,7 @@ import (
 
 type RunnerSummary struct {
 	Name        string   `json:"name"`
-	Backend     string   `json:"backend,omitempty"`
-	Executor    string   `json:"executor,omitempty"`
+	Executor    string   `json:"executor"`
 	Tags        []string `json:"tags,omitempty"`
 	RunUntagged bool     `json:"run_untagged"`
 	Concurrency int      `json:"concurrency"`
@@ -34,8 +33,8 @@ func (reporter *Reporter) writeRunnerList(content RunnerList) error {
 			}
 			tags = strings.Join(safeTags, ", ")
 		}
-		if _, err := fmt.Fprintf(&output, "%s  backend=%s  executor=%s  tags=%s  untagged=%t  concurrency=%d  pool=%s\n",
-			safeInline(runner.Name), runnerListField(runner.Backend), runnerListField(runner.Executor),
+		if _, err := fmt.Fprintf(&output, "%s  executor=%s  tags=%s  untagged=%t  concurrency=%d  pool=%s\n",
+			safeInline(runner.Name), safeInline(runner.Executor),
 			tags, runner.RunUntagged, runner.Concurrency,
 			runnerListField(runner.Pool)); err != nil {
 			return err

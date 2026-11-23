@@ -10,19 +10,16 @@ func TestCommandHelpDescriptionsAndWorkflowGroups(t *testing.T) {
 		args []string
 		want []string
 	}{
-		{[]string{"--help"}, []string{"without sandboxing", "Available Commands:"}},
-		{[]string{"help", "graph"}, []string{"current workflow", "stored", "Workflow flags:", "GitLab flags:", "Secret flags:", "--env", "--help"}},
-		{[]string{"run", "--help"}, []string{"[JOB-NAME...]", "Run flags:", "--concurrency", "Global Flags:"}},
+		{[]string{"--help"}, []string{"without sandboxing", "Work with workflows:", "Control and inspect runs:", "Manage environments and services:", "Set up and maintain Nodra:", "nod plan test"}},
+		{[]string{"help", "graph"}, []string{"current workflow", "stored", "Common flags:", "GitLab context:", "Variables and secrets:", "--env", "--help"}},
+		{[]string{"run", "--help"}, []string{"[JOB-NAME...]", "--file FILE", "--runners FILE", "Common flags:", "--concurrency", "Global Flags:", "Watch mode:", "Retry and reuse:", "Job debugging:"}},
 		{[]string{"log", "show", "--help"}, []string{"ATTEMPT-ID"}},
 		{[]string{"artifact", "extract", "--help"}, []string{"ATTEMPT-ID"}},
 		{[]string{"cache", "extract", "--help"}, []string{"KEY", "--output", "--force"}},
 		{[]string{"storage", "stats", "--help"}, []string{"Reports records", "migrate"}},
-		{[]string{"storage", "prune", "--help"}, []string{"Expired", "--older-than", "--dry-run", "--kind"}},
-		{[]string{"artifact", "prune", "--help"}, []string{"fixed kind", "--older-than", "--dry-run"}},
-		{[]string{"cache", "prune", "--help"}, []string{"fixed kind", "--older-than", "--dry-run"}},
+		{[]string{"storage", "prune", "--help"}, []string{"expired records", "Pages sites that have expired or been replaced", "restrict cleanup to specific record kinds", "--older-than", "--dry-run", "--kind"}},
 		{[]string{"cache", "remove", "--help"}, []string{"KEY", "--yes"}},
 		{[]string{"inspect", "--help"}, []string{"ATTEMPT-ID"}},
-		{[]string{"log", "prune", "--help"}, []string{"Expired", "--older-than", "--dry-run"}},
 		{[]string{"pages", "ls", "--help"}, []string{"list", "ls", "Pages"}},
 		{[]string{"secret", "ls", "--help"}, []string{"list", "ls", "--scope"}},
 		{[]string{"runners", "ls", "--help"}, []string{"list", "ls", "--runners"}},
@@ -36,6 +33,36 @@ func TestCommandHelpDescriptionsAndWorkflowGroups(t *testing.T) {
 				if !strings.Contains(stdout, text) {
 					t.Errorf("help missing %q:\n%s", text, stdout)
 				}
+			}
+		})
+	}
+}
+
+func TestWorkflowHelpGroupsEveryPublicFlag(t *testing.T) {
+	for _, path := range [][]string{{"validate"}, {"plan"}, {"run"}, {"graph"}, {"pull"}, {"env", "stop"}, {"env", "reap"}} {
+		t.Run(strings.Join(path, " "), func(t *testing.T) {
+			code, stdout, stderr := invocation(t, "", append(path, "--help")...)
+			if code != 0 || stderr != "" {
+				t.Fatalf("code=%d stdout=%q stderr=%q", code, stdout, stderr)
+			}
+			if strings.Contains(stdout, "Other flags:") {
+				t.Errorf("help contains an ungrouped flag:\n%s", stdout)
+			}
+			common := strings.Index(stdout, "Common flags:")
+			global := strings.Index(stdout, "Global Flags:")
+			if common == -1 || global < common {
+				t.Errorf("common and global flags out of order:\n%s", stdout)
+			}
+		})
+	}
+}
+
+func TestObjectGroupsDoNotOfferPrune(t *testing.T) {
+	for _, group := range []string{"artifact", "cache", "log", "pages"} {
+		t.Run(group, func(t *testing.T) {
+			code, stdout, stderr := invocation(t, "", group, "prune", "--format=json")
+			if code != 2 || stderr != "" || !strings.Contains(stdout, `unknown command \"prune\"`) {
+				t.Fatalf("code=%d stdout=%q stderr=%q", code, stdout, stderr)
 			}
 		})
 	}

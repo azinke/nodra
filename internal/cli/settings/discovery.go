@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 )
 
 const defaultJSONWorkflow = "nod.workflow.json"
@@ -20,12 +21,8 @@ func (e *Effective) DiscoverWorkflow(searchRoot string) error {
 	}
 	s := &e.Settings
 	if !implicit("file") {
-		if implicit("frontend") {
-			for _, candidate := range gitLabWorkflows {
-				if filepath.Base(s.File) == candidate {
-					s.Frontend, e.Sources["frontend"] = "gitlab", "discovered"
-				}
-			}
+		if implicit("frontend") && IsConventionalGitLabWorkflow(s.File) {
+			s.Frontend, e.Sources["frontend"] = "gitlab", "discovered"
 		}
 		return nil
 	}
@@ -41,26 +38,48 @@ func (e *Effective) DiscoverWorkflow(searchRoot string) error {
 		}
 	}
 	if s.Frontend == "gitlab" || implicit("frontend") {
-		for _, candidate := range gitLabWorkflows {
-			found, err := regularWorkflow(searchRoot, candidate)
-			if err != nil {
-				return err
+		name, err := FindGitLabWorkflow(searchRoot)
+		if err != nil {
+			return err
+		}
+		if name != "" {
+			if implicit("frontend") {
+				s.Frontend, e.Sources["frontend"] = "gitlab", "discovered"
 			}
-			if found {
-				if implicit("frontend") {
-					s.Frontend, e.Sources["frontend"] = "gitlab", "discovered"
-				}
-				s.File, e.Sources["file"] = filepath.Join(s.Workspace, candidate), "discovered"
-				return nil
-			}
+			s.File, e.Sources["file"] = filepath.Join(s.Workspace, name), "discovered"
+			return nil
 		}
 	}
-	file := defaultJSONWorkflow
-	if s.Frontend == "gitlab" {
-		file = gitLabWorkflows[0]
-	}
-	s.File, e.Sources["file"] = filepath.Join(s.Workspace, file), "default"
+	s.File, e.Sources["file"] = defaultWorkflowPath(s.Workspace, s.Frontend), "default"
 	return nil
+}
+
+// IsConventionalGitLabWorkflow reports whether the path has a GitLab CI basename.
+func IsConventionalGitLabWorkflow(path string) bool {
+	return slices.Contains(gitLabWorkflows, filepath.Base(path))
+}
+
+// FindGitLabWorkflow returns the conventional GitLab CI filename in dir, or
+// an empty name when neither conventional file exists.
+func FindGitLabWorkflow(dir string) (string, error) {
+	for _, candidate := range gitLabWorkflows {
+		found, err := regularWorkflow(dir, candidate)
+		if err != nil {
+			return "", err
+		}
+		if found {
+			return candidate, nil
+		}
+	}
+	return "", nil
+}
+
+func defaultWorkflowPath(workspace, frontend string) string {
+	name := defaultJSONWorkflow
+	if frontend == "gitlab" {
+		name = gitLabWorkflows[0]
+	}
+	return filepath.Join(workspace, name)
 }
 
 func regularWorkflow(root, name string) (bool, error) {

@@ -3,12 +3,12 @@ package cli
 import (
 	"errors"
 	"fmt"
-	"io"
 	"maps"
-	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 
+	"github.com/azinke/nodra/internal/cli/settings"
 	"github.com/azinke/nodra/pkg/engine"
 	gitlabfrontend "github.com/azinke/nodra/pkg/frontend/gitlab"
 	"github.com/azinke/nodra/pkg/secret"
@@ -26,14 +26,43 @@ type lintComparison struct {
 	Note       string                    `json:"note"`
 }
 
-func (app *application) gitlabLintCommand() *cobra.Command {
-	cmd := &cobra.Command{Use: "gitlab-lint", Short: "Compare local job selection with an explicitly trusted GitLab CI lint server", Args: cobra.NoArgs}
+func gitLabLintWorkflow(effective settings.Effective) (string, error) {
+	s := effective.Settings
+	switch effective.Sources["file"] {
+	case "flag":
+		return s.File, nil
+	case "default":
+		name, err := settings.FindGitLabWorkflow(s.Workspace)
+		if err != nil {
+			return "", err
+		}
+		if name == "" {
+			return "", errors.New("no .gitlab-ci.yml or .gitlab-ci.yaml found; use --file to select a GitLab CI workflow")
+		}
+		return filepath.Join(s.Workspace, name), nil
+	}
+	if effective.ConfiguredFrontend == "gitlab" ||
+		(effective.ConfiguredFrontend == "" && settings.IsConventionalGitLabWorkflow(s.File)) {
+		return s.File, nil
+	}
+	return "", fmt.Errorf("use --file to select a GitLab CI workflow; configured path %q was not declared as GitLab CI", s.File)
+}
+
+func (app *application) lintCommand() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:     "lint",
+		Short:   "Compare local job selection with hosted CI lint",
+		Long:    "Upload the selected GitLab CI file to an explicitly trusted GitLab host and compare job selection. Use nod validate for local validation.",
+		Example: "  nod lint --frontend gitlab --project group/project --source-host gitlab.com",
+		Args:    cobra.NoArgs,
+	}
 	f := cmd.Flags()
-	f.String("file", "", "Workflow YAML to upload (defaults to configured workflow file)")
-	f.String("project", "", "Explicit GitLab numeric project ID or namespace/project")
+	f.String("file", "", "Upload workflow from `FILE` (defaults to configured GitLab CI or .gitlab-ci.yml/.yaml)")
+	f.String("frontend", "", "Select the workflow `FRONTEND` (gitlab only, default when unconfigured)")
+	f.String("project", "", "GitLab project ID or namespace/project (required)")
 	f.String("gitlab-url", "https://gitlab.com", "GitLab HTTPS origin")
-	f.StringArray("source-host", nil, "Explicitly trust an exact configuration and lint server host (repeatable)")
-	f.String("gitlab-token-env", "", "Environment variable holding an explicitly granted GitLab credential")
+	f.StringArray("source-host", nil, "Trust an exact `HOST` (required for the lint server, repeatable for sources)")
+	f.String("gitlab-token-env", "", "Environment variable holding the GitLab source credential")
 	f.String("gitlab-template-ref", "", "Pinned GitLab commit SHA for bundled CI templates")
 	f.Bool("offline", false, "Forbid network access (incompatible with server lint)")
 	f.String("ref", "", "Ref used for server simulation and local rule context")
@@ -50,29 +79,23 @@ func (app *application) gitlabLintCommand() *cobra.Command {
 			return err
 		}
 		s := effective.Settings
+		if effective.Sources["frontend"] != "default" && s.Frontend != "gitlab" {
+			return app.failure(fmt.Errorf("hosted lint is unavailable for frontend %q; use nod validate or select --frontend gitlab", s.Frontend), true)
+		}
 		if s.Offline {
-			return app.failure(errors.New("GitLab server lint is unavailable offline"), true)
+			return app.failure(errors.New("GitLab server lint requires network access; use nod validate --offline"), true)
 		}
 		project, _ := cmd.Flags().GetString("project")
 		if project == "" {
 			return app.failure(errors.New("--project is required; project identity is never inferred from Git remotes"), true)
 		}
-		resolver, err := app.sourceResolver(cmd, s)
+		s.File, err = gitLabLintWorkflow(effective)
 		if err != nil {
 			return app.failure(err, true)
 		}
-		file, err := os.Open(s.File)
+		resolver, err := app.sourceResolver(cmd, s)
 		if err != nil {
-			return app.failure(fmt.Errorf("read lint workflow: %w", err), true)
-		}
-		info, err := file.Stat()
-		if err != nil || !info.Mode().IsRegular() {
-			file.Close()
-			return app.failure(errors.New("lint workflow must be a regular file"), true)
-		}
-		content, readErr := io.ReadAll(io.LimitReader(file, gitlabfrontend.MaxSourceBytes+1))
-		if err := errors.Join(readErr, file.Close()); err != nil {
-			return app.failure(err, false)
+			return app.failure(err, true)
 		}
 		invocation, err := parseInvocationContext(cmd)
 		if err != nil {
@@ -98,22 +121,20 @@ func (app *application) gitlabLintCommand() *cobra.Command {
 		if err != nil {
 			return app.failure(err, true)
 		}
-		// Explicitly named command and host authorize uploading this file, even if
-		// local translation rejects syntax the server supports.
-		server, err := resolver.Lint(cmd.Context(), project, content, invocation.Ref)
-		if err != nil {
-			return app.failure(err, true)
-		}
 		predefined, _ := localPagesVariables("http://localhost:8080/")
 		if !s.NoGitContext {
 			for key, value := range gitContextVariables(cmd.Context(), newGitContextRequest(s.Workspace, variables, invocation)) {
 				predefined[key] = value
 			}
 		}
-		loaded, loadErr := (gitlabfrontend.Frontend{Shell: "sh", Resolver: resolver, GitHistory: localGitFileCommits}).Load(cmd.Context(), engine.LoadRequest{
+		comparison, err := resolver.CompareLint(cmd.Context(), project, gitlabfrontend.Frontend{GitHistory: localGitFileCommits}, engine.LoadRequest{
 			File: s.File, Workspace: s.Workspace, Variables: variables, Predefined: predefined,
 			Inputs: inputs, JobInputs: jobInputs, Context: invocation,
 		})
+		if err != nil {
+			return app.failure(err, true)
+		}
+		server, loaded, loadErr := comparison.Server, comparison.Local, comparison.LocalError
 		app.outcome.Diagnostics = append(app.outcome.Diagnostics, loaded.Diagnostics...)
 		result := lintComparison{Server: server, LocalValid: loadErr == nil && !diagnosticErrors(loaded.Diagnostics), LocalJobs: []string{}, OnlyLocal: []string{}, OnlyServer: []string{},
 			Note: "Comparison covers validation and selected job names only. The server uses hosted project variables and includes; local variables, inputs and changed paths are not uploaded separately. Matching names do not establish execution parity."}

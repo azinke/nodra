@@ -16,7 +16,7 @@ import (
 )
 
 func (app *application) cacheCommand() *cobra.Command {
-	command := &cobra.Command{Use: "cache", Short: "Extract persisted job caches"}
+	command := &cobra.Command{Use: "cache", Short: "Extract and remove retained job caches"}
 	var output string
 	var force bool
 	extract := &cobra.Command{
@@ -43,7 +43,7 @@ func (app *application) cacheCommand() *cobra.Command {
 			if err != nil {
 				return app.failure(err, false)
 			}
-			store, err := app.openLogStore(effective.Settings.StorageRoot)
+			store, err := storelocal.Open(effective.Settings.StorageRoot)
 			if err != nil {
 				return app.failure(err, false)
 			}
@@ -131,6 +131,6 @@ func (app *application) cacheCommand() *cobra.Command {
 		},
 	}
 	remove.Flags().Bool("yes", false, "Confirm removing the cache entry")
-	command.AddCommand(extract, remove, app.storagePruneCommand("prune", []string{"cache"}))
+	command.AddCommand(extract, remove)
 	return command
 }

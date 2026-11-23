@@ -5,7 +5,7 @@
 
 == NAME
 
-nodra-pages - list, serve, remove, and prune local Pages deployments.
+nodra-pages - list, serve, and remove local Pages deployments.
 
 == SYNOPSIS
 
@@ -15,7 +15,6 @@ nod pages list [OPTIONS]
 nod pages ls [OPTIONS]
 nod pages serve [OPTIONS]
 nod pages remove DEPLOYMENT-ID [OPTIONS]
-nod pages prune [OPTIONS]
 ----
 
 == DESCRIPTION
@@ -24,6 +23,7 @@ Runs started with `--pages` deploy the publish directory of each succeeded
 Pages job. The newest deployment per workspace and path prefix is active;
 older deployments are superseded. Use the same workspace and storage root
 as the run that deployed the sites.
+Use xref:nodra-storage.1.adoc[`nod storage prune --kind pages`] to clean up expired or superseded deployments.
 
 == COMMANDS
 
@@ -54,16 +54,6 @@ Removal is refused while a run is active for this storage root.
 Use `nod pages list` to find deployment IDs.
 Removal does not prompt and this command does not accept `--yes`.
 
-=== prune
-
-Alias for `storage prune --kind pages` that also removes deployments superseded
-by a newer deployment of the same workspace and prefix. Superseded deployments
-are considered across every workspace in the storage root.
-Expired records of every kind are still removed; the fixed Pages kind limits
-only additional age-based removal. Unreferenced content is collected.
-Dry-run reports superseded record counts without removing them.
-See xref:nodra-storage.1.adoc[NODRA-STORAGE(1)] for shared maintenance semantics.
-
 == OPTIONS
 
 === Server options (serve only)
@@ -86,12 +76,6 @@ and key enables HTTPS even without `--https`.
 
 `--key` _FILE_::
 Use this PEM private key file together with `--cert`. Both files must be given.
-
-=== Pruning options (prune only)
-
-include::partials/prune-options.adoc[]
-
-The kind is fixed to `pages`; `pages prune` does not accept `--kind`.
 
 === Global options (all subcommands)
 
@@ -127,15 +111,6 @@ Remove a listed deployment from the current workspace:
 [source,sh]
 ----
 nod pages remove 1a2b3c4d
-----
-
-Preview expired cleanup and superseded deployments, or confirm additional
-deletion of Pages records older than four weeks:
-
-[source,sh]
-----
-nod pages prune --dry-run
-nod pages prune --older-than 4w --yes --non-interactive
 ----
 
 == SEE ALSO

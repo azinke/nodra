@@ -11,6 +11,8 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+
+	"github.com/azinke/nodra/pkg/engine"
 )
 
 // LintResult is bounded validation evidence from the explicitly selected server.
@@ -20,6 +22,41 @@ type LintResult struct {
 	Errors   []string `json:"errors"`
 	Warnings []string `json:"warnings"`
 	Jobs     []string `json:"jobs"`
+}
+
+// LintComparison contains the hosted and local results for one root source.
+// LocalError is set when local loading fails after a successful server response.
+type LintComparison struct {
+	Server     LintResult
+	Local      engine.LoadResult
+	LocalError error
+}
+
+// CompareLint reads the root source within the workspace and uses the same
+// bytes for hosted lint and local loading. Local configuration errors after
+// the upload are returned alongside the server's response.
+func (resolver *HTTPSourceResolver) CompareLint(ctx context.Context, project string, frontend Frontend, request engine.LoadRequest) (LintComparison, error) {
+	if request.Offline {
+		return LintComparison{}, errors.New("GitLab server lint is unavailable offline")
+	}
+	frontend.Resolver = resolver
+	var comparison LintComparison
+	var serverResponded bool
+	comparison.Local, comparison.LocalError = frontend.load(ctx, request, func(content []byte) error {
+		server, err := resolver.Lint(ctx, project, content, request.Context.Ref)
+		comparison.Server, serverResponded = server, err == nil
+		return err
+	})
+	if serverResponded {
+		return comparison, nil
+	}
+	if comparison.LocalError != nil {
+		return LintComparison{}, comparison.LocalError
+	}
+	if len(comparison.Local.Diagnostics) > 0 {
+		return LintComparison{}, errors.New(comparison.Local.Diagnostics[0].Message)
+	}
+	return LintComparison{}, errors.New("GitLab workflow could not be read for hosted lint")
 }
 
 // Lint uploads only content to the project's CI Lint API and requests a pipeline

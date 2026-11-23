@@ -2,7 +2,9 @@ package cli
 
 import (
 	"fmt"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/azinke/nodra/internal/cli/settings"
 	"github.com/spf13/cobra"
@@ -12,10 +14,8 @@ import (
 func sharedFlagSetting(name string) string {
 	switch name {
 	case "workspace", "file", "frontend", "backend", "concurrency", "offline", "format", "quiet", "no-color", "non-interactive", "grace-period", "secret-provider",
-		"isolation", "workspace-seed", "keep-failed-workspaces", "no-git-context", "pages", "artifact-source", "artifact-url", "artifact-token-env", "artifact-token-ref":
+		"isolation", "workspace-seed", "keep-failed-workspaces", "no-git-context", "pages", "storage-root", "artifact-source", "artifact-url", "artifact-token-env", "artifact-token-ref":
 		return strings.ReplaceAll(name, "-", "_")
-	case "storage-root":
-		return "storage.root"
 	case "artifact-host":
 		return "artifact_hosts"
 	default:
@@ -24,14 +24,10 @@ func sharedFlagSetting(name string) string {
 }
 
 func commandFlagKey(path string, flag *pflag.Flag) string {
-	if flag.Hidden || flag.Deprecated != "" || sharedFlagSetting(flag.Name) != "" {
+	if flag.Hidden || flag.Deprecated != "" || sharedFlagSetting(flag.Name) != "" || !canSaveCommandFlag(flag.Name) {
 		return ""
 	}
-	switch flag.Name {
-	case "config", "help", "version":
-		return ""
-	case "approve", "confirm-stopped", "protected-ref", "stdin", "yes":
-		// These options record consent or opt-in for an individual invocation.
+	if slices.Contains(gitLabOnlyWorkflowFlags, flag.Name) && path != "lint." && path != "shell." {
 		return ""
 	}
 	return settings.CommandPrefix + path + flag.Name
@@ -63,8 +59,42 @@ func visitCommandFlags(cmd *cobra.Command, visit func(string, *pflag.Flag)) {
 	})
 }
 
-func commandFlagTypes(root *cobra.Command) map[string]string {
-	types := make(map[string]string)
+func canSaveCommandFlag(name string) bool {
+	switch name {
+	case "all", "attach-shell", "base-path", "cert", "dry-run", "failure-shell-wait", "https", "image", "interactive",
+		"keep-attached-shell", "key", "limit", "listen", "notify", "output", "probe-runtime", "runtime", "scope", "shell",
+		"shell-on-failure", "show-origin", "token-env", "verbose", "volume", "watch-content", "watch-interval",
+		"exclude", "from", "job-pattern", "job-regex", "stage", "until", "env", "input", "job-input",
+		"gitlab-url", "gitlab-token-env", "gitlab-template-ref", "source-host", "remote-project", "project-workspace", "project",
+		"submodule-host", "runners", "security-opt", "pages-url", "registry", "registry-image", "registry-user-env", "registry-password-env",
+		"secret-env", "secret-grant", "child-secret-grant", "vars", "vars-from", "vars-group", "vars-instance", "vars-token-env", "vars-url",
+		"kind", "older-than", "no-supersession", "require-clean":
+		return true
+	default:
+		return false
+	}
+}
+
+func validateSavedCommandValue(key string, value any) error {
+	text, ok := value.(string)
+	if !ok {
+		return nil
+	}
+	name := key[strings.LastIndexByte(key, '.')+1:]
+	switch name {
+	case "older-than":
+		_, err := parseOlderThan(text)
+		return err
+	case "watch-interval":
+		duration, _ := time.ParseDuration(text)
+		return validateWatchInterval(duration)
+	}
+	return nil
+}
+
+func (app *application) registerCommandFlags(root *cobra.Command) {
+	app.commandFlags = make(map[string]string)
+	app.commandChoices = make(map[string][]string)
 	var register func(*cobra.Command)
 	register = func(cmd *cobra.Command) {
 		if cmd.Hidden {
@@ -72,7 +102,10 @@ func commandFlagTypes(root *cobra.Command) map[string]string {
 		}
 		if cmd.Runnable() {
 			visitCommandFlags(cmd, func(key string, flag *pflag.Flag) {
-				types[key] = flag.Value.Type()
+				app.commandFlags[key] = flag.Value.Type()
+				if choices := flagChoices(cmd, flag.Name); len(choices) > 0 {
+					app.commandChoices[key] = choices
+				}
 			})
 		}
 		for _, child := range cmd.Commands() {
@@ -80,20 +113,24 @@ func commandFlagTypes(root *cobra.Command) map[string]string {
 		}
 	}
 	register(root)
-	return types
+}
+
+func skipCommandDefaults(cmd *cobra.Command) bool {
+	flags := cmd.Flags()
+	skip, _ := flags.GetBool(skipCommandDefaultsFlag)
+	// Timer workers and installed hooks replay their own invocation options.
+	return skip || flags.Changed("generation") || flags.Changed("timer-generation")
+}
+
+func (app *application) explicitFlag(cmd *cobra.Command, name string) bool {
+	flag := cmd.Flags().Lookup(name)
+	return flag != nil && flag.Changed && !app.savedFlags[name]
 }
 
 func (app *application) applyCommandDefaults(cmd *cobra.Command, args []string) error {
 	flags := cmd.Flags()
-	if flags.Changed("generation") || flags.Changed("timer-generation") {
-		// Timer workers use the options selected for the deployment and replay.
+	if skipCommandDefaults(cmd) {
 		return nil
-	}
-	if cmd.Name() == "run" {
-		skip, _ := flags.GetBool(skipCommandDefaultsFlag)
-		if skip || legacyHookRun(app.options.arguments) {
-			return nil
-		}
 	}
 
 	type option struct {
@@ -137,6 +174,10 @@ func (app *application) applyCommandDefaults(cmd *cobra.Command, args []string) 
 		if err != nil {
 			return app.failure(fmt.Errorf("apply %s: %w", option.key, err), true)
 		}
+		if app.savedFlags == nil {
+			app.savedFlags = make(map[string]bool)
+		}
+		app.savedFlags[flag.Name] = true
 	}
 	return nil
 }

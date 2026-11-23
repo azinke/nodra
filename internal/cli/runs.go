@@ -17,6 +17,7 @@ import (
 	"github.com/azinke/nodra/internal/termsafe"
 	"github.com/azinke/nodra/pkg/engine"
 	"github.com/azinke/nodra/pkg/storage"
+	storelocal "github.com/azinke/nodra/pkg/storage/local"
 	"github.com/spf13/cobra"
 )
 
@@ -37,7 +38,7 @@ func (app *application) runsCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			store, err := app.openLogStore(effective.Settings.StorageRoot)
+			store, err := storelocal.Open(effective.Settings.StorageRoot)
 			if err != nil {
 				return app.failure(err, false)
 			}

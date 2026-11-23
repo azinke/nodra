@@ -21,7 +21,7 @@ func applicationVersion() string {
 }
 
 func (app *application) version(cmd *cobra.Command) error {
-	if _, err := app.configure(cmd); err != nil {
+	if _, err := app.configureUtility(cmd); err != nil {
 		return err
 	}
 	app.outcome.Data = ui.VersionResult{

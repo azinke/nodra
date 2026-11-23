@@ -4,12 +4,14 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/azinke/nodra/internal/cli/ui"
+	"github.com/azinke/nodra/pkg/pages"
 	"github.com/azinke/nodra/pkg/storage"
 	storelocal "github.com/azinke/nodra/pkg/storage/local"
 	"github.com/spf13/cobra"
@@ -56,7 +58,7 @@ func (app *application) storageCommand() *cobra.Command {
 			return nil
 		},
 	}
-	command.AddCommand(stats, app.storagePruneCommand("prune", nil))
+	command.AddCommand(stats, app.storagePruneCommand())
 	return command
 }
 
@@ -67,32 +69,24 @@ func optionalTime(value time.Time) *time.Time {
 	return &value
 }
 
-func (app *application) storagePruneCommand(name string, defaultKinds []string) *cobra.Command {
+func (app *application) storagePruneCommand() *cobra.Command {
 	var kinds []string
 	var olderThan string
 	var dryRun bool
 	var yes bool
-	long := "Expired records are always removed across all kinds. Use --older-than to also remove live records by age; --kind limits that age-based removal only. Dry-run skips pruning, though opening the store may initialize its directories or migrate a legacy blob layout."
-	if len(defaultKinds) > 0 {
-		long = "Expired records are always removed across all kinds. Use --older-than to also remove live records in this command's fixed kind. Dry-run skips pruning, though opening the store may initialize its directories or migrate a legacy blob layout."
-	}
 	command := &cobra.Command{
-		Use: name, Short: "Remove expired storage and optionally older records",
-		Long: long,
-		Args: cobra.NoArgs,
+		Use:     "prune",
+		Short:   "Remove expired records and retired Pages deployments",
+		Long:    "Remove expired records and Pages sites that have expired or been replaced, across workspaces. Use --older-than to also remove live records by age. Use --kind to restrict cleanup to specific record kinds.\n\nPreview with --dry-run. Opening the store may initialize its directories or migrate a legacy blob layout.",
+		Example: "  nod storage prune --dry-run\n  nod storage prune --kind pages\n  nod storage prune --older-than 30d --kind cache --dry-run",
+		Args:    cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			effective, err := app.configure(cmd)
 			if err != nil {
 				return err
 			}
-			selectedKinds := kinds
-			if len(defaultKinds) > 0 {
-				selectedKinds = defaultKinds
-			}
-			for _, kind := range selectedKinds {
-				switch kind {
-				case "log", "run", "artifact", "cache", "pages":
-				default:
+			for _, kind := range kinds {
+				if !slices.Contains(flagChoices(cmd, "kind"), kind) {
 					return app.failure(fmt.Errorf("unknown storage kind %q (choose log, run, artifact, cache, or pages)", kind), true)
 				}
 			}
@@ -104,15 +98,20 @@ func (app *application) storagePruneCommand(name string, defaultKinds []string) 
 			if age > 0 {
 				before = time.Now().Add(-age)
 			}
-			options := storage.PruneOptions{Before: before, Kinds: selectedKinds, DryRun: dryRun}
 			store, err := storelocal.Open(effective.Settings.StorageRoot)
 			if err != nil {
 				return app.failure(err, false)
 			}
+			options := storage.PruneOptions{Before: before, Kinds: kinds, DryRun: true}
+			includePages := len(kinds) == 0 || slices.Contains(kinds, pages.Kind)
+			if includePages {
+				options.Retired, err = retiredPagesRecords(store, store.Now(), false)
+				if err != nil {
+					return app.failure(errors.Join(err, store.Close()), false)
+				}
+			}
 			var release func() error
-			plan, planErr := store.PruneSelected(store.Now(), storage.PruneOptions{
-				Before: before, Kinds: selectedKinds, DryRun: true,
-			})
+			plan, planErr := store.PruneSelected(store.Now(), options)
 			if planErr != nil {
 				return app.failure(errors.Join(planErr, closeMaintenance(store, release)), false)
 			}
@@ -140,20 +139,25 @@ func (app *application) storagePruneCommand(name string, defaultKinds []string) 
 					return nil
 				}
 			}
-			if age > 0 && !dryRun && plan.OlderRecords > 0 {
-				release, err = store.AcquireMaintenanceLease()
-				if err != nil {
-					return app.failure(errors.Join(err, store.Close()), false)
-				}
-				plan, planErr = store.PruneSelected(store.Now(), storage.PruneOptions{
-					Before: before, Kinds: selectedKinds, DryRun: true,
-				})
-				if planErr != nil {
-					return app.failure(errors.Join(planErr, closeMaintenance(store, release)), false)
-				}
-			}
 			result := plan
 			if !dryRun {
+				if plan.OlderRecords > 0 {
+					release, err = store.AcquireMaintenanceLease()
+					if err != nil {
+						return app.failure(errors.Join(err, store.Close()), false)
+					}
+				} else {
+					// A live candidate may appear after the preview. Only allow age-based
+					// removal once it has been authorized and a maintenance lease is held.
+					options.Before = time.Time{}
+				}
+				if includePages {
+					options.Retired, err = retiredPagesRecords(store, store.Now(), true)
+					if err != nil {
+						return app.failure(errors.Join(err, closeMaintenance(store, release)), false)
+					}
+				}
+				options.DryRun = false
 				result, err = store.PruneSelected(store.Now(), options)
 			}
 			if err != nil {
@@ -164,7 +168,7 @@ func (app *application) storagePruneCommand(name string, defaultKinds []string) 
 			}
 			app.outcome.Data = ui.StoragePrune{
 				DryRun: result.DryRun, ExpiredRecords: result.ExpiredRecords,
-				OlderRecords: result.OlderRecords, RecordsByKind: result.RecordsByKind,
+				OlderRecords: result.OlderRecords, RetiredPages: result.RetiredRecords, RecordsByKind: result.RecordsByKind,
 				EstimatedReclaimableBytes: result.EstimatedReclaimableBytes,
 				TemporaryFiles:            result.TemporaryFiles, TemporaryBytes: result.TemporaryBytes,
 				ReclaimedBlobBytes: result.ReclaimedBlobBytes, ReclaimedBlobs: result.ReclaimedBlobs,
@@ -173,10 +177,8 @@ func (app *application) storagePruneCommand(name string, defaultKinds []string) 
 			return nil
 		},
 	}
-	if len(defaultKinds) == 0 {
-		command.Flags().StringArrayVar(&kinds, "kind", nil, "Limit --older-than removal to log, run, artifact, cache, or pages (repeatable)")
-	}
-	command.Flags().StringVar(&olderThan, "older-than", "", "Also remove live records older than a duration (e.g. 4w, 30d, 72h)")
+	command.Flags().StringArrayVar(&kinds, "kind", nil, "Clean up records and their content for `KIND` (log, run, artifact, cache, or pages, repeatable)")
+	command.Flags().StringVar(&olderThan, "older-than", "", "Also remove live records older than `DURATION` (e.g. 4w, 30d, 72h)")
 	command.Flags().BoolVar(&dryRun, "dry-run", false, "Report candidates without pruning records or content")
 	command.Flags().BoolVar(&yes, "yes", false, "Confirm removal of live records older than --older-than")
 	return command

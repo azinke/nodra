@@ -23,8 +23,7 @@ version: 1
 format: json
 offline: true
 concurrency: 3 # jobs
-storage:
-  root: state
+storage_root: state
 `)
 	beforeInfo, err := os.Stat(opts.UserConfig)
 	if err != nil {
@@ -174,7 +173,7 @@ func TestSetEffectiveMergedEnvironmentReporting(t *testing.T) {
 func TestRemoveEffectiveMapAndStorageKeys(t *testing.T) {
 	opts := testOptions(t)
 	writeConfig(t, opts.UserConfig, `version: 1
-storage: {root: state}
+storage_root: state
 environment: {MODE: development}
 secret_env: {release/API: API_TOKEN}
 secret_grants: {deploy/api: release/API}
@@ -185,7 +184,7 @@ secret_grants: {deploy/api: release/API}
 		{"environment", "environment"},
 		{"secret_env.release/API", "secret_env"},
 		{"secret_grants.deploy/api", "secret_grants"},
-		{"storage_root", "storage.root"},
+		{"storage_root", "storage_root"},
 	} {
 		t.Run(test.key, func(t *testing.T) {
 			removed, err := RemoveEffective(opts, test.key)
@@ -275,7 +274,7 @@ func TestSetEverySettingAndPathResolution(t *testing.T) {
 	values := map[string]string{
 		"workspace": "workspace", "frontend": "custom", "file": "custom.json", "backend": "remote",
 		"concurrency": "0", "offline": "false", "format": "json", "quiet": "false",
-		"no_color": "false", "non_interactive": "false", "storage.root": "state", "grace_period": "500ms",
+		"no_color": "false", "non_interactive": "false", "storage_root": "state", "grace_period": "500ms",
 		"artifact_max_files": "20000", "artifact_max_file_size": "512MiB", "artifact_max_total_size": "4294967296",
 		"pages_max_site_size": "512MiB",
 	}
@@ -290,7 +289,7 @@ func TestSetEverySettingAndPathResolution(t *testing.T) {
 				t.Fatal(err)
 			}
 			want := value
-			if key == "workspace" || key == "file" || key == "storage.root" {
+			if key == "workspace" || key == "file" || key == "storage_root" {
 				want = filepath.Join(opts.Dir, value)
 			}
 			if parsed[key] != want || parsed["version"] != "1" {
@@ -299,7 +298,7 @@ func TestSetEverySettingAndPathResolution(t *testing.T) {
 			if _, err := Load(opts); err != nil {
 				t.Fatalf("set created unloadable settings: %v", err)
 			}
-			if key == "storage.root" {
+			if key == "storage_root" {
 				if _, err := os.Stat(want); !os.IsNotExist(err) {
 					t.Fatalf("Set created storage root: %v", err)
 				}
@@ -313,7 +312,7 @@ func TestSetRejectsInvalidWithoutChangingConfiguration(t *testing.T) {
 	original := "version: 1\nformat: json\n"
 	writeConfig(t, opts.UserConfig, original)
 	for key, value := range map[string]string{
-		"version": "1", "unknown": "value", "file": "", "storage.root": "",
+		"version": "1", "unknown": "value", "file": "", "storage_root": "",
 		"concurrency": "-1", "grace_period": "0s", "format": "yaml", "quiet": "invalid",
 		"artifact_max_files": "50001", "artifact_max_file_size": "2GiB", "artifact_max_total_size": "1GB",
 		"pages_max_site_size": "5GiB",
@@ -523,7 +522,7 @@ func TestSetDefaultConfigAndEmptyDir(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(opts.Dir, "xdg"))
 	t.Setenv("HOME", opts.Dir)
 	t.Setenv("APPDATA", filepath.Join(opts.Dir, "appdata"))
-	if err := Set("", "storage.root", "private-state", ""); err != nil {
+	if err := Set("", "storage_root", "private-state", ""); err != nil {
 		t.Fatal(err)
 	}
 	root, err := os.UserConfigDir()
@@ -538,14 +537,14 @@ func TestSetDefaultConfigAndEmptyDir(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if values["storage.root"] != filepath.Join(cwd, "private-state") {
+	if values["storage_root"] != filepath.Join(cwd, "private-state") {
 		t.Fatalf("default config path resolution failed: %v", values)
 	}
 }
 
 func TestSetDoesNotCreateConfigOnInvalidInput(t *testing.T) {
 	opts := testOptions(t)
-	for _, key := range []string{"version", "trust", "storage.root"} {
+	for _, key := range []string{"version", "trust", "storage_root"} {
 		if err := Set(opts.UserConfig, key, "", opts.Dir); !IsInvalid(err) {
 			t.Fatalf("invalid %s accepted: %v", key, err)
 		}
@@ -561,7 +560,7 @@ func TestSetRootAndNonDirectoryStorage(t *testing.T) {
 	writeConfig(t, file, "content")
 	for i, root := range []string{filepath.VolumeName(opts.Dir) + string(filepath.Separator), file} {
 		t.Run(fmt.Sprint(i), func(t *testing.T) {
-			if err := Set(opts.UserConfig, "storage.root", root, opts.Dir); !IsInvalid(err) {
+			if err := Set(opts.UserConfig, "storage_root", root, opts.Dir); !IsInvalid(err) {
 				t.Fatalf("unsafe storage %q accepted: %v", root, err)
 			}
 		})

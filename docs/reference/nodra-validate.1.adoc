@@ -28,10 +28,9 @@ GitLab keyword locations follow includes and inheritance where provenance is
 available. Some diagnostics identify only a job or file when the precise
 location cannot be determined; ambiguous locations are omitted.
 
-Use xref:nodra-gitlab-lint.1.adoc[NODRA-GITLAB-LINT(1)] for an explicit opt-in
-comparison with a trusted GitLab server's validation and selected job names.
-Server lint uploads the workflow file and uses hosted project context; ordinary
-`validate` does not call the server lint API.
+Use xref:nodra-lint.1.adoc[`nod lint --frontend gitlab`] to compare validation
+and selected job names with a trusted GitLab server. Lint uploads the selected
+workflow file and uses the hosted project's context.
 
 == OPTIONS
 
@@ -62,6 +61,7 @@ nod validate --frontend gitlab --file .gitlab-ci.yml
 == SEE ALSO
 
 xref:nodra-cli.1.adoc[NODRA-CLI(1)], xref:nodra-plan.1.adoc[NODRA-PLAN(1)],
-xref:nodra-run.1.adoc[NODRA-RUN(1)], xref:nodra-frontends.7.adoc[NODRA-FRONTENDS(7)].
+xref:nodra-lint.1.adoc[NODRA-LINT(1)], xref:nodra-run.1.adoc[NODRA-RUN(1)],
+xref:nodra-frontends.7.adoc[NODRA-FRONTENDS(7)].
 
 include::partials/manual-footer.adoc[]

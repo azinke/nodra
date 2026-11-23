@@ -95,8 +95,9 @@ func TestGraphResolvesCurrentPlanWithoutRunningAndReplaysStoredRun(t *testing.T)
 	}
 	code, stdout, stderr = logInvocation(t, dir, "graph", result.Data.ID, "--secret-provider", "invalid", "--format", "json")
 	doc = document(t, stdout, code)
-	if code != 2 || stderr != "" || doc["diagnostics"] == nil {
-		t.Fatalf("stored graph validates settings flags: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	if code != 0 || stderr != "" || doc["diagnostics"] == nil ||
+		!strings.Contains(stdout, "--secret-provider do not affect a stored graph") {
+		t.Fatalf("stored graph ignores workflow settings flags: code=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}
 }
 

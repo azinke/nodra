@@ -17,35 +17,37 @@ nod doctor [OPTIONS]
 == DESCRIPTION
 
 Checks settings parsing, workspace and configured workflow availability, Git,
-Podman and Docker executable discovery, the existing storage directory or its
-nearest existing ancestor, and the Linux SELinux enforcement flag when available.
+Podman and Docker executable discovery, the selected runner configuration,
+the existing storage directory or its nearest existing ancestor, and the
+Linux SELinux enforcement flag when available. Doctor validates runner
+profiles using the same rules as `runners list` and workflow commands.
 By default it never executes tools or container commands. It never executes
 workflow scripts, resolves job secrets, pulls images, creates storage, or writes
 configuration.
 
-Default tool discovery checks PATH only. It does not prove that a container daemon is
-reachable, a runtime works, storage is writable, or a pipeline can run. Missing
-optional tools and workflow files are warnings; inaccessible workspace or storage
-directories are errors. Invalid settings use the ordinary configuration error.
-JSON output contains structured `checks` with name, status and detail, plus an
-explicitly requested runner profile inventory.
+Tool discovery checks executable availability. To also check runtime daemon
+reachability, use `--probe-runtime`. Missing optional tools and workflow files
+are warnings. Inaccessible workspace or storage directories, invalid runner
+configuration, and unavailable runtimes for selected OCI profiles are errors.
+JSON output contains structured `checks` with name, status and detail, plus the
+selected runner profile inventory. The runner configuration check shows the
+path used, including when the default `runners.yml` fallback is selected.
 
 == OPTIONS
 
 `--probe-runtime`::
 Execute read-only `info` checks against discovered Podman/Docker executables
-and explicit runner runtime paths. This contacts runtime daemons. Each check
-has a two-second timeout with a five-second total budget; runtime output is
-discarded. A failed or unavailable runtime probe is an error. Probes use the
+and runtimes resolved for selected OCI profiles. This contacts runtime daemons.
+Each check has a two-second timeout and all checks share a five-second budget.
+Runtime output is discarded. A failed or unavailable runtime probe is an error. Probes use the
 restricted runtime environment used for explicit runner profiles, without job
 secrets or implicit credential forwarding. No images or containers are created.
 
 `--runners` _FILE_::
-Read this explicitly trusted runner profile file and list runner names,
-executors/backends and configured runtime paths. No project or default runner
-file is discovered by `doctor`. Profiles grant access when running jobs, so
-select only trusted files. With `--probe-runtime`, explicit runtime paths are
-also probed.
+Replace the default trusted user runner file for this check. Select the same
+file here when a workflow command uses a saved `--runners` preference or an
+explicit override. Relative paths are based on the workspace. Use
+`--runners=""` to disable runner profiles for this check.
 
 === Global options
 

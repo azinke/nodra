@@ -45,17 +45,14 @@ nod validate
 nod run
 ```
 
-`nod init` can save an explicit project selection. To set personal defaults
-across projects, use your user config:
+Workflow discovery is enough for conventional filenames. Run `nod init` to
+save the current workflow in project settings. If your project uses a custom
+filename, run `nod init --frontend gitlab --file ci/local.yml`.
 
-```sh
-nod config set frontend gitlab
-nod config set file .gitlab-ci.yml
-```
-
-These are user-wide defaults; project settings, environment variables, and
-command-line options take precedence.
-Default project, user, and runner configuration files also accept `.yml`;
+Use `nod config set concurrency 4` to set a personal default across projects.
+Project settings, environment variables, and command-line options take
+precedence. Use `nod config show --show-origin` to see where settings came from.
+Default project, user, and runner configuration files also accept `.yml`.
 `.yaml` takes precedence when both exist. Explicit paths are used exactly.
 
 This example runs `go version` as a local process, so Go must be installed.

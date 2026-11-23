@@ -72,13 +72,15 @@ type Stats struct {
 	TotalBytes         int64                `json:"total_bytes"`
 }
 
-// PruneOptions selects unexpired records older than Before. Expired records
-// are always selected, regardless of Kinds. An empty Kinds slice selects every
-// logical kind for age-based pruning.
+// PruneOptions selects expired records and unexpired records older than Before.
+// Retired lists additional record IDs by physical kind that a caller has already
+// determined are obsolete. Kinds limits all selections to the given logical
+// kinds. An empty Kinds slice also collects orphan blobs and temporary files.
 type PruneOptions struct {
-	Before time.Time
-	Kinds  []string
-	DryRun bool
+	Before  time.Time
+	Kinds   []string
+	Retired map[string][]string
+	DryRun  bool
 }
 
 // PruneResult reports selected records and content actually reclaimed.
@@ -89,6 +91,7 @@ type PruneResult struct {
 	DryRun                    bool           `json:"dry_run"`
 	ExpiredRecords            int            `json:"expired_records"`
 	OlderRecords              int            `json:"older_records"`
+	RetiredRecords            int            `json:"retired_records,omitempty"`
 	RecordsByKind             map[string]int `json:"records_by_kind"`
 	EstimatedReclaimableBytes int64          `json:"estimated_reclaimable_bytes"`
 	TemporaryFiles            int            `json:"temporary_files"`

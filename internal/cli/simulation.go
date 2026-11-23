@@ -16,8 +16,8 @@ func simulationSettings(cmd *cobra.Command, s settings.Settings) (settings.Setti
 	if s.Isolation == "shared" {
 		return s, errors.New("--simulate requires isolated workspaces")
 	}
-	for _, name := range []string{"detach", "shell-on-failure", "attach-shell", "stop-environment", "record-project-artifacts", "artifact-from"} {
-		if cmd.Flags().Changed(name) {
+	for _, name := range []string{"detach", "shell-on-failure", "attach-shell", "record-project-artifacts", "artifact-from"} {
+		if workflowFlagRequested(cmd.Flags().Lookup(name)) {
 			return s, fmt.Errorf("--simulate cannot be combined with --%s", name)
 		}
 	}

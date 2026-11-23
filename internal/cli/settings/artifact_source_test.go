@@ -21,7 +21,6 @@ func TestPersistArtifactSourceSettings(t *testing.T) {
 		{"artifact_token_env", "ARTIFACT_ACCESS_TOKEN"},
 		{"artifact_url", "https://GitLab.Example:443/"},
 		{"artifact_source", "gitlab"},
-		{"artifact_token_ref", "gitlab/artifact-reader"},
 		{"artifact_hosts", `["CDN.Example", "storage.example:8443", "cdn.example"]`},
 	} {
 		got, err := SetEffective(opts, setting.key, setting.value)
@@ -32,14 +31,24 @@ func TestPersistArtifactSourceSettings(t *testing.T) {
 			t.Fatalf("setting %s did not report a user origin", setting.key)
 		}
 	}
+	if _, err := SetEffective(opts, "artifact_token_ref", "gitlab/artifact-reader"); !IsInvalid(err) {
+		t.Fatalf("accepted two credentials in one setting layer: %v", err)
+	}
 	got, err := Load(opts)
 	if err != nil {
 		t.Fatal(err)
 	}
 	s := got.Settings
 	if s.ArtifactSource != "gitlab" || s.ArtifactURL != "https://gitlab.example:443" || s.ArtifactTokenEnv != "ARTIFACT_ACCESS_TOKEN" ||
-		s.ArtifactTokenRef != "gitlab/artifact-reader" || !slices.Equal(s.ArtifactHosts, []string{"cdn.example", "storage.example:8443"}) {
+		s.ArtifactTokenRef != "" || !slices.Equal(s.ArtifactHosts, []string{"cdn.example", "storage.example:8443"}) {
 		t.Fatalf("artifact settings = %#v", s)
+	}
+	if removed, err := RemoveEffective(opts, "artifact_token_env"); err != nil || !removed {
+		t.Fatalf("remove environment credential: %v, %v", removed, err)
+	}
+	got, err = SetEffective(opts, "artifact_token_ref", "gitlab/artifact-reader")
+	if err != nil || got.Settings.ArtifactTokenRef != "gitlab/artifact-reader" {
+		t.Fatalf("set keyring credential: %#v, %v", got.Settings, err)
 	}
 	data, err := os.ReadFile(opts.UserConfig)
 	if err != nil || !strings.Contains(string(data), "artifact_hosts:\n") {
@@ -48,7 +57,7 @@ func TestPersistArtifactSourceSettings(t *testing.T) {
 	if got, err := SetEffective(opts, "artifact_source", "none"); err != nil || got.Settings.ArtifactSource != "none" {
 		t.Fatalf("disable artifact source: %#v, %v", got.Settings, err)
 	}
-	for _, key := range []string{"artifact_token_env", "artifact_url", "artifact_source", "artifact_token_ref", "artifact_hosts"} {
+	for _, key := range []string{"artifact_url", "artifact_source", "artifact_token_ref", "artifact_hosts"} {
 		if removed, err := RemoveEffective(opts, key); err != nil || !removed {
 			t.Fatalf("remove %s: %v, %v", key, removed, err)
 		}

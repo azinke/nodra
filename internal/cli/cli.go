@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -41,11 +42,12 @@ type Options struct {
 	UserConfig string
 	LookupEnv  func(string) (string, bool)
 	// Frontends replaces the default bindings; registration is per invocation.
-	Frontends     map[string]engine.Frontend
-	SecretStore   secret.Store
-	watchChanges  []string
-	arguments     []string
-	detachedRunID string
+	Frontends          map[string]engine.Frontend
+	SecretStore        secret.Store
+	watchChanges       []string
+	replayedSavedFlags map[string]bool
+	arguments          []string
+	detachedRunID      string
 }
 
 type application struct {
@@ -54,9 +56,9 @@ type application struct {
 	reporter       *ui.Reporter
 	root           *cobra.Command
 	commandFlags   map[string]string
+	commandChoices map[string][]string
+	savedFlags     map[string]bool
 	loadedSettings *settings.Effective
-	failureFormat  string
-	forcedFormat   bool
 	cancel         context.CancelFunc
 	// securityOptions are the --security-opt values of the current command.
 	securityOptions   []string
@@ -87,25 +89,9 @@ func Execute(ctx context.Context, args []string, options Options) int {
 	if options.LookupEnv == nil {
 		options.LookupEnv = os.LookupEnv
 	}
-	app := &application{options: options, outcome: ui.Outcome{Version: 1, Command: "nod"}, cancel: cancel}
-	// Cobra can reject an unknown command before parsing persistent flags.
-	// Resolve only the reporting format independently so that failure is JSON too.
-	failureFormat := "text"
-	if value, present := options.LookupEnv("NOD_FORMAT"); present {
-		failureFormat = value
-		app.forcedFormat = true
-	}
-	for i := 0; i < len(args) && args[i] != "--"; i++ {
-		if args[i] == "--format" && i+1 < len(args) {
-			i++
-			failureFormat = args[i]
-			app.forcedFormat = true
-		} else if strings.HasPrefix(args[i], "--format=") {
-			failureFormat = strings.TrimPrefix(args[i], "--format=")
-			app.forcedFormat = true
-		}
-	}
-	app.failureFormat = failureFormat
+	savedFlags := maps.Clone(options.replayedSavedFlags)
+	options.replayedSavedFlags = nil
+	app := &application{options: options, outcome: ui.Outcome{Version: 1, Command: "nod"}, savedFlags: savedFlags, cancel: cancel}
 	app.root = app.commands()
 	app.root.InitDefaultHelpFlag()
 	app.root.SetArgs(args)
@@ -113,9 +99,22 @@ func Execute(ctx context.Context, args []string, options Options) int {
 	app.root.SetErr(options.Stderr)
 	app.root.SetHelpFunc(func(cmd *cobra.Command, _ []string) {
 		app.outcome.Command = cmd.CommandPath()
+		if err := validateExplicitFormat(cmd); err != nil {
+			app.outcome.ExitCode = 2
+			app.outcome.Error = err.Error()
+			return
+		}
 		app.outcome.Data = map[string]string{"help": commandHelp(cmd)}
 	})
 	cmd, err := app.root.ExecuteContextC(ctx)
+	if cmd != nil && cmd.Name() == cobra.ShellCompRequestCmd {
+		// Cobra writes its own shell protocol, including a final directive line.
+		if err != nil {
+			fmt.Fprintln(options.Stderr, err)
+			return 2
+		}
+		return 0
+	}
 	if cmd != nil {
 		app.outcome.Command = cmd.CommandPath()
 	}
@@ -129,13 +128,7 @@ func Execute(ctx context.Context, args []string, options Options) int {
 		writeWorkerPreflightFailure(workerDiagnostics, app.outcome)
 	}
 	if app.reporter == nil {
-		// Parsing may fail before settings are available. Explicit output flags
-		// still govern the one failure document.
-		format := failureFormat
-		if format != "json" && format != "jsonl" {
-			format = "text"
-		}
-		app.reporter, err = ui.New(ui.Options{Stdout: options.Stdout, Stderr: options.Stderr, Format: format})
+		app.reporter, err = app.newReportingOnlyReporter(app.reportingSettings(cmd))
 		if err != nil {
 			return 3
 		}
@@ -153,15 +146,17 @@ func (app *application) commands() *cobra.Command {
 	root := &cobra.Command{
 		Use: "nod", Short: "Validate, plan, and run local or OCI-backed workflows",
 		Long:         "Nodra loads provider-neutral JSON or supported GitLab CI YAML. Local commands and OCI containers run with caller-controlled permissions, without sandboxing.",
-		Example:      "  nod validate --file nod.workflow.json\n  nod validate --frontend gitlab --file .gitlab-ci.yml\n  nod plan test --format json\n  nod run test --concurrency 4\n  nod config show",
 		SilenceUsage: true, SilenceErrors: true,
 	}
 	root.CompletionOptions.DisableDefaultCmd = true
 	root.SetHelpCommand(&cobra.Command{
 		Use: "help [COMMAND...]", Short: "Show command help and quick examples",
 		RunE: func(_ *cobra.Command, args []string) error {
-			target, _, err := root.Find(args)
+			target, remaining, err := root.Find(args)
 			if err != nil {
+				return app.failure(err, true)
+			}
+			if err := cobra.NoArgs(target, remaining); err != nil {
 				return app.failure(err, true)
 			}
 			return target.Help()
@@ -175,6 +170,7 @@ func (app *application) commands() *cobra.Command {
 	flags.Bool("no-color", false, "Disable colors")
 	flags.Bool("non-interactive", false, "Forbid prompts (ordinary commands never prompt)")
 	flags.String("storage-root", "", "Private content-addressed storage root")
+	flags.Bool(skipCommandDefaultsFlag, false, "Ignore saved command options for this invocation")
 	root.Flags().Bool("version", false, "Show application and result schema versions")
 	descriptions := map[string]string{
 		"validate": "Validate a workflow without running jobs",
@@ -197,7 +193,6 @@ func (app *application) commands() *cobra.Command {
 		cmd := &cobra.Command{
 			Use: use, Short: descriptions[operation], Args: args,
 			Annotations: map[string]string{"workflow-help": "true"},
-			Example:     "  nod " + operation + " --file nod.workflow.json --format json",
 			RunE: func(cmd *cobra.Command, jobs []string) error {
 				if operation == "graph" && len(jobs) > 0 {
 					return app.storedGraph(cmd, jobs[0])
@@ -208,31 +203,27 @@ func (app *application) commands() *cobra.Command {
 						if detach, _ := cmd.Flags().GetBool("detach"); detach {
 							return app.failure(errors.New("--detach cannot be combined with --watch"), true)
 						}
-						if cmd.Flags().Changed("stop-environment") {
-							return app.failure(errors.New("--stop-environment cannot be used with --watch"), true)
-						}
 						return app.watchRun(cmd, jobs)
 					}
+					if err := app.validateWatchOptions(cmd); err != nil {
+						return app.failure(err, true)
+					}
 				}
-				return app.workflowCommand(cmd, operation, jobs, nil)
+				return app.workflowCommand(cmd, operation, jobs, environmentStopRequest{})
 			},
 		}
 		if operation == "graph" {
 			cmd.Long = "Display the current workflow graph without running jobs. " +
 				"With a RUN-ID, display the stored run graph instead; workflow flags do not affect it."
-			cmd.Example += "\n  nod graph 8cff"
 		}
 		addWorkflowFlags(cmd, operation)
-		if operation == "run" {
-			cmd.Flags().Bool(skipCommandDefaultsFlag, false, "Skip saved command defaults")
-			_ = cmd.Flags().MarkHidden(skipCommandDefaultsFlag)
-		}
 		root.AddCommand(cmd)
 	}
 	root.AddCommand(app.environmentCommand())
 	root.AddCommand(app.runControlCommands()...)
 	root.AddCommand(app.completionCommand())
 	config := &cobra.Command{Use: "config", Short: "Inspect or update non-secret settings"}
+	config.PersistentFlags().Bool("user", false, "Use the user settings without project or environment overrides")
 	show := &cobra.Command{
 		Use: "show", Short: "Show effective settings", Args: cobra.NoArgs,
 		Example: "  nod config show --format json\n  nod config show --show-origin",
@@ -243,9 +234,12 @@ func (app *application) commands() *cobra.Command {
 				if err != nil {
 					return app.failure(err, true)
 				}
-				result := ui.ConfigShow{Settings: effective.Settings}
+				userOnly, _ := cmd.Flags().GetBool("user")
+				result := ui.ConfigShow{Settings: effective.Settings, UserOnly: userOnly}
 				if showOrigin {
 					result.Sources = &effective.Sources
+					result.Files = effective.Files
+					result.EnvironmentSources = effective.EnvironmentSources()
 				}
 				app.outcome.Data = result
 			}
@@ -257,15 +251,16 @@ func (app *application) commands() *cobra.Command {
 		Use: "set KEY VALUE", Short: "Atomically update user settings, never project settings", Args: cobra.ExactArgs(2),
 		Example: "  nod config set concurrency 4\n  nod config set commands.run.verbose true\n  nod config set commands.pages.serve.listen 127.0.0.1:9000",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if _, err := app.configure(cmd); err != nil {
+			opts := app.settingsOptions(cmd)
+			if err := app.configureConfigEdit(opts); err != nil {
 				return err
 			}
-			effective, err := settings.SetEffective(app.settingsOptions(cmd), args[0], args[1])
+			effective, err := settings.SetEffective(opts, args[0], args[1])
 			if err != nil {
 				return app.failure(err, settings.IsInvalid(err))
 			}
 			isEffective, value, safe := effective.UserSettingResult(args[0])
-			result := ui.ConfigSet{Key: args[0], Value: args[1], Updated: "user", Effective: isEffective}
+			result := ui.ConfigSet{Key: args[0], Value: args[1], Updated: "user", Effective: isEffective, UserOnly: opts.UserOnly}
 			if !isEffective && safe {
 				result.EffectiveValue = &value
 			}
@@ -279,29 +274,17 @@ func (app *application) commands() *cobra.Command {
 		Args:  cobra.ExactArgs(1),
 		Example: "  nod config remove concurrency\n" +
 			"  nod config rm environment.MODE\n" +
-			"  nod config rm storage.root",
+			"  nod config rm storage_root",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			commandDefault := args[0] == "commands" || strings.HasPrefix(args[0], settings.CommandPrefix)
-			if !commandDefault {
-				if _, err := app.configure(cmd); err != nil {
-					return err
-				}
+			opts := app.settingsOptions(cmd)
+			if err := app.configureConfigEdit(opts); err != nil {
+				return err
 			}
-			removed, snapshot, err := settings.RemoveWithSettings(app.settingsOptions(cmd), args[0])
-			if commandDefault {
-				// An obsolete command key may prevent the original file from loading.
-				// Use the validated replacement to configure the reporter after repair.
-				if snapshot != nil && settings.ValidFormat(snapshot.Settings.Format) {
-					app.loadedSettings = snapshot
-				}
-				if _, reportErr := app.configure(cmd); err == nil && reportErr != nil {
-					return reportErr
-				}
-			}
+			removed, _, err := settings.RemoveWithSettings(opts, args[0])
 			if err != nil {
 				return app.failure(err, settings.IsInvalid(err))
 			}
-			app.outcome.Data = ui.ConfigRemoved{Key: args[0], Removed: removed}
+			app.outcome.Data = ui.ConfigRemoved{Key: args[0], Removed: removed, UserOnly: opts.UserOnly}
 			return nil
 		},
 	})
@@ -315,7 +298,7 @@ func (app *application) commands() *cobra.Command {
 	root.AddCommand(app.publishCommand())
 	root.AddCommand(app.inspectCommand())
 	root.AddCommand(app.runsCommand())
-	root.AddCommand(app.shellCommand(), app.hooksCommand(), app.doctorCommand(), app.initCommand(), app.gitlabLintCommand())
+	root.AddCommand(app.shellCommand(), app.hooksCommand(), app.doctorCommand(), app.initCommand(), app.lintCommand())
 	root.AddCommand(app.workspaceCommand())
 	root.AddCommand(app.runnersCommand())
 	root.AddCommand(config, &cobra.Command{
@@ -334,7 +317,10 @@ func (app *application) commands() *cobra.Command {
 		}
 		return cmd.Help()
 	}
-	app.commandFlags = commandFlagTypes(root)
+	configureNamespaces(root)
+	configureCommandHelp(root)
+	app.registerCommandFlags(root)
+	app.registerCompletions(root)
 	root.PersistentPreRunE = app.applyCommandDefaults
 	return root
 }
@@ -345,19 +331,7 @@ func (app *application) loadSettings(cmd *cobra.Command) (settings.Effective, er
 	}
 	effective, err := settings.Load(app.settingsOptions(cmd))
 	if err != nil {
-		format := effective.Settings.Format
-		if app.forcedFormat {
-			format = app.failureFormat
-		}
-		if settings.ValidFormat(format) {
-			var reportErr error
-			app.reporter, reportErr = ui.New(ui.Options{
-				Stdout: app.options.Stdout, Stderr: app.options.Stderr, Format: format,
-			})
-			if reportErr != nil {
-				return effective, app.failure(errors.Join(err, reportErr), false)
-			}
-		}
+		// Execute resolves the reporting format independently of invalid settings.
 		return effective, app.failure(err, settings.IsInvalid(err))
 	}
 	app.loadedSettings = &effective
@@ -396,6 +370,9 @@ func (app *application) configure(cmd *cobra.Command) (settings.Effective, error
 func (app *application) settingsOptions(cmd *cobra.Command) settings.Options {
 	overrides := make(map[string]string)
 	cmd.Flags().Visit(func(flag *pflag.Flag) {
+		if cmd.Annotations["stored-graph"] == "true" && cmd.LocalNonPersistentFlags().Lookup(flag.Name) == flag {
+			return
+		}
 		key := sharedFlagSetting(flag.Name)
 		switch key {
 		case "":
@@ -408,10 +385,23 @@ func (app *application) settingsOptions(cmd *cobra.Command) settings.Options {
 		}
 	})
 	configPath, _ := cmd.Flags().GetString("config")
+	userOnly, _ := cmd.Flags().GetBool("user")
+	var frontends map[string]bool
+	if cmd.Name() == "doctor" || cmd.Name() == "init" || (cmd.Parent() != nil && cmd.Parent().Name() == "config") {
+		frontends = map[string]bool{"gitlab": true, "json": true}
+		if app.options.Frontends != nil {
+			frontends = make(map[string]bool, len(app.options.Frontends))
+			for name, frontend := range app.options.Frontends {
+				frontends[name] = frontend != nil
+			}
+		}
+	}
 	return settings.Options{
 		Dir: app.options.Dir, UserConfig: app.options.UserConfig, ProjectConfig: configPath,
 		ExplicitConfig: cmd.Flags().Changed("config"), LookupEnv: app.options.LookupEnv, Overrides: overrides,
-		CommandFlags: app.commandFlags,
+		CommandFlags: app.commandFlags, CommandChoices: app.commandChoices, ValidateCommandValue: validateSavedCommandValue,
+		Frontends: frontends, UserOnly: userOnly, SkipCommandDefaults: skipCommandDefaults(cmd),
+		SkipWorkflowDiscovery: cmd.Name() == "lint",
 	}
 }
 
@@ -428,11 +418,7 @@ func (app *application) failure(err error, invalid bool) error {
 
 type plannedJob = ui.PlannedJob
 
-func (app *application) workflowCommand(cmd *cobra.Command, operation string, selected []string, stopRequest *environmentStopRequest) (resultErr error) {
-	stop, err := environmentStopOptions(cmd, selected, stopRequest)
-	if err != nil {
-		return app.failure(err, true)
-	}
+func (app *application) workflowCommand(cmd *cobra.Command, operation string, selected []string, stop environmentStopRequest) (resultErr error) {
 	effective, err := app.configure(cmd)
 	if err != nil {
 		return err
@@ -440,9 +426,6 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 	s := effective.Settings
 	simulated, _ := cmd.Flags().GetBool("simulate")
 	if simulated {
-		if stop.runID != "" {
-			return app.failure(errors.New("--simulate cannot stop an environment"), true)
-		}
 		s, err = simulationSettings(cmd, s)
 		if err != nil {
 			return app.failure(err, true)
@@ -507,14 +490,14 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 	}
 	explain, _ := cmd.Flags().GetString("explain")
 	merged, _ := cmd.Flags().GetBool("merged")
-	if merged && (len(selected) > 0 || explain != "") {
+	if merged && (len(selected) > 0 || hasJobSelectionFlags(cmd) || explain != "") {
 		return app.failure(errors.New("--merged prints the full workflow and cannot be combined with job selection or --explain"), true)
 	}
 	if cmd.Flags().Changed("explain") && (explain == "" || s.Frontend != "gitlab") {
 		return app.failure(errors.New("--explain requires a job ID or * and the GitLab frontend"), true)
 	}
 	notify, _ := cmd.Flags().GetString("notify")
-	if notify != "" && notify != "bell" && notify != "desktop" {
+	if !slices.Contains(flagChoices(cmd, "notify"), notify) {
 		return app.failure(errors.New("--notify expects bell or desktop"), true)
 	}
 	attachShell := ""
@@ -536,7 +519,7 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 		if keepShellExplicit && liveattach.ValidateShellForBackend(attachShell, "oci") == nil {
 			app.failureShell = attachShell
 		}
-		if cmd.Flags().Changed("failure-shell-wait") && !hold {
+		if app.explicitFlag(cmd, "failure-shell-wait") && !hold {
 			return app.failure(errors.New("--failure-shell-wait requires --shell-on-failure"), true)
 		}
 		if hold {
@@ -613,7 +596,7 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 		return app.failure(err, true)
 	}
 	if s.Frontend == "json" {
-		for _, name := range []string{"input", "job-input", "ref", "mr", "event", "changed-path", "compare-to-changes", "gitlab-url", "source-host", "gitlab-token-env", "gitlab-template-ref", "gitlab-project-artifacts", "pages-url"} {
+		for _, name := range gitLabOnlyWorkflowFlags {
 			if cmd.Flags().Changed(name) {
 				return app.failure(fmt.Errorf("--%s is only supported by compatible source frontends", name), true)
 			}
@@ -997,22 +980,17 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 	if operation == "pull" {
 		return app.pullImages(cmd.Context(), planned.Plan, backends, runnerOptions.Runners)
 	}
-	reuseFrom, rerun, err := reuseOptions(cmd, planRequest)
-	if err != nil {
-		return app.failure(err, true)
+	var reuseFrom string
+	var rerun []string
+	if stop.runID == "" {
+		reuseFrom, rerun, err = reuseOptions(cmd, planRequest)
+		if err != nil {
+			return app.failure(err, true)
+		}
 	}
-	supersessionRef, err := cmd.Flags().GetString("supersession-ref")
-	if err != nil {
-		return app.failure(err, true)
-	}
-	supersessionCommit, err := cmd.Flags().GetString("supersession-commit")
-	if err != nil {
-		return app.failure(err, true)
-	}
-	noSupersession, err := cmd.Flags().GetBool("no-supersession")
-	if err != nil {
-		return app.failure(err, true)
-	}
+	supersessionRef, _ := cmd.Flags().GetString("supersession-ref")
+	supersessionCommit, _ := cmd.Flags().GetString("supersession-commit")
+	noSupersession, _ := cmd.Flags().GetBool("no-supersession")
 	if supersessionRef == "" {
 		supersessionRef = environment["CI_COMMIT_REF_NAME"]
 		if supersessionRef == "" {
@@ -1059,14 +1037,8 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 	if err != nil {
 		return app.failure(err, false)
 	}
-	retryRequested, err := cmd.Flags().GetBool("retry")
-	if err != nil {
-		return app.failure(errors.Join(fmt.Errorf("read retry option: %w", err), releaseRun(), store.Close()), true)
-	}
-	retryFrom, err := cmd.Flags().GetString("retry-from")
-	if err != nil {
-		return app.failure(errors.Join(fmt.Errorf("read retry source: %w", err), releaseRun(), store.Close()), true)
-	}
+	retryRequested, _ := cmd.Flags().GetBool("retry")
+	retryFrom, _ := cmd.Flags().GetString("retry-from")
 	shell, err := cmd.Flags().GetString("shell")
 	if err != nil {
 		return app.failure(errors.Join(fmt.Errorf("read shell option: %w", err), releaseRun(), store.Close()), true)
@@ -1232,13 +1204,19 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 		default:
 		}
 	}
+	var timerGenerations []string
+	var timerDiagnostics []workflow.Diagnostic
+	if !simulated && len(lifecycle.timers) != 0 {
+		timerGenerations, timerDiagnostics = planEnvironmentTimers(cmd, lifecycle.timers)
+		result.Diagnostics = append(result.Diagnostics, timerDiagnostics...)
+	}
 	var saveErr error
 	if result.ID != "" {
-		saveErr = recorder.SaveRun(result)
+		saveErr = recorder.SaveRun(result, timerDiagnostics...)
 	}
 	cleanupErr := lifecycle.finishCleanup(result.Outcome == engine.OutcomeSuccess && err == nil && saveErr == nil)
-	if !simulated && saveErr == nil && len(lifecycle.timers) != 0 {
-		if timerErr := app.startEnvironmentTimers(cmd, projectSettings, lifecycle.timers); timerErr != nil {
+	if saveErr == nil && len(timerGenerations) != 0 {
+		if timerErr := app.startEnvironmentTimers(cmd, projectSettings, timerGenerations); timerErr != nil {
 			app.outcome.Diagnostics = append(app.outcome.Diagnostics, workflow.Diagnostic{
 				Severity: workflow.SeverityWarning, Code: "cli.environment.timer",
 				Message: "start environment timer worker: " + timerErr.Error(),

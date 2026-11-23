@@ -86,7 +86,7 @@ func TestRunPersistsDistinctAttemptIDsAndReplaysLogs(t *testing.T) {
 			t.Fatalf("JSON replay: %d %q %q", code, stdout, stderr)
 		}
 	}
-	code, stdout, stderr = logInvocation(t, dir, "log", "prune")
+	code, stdout, stderr = logInvocation(t, dir, "storage", "prune")
 	if code != 0 {
 		t.Fatalf("prune: %d %q %q", code, stdout, stderr)
 	}
@@ -131,7 +131,7 @@ func TestLogShowReportsMissingInvalidAndExpiredLogs(t *testing.T) {
 	if err != nil || len(blobs) != 1 {
 		t.Fatalf("log show should not reclaim content: %v %v", blobs, err)
 	}
-	code, stdout, _ := logInvocation(t, dir, "log", "prune", "--format", "json")
+	code, stdout, _ := logInvocation(t, dir, "storage", "prune", "--kind", "log", "--format", "json")
 	if code != 0 {
 		t.Fatalf("prune: %d %s", code, stdout)
 	}

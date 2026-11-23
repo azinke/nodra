@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,7 +16,9 @@ import (
 
 	"github.com/azinke/nodra/internal/cli/ui"
 	"github.com/azinke/nodra/internal/termsafe"
+	"github.com/azinke/nodra/pkg/backend/oci"
 	"github.com/spf13/cobra"
+	"gopkg.in/yaml.v3"
 )
 
 type doctorCheck struct {
@@ -26,8 +29,7 @@ type doctorCheck struct {
 
 type doctorRunner struct {
 	Name     string `json:"name"`
-	Backend  string `json:"backend,omitempty"`
-	Executor string `json:"executor,omitempty"`
+	Executor string `json:"executor"`
 	Runtime  string `json:"runtime,omitempty"`
 }
 
@@ -59,6 +61,7 @@ func (app *application) doctorCommand() *cobra.Command {
 			runners := []doctorRunner{}
 			runtimes := map[string]string{}
 			add := func(name, status, detail string) { checks = append(checks, doctorCheck{name, status, detail}) }
+			runtimeEnvironment := app.ociRuntimeEnvironment(app.executionEnvironment(s, s.Environment))
 			if info, err := os.Stat(s.Workspace); err != nil || !info.IsDir() {
 				add("workspace", "error", "workspace is not an accessible directory")
 			} else {
@@ -79,35 +82,37 @@ func (app *application) doctorCommand() *cobra.Command {
 					add(name, "warning", "executable not found on PATH")
 				}
 			}
-			if cmd.Flags().Changed("runners") {
-				file, _ := cmd.Flags().GetString("runners")
-				config, err := loadRunners(s.Workspace, file)
-				if err != nil {
-					return app.failure(err, true)
+			runnerFile, err := app.runnerFile(cmd)
+			if err != nil {
+				add("runner configuration", "error", err.Error())
+			} else if runnerFile == "" {
+				add("runner configuration", "info", "no runner profiles selected")
+			} else {
+				if !filepath.IsAbs(runnerFile) {
+					runnerFile = filepath.Join(s.Workspace, runnerFile)
 				}
-				if config != nil {
-					names := make([]string, 0, len(config.Runners))
-					for name := range config.Runners {
-						names = append(names, name)
-					}
-					slices.Sort(names)
-					for _, name := range names {
+				config, err := loadRunners(s.Workspace, runnerFile)
+				if err != nil {
+					add("runner configuration", "error", runnerFile+": "+err.Error())
+				} else {
+					add("runner configuration", "ok", runnerFile)
+					for _, name := range slices.Sorted(maps.Keys(config.Runners)) {
 						profile := config.Runners[name]
-						entry := doctorRunner{Name: name, Backend: profile.Backend, Executor: profile.Executor}
+						entry := doctorRunner{Name: name, Executor: profile.Executor}
 						if profile.OCI != nil {
 							entry.Runtime = profile.OCI.Runtime
-							if entry.Runtime != "" {
-								if !filepath.IsAbs(entry.Runtime) {
-									add("runner-runtime:"+name, "error", "OCI runtime path must be absolute")
-								} else if info, err := os.Stat(entry.Runtime); err != nil || !info.Mode().IsRegular() {
-									add("runner-runtime:"+name, "error", "OCI runtime is not an accessible regular file")
-								} else {
-									runtimes[entry.Runtime] = "runner:" + name
+							path, err := oci.FindRunnerRuntime(entry.Runtime, runtimeEnvironment["PATH"])
+							if err != nil {
+								add("runner-runtime:"+name, "error", err.Error())
+							} else {
+								add("runner-runtime:"+name, "ok", path)
+								if _, found := runtimes[path]; !found {
+									runtimes[path] = "runner:" + name
 								}
 							}
 						}
 						runners = append(runners, entry)
-						add("runner:"+name, "ok", "configured "+profile.Backend+profile.Executor)
+						add("runner:"+name, "ok", "configured "+profile.Executor)
 					}
 				}
 			}
@@ -123,12 +128,11 @@ func (app *application) doctorCommand() *cobra.Command {
 				if len(paths) == 0 {
 					add("runtime-probe", "error", "no OCI runtime available to probe")
 				}
-				environment := app.ociRuntimeEnvironment(map[string]string{"PATH": os.Getenv("PATH")})
 				for _, path := range paths {
 					probeCtx, stop := context.WithTimeout(ctx, 2*time.Second)
 					probeCommand := exec.CommandContext(probeCtx, path, "info")
-					probeCommand.Env = make([]string, 0, len(environment))
-					for key, value := range environment {
+					probeCommand.Env = make([]string, 0, len(runtimeEnvironment))
+					for key, value := range runtimeEnvironment {
 						probeCommand.Env = append(probeCommand.Env, key+"="+value)
 					}
 					probeCommand.WaitDelay = 250 * time.Millisecond
@@ -185,12 +189,12 @@ func (app *application) doctorCommand() *cobra.Command {
 		},
 	}
 	command.Flags().Bool("probe-runtime", false, "Run bounded read-only runtime info checks (contacts the runtime daemon)")
-	command.Flags().String("runners", "", "Inspect this explicitly trusted runner profile file")
+	command.Flags().String("runners", "", "Inspect a trusted runner profile file (relative to the workspace; empty disables profiles)")
 	return command
 }
 
 func (app *application) initCommand() *cobra.Command {
-	return &cobra.Command{Use: "init", Short: "Create project settings for an existing workflow without overwriting files", Args: cobra.NoArgs,
+	command := &cobra.Command{Use: "init", Short: "Create project settings for the selected workflow", Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if cmd.Flags().Changed("config") {
 				return app.failure(errors.New("init creates workspace .nod.yaml; --config is not supported"), true)
@@ -207,22 +211,37 @@ func (app *application) initCommand() *cobra.Command {
 					return app.failure(err, false)
 				}
 			}
-			frontend, workflowFile := "", ""
-			for _, candidate := range []struct{ frontend, file string }{{"gitlab", ".gitlab-ci.yml"}, {"gitlab", ".gitlab-ci.yaml"}, {"json", "nod.workflow.json"}} {
-				if info, err := os.Stat(filepath.Join(s.Workspace, candidate.file)); err == nil && info.Mode().IsRegular() {
-					frontend, workflowFile = candidate.frontend, candidate.file
-					break
+			if info, err := os.Stat(s.File); err != nil || !info.Mode().IsRegular() {
+				return app.failure(fmt.Errorf("selected workflow is unavailable: %s (use --file to select an existing workflow)", s.File), true)
+			}
+			if s.Frontend == "gitlab" {
+				workspace, workspaceErr := filepath.EvalSymlinks(s.Workspace)
+				file, fileErr := filepath.EvalSymlinks(s.File)
+				if err := errors.Join(workspaceErr, fileErr); err != nil {
+					return app.failure(err, false)
+				}
+				if relative, err := filepath.Rel(workspace, file); err != nil || !filepath.IsLocal(relative) {
+					return app.failure(fmt.Errorf("GitLab CI workflow %s must be inside workspace %s", s.File, s.Workspace), true)
 				}
 			}
-			if frontend == "" {
-				return app.failure(errors.New("no .gitlab-ci.yml, .gitlab-ci.yaml or nod.workflow.json found; create a workflow first"), true)
+			workflowFile := s.File
+			if relative, err := filepath.Rel(s.Workspace, s.File); err == nil {
+				workflowFile = relative
+			}
+			config, err := yaml.Marshal(struct {
+				Version  int    `yaml:"version"`
+				Frontend string `yaml:"frontend"`
+				File     string `yaml:"file"`
+			}{1, s.Frontend, workflowFile})
+			if err != nil {
+				return app.failure(err, false)
 			}
 			path := filepath.Join(s.Workspace, ".nod.yaml")
 			file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 			if err != nil {
 				return app.failure(fmt.Errorf("create project settings: %w", err), false)
 			}
-			_, writeErr := fmt.Fprintf(file, "version: 1\nfrontend: %s\nfile: %s\n", frontend, workflowFile)
+			_, writeErr := file.Write(config)
 			if err := errors.Join(writeErr, file.Close()); err != nil {
 				return app.failure(errors.Join(err, os.Remove(path)), false)
 			}
@@ -230,9 +249,12 @@ func (app *application) initCommand() *cobra.Command {
 				Path     string `json:"path"`
 				Frontend string `json:"frontend"`
 				File     string `json:"file"`
-			}{path, frontend, workflowFile}
-			app.utilityResult(s.Format, result, []string{"Created " + path, "Workflow: " + workflowFile + " (" + frontend + ")", "Run nod doctor to check local tools."})
+			}{path, s.Frontend, workflowFile}
+			app.utilityResult(s.Format, result, []string{"Created " + path, "Workflow: " + workflowFile + " (" + s.Frontend + ")", "Run nod doctor to check local tools."})
 			return nil
 		},
 	}
+	command.Flags().String("file", "", "Workflow file to save (relative to the invocation directory)")
+	command.Flags().String("frontend", "", "Workflow frontend (json or gitlab)")
+	return command
 }

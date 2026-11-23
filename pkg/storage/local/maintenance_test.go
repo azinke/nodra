@@ -69,6 +69,7 @@ func TestPruneSelectedDryRunAndKindFilter(t *testing.T) {
 	store := testStore(t)
 	now := time.Now().UTC()
 	expiredLog := publishMaintenanceRecord(t, store, "logs", "expired-log", "expired", now.Add(-72*time.Hour), now.Add(-time.Hour))
+	expiredCache := publishMaintenanceRecord(t, store, "cache", "expired-cache", "expired", now.Add(-72*time.Hour), now.Add(-time.Hour))
 	oldCache := publishMaintenanceRecord(t, store, "cache", "old-cache", "cache", now.Add(-72*time.Hour), now.Add(time.Hour))
 	oldRun := publishMaintenanceRecord(t, store, "runs", "old-run", "run", now.Add(-72*time.Hour), now.Add(time.Hour))
 	options := storage.PruneOptions{Before: now.Add(-48 * time.Hour), Kinds: []string{"cache"}}
@@ -80,8 +81,8 @@ func TestPruneSelectedDryRunAndKindFilter(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if plan.ExpiredRecords != 1 || plan.OlderRecords != 1 || plan.RecordsByKind["log"] != 1 ||
-		plan.RecordsByKind["cache"] != 1 || plan.EstimatedReclaimableBytes != int64(len("expired")+len("cache")) {
+	if plan.ExpiredRecords != 1 || plan.OlderRecords != 1 || plan.RecordsByKind["log"] != 0 ||
+		plan.RecordsByKind["cache"] != 2 || plan.EstimatedReclaimableBytes != int64(len("cache")) {
 		t.Fatalf("dry-run plan = %+v", plan)
 	}
 	if _, err := store.Lookup("logs", expiredLog.ID, time.Time{}); err != nil {
@@ -95,11 +96,16 @@ func TestPruneSelectedDryRunAndKindFilter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.ExpiredRecords != 1 || result.OlderRecords != 1 || result.ReclaimedBlobBytes != int64(len("expired")+len("cache")) {
+	if result.ExpiredRecords != 1 || result.OlderRecords != 1 || result.ReclaimedBlobBytes != int64(len("cache")) {
 		t.Fatalf("prune result = %+v", result)
 	}
-	if _, err := store.Lookup("logs", expiredLog.ID, time.Time{}); !errors.Is(err, storage.ErrNotFound) {
-		t.Fatalf("expired log remains: %v", err)
+	if record, err := store.Lookup("logs", expiredLog.ID, time.Time{}); err != nil {
+		t.Fatalf("unselected expired log was removed: %v", err)
+	} else if _, err := store.blobSize(record.Blob); err != nil {
+		t.Fatalf("blob shared with unselected log was removed: %v", err)
+	}
+	if _, err := store.Lookup("cache", expiredCache.ID, time.Time{}); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("expired cache remains: %v", err)
 	}
 	if _, err := store.Lookup("cache", oldCache.ID, time.Time{}); !errors.Is(err, storage.ErrNotFound) {
 		t.Fatalf("old cache remains: %v", err)
@@ -163,7 +169,7 @@ func TestPruneArtifactKindIncludesFileRecords(t *testing.T) {
 	}
 }
 
-func TestPruneDryRunAccountsForOrphanBlobs(t *testing.T) {
+func TestOnlyUnfilteredPruneCollectsOrphanBlobsAndTemporaryFiles(t *testing.T) {
 	store := testStore(t)
 	now := time.Now().UTC()
 	selected := publishMaintenanceRecord(t, store, "cache", "selected", "selected bytes", now.Add(-48*time.Hour), now.Add(time.Hour))
@@ -175,6 +181,14 @@ func TestPruneDryRunAccountsForOrphanBlobs(t *testing.T) {
 	if err := store.root.Remove(blobPath(dangling.Blob)); err != nil {
 		t.Fatal(err)
 	}
+	temporary := filepath.Join(store.path, "tmp", "abandoned")
+	if err := os.WriteFile(temporary, []byte("temporary"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	oldTemporary := now.Add(-abandonedAfter - time.Hour)
+	if err := os.Chtimes(temporary, oldTemporary, oldTemporary); err != nil {
+		t.Fatal(err)
+	}
 
 	stats, err := store.Stats(now)
 	if err != nil {
@@ -184,17 +198,29 @@ func TestPruneDryRunAccountsForOrphanBlobs(t *testing.T) {
 		t.Fatalf("orphan/dangling stats = %+v", stats)
 	}
 
-	result, err := store.PruneSelected(now, storage.PruneOptions{
-		Before: now.Add(-24 * time.Hour), Kinds: []string{"cache"}, DryRun: true,
-	})
+	options := storage.PruneOptions{Before: now.Add(-24 * time.Hour), Kinds: []string{"cache"}, DryRun: true}
+	result, err := store.PruneSelected(now, options)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.EstimatedReclaimableBytes != int64(len("selected bytes")+len("orphan bytes")) {
-		t.Fatalf("orphan blob omitted from estimate: %+v", result)
+	if result.EstimatedReclaimableBytes != int64(len("selected bytes")) || result.TemporaryFiles != 0 {
+		t.Fatalf("scoped cleanup included orphaned data: %+v", result)
 	}
 	if _, err := store.Lookup("cache", selected.ID, time.Time{}); err != nil {
 		t.Fatalf("dry-run removed selected record: %v", err)
+	}
+	options.DryRun = false
+	result, err = store.PruneSelected(now, options)
+	if err != nil || result.ReclaimedBlobBytes != int64(len("selected bytes")) || result.RemovedTemporaryFiles != 0 {
+		t.Fatalf("scoped cleanup: %+v, %v", result, err)
+	}
+	result, err = store.PruneSelected(now, storage.PruneOptions{DryRun: true})
+	if err != nil || result.EstimatedReclaimableBytes != int64(len("orphan bytes")) || result.TemporaryFiles != 1 {
+		t.Fatalf("unfiltered preview: %+v, %v", result, err)
+	}
+	result, err = store.PruneSelected(now, storage.PruneOptions{})
+	if err != nil || result.ReclaimedBlobBytes != int64(len("orphan bytes")) || result.RemovedTemporaryFiles != 1 {
+		t.Fatalf("unfiltered cleanup: %+v, %v", result, err)
 	}
 }
 

@@ -52,6 +52,10 @@ func (files historyFileSystem) cacheFileCommits(paths []string) ([]string, error
 }
 
 func (frontend Frontend) Load(ctx context.Context, request engine.LoadRequest) (engine.LoadResult, error) {
+	return frontend.load(ctx, request, nil)
+}
+
+func (frontend Frontend) load(ctx context.Context, request engine.LoadRequest, checkRootSource func([]byte) error) (engine.LoadResult, error) {
 	if err := ctx.Err(); err != nil {
 		return engine.LoadResult{}, err
 	}
@@ -119,7 +123,16 @@ func (frontend Frontend) Load(ctx context.Context, request engine.LoadRequest) (
 		globChecks: pathglob.Budget{}, resolver: resolver, offline: request.Offline,
 		contexts: make(map[string]sourceContext),
 	}
-	config, err := loader.load(path, request.Inputs)
+	resolved, data, err := loader.readLocalSource(path)
+	var config map[string]any
+	if err == nil {
+		if checkRootSource != nil {
+			if err := checkRootSource(data); err != nil {
+				return engine.LoadResult{}, err
+			}
+		}
+		config, err = loader.loadData(resolved, data, request.Inputs, nil, false)
+	}
 	if err != nil {
 		code := "gitlab.config.invalid"
 		var unsupported *unsupportedTopLevelKeywordError

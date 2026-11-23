@@ -29,7 +29,6 @@ func TestCLIArtifactSourceIsIndependentOfWorkflowFrontend(t *testing.T) {
 		{"neutral JSON", "workflow.json", configured, 0, "group/build"},
 		{"artifact trust is distinct", "remote.yml", configured, 2, "not explicitly trusted"},
 		{"redirect host requires source", ".gitlab-ci.yml", []string{"--artifact-host", "gitlab.invalid"}, 2, "require --artifact-source"},
-		{"legacy", ".gitlab-ci.yml", []string{"--gitlab-project-artifacts", "--gitlab-url", "https://gitlab.invalid", "--source-host", "gitlab.invalid", "--gitlab-token-env", "SOURCE_TOKEN"}, 0, "group/build"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var output, stderr bytes.Buffer

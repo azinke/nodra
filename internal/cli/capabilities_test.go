@@ -59,7 +59,7 @@ func TestCLIRunnersStepsCoverageAndDeferredHooks(t *testing.T) {
       script: 'echo "Coverage: 87.5%"'
 `,
 		"source.txt":   "materialized after the hook",
-		"runners.yaml": "runners:\n  shell:\n    backend: local\n    tags: [shell]\n    concurrency: 1\n    queue_timeout: 5s\n",
+		"runners.yaml": "runners:\n  shell:\n    executor: auto\n    tags: [shell]\n    concurrency: 1\n    queue_timeout: 5s\n",
 	})
 	for _, operation := range []string{"validate", "plan", "graph"} {
 		code, output, stderr := execute(operation, "--runners", "runners.yaml")
@@ -187,7 +187,7 @@ func TestCLIHooksRequireSourcePreparation(t *testing.T) {
 func TestCLIRunnerWorkflowRestrictionUsesSelectedPath(t *testing.T) {
 	dir, execute := capabilityFixture(t, map[string]string{
 		".gitlab-ci.yml": "workflow: {name: trusted-name}\njob:\n  tags: [shell]\n  script: echo safe\n",
-		"runners.yaml":   "runners:\n  shell:\n    backend: local\n    concurrency: 1\n    tags: [shell]\n    workflows: [trusted-name]\n",
+		"runners.yaml":   "runners:\n  shell:\n    executor: auto\n    concurrency: 1\n    tags: [shell]\n    workflows: [trusted-name]\n",
 	})
 	code, output, stderr := execute("plan", "--runners", "runners.yaml")
 	if code != 2 {
@@ -197,7 +197,7 @@ func TestCLIRunnerWorkflowRestrictionUsesSelectedPath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	config := fmt.Sprintf("runners:\n  shell:\n    backend: local\n    concurrency: 1\n    tags: [shell]\n    workflows: [%q]\n", identity)
+	config := fmt.Sprintf("runners:\n  shell:\n    executor: auto\n    concurrency: 1\n    tags: [shell]\n    workflows: [%q]\n", identity)
 	if err := os.WriteFile(filepath.Join(dir, "runners.yaml"), []byte(config), 0600); err != nil {
 		t.Fatal(err)
 	}

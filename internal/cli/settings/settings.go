@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -21,7 +22,7 @@ import (
 
 // ValidFormat reports whether the CLI supports the requested output format.
 func ValidFormat(value string) bool {
-	return value == "text" || value == "json" || value == "jsonl"
+	return slices.Contains(SettingChoices("format"), value)
 }
 
 // Settings contains only non-secret settings supported by schema version 1.
@@ -61,6 +62,7 @@ type Settings struct {
 	PagesMaxSiteSize     int64             `json:"pages_max_site_size"`
 	GracePeriod          time.Duration     `json:"grace_period"`
 	Environment          map[string]string `json:"environment"`
+	EnvironmentMerge     bool              `json:"environment_merge,omitempty"`
 	SecretProvider       string            `json:"secret_provider"`
 	SecretEnv            map[string]string `json:"secret_env"`
 	SecretGrants         map[string]string `json:"secret_grants"`
@@ -80,8 +82,26 @@ func (s Settings) MarshalJSON() ([]byte, error) {
 type Effective struct {
 	Settings                   Settings          `json:"settings"`
 	Sources                    map[string]string `json:"sources"`
+	Files                      map[string]string `json:"files,omitempty"`
+	ConfiguredFrontend         string            `json:"-"` // Explicit selection from user or project settings, before overrides.
 	mergedUserEnvironment      map[string]bool
 	mergedUserEnvironmentWhole bool
+}
+
+// EnvironmentSources returns the winning layer for each literal variable.
+func (e Effective) EnvironmentSources() map[string]string {
+	sources := make(map[string]string, len(e.Settings.Environment))
+	for name := range e.Settings.Environment {
+		switch {
+		case e.Sources["environment."+name] != "":
+			sources[name] = e.Sources["environment."+name]
+		case e.mergedUserEnvironment[name]:
+			sources[name] = "user"
+		default:
+			sources[name] = e.Sources["environment"]
+		}
+	}
+	return sources
 }
 
 // UserSettingResult describes whether a user setting supplies the effective
@@ -126,7 +146,7 @@ func (e Effective) UserSettingResult(key string) (bool, any, bool) {
 		value = s.NoColor
 	case "non_interactive":
 		value = s.NonInteractive
-	case "storage.root":
+	case "storage_root":
 		value = s.StorageRoot
 	case "isolation":
 		value = s.Isolation
@@ -171,13 +191,19 @@ func (e Effective) UserSettingResult(key string) (bool, any, bool) {
 // Options controls discovery and explicitly supplied overrides. Override keys are
 // YAML field names; their CLI hyphenated spellings are also accepted.
 type Options struct {
-	Dir            string
-	UserConfig     string
-	ProjectConfig  string
-	ExplicitConfig bool
-	LookupEnv      func(string) (string, bool)
-	Overrides      map[string]string
-	CommandFlags   map[string]string // Canonical command setting keys and their flag types.
+	Dir                   string
+	UserConfig            string
+	ProjectConfig         string
+	ExplicitConfig        bool
+	UserOnly              bool
+	SkipCommandDefaults   bool
+	SkipWorkflowDiscovery bool // Leave workflow file selection to the caller.
+	LookupEnv             func(string) (string, bool)
+	Overrides             map[string]string
+	Frontends             map[string]bool     // Registered frontend names; nil permits custom names.
+	CommandFlags          map[string]string   // Canonical command setting keys and their flag types.
+	CommandChoices        map[string][]string // Allowed values for enumerated command settings.
+	ValidateCommandValue  func(key string, value any) error
 }
 
 // InvalidError identifies invalid settings rather than infrastructure failures.
@@ -209,7 +235,7 @@ var fields = []struct{ key, env string }{
 	{"quiet", "NOD_QUIET"},
 	{"no_color", "NOD_NO_COLOR"},
 	{"non_interactive", "NOD_NON_INTERACTIVE"},
-	{"storage.root", "NOD_STORAGE_ROOT"},
+	{"storage_root", "NOD_STORAGE_ROOT"},
 	{"isolation", "NOD_ISOLATION"},
 	{"workspace_seed", "NOD_WORKSPACE_SEED"},
 	{"keep_failed_workspaces", "NOD_KEEP_FAILED_WORKSPACES"},
@@ -229,6 +255,51 @@ var fields = []struct{ key, env string }{
 	{"secret_provider", "NOD_SECRET_PROVIDER"},
 }
 
+// SupportedKeys returns the shared keys that may be saved in user settings.
+func SupportedKeys() []string {
+	keys := []string{"environment", "secret_env", "secret_grants"}
+	for _, field := range fields {
+		keys = append(keys, field.key)
+	}
+	slices.Sort(keys)
+	return keys
+}
+
+// SettingChoices returns the named values for an enumerated shared setting.
+func SettingChoices(key string) []string {
+	switch canonicalKey(key) {
+	case "keep_failed_workspaces", "no_color", "no_git_context", "non_interactive", "offline", "pages", "quiet":
+		return []string{"true", "false"}
+	case "artifact_source":
+		return []string{"gitlab", "none"}
+	case "format":
+		return []string{"text", "json", "jsonl"}
+	case "frontend":
+		return []string{"json", "gitlab"}
+	case "isolation":
+		return []string{"isolated", "shared"}
+	case "secret_provider":
+		return []string{"keyring", "env"}
+	case "workspace_seed":
+		return []string{"copy", "git", "empty"}
+	}
+	return nil
+}
+
+func checkFrontend(value string, frontends map[string]bool) error {
+	if frontends != nil && !frontends[value] {
+		return invalidf("frontend %q is not configured (choose %s)", value,
+			strings.Join(slices.Sorted(maps.Keys(frontends)), ", "))
+	}
+	return nil
+}
+
+func validBackend(value string) bool {
+	executor, name, qualified := strings.Cut(value, "/")
+	return value == "local" || qualified && (executor == "shell" || executor == "oci") &&
+		name != "" && strings.TrimSpace(name) == name && !strings.ContainsAny(name, "\x00\r\n\t")
+}
+
 func canonicalKey(key string) string {
 	if path, ok := strings.CutPrefix(key, CommandPrefix); ok {
 		return CommandPrefix + strings.ReplaceAll(path, "_", "-")
@@ -240,11 +311,7 @@ func canonicalKey(key string) string {
 			return field + "." + name
 		}
 	}
-	key = strings.ReplaceAll(key, "-", "_")
-	if key == "storage_root" {
-		return "storage.root"
-	}
-	return key
+	return strings.ReplaceAll(key, "-", "_")
 }
 
 func invocationDir(dir string) (string, error) {
@@ -379,20 +446,26 @@ func load(opts Options, candidate *candidateUserConfig) (Effective, error) {
 			SecretEnv: make(map[string]string), SecretGrants: make(map[string]string),
 		},
 		Sources: map[string]string{"version": "default"},
+		Files:   make(map[string]string),
 	}
 	for _, field := range fields {
 		effective.Sources[field.key] = "default"
 	}
 	fail := func(err error) (Effective, error) {
-		if format, ok := lookup("NOD_FORMAT"); ok && ValidFormat(format) {
-			effective.Settings.Format = format
-			effective.Sources["format"] = "env"
+		if !opts.UserOnly {
+			if format, ok := lookup("NOD_FORMAT"); ok && ValidFormat(format) {
+				effective.Settings.Format = format
+				effective.Sources["format"] = "env"
+			}
 		}
 		if format, ok := opts.Overrides["format"]; ok && ValidFormat(format) {
 			effective.Settings.Format = format
 			effective.Sources["format"] = "flag"
 		}
 		return effective, err
+	}
+	if err := validateScope(opts); err != nil {
+		return fail(err)
 	}
 	userPath, err := userConfigPath(opts.UserConfig, dir)
 	if err != nil {
@@ -402,16 +475,23 @@ func load(opts Options, candidate *candidateUserConfig) (Effective, error) {
 	if candidate != nil {
 		user = maps.Clone(candidate.values)
 	} else {
-		user, _, err = readConfig(userPath, false, false)
+		document, err := readConfigDocument(userPath, false)
 		if err != nil {
 			return fail(err)
 		}
+		if document != nil {
+			user, err = configLayerValues(document, false, opts.SkipCommandDefaults)
+			if err != nil {
+				return fail(fmt.Errorf("configuration %s: %w", userPath, err))
+			}
+		}
 	}
+	effective.Files["user"] = userPath
 	for key, value := range user {
 		if path, ok := strings.CutPrefix(key, CommandPrefix); ok {
-			parsed, err := parseCommandValue(key, opts.CommandFlags[key], value, true)
+			parsed, err := opts.parseCommandValue(key, value, true)
 			if err != nil {
-				return fail(err)
+				return fail(fmt.Errorf("configuration %s: %w", userPath, err))
 			}
 			if effective.Settings.CommandDefaults == nil {
 				effective.Settings.CommandDefaults = make(map[string]any)
@@ -425,9 +505,11 @@ func load(opts Options, candidate *candidateUserConfig) (Effective, error) {
 		return fail(err)
 	}
 	env := make(map[string]string)
-	for _, field := range fields {
-		if value, ok := lookup(field.env); ok {
-			env[field.key] = value
+	if !opts.UserOnly {
+		for _, field := range fields {
+			if value, ok := lookup(field.env); ok {
+				env[field.key] = value
+			}
 		}
 	}
 	flags := make(map[string]string)
@@ -438,49 +520,20 @@ func load(opts Options, candidate *candidateUserConfig) (Effective, error) {
 		}
 		flags[key] = value
 	}
-	selection := effective
-	selection.Sources = make(map[string]string)
-	selection.Settings.Environment = maps.Clone(effective.Settings.Environment)
-	selection.Settings.SecretEnv = maps.Clone(effective.Settings.SecretEnv)
-	selection.Settings.SecretGrants = maps.Clone(effective.Settings.SecretGrants)
-	if err := apply(&selection, env, dir, "env"); err != nil {
-		return fail(err)
-	}
-	if err := apply(&selection, flags, dir, "flag"); err != nil {
-		return fail(err)
-	}
-	projectPath := opts.ProjectConfig
-	if opts.ExplicitConfig && projectPath == "" {
-		return fail(invalidf("explicit project configuration path is empty"))
-	}
-	if projectPath == "" {
-		projectPath, err = defaultSettingsPath(filepath.Join(selection.Settings.Workspace, ".nod.yaml"))
+	projectPath := ""
+	var project map[string]string
+	if !opts.UserOnly {
+		projectPath, project, err = loadProject(opts, dir, effective.Settings.Workspace, userPath, env, flags, candidate)
 		if err != nil {
 			return fail(err)
 		}
-	} else {
-		projectPath = resolvePath(projectPath, dir)
-	}
-	var project map[string]string
-	var projectUsesCandidate bool
-	if candidate != nil {
-		projectUsesCandidate, err = projectUsesPublishedUserPath(projectPath, userPath)
-		if err != nil {
-			return fail(fmt.Errorf("resolve project configuration path: %w", err))
-		}
-	}
-	if projectUsesCandidate {
-		project, err = candidate.project()
-		if err != nil {
-			err = fmt.Errorf("configuration %s: %w", projectPath, err)
-		}
-	} else {
-		project, _, err = readConfig(projectPath, opts.ExplicitConfig, true)
-	}
-	if err != nil {
-		return fail(err)
+		effective.Files["project"] = projectPath
 	}
 	mergeEnvironment := project["environment_merge"] == "true"
+	if _, set := project["environment_merge"]; set {
+		effective.Sources["environment_merge"] = "project"
+	}
+	effective.Settings.EnvironmentMerge = mergeEnvironment
 	delete(project, "environment_merge")
 	if mergeEnvironment {
 		var projectEnvironment map[string]string
@@ -521,17 +574,30 @@ func load(opts Options, candidate *candidateUserConfig) (Effective, error) {
 			}
 		}
 	}
-	for _, layer := range []struct {
-		values map[string]string
-		dir    string
-		source string
-	}{{project, filepath.Dir(projectPath), "project"}, {env, dir, "env"}, {flags, dir, "flag"}} {
-		if err := apply(&effective, layer.values, layer.dir, layer.source); err != nil {
+	if err := apply(&effective, project, filepath.Dir(projectPath), "project"); err != nil {
+		return fail(err)
+	}
+	if effective.Sources["frontend"] != "default" {
+		effective.ConfiguredFrontend = effective.Settings.Frontend
+	}
+	if err := apply(&effective, env, dir, "env"); err != nil {
+		return fail(err)
+	}
+	if err := apply(&effective, flags, dir, "flag"); err != nil {
+		return fail(err)
+	}
+	if !opts.UserOnly && !opts.SkipWorkflowDiscovery {
+		if err := effective.DiscoverWorkflow(effective.Settings.Workspace); err != nil {
 			return fail(err)
 		}
+	} else if effective.Sources["file"] == "default" {
+		effective.Settings.File = defaultWorkflowPath(effective.Settings.Workspace, effective.Settings.Frontend)
 	}
-	if err := effective.DiscoverWorkflow(effective.Settings.Workspace); err != nil {
+	if err := checkFrontend(effective.Settings.Frontend, opts.Frontends); err != nil {
 		return fail(err)
+	}
+	if opts.Frontends != nil && !validBackend(effective.Settings.Backend) {
+		return fail(invalidf("backend must be local, shell/NAME, or oci/NAME"))
 	}
 	if err := validateStorage(effective.Settings.StorageRoot); err != nil {
 		return fail(err)
@@ -540,6 +606,58 @@ func load(opts Options, candidate *candidateUserConfig) (Effective, error) {
 		return fail(err)
 	}
 	return effective, nil
+}
+
+func validateScope(opts Options) error {
+	if opts.UserOnly && opts.ExplicitConfig {
+		return invalidf("--user cannot be combined with --config")
+	}
+	return nil
+}
+
+func loadProject(opts Options, dir, workspace, userPath string, env, flags map[string]string, candidate *candidateUserConfig) (string, map[string]string, error) {
+	// Only workspace selection is needed to find the project file. Other values
+	// are validated and applied once all of the layers are available.
+	for _, layer := range []struct {
+		values map[string]string
+		source string
+	}{{env, "env"}, {flags, "flag"}} {
+		if value, present := layer.values["workspace"]; present {
+			var selection Settings
+			if err := assign(&selection, "workspace", value, dir); err != nil {
+				return "", nil, fmt.Errorf("%s setting workspace: %w", layer.source, err)
+			}
+			workspace = selection.Workspace
+		}
+	}
+	path := opts.ProjectConfig
+	if opts.ExplicitConfig && path == "" {
+		return "", nil, invalidf("explicit project configuration path is empty")
+	}
+	if path == "" {
+		var err error
+		path, err = defaultSettingsPath(filepath.Join(workspace, ".nod.yaml"))
+		if err != nil {
+			return "", nil, err
+		}
+	} else {
+		path = resolvePath(path, dir)
+	}
+	if candidate != nil {
+		usesCandidate, err := projectUsesPublishedUserPath(path, userPath)
+		if err != nil {
+			return "", nil, fmt.Errorf("resolve project configuration path: %w", err)
+		}
+		if usesCandidate {
+			values, err := candidate.project()
+			if err != nil {
+				return path, nil, fmt.Errorf("configuration %s: %w", path, err)
+			}
+			return path, values, nil
+		}
+	}
+	values, _, err := readConfig(path, opts.ExplicitConfig, true)
+	return path, values, err
 }
 
 // Atomic replacement changes the user path itself, not other hard links or a
@@ -650,7 +768,8 @@ func sameConfigEntry(projectPath, userPath string) (bool, error) {
 }
 
 func apply(effective *Effective, values map[string]string, dir, source string) error {
-	for key, value := range values {
+	for _, key := range slices.Sorted(maps.Keys(values)) {
+		value := values[key]
 		if err := assign(&effective.Settings, key, value, dir); err != nil {
 			return fmt.Errorf("%s setting %s: %w", source, key, err)
 		}
@@ -721,17 +840,17 @@ func assign(s *Settings, key, value, dir string) error {
 		s.Workspace = resolvePath(value, dir)
 	case "file":
 		s.File = resolvePath(value, dir)
-	case "storage.root":
+	case "storage_root":
 		s.StorageRoot = resolvePath(value, dir)
 	case "scratch_root":
 		s.ScratchRoot = resolvePath(value, dir)
 	case "isolation":
-		if value != "isolated" && value != "shared" {
+		if !slices.Contains(SettingChoices(key), value) {
 			return invalidf("isolation must be isolated or shared")
 		}
 		s.Isolation = value
 	case "workspace_seed":
-		if value != "copy" && value != "git" && value != "empty" {
+		if !slices.Contains(SettingChoices(key), value) {
 			return invalidf("workspace_seed must be copy, git or empty")
 		}
 		s.WorkspaceSeed = value
@@ -785,7 +904,7 @@ func assign(s *Settings, key, value, dir string) error {
 		}
 		s.GracePeriod = duration
 	case "secret_provider":
-		if value != "env" && value != "keyring" {
+		if !slices.Contains(SettingChoices(key), value) {
 			return invalidf("secret_provider must be env or keyring")
 		}
 		s.SecretProvider = value
@@ -969,17 +1088,17 @@ func validateEffectiveEnvNames(s Settings) error {
 
 func validateStorage(root string) error {
 	if !filepath.IsAbs(root) || filepath.Dir(root) == root {
-		return invalidf("storage.root must be an absolute path other than the filesystem root")
+		return invalidf("storage_root must be an absolute path other than the filesystem root")
 	}
 	info, err := os.Stat(root)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil
 		}
-		return fmt.Errorf("inspect storage.root: %w", err)
+		return fmt.Errorf("inspect storage_root: %w", err)
 	}
 	if !info.IsDir() {
-		return invalidf("storage.root must be a directory")
+		return invalidf("storage_root must be a directory")
 	}
 	return nil
 }

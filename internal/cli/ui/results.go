@@ -40,8 +40,11 @@ type PlanResult struct {
 }
 
 type ConfigShow struct {
-	Settings settings.Settings  `json:"settings"`
-	Sources  *map[string]string `json:"sources,omitempty"`
+	Settings           settings.Settings  `json:"settings"`
+	Sources            *map[string]string `json:"sources,omitempty"`
+	Files              map[string]string  `json:"files,omitempty"`
+	EnvironmentSources map[string]string  `json:"environment_sources,omitempty"`
+	UserOnly           bool               `json:"user_only,omitempty"`
 }
 
 type ConfigSet struct {
@@ -50,11 +53,13 @@ type ConfigSet struct {
 	Key            string `json:"key"`
 	Updated        string `json:"updated"`
 	Value          string `json:"value"`
+	UserOnly       bool   `json:"user_only,omitempty"`
 }
 
 type ConfigRemoved struct {
-	Key     string `json:"key"`
-	Removed bool   `json:"removed"`
+	Key      string `json:"key"`
+	Removed  bool   `json:"removed"`
+	UserOnly bool   `json:"user_only,omitempty"`
 }
 
 type SecretStored struct {
@@ -237,7 +242,11 @@ func (reporter *Reporter) writeResultText(data any) (bool, error) {
 		text.config(result)
 	case ConfigSet:
 		fmt.Fprintf(&text.Builder, "Updated %s setting %s: %s\n", safeInline(result.Updated), safeInline(result.Key), safeInline(result.Value))
-		text.field("Effective", result.Effective)
+		label := "Effective"
+		if result.UserOnly {
+			label = "Effective in user settings"
+		}
+		text.field(label, result.Effective)
 		if result.EffectiveValue != nil {
 			text.field("Effective value", *result.EffectiveValue)
 		}

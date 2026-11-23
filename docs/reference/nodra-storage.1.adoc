@@ -34,37 +34,44 @@ Opening the store may initialize its directories or migrate a legacy blob layout
 
 === prune
 
-Removes expired records across all kinds and collects unreferenced content.
-Most CLI store access also performs expired-record cleanup, but `log show`
-does not: it rejects expired logs without reclaiming their disk space.
-`--older-than DURATION`
-additionally removes live records older than the duration (for example `4w`,
-`30d`, or `72h`); this destructive operation requires confirmation, or `--yes`
-in non-interactive mode. Repeat `--kind log|run|artifact|cache|pages` to limit
-only the age-based removal; expired cleanup remains global.
+`nod storage prune` removes expired records and retired Pages deployments
+across all workspaces in the selected storage root. Retired deployments are
+sites that have expired or been replaced. Add `--older-than DURATION`
+to also remove live records by age. Repeat `--kind` to limit all removal to
+specific record kinds, including their content if no surviving record refers
+to it. Unfiltered cleanup also collects orphan blobs and abandoned temporary files.
 
 `--dry-run` reports record counts, eligible abandoned temporary files, and
 estimated reclaimable blob bytes without pruning records or content.
 Opening the store may initialize directories or migrate a legacy blob layout.
+The JSON result counts retired deployment records separately as `retired_pages`.
 Age-based pruning is refused while a run is active.
-Logs and run snapshots are independent: pruning one may make `inspect`, `graph`,
-or `artifact extract` unavailable even if related records remain.
-Dry-run output also counts abandoned temporary files eligible for cleanup.
+Logs and run snapshots have independent lifetimes. Pruning one may make
+`inspect`, `graph`, or `artifact extract` unavailable even if related records remain.
 
-`log prune` has the same behavior. `artifact prune`, `cache prune`, and
-`pages prune` fix the kind used for additional age-based removal and do not
-accept `--kind`. `pages prune` additionally removes superseded deployments.
+Use xref:nodra-workspace.1.adoc[`nod workspace prune`] to clean up isolated job
+workspaces and container resources.
 
 == OPTIONS
 
 === Pruning options (prune only)
 
-include::partials/prune-options.adoc[]
-
 `--kind` _KIND_::
-With `prune`, limit age-based removal to one or more logical kinds: `log`,
-`run`, `artifact`, `cache`, or `pages`. May be repeated. Expired-record cleanup
-is not limited by this option.
+Limit cleanup to `log`, `run`, `artifact`, `cache`, or `pages`. Repeat to
+select more than one kind. The filter applies to expired, older, and retired
+records. Artifact manifests and file records are pruned together.
+
+`--older-than` _DURATION_::
+Also remove live records older than a positive Go duration such as `72h`.
+Whole days and weeks also work, for example `30d` and `4w`.
+
+`--dry-run`::
+Report removal candidates without pruning records or content. Reclaimable
+bytes are estimates because active readers may delay collection.
+
+`--yes`::
+Confirm deletion of live records selected by `--older-than`. Required for such
+deletion in non-interactive mode.
 
 === Global options (all subcommands)
 
@@ -86,11 +93,25 @@ Inspect a particular storage root in machine-readable form:
 nod storage stats --storage-root /private/nod --format json
 ----
 
-Preview expired cleanup and age-based removal of caches older than four weeks:
+Preview routine cleanup across the storage root:
+
+[source,sh]
+----
+nod storage prune --dry-run
+----
+
+Preview removal of expired caches and live caches older than four weeks:
 
 [source,sh]
 ----
 nod storage prune --older-than 4w --kind cache --dry-run
+----
+
+Clean up expired and superseded Pages deployments:
+
+[source,sh]
+----
+nod storage prune --kind pages
 ----
 
 Confirm age-based removal of both logs and run snapshots:

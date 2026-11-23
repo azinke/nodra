@@ -5,19 +5,18 @@
 
 == NAME
 
-nodra-log - view job-attempt logs and prune retained storage.
+nodra-log - view retained job-attempt logs.
 
 == SYNOPSIS
 
 [source,text]
 ----
 nod log show ATTEMPT-ID [OPTIONS]
-nod log prune [OPTIONS]
 ----
 
 == DESCRIPTION
 
-Browse retained job output or maintain the private store.
+Browse retained job output. Use xref:nodra-storage.1.adoc[`nod storage prune --kind log`] to clean up logs.
 
 == COMMANDS
 
@@ -42,16 +41,6 @@ missing or out of date, for example after an older version wrote logs. Expired
 logs remain unavailable;
 their disk space is reclaimed by run-time cleanup or explicit pruning.
 
-=== prune
-
-Prunes expired records and unreferenced content from the private store, just
-like `storage prune`. It is not limited to logs. Use `--older-than` for
-additional age-based removal and `--kind log` to limit that additional removal
-to logs. Expired cleanup remains global.
-Logs and run snapshots are independent: pruning one may make `inspect`,
-`graph`, or `artifact extract` unavailable even if related records remain.
-See xref:nodra-storage.1.adoc[NODRA-STORAGE(1)] for shared maintenance semantics.
-
 == OPTIONS
 
 === Viewer option (show only)
@@ -60,14 +49,6 @@ See xref:nodra-storage.1.adoc[NODRA-STORAGE(1)] for shared maintenance semantics
 Open a scrollable viewer for the full log; requires interactive terminal
 input/output and text format. Arrow keys, Page Up/Down, and Home/End navigate;
 `q` or Esc closes the viewer. Incompatible with `--non-interactive` and JSON.
-
-=== Pruning options (prune only)
-
-include::partials/prune-options.adoc[]
-
-`--kind` _KIND_::
-With `prune`, limit age-based removal to `log`, `run`, `artifact`, `cache`,
-or `pages`. May be repeated. Expired-record cleanup is not limited by this option.
 
 === Global options (all subcommands)
 
@@ -87,20 +68,6 @@ Browse an unambiguous attempt prefix in the interactive viewer:
 [source,sh]
 ----
 nod log show 1a --interactive
-----
-
-Prune expired records of every kind and unreferenced content:
-
-[source,sh]
-----
-nod log prune
-----
-
-Preview additional deletion limited to logs older than four weeks:
-
-[source,sh]
-----
-nod log prune --older-than 4w --kind log --dry-run
 ----
 
 == SEE ALSO

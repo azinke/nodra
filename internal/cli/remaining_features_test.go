@@ -32,7 +32,8 @@ test:
 		t.Fatal(err)
 	}
 	code, output, stderr := configInvocation(t, dir, filepath.Join(state, "user.yaml"), nil,
-		"run", "--simulate", "--storage-root", state, "--format", "jsonl")
+		"run", "--simulate", "--detach=false", "--shell-on-failure=false", "--record-project-artifacts=false",
+		"--watch-content=false", "--storage-root", state, "--format", "jsonl")
 	if code != 0 || !strings.Contains(output, `"simulated":true`) || !strings.Contains(output, `"artifacts_published":true`) ||
 		!strings.Contains(output, `"type":"job_started"`) || !strings.Contains(output, `"type":"result"`) {
 		t.Fatalf("simulation exit=%d stdout=%s stderr=%s", code, output, stderr)
@@ -162,5 +163,12 @@ func TestCLIMergedPrintsResolvedSource(t *testing.T) {
 	code, output, stderr := configInvocation(t, dir, filepath.Join(state, "user.yaml"), nil, "plan", "--merged")
 	if code != 0 || !strings.Contains(output, "script: echo ready") || strings.Contains(output, "include:") {
 		t.Fatalf("merged exit=%d stdout=%s stderr=%s", code, output, stderr)
+	}
+	for _, flag := range []string{"stage", "job-pattern", "job-regex", "exclude", "from", "until"} {
+		code, output, stderr := configInvocation(t, dir, filepath.Join(state, "user.yaml"), nil,
+			"plan", "--merged", "--"+flag+"=job", "--format=json")
+		if code != 2 || !strings.Contains(output, "cannot be combined with job selection") {
+			t.Errorf("merged with --%s exit=%d stdout=%s stderr=%s", flag, code, output, stderr)
+		}
 	}
 }

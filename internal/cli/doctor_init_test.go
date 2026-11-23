@@ -1,19 +1,12 @@
 package cli
 
 import (
-	"io"
-	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
-
-type utilityRoundTripper func(*http.Request) (*http.Response, error)
-
-func (f utilityRoundTripper) RoundTrip(request *http.Request) (*http.Response, error) {
-	return f(request)
-}
 
 func TestInitDetectsGitLabWithoutExecutingOrOverwriting(t *testing.T) {
 	dir := t.TempDir()
@@ -78,6 +71,36 @@ func TestInitRefusesMissingWorkflowAlternateConfigAndSymlink(t *testing.T) {
 	}
 }
 
+func TestInitPreservesNormalDiscoveryAndExplicitSelection(t *testing.T) {
+	for _, explicit := range []bool{false, true} {
+		dir := t.TempDir()
+		for _, name := range []string{"nod.workflow.json", ".gitlab-ci.yml", "custom # ci.yml"} {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte("{}"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		args := []string{"init", "--format=json"}
+		wantFile, wantFrontend := "nod.workflow.json", "json"
+		if explicit {
+			wantFile, wantFrontend = "custom # ci.yml", "gitlab"
+			args = append(args, "--file", wantFile, "--frontend", wantFrontend)
+		}
+		user := filepath.Join(dir, "user.yaml")
+		code, output, stderr := configInvocation(t, dir, user, nil, args...)
+		if code != 0 || stderr != "" {
+			t.Fatalf("init: code=%d stdout=%s stderr=%s", code, output, stderr)
+		}
+		code, output, stderr = configInvocation(t, dir, user, nil, "config", "show", "--format=json")
+		if code != 0 || stderr != "" {
+			t.Fatalf("show: code=%d stdout=%s stderr=%s", code, output, stderr)
+		}
+		got := document(t, output, code)["data"].(map[string]any)["settings"].(map[string]any)
+		if got["frontend"] != wantFrontend || got["file"] != filepath.Join(dir, wantFile) {
+			t.Fatalf("unexpected workflow after init: %v", got)
+		}
+	}
+}
+
 func TestDoctorDoesNotCreateStorageOrRunTools(t *testing.T) {
 	dir := t.TempDir()
 	tool := filepath.Join(dir, "git")
@@ -126,52 +149,33 @@ func TestDoctorRuntimeProbeAndExplicitRunnerInventory(t *testing.T) {
 	}
 }
 
-func TestGitLabLintRejectsImplicitTrustAndOfflineBeforeNetwork(t *testing.T) {
+func TestDoctorUsesDefaultRunnerFileAndResolvesRuntimeName(t *testing.T) {
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, ".gitlab-ci.yml"), []byte("job: {script: echo safe}\n"), 0600); err != nil {
+	tool := filepath.Join(dir, "podman")
+	if err := os.WriteFile(tool, []byte("should never be executed"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	for _, test := range []struct {
-		flags []string
-		want  string
-	}{
-		{nil, "explicitly trusted"},
-		{[]string{"--offline"}, "offline"},
-		{[]string{"--gitlab-url", "http://example.invalid"}, "HTTPS"},
-	} {
-		args := append([]string{"gitlab-lint", "--project", "group/project", "--file", ".gitlab-ci.yml", "--format", "json"}, test.flags...)
-		code, output, stderr := configInvocation(t, dir, filepath.Join(dir, "user.yaml"), nil, args...)
-		if code != 2 || !strings.Contains(output, test.want) {
-			t.Fatalf("code=%d output=%s stderr=%s", code, output, stderr)
-		}
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
 	}
-}
-
-func TestGitLabLintComparesSelectionAndPreservesServerResultOnLocalFailure(t *testing.T) {
-	previous := http.DefaultTransport
-	t.Cleanup(func() { http.DefaultTransport = previous })
-	http.DefaultTransport = utilityRoundTripper(func(request *http.Request) (*http.Response, error) {
-		if request.Method != "POST" || request.URL.Host != "gitlab.example" {
-			t.Fatalf("unexpected request: %s %s", request.Method, request.URL)
-		}
-		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"valid":true,"jobs":[{"name":"test"}],"errors":[],"warnings":[]}`)), Request: request}, nil
-	})
-	for _, test := range []struct {
-		workflow string
-		code     int
-		want     string
-	}{
-		{"test: {script: echo safe}\n", 0, `"matching":true`},
-		{"other: {script: echo safe}\n", 2, `"only_server":["test"]`},
-		{"bad: [\n", 2, `"local_valid":false`},
-	} {
-		dir := t.TempDir()
-		if err := os.WriteFile(filepath.Join(dir, ".gitlab-ci.yml"), []byte(test.workflow), 0600); err != nil {
-			t.Fatal(err)
-		}
-		code, output, stderr := configInvocation(t, dir, filepath.Join(dir, "user.yaml"), nil, "gitlab-lint", "--project", "group/project", "--file", ".gitlab-ci.yml", "--gitlab-url", "https://gitlab.example", "--source-host", "gitlab.example", "--storage-root", filepath.Join(dir, "state"), "--format", "json", "--no-git-context")
-		if code != test.code || !strings.Contains(output, test.want) || !strings.Contains(output, `"server":{"valid":true`) {
-			t.Fatalf("code=%d output=%s stderr=%s", code, output, stderr)
-		}
+	if runtime.GOOS == "windows" {
+		t.Skip("fixture uses a Unix executable path")
+	}
+	profile := filepath.Join(dir, "runners.yml")
+	if err := os.WriteFile(profile, []byte("runners:\n  test:\n    executor: oci\n    concurrency: 1\n    oci: {runtime: podman}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	user := filepath.Join(dir, "user.yaml")
+	code, output, stderr := configInvocation(t, dir, user, map[string]string{"PATH": dir}, "doctor", "--format=json")
+	if code != 0 || stderr != "" || !strings.Contains(output, `"runtime":"podman"`) ||
+		!strings.Contains(output, `"name":"runner-runtime:test","status":"ok"`) || !strings.Contains(output, profile) {
+		t.Fatalf("doctor: code=%d stdout=%s stderr=%s", code, output, stderr)
+	}
+	if err := os.WriteFile(profile, []byte("invalid: true\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	code, output, stderr = configInvocation(t, dir, user, nil, "doctor", "--format=json")
+	if code != 2 || !strings.Contains(output, `"name":"runner configuration","status":"error"`) || !strings.Contains(output, profile) {
+		t.Fatalf("doctor invalid profile: code=%d stdout=%s stderr=%s", code, output, stderr)
 	}
 }

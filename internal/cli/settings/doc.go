@@ -10,7 +10,7 @@
 //
 // Precedence is flags, NOD_* environment variables, project configuration, user
 // configuration, then defaults. Sources uses the labels "flag", "env", "project",
-// "user", and "default", keyed by the YAML field name (including "storage.root").
+// "user", and "default", keyed by the YAML field name (including "storage_root").
 // Maps are replaced as a whole when a higher-precedence layer provides that
 // field, except when project configuration opts into environment_merge. In
 // that case project environment entries overlay the user environment map.

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/azinke/nodra/pkg/backend/oci"
 	"github.com/azinke/nodra/pkg/engine"
 	"gopkg.in/yaml.v3"
 )
@@ -65,7 +66,6 @@ type runnerDevice struct {
 }
 
 type runnerProfile struct {
-	Backend       string           `yaml:"backend"`
 	Executor      string           `yaml:"executor"`
 	Tags          []string         `yaml:"tags"`
 	RunUntagged   bool             `yaml:"run_untagged"`
@@ -79,6 +79,35 @@ type runnerProfile struct {
 	ServiceLimits *runnerBudget    `yaml:"service_limits"`
 	OCI           *runnerOCI       `yaml:"oci"`
 	timeout       time.Duration
+}
+
+func (profile runnerProfile) ociOptions() oci.Options {
+	options := oci.Options{
+		RequireImage:       true,
+		Runtime:            profile.OCI.Runtime,
+		DefaultImage:       profile.OCI.DefaultImage,
+		Platform:           profile.OCI.Platform,
+		Privileged:         profile.OCI.Privileged,
+		PrivilegedServices: profile.OCI.PrivilegedServices,
+		SecurityOptions:    profile.OCI.SecurityOptions,
+		Limits:             ociLimits(profile.Limits),
+		ServiceLimits:      ociLimits(profile.ServiceLimits),
+	}
+	for _, mount := range profile.OCI.Mounts {
+		readOnly := mount.ReadOnly == nil || *mount.ReadOnly
+		options.Mounts = append(options.Mounts, oci.Mount{Source: mount.Source, Target: mount.Target, ReadOnly: readOnly})
+	}
+	for _, device := range profile.OCI.Devices {
+		target, permissions := device.Target, device.Permissions
+		if target == "" {
+			target = device.Source
+		}
+		if permissions == "" {
+			permissions = "rw"
+		}
+		options.Devices = append(options.Devices, oci.Device{Source: device.Source, Target: target, Permissions: permissions})
+	}
+	return options
 }
 
 type durationString string
@@ -154,27 +183,22 @@ func loadRunners(workspace, file string) (*runnerConfig, error) {
 		if err := validRunnerName(name); err != nil {
 			return nil, fmt.Errorf("runner %q: %w", name, err)
 		}
-		if profile.Backend != "" && profile.Executor != "" {
-			return nil, fmt.Errorf("runner %q must specify backend or executor, not both", name)
-		}
-		switch {
-		case profile.Backend == "local":
+		switch profile.Executor {
+		case "auto":
 			if profile.Pool != "" || profile.Resources != nil || profile.Limits != nil ||
 				profile.ServiceLimits != nil || profile.OCI != nil {
-				return nil, fmt.Errorf("legacy runner %q cannot configure executor or resource options", name)
+				return nil, fmt.Errorf("automatic runner %q cannot configure OCI or resource options", name)
 			}
-		case profile.Backend != "":
-			return nil, fmt.Errorf("runner %q backend %q is not configured", name, profile.Backend)
-		case profile.Executor == "shell":
+		case "shell":
 			if profile.OCI != nil || profile.Limits != nil || profile.ServiceLimits != nil {
 				return nil, fmt.Errorf("shell runner %q cannot configure OCI options or limits", name)
 			}
-		case profile.Executor == "oci":
+		case "oci":
 			if profile.OCI == nil {
 				profile.OCI = &runnerOCI{}
 			}
 		default:
-			return nil, fmt.Errorf("runner %q requires backend: local or executor: shell or oci", name)
+			return nil, fmt.Errorf("runner %q executor must be auto, shell, or oci", name)
 		}
 		if profile.Concurrency < 1 || profile.QueueLimit < 0 {
 			return nil, fmt.Errorf("runner %q requires positive concurrency and nonnegative queue_limit", name)
@@ -244,6 +268,11 @@ func loadRunners(workspace, file string) (*runnerConfig, error) {
 				return nil, fmt.Errorf("runner %q with privileged access, privileged services, devices, security options or writable mounts cannot run untagged jobs", name)
 			}
 		}
+		if profile.OCI != nil {
+			if err := oci.ValidateOptions(profile.ociOptions()); err != nil {
+				return nil, fmt.Errorf("runner %q: %w", name, err)
+			}
+		}
 		profile.timeout = timeout
 		config.Runners[name] = profile
 	}
@@ -274,8 +303,8 @@ func (config *runnerConfig) profiles() map[string]engine.RunnerProfile {
 	}
 	profiles := make(map[string]engine.RunnerProfile, len(config.Runners))
 	for name, profile := range config.Runners {
-		backend := profile.Backend
-		if profile.Executor != "" {
+		backend := "local"
+		if profile.Executor != "auto" {
 			backend = profile.Executor + "/" + name
 		}
 		profiles[name] = engine.RunnerProfile{

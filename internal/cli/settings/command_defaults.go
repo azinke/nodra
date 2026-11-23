@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -64,7 +65,7 @@ func commandValues(values map[string]string, prefix string, node *yaml.Node) err
 	return nil
 }
 
-func parseCommandValue(key, kind, value string, encoded bool) (any, error) {
+func parseCommandValue(key, kind string, choices []string, value string, encoded bool) (any, error) {
 	var err error
 	var parsed any
 	switch kind {
@@ -118,6 +119,20 @@ func parseCommandValue(key, kind, value string, encoded bool) (any, error) {
 	if err != nil {
 		return nil, invalidf("invalid %s value for %s: %v", kind, key, err)
 	}
+	if len(choices) != 0 {
+		switch value := parsed.(type) {
+		case string:
+			if !slices.Contains(choices, value) {
+				return nil, invalidCommandChoice(key, choices)
+			}
+		case []string:
+			for _, item := range value {
+				if !slices.Contains(choices, item) {
+					return nil, invalidCommandChoice(key, choices)
+				}
+			}
+		}
+	}
 	// Saved paths that grant trust must identify the same file or checkout
 	// regardless of the workspace in which a command runs.
 	switch value := parsed.(type) {
@@ -133,6 +148,29 @@ func parseCommandValue(key, kind, value string, encoded bool) (any, error) {
 					return nil, invalidf("%s entries require PROJECT=PATH with an absolute path", key)
 				}
 			}
+		}
+	}
+	return parsed, nil
+}
+
+func invalidCommandChoice(key string, choices []string) error {
+	labels := slices.Clone(choices)
+	for i, choice := range labels {
+		if choice == "" {
+			labels[i] = "an empty string"
+		}
+	}
+	return invalidf("%s accepts %s", key, strings.Join(labels, ", "))
+}
+
+func (opts Options) parseCommandValue(key, value string, encoded bool) (any, error) {
+	parsed, err := parseCommandValue(key, opts.CommandFlags[key], opts.CommandChoices[key], value, encoded)
+	if err != nil {
+		return nil, err
+	}
+	if opts.ValidateCommandValue != nil {
+		if err := opts.ValidateCommandValue(key, parsed); err != nil {
+			return nil, invalidf("%s: %v", key, err)
 		}
 	}
 	return parsed, nil

@@ -3,7 +3,7 @@ options are available to every command.
 
 `--config` _FILE_::
 Use this YAML file for project settings instead of the default project settings
-file.
+file. Relative paths start at the invocation directory.
 
 `--workspace` _DIR_::
 Set the workspace root; defaults to the current directory.
@@ -25,6 +25,11 @@ Disable interactive features and forbid prompts.
 
 `--storage-root` _DIR_::
 Set the private storage root for persisted runs, logs, and related content.
+Relative paths start at the invocation directory.
+
+`--no-command-defaults`::
+Ignore saved `commands` options for this invocation. Shared settings still
+apply.
 
 `--help, -h`::
 Show help for the selected command.

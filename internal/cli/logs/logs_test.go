@@ -151,15 +151,19 @@ func TestChildEventsKeepRootSnapshotAndStripNestedDiagnostics(t *testing.T) {
 	result := engine.RunResult{ID: rootID, Diagnostics: diagnostics, Children: []engine.RunResult{
 		{ID: childID, Diagnostics: diagnostics, Children: []engine.RunResult{{ID: "grandchild", Diagnostics: diagnostics}}},
 	}}
-	if err := recorder.SaveRun(result); err != nil {
+	notice := workflow.Diagnostic{Severity: workflow.SeverityWarning, Code: "cli.environment.timer.manual", Message: "Manual cleanup required"}
+	if err := recorder.SaveRun(result, notice); err != nil {
 		t.Fatal(err)
 	}
 	_, snapshot, data := readSnapshot(t, store, rootID)
 	if strings.Contains(data, "sensitive-diagnostic") || snapshot.ID != rootID || snapshot.Result.Children[0].ID != childID {
 		t.Fatalf("snapshot = %s", data)
 	}
-	if len(result.Children[0].Diagnostics) != 1 {
-		t.Fatal("saving mutated the caller's child diagnostics")
+	if got := snapshot.Result.Diagnostics; len(got) != 1 || got[0].Code != notice.Code || got[0].Message != notice.Message {
+		t.Fatalf("retained diagnostics = %+v, want %+v", got, notice)
+	}
+	if len(result.Diagnostics) != 1 || len(result.Children[0].Diagnostics) != 1 {
+		t.Fatal("saving mutated the caller's diagnostics")
 	}
 }
 

@@ -156,9 +156,10 @@ func (recorder *Recorder) startRun(id string) error {
 }
 
 // SaveRun persists the terminal result after Run returns, including on failure
-// or cancellation. Diagnostics are not persisted because they may be sensitive.
+// or cancellation. Engine diagnostics may contain sensitive data, so only
+// notices explicitly supplied by the caller are retained.
 // Without SetPlan, recording remains log-only for compatibility.
-func (recorder *Recorder) SaveRun(result engine.RunResult) error {
+func (recorder *Recorder) SaveRun(result engine.RunResult, notices ...workflow.Diagnostic) error {
 	recorder.mu.Lock()
 	defer recorder.mu.Unlock()
 	if recorder.plan == nil {
@@ -175,6 +176,7 @@ func (recorder *Recorder) SaveRun(result engine.RunResult) error {
 		return fmt.Errorf("run result ID does not match persisted plan")
 	}
 	result = displayResult(result)
+	result.Diagnostics = append([]workflow.Diagnostic(nil), notices...)
 	snapshot := *recorder.run
 	snapshot.Result = &result
 	data, err := json.Marshal(snapshot)

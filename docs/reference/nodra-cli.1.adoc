@@ -23,7 +23,7 @@ nod [COMMAND...] -h
 
 The CLI supports provider-neutral JSON workflows and an intentionally
 bounded GitLab CI frontend. GitLab syntax is lowered to the shared workflow
-model; the legacy backend uses Podman or Docker for GitLab image jobs and
+model; the automatic backend uses Podman or Docker for GitLab image jobs and
 local processes otherwise. Explicit runner profiles can select shell or OCI
 execution for either frontend. This is not GitLab Runner parity: unavailable
 execution capabilities fail closed. Harmless omissions are reported as warnings
@@ -35,65 +35,63 @@ or `nod COMMAND --help` for command-specific help.
 
 == COMMANDS
 
+=== Work with workflows
+
 xref:nodra-validate.1.adoc[`validate`]::
 Check a workflow without running jobs.
+xref:nodra-lint.1.adoc[`lint`]::
+Compare local workflow validation and job selection with a trusted GitLab server.
 xref:nodra-plan.1.adoc[`plan`]::
 Resolve the workflow, selected jobs, and their dependencies.
 xref:nodra-run.1.adoc[`run`]::
 Execute jobs; includes retry, isolation, Pages deployment, and live output behavior.
-`publish serve`::
-Serve workspace-local release and generic package data over loopback, using
-the token set in `NOD_PUBLISH_TOKEN` or selected with `--token-env`.
+xref:nodra-graph.1.adoc[`graph`]::
+Display the current workflow or a stored run's dependency graph.
+xref:nodra-pull.1.adoc[`pull`]::
+Prefetch OCI job and service images.
+
+=== Control and inspect runs
+
 xref:nodra-run.1.adoc[`ps [RUN-ID]`]::
 List active detached runs or show a run's live jobs.
 xref:nodra-run.1.adoc[`cancel RUN-ID`]::
 Request cancellation of an active detached run.
 xref:nodra-run.1.adoc[`approve RUN-ID JOB`]::
 Approve a manual job in an active detached run.
-xref:nodra-run.1.adoc[`env stop NAME RUN-ID`]::
-Run an environment's linked stop jobs using a retained deployment run.
-xref:nodra-run.1.adoc[`env reap`]::
-Stop environments whose local deadlines have expired.
-`completion SHELL`::
-Generate completions for Bash, Zsh, Fish, or PowerShell.
 xref:nodra-shell.1.adoc[`shell`]::
 Open a shell in a running job or a job paused after a command failure. Alias `debug`.
-xref:nodra-pull.1.adoc[`pull`]::
-Prefetch OCI job and service images.
-xref:nodra-registry.1.adoc[`registry serve`]::
-Serve a persistent, loopback OCI image registry using Podman or Docker.
-xref:nodra-hooks.1.adoc[`hooks`]::
-Install an optional Git hook for staged or exact-commit checks.
-xref:nodra-init.1.adoc[`init`]::
-Create project settings for a detected workflow.
-xref:nodra-doctor.1.adoc[`doctor`]::
-Check local settings, storage, and tool availability.
-xref:nodra-gitlab-lint.1.adoc[`gitlab-lint`]::
-Compare local GitLab validation and selection with the server's CI lint result.
-xref:nodra-graph.1.adoc[`graph`]::
-Display the current workflow or a stored run's dependency graph.
 xref:nodra-runs.1.adoc[`runs`]::
 List retained runs or compare their outcomes and timing.
 xref:nodra-inspect.1.adoc[`inspect`]::
 Inspect a retained job attempt and its artifacts and dependencies.
 xref:nodra-artifact.1.adoc[`artifact`]::
-`extract ATTEMPT-ID` extracts stored artifacts; `prune` cleans expired storage
-and optionally older artifacts.
+`list` lists retained artifacts and `extract ATTEMPT-ID` writes files to a destination.
 xref:nodra-cache.1.adoc[`cache`]::
-`extract KEY` extracts a workspace cache; `remove KEY` removes it; `prune`
-cleans expired storage and optionally older caches.
+`extract KEY` extracts a workspace cache and `remove KEY` removes it.
 xref:nodra-log.1.adoc[`log`]::
-`show ATTEMPT-ID` displays or browses a retained log; `prune` cleans expired
-storage and optionally older records (not limited to logs).
-xref:nodra-storage.1.adoc[`storage`]::
-`stats` reports usage and retention; `prune` removes expired and optionally
-older records and collects unreferenced content.
-xref:nodra-workspace.1.adoc[`workspace`]::
-`prune` cleans workspaces and container resources from finished or abandoned runs.
+`show ATTEMPT-ID` displays or browses a retained log.
+
+=== Manage environments and services
+
+xref:nodra-run.1.adoc[`env stop NAME RUN-ID`]::
+Run an environment's linked stop jobs using a retained deployment run.
+xref:nodra-run.1.adoc[`env reap`]::
+Stop environments whose local deadlines have expired.
 xref:nodra-pages.1.adoc[`pages`]::
-`list` (alias `ls`) lists active deployments; `serve` serves HTTP or HTTPS;
-`remove DEPLOYMENT-ID` removes one; `prune` cleans expired storage and
-superseded deployments.
+List active deployments with `list` (alias `ls`), run an HTTP or HTTPS server
+with `serve`, or remove a deployment with `remove DEPLOYMENT-ID`.
+`publish serve`::
+Serve workspace-local release and generic package data over loopback, using
+the token set in `NOD_PUBLISH_TOKEN` or selected with `--token-env`.
+xref:nodra-registry.1.adoc[`registry serve`]::
+Serve a persistent, loopback OCI image registry using Podman or Docker.
+
+=== Set up and maintain Nodra
+
+xref:nodra-init.1.adoc[`init`]::
+Create project settings for a detected workflow.
+xref:nodra-doctor.1.adoc[`doctor`]::
+Check local settings, storage, and tool availability.
 xref:nodra-runners.1.adoc[`runners`]::
 `list` (alias `ls`) lists configured profiles; `leases` lists allocations;
 `recover LEASE-ID --confirm-stopped` releases an inactive allocation after
@@ -104,6 +102,17 @@ a non-secret user setting; `remove KEY` (alias `rm`) unsets a user setting.
 xref:nodra-secret.1.adoc[`secret`]::
 `set NAME` stores a keyring secret; `list` (alias `ls`) lists inventoried
 identifiers; `remove NAME` (alias `rm NAME`) removes a secret.
+xref:nodra-hooks.1.adoc[`hooks`]::
+Install an optional Git hook for staged or exact-commit checks.
+xref:nodra-storage.1.adoc[`storage`]::
+`stats` reports usage and retention. `prune` removes expired records and
+retired Pages deployments. Use `--kind` to scope cleanup and `--older-than`
+to also remove live records by age.
+xref:nodra-workspace.1.adoc[`workspace`]::
+`prune` cleans workspaces and container resources from finished or abandoned runs.
+`completion SHELL`::
+Generate completions for Bash, Zsh, Fish, or PowerShell. For example,
+`source <(nod completion bash --format=text)` loads the Bash script.
 `version`, `nod --version`::
 Display the application and result schema versions.
 `help [COMMAND...]`::
@@ -116,6 +125,8 @@ Version JSON data contains `application++_++version` and `schema++_++version`.
 Text output labels the application and result schema versions.
 Invoking `nod` without a command displays root help. In JSON mode, help text
 appears in `data.help` in the common result envelope.
+Help, version, and completion generation remain available with invalid settings.
+When no usable format can be resolved, these commands use text output.
 
 == OPTIONS
 

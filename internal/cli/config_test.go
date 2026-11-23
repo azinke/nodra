@@ -76,6 +76,63 @@ func TestConfigShowOriginsOptIn(t *testing.T) {
 	}
 }
 
+func TestConfigShowReportsSelectedFilesAndMergedEnvironmentOrigins(t *testing.T) {
+	dir := t.TempDir()
+	user := filepath.Join(dir, "user.yaml")
+	project := filepath.Join(dir, ".nod.yml")
+	for path, content := range map[string]string{
+		user:    "version: 1\nenvironment: {USER_ONLY: user, SHARED: user}\n",
+		project: "version: 1\nenvironment_merge: true\nenvironment: {SHARED: project}\n",
+	} {
+		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	code, output, stderr := configInvocation(t, dir, user, nil, "config", "show", "--show-origin", "--format=json")
+	if code != 0 || stderr != "" {
+		t.Fatalf("show: code=%d stdout=%s stderr=%s", code, output, stderr)
+	}
+	data := document(t, output, code)["data"].(map[string]any)
+	files := data["files"].(map[string]any)
+	origins := data["environment_sources"].(map[string]any)
+	if files["user"] != user || files["project"] != project || origins["USER_ONLY"] != "user" || origins["SHARED"] != "project" {
+		t.Fatalf("incorrect origins: %v", data)
+	}
+}
+
+func TestConfigRepairsInvalidTargetWithoutLoadingBrokenProject(t *testing.T) {
+	dir := t.TempDir()
+	user := filepath.Join(dir, "user.yaml")
+	project := filepath.Join(dir, ".nod.yaml")
+	if err := os.WriteFile(project, []byte("version: [\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	env := map[string]string{"NOD_CONCURRENCY": "invalid"}
+	for _, change := range [][]string{{"set", "concurrency", "4"}, {"remove", "concurrency"}} {
+		if err := os.WriteFile(user, []byte("version: 1\nconcurrency: [invalid]\nquiet: true\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		args := append([]string{"config", "--user", "--format=json"}, change...)
+		code, output, stderr := configInvocation(t, dir, user, env, args...)
+		if code != 0 || stderr != "" {
+			t.Fatalf("repair %v: code=%d stdout=%s stderr=%s", args, code, output, stderr)
+		}
+		code, output, stderr = configInvocation(t, dir, user, env, "config", "show", "--user", "--format=json")
+		if code != 0 || stderr != "" {
+			t.Fatalf("show repaired user settings: code=%d stdout=%s stderr=%s", code, output, stderr)
+		}
+		data := document(t, output, code)["data"].(map[string]any)
+		got := data["settings"].(map[string]any)
+		want := float64(0)
+		if change[0] == "set" {
+			want = 4
+		}
+		if got["concurrency"] != want || got["quiet"] != true || data["user_only"] != true {
+			t.Fatalf("repair discarded settings or scope: %v", data)
+		}
+	}
+}
+
 func TestConfigSetPrecedenceAndSensitiveMaps(t *testing.T) {
 	for _, test := range []struct {
 		name, project, key, value string
@@ -408,6 +465,8 @@ func TestCommandDefaultsRejectInvalidSettings(t *testing.T) {
 		{"commands.storage.prune.dry-run", "maybe"},
 		{"commands.plan.job-pattern", `["build",null]`},
 		{"commands.run.watch-interval", "eventually"},
+		{"commands.run.watch-interval", "1ms"},
+		{"commands.storage.prune.older-than", "eventually"},
 		{"commands.run.does-not-exist", "true"},
 		{"commands.storage.prune.yes", "true"},
 	} {

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"os/exec"
@@ -8,15 +9,16 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/azinke/nodra/internal/cli/settings"
 	"github.com/azinke/nodra/pkg/engine"
 )
 
-func TestWatchCommandDefaultsRespectFalseOverrides(t *testing.T) {
+func TestWatchModeRespectsFalseOverrides(t *testing.T) {
 	dir := t.TempDir()
 	user := filepath.Join(dir, "user.yaml")
-	config := "version: 1\ncommands: {run: {watch: true, staged: false, retry: true, shell-on-failure: false}}\n"
+	config := "version: 1\ncommands: {run: {watch-interval: 500ms, shell-on-failure: true}}\n"
 	if err := os.WriteFile(user, []byte(config), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -25,18 +27,64 @@ func TestWatchCommandDefaultsRespectFalseOverrides(t *testing.T) {
 		flags []string
 		want  string
 	}{
-		{"saved retry", nil, "--watch cannot be used with --retry"},
-		{"disabled retry", []string{"--retry=false"}, "--watch-interval must be at least 100ms"},
-		{"explicit changed paths", []string{"--retry=false", "--changed-path=a"}, "--watch cannot be used with --changed-path"},
+		{"explicit retry", []string{"--retry"}, "--watch cannot be used with --retry"},
+		{"saved shell", nil, "--watch cannot be used with --shell-on-failure"},
+		{"disabled modes", []string{"--retry=false", "--staged=false", "--shell-on-failure=false"}, "--watch-interval must be at least 100ms"},
+		{"explicit changed paths", []string{"--shell-on-failure=false", "--changed-path=a"}, "--watch cannot be used with --changed-path"},
+		{"explicit failure-shell wait", []string{"--shell-on-failure=false", "--failure-shell-wait=10s"}, "--watch cannot be used with --failure-shell-wait"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			// Stop at the next validation so the test never starts a watch loop.
-			args := append([]string{"run", "--watch-interval=1ms"}, test.flags...)
+			args := append([]string{"run", "--watch", "--watch-interval=1ms"}, test.flags...)
 			code, output, stderr := configInvocation(t, dir, user, nil, args...)
 			if code != 2 || !strings.Contains(stderr, test.want) {
 				t.Fatalf("watch exit=%d stdout=%s stderr=%s", code, output, stderr)
 			}
 		})
+	}
+}
+
+type watchResultWriter struct {
+	bytes.Buffer
+	cancel context.CancelFunc
+}
+
+func (output *watchResultWriter) Write(data []byte) (int, error) {
+	n, err := output.Buffer.Write(data)
+	output.cancel()
+	return n, err
+}
+
+func TestWatchPreservesSavedFlagSource(t *testing.T) {
+	dir, state := t.TempDir(), t.TempDir()
+	user := filepath.Join(state, "user.yaml")
+	if err := os.WriteFile(user, []byte("version: 1\ncommands: {run: {failure-shell-wait: 10s}}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "nod.workflow.json"), []byte(testSource(t, "success")), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	stdout := &watchResultWriter{cancel: cancel}
+	var stderr bytes.Buffer
+	code := Execute(ctx, []string{"run", "--simulate", "--watch", "--storage-root", state}, Options{
+		Dir: dir, UserConfig: user, Stdout: stdout, Stderr: &stderr,
+		LookupEnv: func(string) (string, bool) { return "", false },
+	})
+	if code != 130 || !strings.Contains(stdout.String(), ": success") || strings.Contains(stderr.String(), "requires --shell-on-failure") {
+		t.Fatalf("watch exit=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+}
+
+func TestWatchTuningRequiresWatchWhenExplicit(t *testing.T) {
+	dir := t.TempDir()
+	user := filepath.Join(dir, "user.yaml")
+	for _, flag := range []string{"--watch-interval=1s", "--watch-content"} {
+		code, output, stderr := configInvocation(t, dir, user, nil, "run", "--simulate", flag, "--format=json")
+		if code != 2 || !strings.Contains(output, "requires --watch") {
+			t.Errorf("run with %s: exit=%d stdout=%s stderr=%s", flag, code, output, stderr)
+		}
 	}
 }
 

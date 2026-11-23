@@ -18,7 +18,7 @@ import (
 )
 
 func (app *application) artifactCommand() *cobra.Command {
-	command := &cobra.Command{Use: "artifact", Short: "List, extract and prune persisted job-attempt artifacts"}
+	command := &cobra.Command{Use: "artifact", Short: "List and extract retained job artifacts"}
 	list := &cobra.Command{
 		Use: "list", Short: "List retained artifacts for the workspace", Args: cobra.NoArgs,
 		Aliases: []string{"ls"},
@@ -27,7 +27,7 @@ func (app *application) artifactCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			store, err := app.openLogStore(effective.Settings.StorageRoot)
+			store, err := storelocal.Open(effective.Settings.StorageRoot)
 			if err != nil {
 				return app.failure(err, false)
 			}
@@ -61,7 +61,7 @@ func (app *application) artifactCommand() *cobra.Command {
 			if err != nil {
 				return app.failure(err, false)
 			}
-			store, err := app.openLogStore(effective.Settings.StorageRoot)
+			store, err := storelocal.Open(effective.Settings.StorageRoot)
 			if err != nil {
 				return app.failure(err, false)
 			}
@@ -100,7 +100,7 @@ func (app *application) artifactCommand() *cobra.Command {
 	}
 	extract.Flags().StringVar(&output, "output", "", "Destination directory (required; relative to the invocation directory)")
 	extract.Flags().BoolVar(&force, "force", false, "Replace existing files in the destination")
-	command.AddCommand(list, extract, app.storagePruneCommand("prune", []string{"artifact"}))
+	command.AddCommand(list, extract)
 	return command
 }
 

@@ -16,9 +16,11 @@ nod init [OPTIONS]
 
 == DESCRIPTION
 
-Creates workspace `.nod.yaml` with version, frontend and workflow file. Detection
-prefers `.gitlab-ci.yml`, then `.gitlab-ci.yaml`, then `nod.workflow.json`.
-If none exists, the command fails without creating settings. Existing `.nod.yaml`
+Creates workspace `.nod.yaml` with the version, selected frontend, and selected
+workflow file. The command uses the same settings and discovery as `nod plan`.
+With no explicit workflow or frontend, discovery prefers `nod.workflow.json`,
+then `.gitlab-ci.yml`, then `.gitlab-ci.yaml`. The selected workflow must be a
+regular file. GitLab workflows must be inside the workspace. Existing `.nod.yaml`
 or `.nod.yml`, including symbolic links, are never overwritten. `--config` is
 rejected because the destination is always the workspace project configuration.
 
@@ -28,6 +30,15 @@ Use `nod doctor`, then `nod validate` and `nod plan` to inspect the configuratio
 
 == OPTIONS
 
+`--file` _FILE_::
+Select the workflow file to save. Relative paths are resolved from the invocation
+directory. The path written to project settings is relative to the workspace
+when possible.
+
+`--frontend` _FRONTEND_::
+Select `json` or `gitlab`. When omitted, the normal frontend settings and
+discovery rules apply.
+
 include::partials/global-options.adoc[]
 
 == EXAMPLES
@@ -35,6 +46,7 @@ include::partials/global-options.adoc[]
 [source,sh]
 ----
 nod init
+nod init --frontend gitlab --file ci/local.yml
 nod init --workspace /path/to/project --format json
 ----
 

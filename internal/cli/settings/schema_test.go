@@ -21,7 +21,8 @@ func TestProjectEditorSchemaInventoryAndExamples(t *testing.T) {
 		Type                 string `json:"type"`
 		AdditionalProperties bool   `json:"additionalProperties"`
 		Properties           map[string]struct {
-			Examples []any `json:"examples"`
+			Examples []any    `json:"examples"`
+			Enum     []string `json:"enum"`
 		} `json:"properties"`
 	}
 	if err := json.Unmarshal(data, &schema); err != nil {
@@ -41,6 +42,15 @@ func TestProjectEditorSchemaInventoryAndExamples(t *testing.T) {
 	got := make([]string, 0, len(schema.Properties))
 	for key, property := range schema.Properties {
 		got = append(got, key)
+		switch key {
+		case "format", "isolation", "workspace_seed":
+			choices := SettingChoices(key)
+			slices.Sort(choices)
+			slices.Sort(property.Enum)
+			if !slices.Equal(property.Enum, choices) {
+				t.Errorf("%s schema values %v differ from supported values %v", key, property.Enum, choices)
+			}
+		}
 		if len(property.Examples) == 0 {
 			t.Fatalf("%s needs a checked example", key)
 		}

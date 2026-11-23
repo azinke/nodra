@@ -22,20 +22,28 @@ Schema-versioned YAML settings are merged per field, highest priority first:
 
 Optional missing files are ignored, but an explicitly requested file must exist.
 Malformed files, unknown fields, invalid values, and empty environment settings
-are errors. Relative file/workspace/storage paths in config files resolve from
-that config file's directory; flag/environment paths resolve from the invocation
-directory. Workspace selection determines the default project settings location.
+are errors. Workspace selection determines the default project settings location.
 For each default file, `.yaml` wins if both extensions exist; `.yml` is used
 only when `.yaml` is absent. A dangling symlink selected as a default settings
 file is an error, not an absent file. User configuration updates modify the selected
 file, or create `config.yaml` if neither exists. Explicit paths are used exactly,
 without extension fallback.
 
+[cols="2,3",options="header"]
+|===
+|Path supplied in |Relative to
+|The `file`, `workspace`, or storage settings in YAML |The directory containing that YAML file
+|`--config`, `--file`, `--workspace`, `--storage-root`, `--output`, and shared `NOD++_*++` path overrides |The invocation directory
+|`--runners`, `--vars`, and paths in `--project-workspace` |The selected workspace
+|===
+
 When no workflow is configured, Nodra checks the workspace for
 `nod.workflow.json`, then `.gitlab-ci.yml`, then `.gitlab-ci.yaml`. An explicit
 frontend limits discovery to its conventional filenames. A GitLab conventional
 filename selects the GitLab frontend when the frontend is unspecified. Commit
 and staged runs discover the workflow in the frozen tree.
+xref:nodra-lint.1.adoc[`nod lint`] discovers only the GitLab CI filenames and
+defaults to the `gitlab` frontend.
 
 [source,yaml]
 ----
@@ -69,7 +77,7 @@ other frontends forward them to child processes. This map does not express
 GitLab CI/CD variables of type `file`. Project configuration cannot select
 storage roots or grant credentials/trust.
 
-User-only settings may additionally include `storage: ++{++root: /private/nod}`,
+User-only settings may additionally include `storage++_++root: /private/nod`,
 `scratch++_++root`, `secret++_++provider`, `secret++_++env`, and `secret++_++grants` (see
 xref:nodra-secrets.7.adoc[NODRA-SECRETS(7)]).
 The root is used for persisted logs and shared content storage. Changing it never
@@ -144,14 +152,20 @@ also set this value.
 defaulting the pipeline source to `push` and deriving commit variables from local
 Git metadata, for reproducible rule evaluation independent of the checkout.
 
-`config show` reports effective settings without field origins; use
-`config show --show-origin` to include origins. Neither runs a backend or
-accesses credentials. `config set KEY VALUE` atomically updates
+`config show` reports effective settings. Use `config show --show-origin`
+to include the selected configuration paths and setting origins. Use
+`config show --user` to inspect built-in defaults and user settings, with
+explicit overrides and without reading project settings or `NOD++_*++`
+overrides. These commands inspect settings without executing a backend or
+accessing credentials. `config set KEY VALUE` atomically updates
 only the user configuration, with a cross-process lock protecting concurrent
-read-modify-write updates. Supported keys correspond to YAML fields, plus
-`storage.root`; paths supplied to `set` become absolute. It validates before
-publishing, including the resulting effective settings, and uses restrictive
-permissions. The result retains `key`, `value`, and `updated`, and reports
+read-modify-write updates. Supported keys match the YAML field names.
+Paths supplied to `set` become absolute. The command
+validates and resolves the edited settings before publishing and uses
+restrictive permissions. Both `set` and `remove` can repair an invalid entry
+in a readable user settings file. Use `--user` to isolate these edits from an
+invalid project file or environment override. The result retains `key`,
+`value`, and `updated`, and reports
 `effective: false` if a higher-priority setting replaces the user field (even
 if both values match). For scalar fields it also reports `effective_value`;
 map values are omitted to avoid exposing unrelated potentially sensitive data.
@@ -170,9 +184,9 @@ An empty project map retains the user map when merging. Flag overrides retain
 their normal higher precedence. Merging happens only in memory and does not
 copy user values to the project file. `environment++_++merge` is not a user
 setting or a `config set` key. For `config show --show-origin`, the environment
-field's origin remains the highest-priority layer supplying the whole map,
-so a merged project map is reported as `project` even when it retains user
-entries. The same entry-update syntax supports
+field's origin remains the highest-priority layer supplying the whole map.
+Each environment entry also reports its own origin, including user entries
+retained by a project merge. The same entry-update syntax supports
 `secret++_++env.SCOPE/NAME` and `secret++_++grants.JOB/BINDING`.
 To replace a whole map, pass a JSON object, for example
 `nod config set environment '++{++"MODE":"development"}'`; `++{++}` clears the user map.
@@ -214,12 +228,16 @@ commands:
       dry-run: true
 ----
 
-Shared settings such as `concurrency`, `format`, and `storage.root` keep
-their existing keys and precedence. Command defaults are user-only.
-Help, version, project-config selection, hidden options, and
-per-invocation approvals and confirmations such as `--approve`, `--yes`,
-`--confirm-stopped`, and `--protected-ref` are supplied on the command line.
-Secret input via `--stdin` also requires an invocation flag.
+Use the shared keys `concurrency`, `format`, and `storage++_++root` for their
+corresponding command flags. Command defaults are user-only. Use
+`--no-command-defaults` to bypass them for one invocation while retaining
+shared settings.
+
+Mode switches such as `--simulate`, `--detach`, and `--watch`, one-time
+overwrites via `--force`, approvals and confirmations, and secret input via
+`--stdin` are supplied on the command line. Workflow commands also take
+GitLab-only options such as `--gitlab-url` and `--input` on the command line
+so they can share saved preferences across JSON and GitLab workflows.
 Installed Git hooks and automatic environment timer workers use shared settings
 and their invocation flags.
 

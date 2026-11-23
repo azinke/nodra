@@ -29,6 +29,7 @@ type recordFile struct {
 type pruneCandidate struct {
 	recordFile
 	expired bool
+	retired bool
 }
 
 func logicalKind(kind string) string {
@@ -122,8 +123,8 @@ func (store *Store) Stats(now time.Time) (storage.Stats, error) {
 	return result, err
 }
 
-// PruneSelected removes expired records globally and, when Before is set,
-// unexpired records created before that time in the selected logical kinds.
+// PruneSelected removes expired, older, and retired records in the selected
+// logical kinds. Without a kind filter it also collects orphaned content.
 func (store *Store) PruneSelected(now time.Time, options storage.PruneOptions) (storage.PruneResult, error) {
 	var result storage.PruneResult
 	err := store.locked(func() error {
@@ -397,6 +398,15 @@ func (store *Store) pruneLocked(now time.Time, options storage.PruneOptions) (st
 		}
 	}
 	allKinds := len(selectedKinds) == 0
+	retired := make(map[[2]string]bool)
+	for kind, ids := range options.Retired {
+		for _, id := range ids {
+			if !validKind(kind) || !validRecordID(kind, id) {
+				return result, storage.ErrInvalidID
+			}
+			retired[[2]string{kind, id}] = true
+		}
+	}
 	records, err := store.recordFilesLocked(false)
 	if err != nil {
 		return result, err
@@ -411,29 +421,27 @@ func (store *Store) pruneLocked(now time.Time, options storage.PruneOptions) (st
 		if options.DryRun {
 			totalRefs[record.Blob]++
 		}
-		expired := !record.Expires.IsZero() && !now.Before(record.Expires)
 		kind := logicalKind(record.Kind)
-		ageSelected := !record.Retain && !options.Before.IsZero() && record.Created.Before(options.Before) &&
-			(allKinds || selectedKinds[kind])
-		if !expired && !ageSelected {
+		expired := !record.Expires.IsZero() && !now.Before(record.Expires)
+		isRetired := retired[[2]string{record.Kind, record.ID}]
+		older := !record.Retain && !options.Before.IsZero() && record.Created.Before(options.Before)
+		if (!allKinds && !selectedKinds[kind]) || (!expired && !isRetired && !older) {
 			if !options.DryRun {
 				retained[record.Blob] = true
-				if record.Kind == "logs" {
+				if record.Kind == "logs" && (allKinds || selectedKinds["log"]) {
 					retainedLogs = append(retainedLogs, []byte(record.ID))
 				}
 			}
 			continue
 		}
-		selected = append(selected, pruneCandidate{recordFile: item, expired: expired})
-		if options.DryRun {
+		if options.DryRun || !allKinds {
 			selectedRefs[record.Blob]++
 		}
-		result.RecordsByKind[kind]++
-		if expired {
-			result.ExpiredRecords++
-		} else {
-			result.OlderRecords++
+		candidate := pruneCandidate{recordFile: item, expired: expired, retired: isRetired}
+		if options.DryRun {
+			countPrunedRecord(&result, candidate)
 		}
+		selected = append(selected, candidate)
 	}
 
 	if options.DryRun {
@@ -442,20 +450,16 @@ func (store *Store) pruneLocked(now time.Time, options storage.PruneOptions) (st
 			return result, err
 		}
 		for digest, size := range sizes {
-			if totalRefs[digest] == 0 || selectedRefs[digest] == totalRefs[digest] {
+			if selectedRefs[digest] == totalRefs[digest] && (allKinds || selectedRefs[digest] > 0) {
 				result.EstimatedReclaimableBytes += size
 			}
 		}
-		result.TemporaryFiles, result.TemporaryBytes, err = store.abandonedTemporaryStatsLocked(now)
-		if err != nil {
-			return result, err
+		if allKinds {
+			result.TemporaryFiles, result.TemporaryBytes, err = store.abandonedTemporaryStatsLocked(now)
 		}
-		return result, nil
+		return result, err
 	}
 
-	result.ExpiredRecords = 0
-	result.OlderRecords = 0
-	result.RecordsByKind = make(map[string]int)
 	directories := make(map[string]bool)
 	var removeErrors []error
 	for _, item := range selected {
@@ -464,12 +468,7 @@ func (store *Store) pruneLocked(now time.Time, options storage.PruneOptions) (st
 			continue
 		}
 		directories[filepath.Dir(item.name)] = true
-		result.RecordsByKind[logicalKind(item.record.Kind)]++
-		if item.expired {
-			result.ExpiredRecords++
-		} else {
-			result.OlderRecords++
-		}
+		countPrunedRecord(&result, item)
 	}
 	for directory := range directories {
 		if err := store.syncDirectory(directory); err != nil {
@@ -478,20 +477,36 @@ func (store *Store) pruneLocked(now time.Time, options storage.PruneOptions) (st
 	}
 	if len(removeErrors) > 0 {
 		return result, fmt.Errorf("prune removed %d record(s) before failing: %w",
-			result.ExpiredRecords+result.OlderRecords, errors.Join(removeErrors...))
+			result.ExpiredRecords+result.OlderRecords+result.RetiredRecords, errors.Join(removeErrors...))
 	}
-	if err := store.collectLocked(now, retained, retainedLogs, &result); err != nil {
+	if allKinds || selectedKinds["log"] {
+		// The log index is derived. A failed sync leaves it stale and the next
+		// prefix lookup rebuilds it or reports the problem.
+		_ = store.syncLogIndexLocked(retainedLogs)
+	}
+	if allKinds {
+		selectedRefs = nil
+	}
+	if err := store.collectLocked(now, retained, selectedRefs, &result); err != nil {
 		return result, fmt.Errorf("prune removed records and reclaimed %d blob byte(s) before failing: %w",
 			result.ReclaimedBlobBytes, err)
 	}
 	return result, nil
 }
 
-func (store *Store) collectLocked(now time.Time, retained map[string]bool, retainedLogs [][]byte, result *storage.PruneResult) error {
-	// The log index is derived; a failed sync leaves it stale, and the next
-	// prefix lookup rebuilds it or reports the problem.
-	_ = store.syncLogIndexLocked(retainedLogs)
+func countPrunedRecord(result *storage.PruneResult, item pruneCandidate) {
+	result.RecordsByKind[logicalKind(item.record.Kind)]++
+	switch {
+	case item.expired:
+		result.ExpiredRecords++
+	case item.retired:
+		result.RetiredRecords++
+	default:
+		result.OlderRecords++
+	}
+}
 
+func (store *Store) collectLocked(now time.Time, retained map[string]bool, selected map[string]int, result *storage.PruneResult) error {
 	shards, err := store.entries("blobs")
 	if err != nil {
 		return err
@@ -511,6 +526,9 @@ func (store *Store) collectLocked(now time.Time, retained map[string]bool, retai
 				return fmt.Errorf("unexpected blob name %q", child.Name())
 			}
 			blob := shard.Name() + child.Name()
+			if selected != nil && selected[blob] == 0 {
+				continue
+			}
 			removed, size, err := store.pruneBlobWithStats(filepath.Join(name, child.Name()), retained[blob])
 			if err != nil {
 				return err
@@ -525,6 +543,8 @@ func (store *Store) collectLocked(now time.Time, retained map[string]bool, retai
 			if err := store.syncDirectory(name); err != nil {
 				return err
 			}
+		} else if selected != nil {
+			continue
 		}
 		children, err = store.entries(name)
 		if err != nil {
@@ -540,6 +560,9 @@ func (store *Store) collectLocked(now time.Time, retained map[string]bool, retai
 		}
 	}
 
+	if selected != nil {
+		return nil
+	}
 	staged, err := store.entries("tmp")
 	if err != nil {
 		return err

@@ -8,7 +8,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strings"
 
 	"github.com/azinke/nodra/internal/cli/ui"
@@ -17,18 +16,6 @@ import (
 
 const gitHookRunPrefix = "run --non-interactive --no-supersession --isolation isolated --workspace-seed git --workspace"
 const skipCommandDefaultsFlag = "no-command-defaults"
-
-// Older installed hooks lack the explicit opt-out. Match the generated command
-// so updates do not change the jobs or execution mode of those hooks.
-func legacyHookRun(args []string) bool {
-	prefix := strings.Fields(gitHookRunPrefix)
-	if len(args) <= len(prefix) || !slices.Equal(args[:len(prefix)], prefix) {
-		return false
-	}
-	snapshot := args[len(prefix)+1:] // Skip the workspace argument.
-	return len(snapshot) >= 2 && snapshot[0] == "--staged" && snapshot[1] == "--" ||
-		len(snapshot) >= 3 && snapshot[0] == "--commit" && snapshot[2] == "--"
-}
 
 func (app *application) hooksCommand() *cobra.Command {
 	root := &cobra.Command{Use: "hooks", Short: "Manage optional Git hooks"}

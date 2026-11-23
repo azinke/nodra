@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -16,36 +17,61 @@ import (
 )
 
 func readConfig(path string, required, project bool) (map[string]string, *yaml.Node, error) {
+	document, err := readConfigDocument(path, required)
+	if err != nil || document == nil {
+		return nil, nil, err
+	}
+	values, err := configValues(document, project)
+	if err != nil {
+		return nil, nil, fmt.Errorf("configuration %s: %w", path, err)
+	}
+	return values, document, nil
+}
+
+func readConfigDocument(path string, required bool) (*yaml.Node, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		if os.IsNotExist(err) && !required {
+			return nil, nil
+		}
+		if os.IsNotExist(err) {
+			return nil, invalidf("configuration %s does not exist", path)
+		}
+		return nil, fmt.Errorf("inspect configuration %s: %w", path, err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("configuration %s must be a regular file", path)
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) && !required {
-			return nil, nil, nil
+			return nil, nil
 		}
-		if os.IsNotExist(err) {
-			return nil, nil, invalidf("configuration %s does not exist", path)
-		}
-		return nil, nil, fmt.Errorf("read configuration %s: %w", path, err)
+		return nil, fmt.Errorf("read configuration %s: %w", path, err)
 	}
 	decoder := yaml.NewDecoder(bytes.NewReader(data))
 	var document yaml.Node
 	if err := decoder.Decode(&document); err != nil {
-		return nil, nil, invalidf("parse configuration %s: %v", path, err)
+		return nil, invalidf("parse configuration %s: %v", path, err)
 	}
 	var extra yaml.Node
 	if err := decoder.Decode(&extra); err != io.EOF {
 		if err == nil {
-			return nil, nil, invalidf("configuration %s must contain one YAML document", path)
+			return nil, invalidf("configuration %s must contain one YAML document", path)
 		}
-		return nil, nil, invalidf("parse configuration %s: %v", path, err)
+		return nil, invalidf("parse configuration %s: %v", path, err)
 	}
-	values, err := configValues(&document, project)
-	if err != nil {
-		return nil, nil, fmt.Errorf("configuration %s: %w", path, err)
+	if len(document.Content) != 1 || document.Content[0].Kind != yaml.MappingNode {
+		return nil, invalidf("configuration %s: expected a settings mapping", path)
 	}
-	return values, &document, nil
+	return &document, nil
 }
 
 func configValues(document *yaml.Node, project bool) (map[string]string, error) {
+	return configLayerValues(document, project, false)
+}
+
+func configLayerValues(document *yaml.Node, project, skipCommandDefaults bool) (map[string]string, error) {
 	if len(document.Content) != 1 || document.Content[0].Kind != yaml.MappingNode {
 		return nil, invalidf("expected a settings mapping")
 	}
@@ -66,27 +92,12 @@ func configValues(document *yaml.Node, project bool) (map[string]string, error) 
 			if project {
 				return nil, invalidf("project configuration cannot set commands")
 			}
-			if err := commandValues(values, CommandPrefix, valueNode); err != nil {
-				return nil, err
+			if !skipCommandDefaults {
+				if err := commandValues(values, CommandPrefix, valueNode); err != nil {
+					return nil, err
+				}
 			}
 			continue
-		}
-		if key == "storage.root" {
-			return nil, invalidf("storage.root must be nested under storage")
-		}
-		if key == "storage" {
-			if project {
-				return nil, invalidf("project configuration cannot set storage")
-			}
-			if valueNode.Kind != yaml.MappingNode {
-				return nil, invalidf("storage must be a mapping")
-			}
-			if len(valueNode.Content) != 2 || valueNode.Content[0].Value != "root" ||
-				valueNode.Content[0].Tag != "!!str" {
-				return nil, invalidf("storage must contain only root")
-			}
-			key = "storage.root"
-			valueNode = valueNode.Content[1]
 		}
 		if project && userOnlySetting(key) {
 			return nil, invalidf("project configuration cannot set %s", key)
@@ -142,7 +153,7 @@ func configValues(document *yaml.Node, project bool) (map[string]string, error) 
 			}
 		case "offline", "quiet", "no_color", "non_interactive", "keep_failed_workspaces", "no_git_context", "pages":
 			tag = "!!bool"
-		case "workspace", "frontend", "file", "backend", "format", "storage.root", "grace_period", "secret_provider",
+		case "workspace", "frontend", "file", "backend", "format", "storage_root", "grace_period", "secret_provider",
 			"isolation", "workspace_seed", "scratch_root", "artifact_source", "artifact_url", "artifact_token_env", "artifact_token_ref":
 		default:
 			return nil, invalidf("unknown setting %q", key)
@@ -172,7 +183,7 @@ func configValues(document *yaml.Node, project bool) (map[string]string, error) 
 
 func userOnlySetting(key string) bool {
 	switch key {
-	case "storage.root", "scratch_root", "secret_provider", "secret_env", "secret_grants",
+	case "storage_root", "scratch_root", "secret_provider", "secret_env", "secret_grants",
 		"artifact_source", "artifact_url", "artifact_token_env", "artifact_token_ref", "artifact_hosts":
 		return true
 	default:
@@ -183,7 +194,7 @@ func userOnlySetting(key string) bool {
 // Set atomically updates one non-secret setting in the user configuration,
 // holding a cross-process lock throughout the read-modify-write transaction.
 func Set(userConfig, key, value, dir string) (err error) {
-	return set(userConfig, key, value, dir, nil, nil)
+	return set(Options{Dir: dir, UserConfig: userConfig}, key, value, nil)
 }
 
 // SetEffective validates and resolves the candidate while holding the user
@@ -191,11 +202,9 @@ func Set(userConfig, key, value, dir string) (err error) {
 // this update, even if another writer updates the user configuration afterward.
 func SetEffective(opts Options, key, value string) (Effective, error) {
 	var effective Effective
-	err := set(opts.UserConfig, key, value, opts.Dir, opts.CommandFlags, func(document *yaml.Node) error {
-		values, err := configValues(document, false)
-		if err != nil {
-			return err
-		}
+	opts.SkipCommandDefaults = false
+	err := set(opts, key, value, func(document *yaml.Node, values map[string]string) error {
+		var err error
 		effective, err = load(opts, &candidateUserConfig{
 			values: values,
 			project: func() (map[string]string, error) {
@@ -216,8 +225,10 @@ func RemoveEffective(opts Options, key string) (bool, error) {
 
 // RemoveWithSettings also returns the settings snapshot used to validate a
 // removal. On a validation error the snapshot may be partial.
-// A saved command option may be removed even if the current CLI no longer knows it.
 func RemoveWithSettings(opts Options, key string) (wasRemoved bool, snapshot *Effective, err error) {
+	if err := validateScope(opts); err != nil {
+		return false, nil, err
+	}
 	dir, err := invocationDir(opts.Dir)
 	if err != nil {
 		return false, nil, err
@@ -228,26 +239,12 @@ func RemoveWithSettings(opts Options, key string) (wasRemoved bool, snapshot *Ef
 	}
 	field, name, entry := mapEntryKey(key)
 	commandKey := strings.HasPrefix(key, CommandPrefix)
-	var missingKeyErr error
-	if commandKey {
-		if _, ok := opts.CommandFlags[key]; !ok {
-			missingKeyErr = invalidf("unknown setting %q", key)
-		}
-	} else if entry {
-		if name == "" {
-			return false, nil, invalidf("setting name is empty")
-		}
-	} else if key != "commands" && key != "environment" && key != "secret_env" && key != "secret_grants" {
-		known := key == "storage.root"
-		for _, setting := range fields {
-			if setting.key == key {
-				known = true
-				break
-			}
-		}
-		if !known {
-			return false, nil, invalidf("unknown setting %q", key)
-		}
+	if entry && name == "" {
+		return false, nil, invalidf("setting name is empty")
+	}
+	if commandKey && opts.CommandFlags[key] == "" ||
+		!commandKey && !entry && key != "commands" && !slices.Contains(SupportedKeys(), key) {
+		return false, nil, invalidf("unknown setting %q", key)
 	}
 	path, err := userConfigPath(opts.UserConfig, dir)
 	if err != nil {
@@ -256,7 +253,7 @@ func RemoveWithSettings(opts Options, key string) (wasRemoved bool, snapshot *Ef
 	// A concurrent first write can be ordered after this no-op, so a missing
 	// configuration needs no lock or newly created directory.
 	if _, err := os.Stat(path); os.IsNotExist(err) {
-		return false, nil, missingKeyErr
+		return false, nil, nil
 	} else if err != nil {
 		return false, nil, fmt.Errorf("inspect user configuration %s: %w", path, err)
 	}
@@ -269,14 +266,9 @@ func RemoveWithSettings(opts Options, key string) (wasRemoved bool, snapshot *Ef
 	if err != nil {
 		return false, nil, err
 	}
-	values, document, err := readConfig(path, false, false)
+	document, err := readConfigDocument(path, false)
 	if err != nil {
 		return false, nil, err
-	}
-	if commandKey {
-		if _, stored := values[key]; !stored {
-			return false, nil, missingKeyErr
-		}
 	}
 	if document == nil {
 		return false, nil, nil
@@ -296,23 +288,19 @@ func RemoveWithSettings(opts Options, key string) (wasRemoved bool, snapshot *Ef
 		}
 	case key == "commands" || key == "environment" || key == "secret_env" || key == "secret_grants":
 		removed = removeNode(mapping, key)
-	case key == "storage.root":
-		storage := lookupNode(mapping, "storage")
-		if storage != nil && storage.Kind == yaml.MappingNode {
-			removed = removeNode(storage, "root")
-			if removed && len(storage.Content) == 0 {
-				removeNode(mapping, "storage")
-			}
-		}
 	default:
 		removed = removeNode(mapping, key)
 	}
 	if !removed {
 		return false, nil, nil
 	}
-	values, err = configValues(document, false)
+	opts.SkipCommandDefaults = false
+	values, err := configValues(document, false)
 	if err != nil {
-		return false, nil, err
+		return false, nil, fmt.Errorf("configuration %s: %w", path, err)
+	}
+	if err := validateUserValues(values, filepath.Dir(path)); err != nil {
+		return false, nil, fmt.Errorf("configuration %s: %w", path, err)
 	}
 	effective, err := load(opts, &candidateUserConfig{
 		values: values,
@@ -329,8 +317,11 @@ func RemoveWithSettings(opts Options, key string) (wasRemoved bool, snapshot *Ef
 	return true, &effective, nil
 }
 
-func set(userConfig, key, value, dir string, commandFlags map[string]string, validate func(*yaml.Node) error) (err error) {
-	dir, err = invocationDir(dir)
+func set(opts Options, key, value string, validate func(*yaml.Node, map[string]string) error) (err error) {
+	if err := validateScope(opts); err != nil {
+		return err
+	}
+	dir, err := invocationDir(opts.Dir)
 	if err != nil {
 		return err
 	}
@@ -341,7 +332,7 @@ func set(userConfig, key, value, dir string, commandFlags map[string]string, val
 	var setting Settings
 	var commandNode *yaml.Node
 	if strings.HasPrefix(key, CommandPrefix) {
-		parsed, err := parseCommandValue(key, commandFlags[key], value, false)
+		parsed, err := opts.parseCommandValue(key, value, false)
 		if err != nil {
 			return err
 		}
@@ -352,12 +343,20 @@ func set(userConfig, key, value, dir string, commandFlags map[string]string, val
 	} else if err := assign(&setting, key, value, dir); err != nil {
 		return err
 	}
+	if key == "frontend" {
+		if err := checkFrontend(value, opts.Frontends); err != nil {
+			return err
+		}
+	}
+	if key == "backend" && opts.Frontends != nil && !validBackend(value) {
+		return invalidf("backend must be local, shell/NAME, or oci/NAME")
+	}
 	switch key {
 	case "workspace":
 		value = setting.Workspace
 	case "file":
 		value = setting.File
-	case "storage.root":
+	case "storage_root":
 		value = setting.StorageRoot
 		if err := validateStorage(value); err != nil {
 			return err
@@ -367,7 +366,7 @@ func set(userConfig, key, value, dir string, commandFlags map[string]string, val
 	case "artifact_url":
 		value = setting.ArtifactURL
 	}
-	path, err := userConfigPath(userConfig, dir)
+	path, err := userConfigPath(opts.UserConfig, dir)
 	if err != nil {
 		return err
 	}
@@ -376,11 +375,11 @@ func set(userConfig, key, value, dir string, commandFlags map[string]string, val
 		return err
 	}
 	defer func() { err = errors.Join(err, unlock()) }()
-	path, err = userConfigPath(userConfig, dir)
+	path, err = userConfigPath(opts.UserConfig, dir)
 	if err != nil {
 		return err
 	}
-	values, document, err := readConfig(path, false, false)
+	document, err := readConfigDocument(path, false)
 	if err != nil {
 		return err
 	}
@@ -388,27 +387,6 @@ func set(userConfig, key, value, dir string, commandFlags map[string]string, val
 	switch key {
 	case "environment", "secret_env", "secret_grants":
 		field = key
-	}
-	if field != "" {
-		var current Settings
-		for _, mapField := range []string{"environment", "secret_env", "secret_grants"} {
-			if encoded, exists := values[mapField]; exists {
-				if err := assign(&current, mapField, encoded, dir); err != nil {
-					return err
-				}
-			}
-		}
-		if err := assign(&current, key, value, dir); err != nil {
-			return err
-		}
-		if err := validateEffectiveEnvNames(current); err != nil {
-			return err
-		}
-	}
-	if storage, ok := values["storage.root"]; ok && key != "storage.root" {
-		if err := validateStorage(resolvePath(storage, filepath.Dir(path))); err != nil {
-			return err
-		}
 	}
 	if document == nil {
 		document = &yaml.Node{
@@ -427,6 +405,8 @@ func set(userConfig, key, value, dir string, commandFlags map[string]string, val
 		if fieldNode == nil {
 			fieldNode = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
 			put(mapping, field, fieldNode)
+		} else if fieldNode.Kind != yaml.MappingNode {
+			return invalidf("%s must be a mapping", field)
 		}
 		put(fieldNode, name, scalar(key, value))
 	} else if field != "" {
@@ -450,22 +430,45 @@ func set(userConfig, key, value, dir string, commandFlags map[string]string, val
 			return fmt.Errorf("encode artifact_hosts: %w", err)
 		}
 		put(mapping, key, &fieldNode)
-	} else if key == "storage.root" {
-		storage := lookupNode(mapping, "storage")
-		if storage == nil {
-			storage = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
-			put(mapping, "storage", storage)
-		}
-		put(storage, "root", scalar(key, value))
 	} else {
 		put(mapping, key, scalar(key, value))
 	}
+	values, err := configValues(document, false)
+	if err != nil {
+		return fmt.Errorf("configuration %s: %w", path, err)
+	}
+	if err := validateUserValues(values, filepath.Dir(path)); err != nil {
+		return fmt.Errorf("configuration %s: %w", path, err)
+	}
 	if validate != nil {
-		if err := validate(document); err != nil {
+		if err := validate(document, values); err != nil {
 			return err
 		}
 	}
 	return writeConfigDocument(path, document)
+}
+
+func validateUserValues(values map[string]string, dir string) error {
+	var s Settings
+	for _, key := range []string{"environment", "secret_env"} {
+		if value, ok := values[key]; ok {
+			if err := assign(&s, key, value, dir); err != nil {
+				return err
+			}
+		}
+	}
+	if err := validateEffectiveEnvNames(s); err != nil {
+		return err
+	}
+	if storage, ok := values["storage_root"]; ok {
+		if err := validateStorage(resolvePath(storage, dir)); err != nil {
+			return err
+		}
+	}
+	if values["artifact_token_env"] != "" && values["artifact_token_ref"] != "" {
+		return invalidf("set either artifact_token_env or artifact_token_ref; remove the other setting first")
+	}
+	return nil
 }
 
 func stringSequenceJSON(key string, node *yaml.Node) (string, error) {

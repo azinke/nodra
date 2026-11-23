@@ -25,7 +25,7 @@ nod env reap [--wait] [OPTIONS]
 Executes the selected jobs, or the whole workflow when no jobs or selection flags are given.
 Dependencies are included in the selection.
 Provider-neutral JSON and supported GitLab CI YAML share the workflow model.
-The legacy backend uses Podman or Docker for GitLab image jobs and local
+The automatic executor uses Podman or Docker for GitLab image jobs and local
 processes otherwise. Explicit runner profiles can select shell or OCI execution
 for either frontend. Local commands and OCI containers run with caller-controlled
 permissions, without sandboxing.
@@ -73,13 +73,17 @@ Use `never` to clear a deadline. Automatic cleanup re-resolves the workflow
 and authenticates the original deployment like an explicit stop. It uses the
 retained deployment to reuse eligible prerequisites and artifacts.
 
-A background worker handles deadlines while the host is running. `nod env reap`
-checks durable deadlines for the current workspace after a restart or when
-the worker needs invocation-specific options. `--wait` also waits for future
-deadlines. Supply the original trusted settings and overrides when required.
-If cleanup started and failed, use `nod env stop` to retry it explicitly.
-Automatic cleanup that runs linked stop jobs requires a retained top-level
-deployment with those jobs in the source plan.
+A background worker handles deadlines while the host is running. When linked
+stop jobs need deployment options the worker omits, such as `--env` or
+`--input`, `nod run` warns and keeps the deadline for manual cleanup.
+Use `nod graph RUN-ID` to read the warning for a detached run.
+`nod env reap` checks durable deadlines for the current workspace after a
+restart or when you supply the original replay options. `--wait` also waits
+for future deadlines. Each cleanup resolves its workflow and frontend from the
+retained deployment. Supply any original trusted settings and replay overrides
+listed in `nod env reap --help`. Use `nod env stop NAME RUN-ID` for a cleanup
+that needs other execution options or to retry a failed cleanup. Linked stop
+jobs require a retained top-level deployment with those jobs in the source plan.
 
 === Output and interaction
 
@@ -278,14 +282,14 @@ explicit selection for workflows with deployment jobs. Changes during a run
 are picked up afterward. This mode uses text output and isolated workspaces.
 
 `--watch-interval` _DURATION_::
-Set the polling interval, default `500ms`, minimum `100ms`.
+Use with `--watch` to set the polling interval, default `500ms`, minimum `100ms`.
 Polling checks file metadata and replacement identity and skips private storage
 and scratch roots, including when the workspace or storage path uses a symbolic
 link. Changing the workspace target requires restarting watch mode.
 
 `--watch-content`::
-Also hash file contents during polling. This detects edits that preserve size
-and timestamps, with extra disk I/O.
+Use with `--watch` to hash file contents during polling. This detects edits
+that preserve size and timestamps, with extra disk I/O.
 
 `--notify` _MODE_::
 Send an opt-in completion notice. `bell` writes a terminal bell when stderr is

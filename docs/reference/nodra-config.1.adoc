@@ -27,22 +27,19 @@ configuration sources.
 
 === show
 
-Displays effective settings. Use `--show-origin` to include their origins.
-Project settings, environment variables, and flags can override user settings;
-the displayed settings reflect that precedence.
-Default text output lists setting names and values; `--show-origin` adds the
-origin of each setting. Use `--format json` for structured settings and,
-when requested, their origins.
+Displays effective settings after applying project settings, environment
+variables, and flags. Use `--show-origin` to see the selected configuration
+paths, the source of each setting, and the source of each environment entry.
+JSON output adds `sources`, `files`, and, when present, `environment_sources`.
 Saved command defaults appear under `settings.commands` in JSON, keyed by
 the command and option path without the `commands.` prefix.
 
 === set KEY VALUE
 
-Updates a user setting atomically; it never changes project settings.
+Atomically updates a setting in the user configuration.
 Project settings, environment variables, and flags can override the updated
-value; use `nod config show --show-origin` to inspect the effective settings
-and their origins. Use `nod secret set` rather than configuration settings
-to store secrets.
+value. Use `nod config show --show-origin` to inspect the effective settings
+and their origins. Store secrets with `nod secret set`.
 Text output confirms the user-setting update and whether it is effective.
 If a higher-priority scalar value overrides it, the effective value is also
 shown. Higher-priority map values are not echoed. JSON reports the same result
@@ -64,14 +61,20 @@ last entry. The command reports whether a user-configured value was removed;
 it succeeds when the setting was not present. The `rm` alias is equivalent to
 `remove`.
 
-Use `nod config remove commands.COMMAND.OPTION` to remove a saved option,
-including one that the current CLI no longer recognizes. Use
-`nod config remove commands` to clear all saved command options in one update.
+Use `nod config remove commands.COMMAND.OPTION` to remove a saved option
+or `nod config remove commands` to clear all command defaults in one update.
 
 == OPTIONS
 
 `--show-origin`::
 With `show`, include the origin of each effective setting.
+
+`--user`::
+Use built-in defaults, the user settings file, and explicit flags. Use this
+option to inspect or repair user settings when project settings or
+`NOD++_*++` overrides are invalid. Effective values are relative to this scope.
+This option is available to `show`, `set`, and `remove`. JSON results mark
+this scope with `user_only: true`.
 
 === Global options (all subcommands)
 
@@ -84,6 +87,7 @@ Include effective setting origins in structured output:
 [source,sh]
 ----
 nod config show --show-origin --format json
+nod config show --user --show-origin
 ----
 
 Set the user-default parallel job limit:
@@ -91,6 +95,7 @@ Set the user-default parallel job limit:
 [source,sh]
 ----
 nod config set concurrency 4
+nod config set --user concurrency 4
 ----
 
 Save and remove defaults for individual commands:
@@ -107,7 +112,7 @@ Set the private storage location, then check effective origins:
 
 [source,sh]
 ----
-nod config set storage.root /private/nod
+nod config set storage_root /private/nod
 nod config show --show-origin
 ----
 

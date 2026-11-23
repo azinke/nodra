@@ -11,6 +11,7 @@ import (
 	"github.com/azinke/nodra/internal/cli/ui"
 	"github.com/azinke/nodra/pkg/engine"
 	"github.com/azinke/nodra/pkg/storage"
+	storelocal "github.com/azinke/nodra/pkg/storage/local"
 	"github.com/azinke/nodra/pkg/workflow"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
@@ -23,6 +24,7 @@ func (app *application) currentGraph(plan *engine.Plan) error {
 }
 
 func (app *application) storedGraph(cmd *cobra.Command, id string) error {
+	cmd.Annotations["stored-graph"] = "true"
 	var ignored []string
 	cmd.LocalNonPersistentFlags().VisitAll(func(flag *pflag.Flag) {
 		if flag.Changed && flag.Name != "help" {
@@ -40,7 +42,7 @@ func (app *application) storedGraph(cmd *cobra.Command, id string) error {
 	if err != nil {
 		return err
 	}
-	store, err := app.openLogStore(effective.Settings.StorageRoot)
+	store, err := storelocal.Open(effective.Settings.StorageRoot)
 	if err != nil {
 		return app.failure(err, false)
 	}
@@ -49,6 +51,9 @@ func (app *application) storedGraph(cmd *cobra.Command, id string) error {
 	if err != nil {
 		invalid := errors.Is(readErr, storage.ErrNotFound) || errors.Is(readErr, storage.ErrAmbiguous) || errors.Is(readErr, storage.ErrInvalidID)
 		return app.failure(err, invalid)
+	}
+	if snapshot.Result != nil {
+		app.outcome.Diagnostics = append(app.outcome.Diagnostics, snapshot.Result.Diagnostics...)
 	}
 	app.outcome.Data = ui.NewGraphContent(snapshot)
 	return nil

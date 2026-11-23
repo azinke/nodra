@@ -85,11 +85,11 @@ func (app *application) runnerFile(cmd *cobra.Command) (string, error) {
 }
 
 func (app *application) executionBackends(s settings.Settings, environment map[string]string, config *runnerConfig) (map[string]engine.Backend, bool, error) {
-	legacy, err := app.executionBackend(s, environment)
+	automatic, err := app.executionBackend(s, environment)
 	if err != nil {
 		return nil, false, err
 	}
-	backends := map[string]engine.Backend{"local": legacy}
+	backends := map[string]engine.Backend{"local": automatic}
 	if config == nil {
 		return backends, false, nil
 	}
@@ -102,7 +102,7 @@ func (app *application) executionBackends(s settings.Settings, environment map[s
 	slices.Sort(names)
 	for _, name := range names {
 		profile := config.Runners[name]
-		if profile.Executor == "" {
+		if profile.Executor == "auto" {
 			continue
 		}
 		shell, err := local.New(local.Options{
@@ -116,38 +116,27 @@ func (app *application) executionBackends(s settings.Settings, environment map[s
 		var backend engine.Backend = shell
 		if profile.Executor == "oci" {
 			hasOCI = true
-			options := oci.Options{
-				Workspace: s.Workspace, Environment: baseEnv, Offline: s.Offline, RequireImage: true,
-				Runtime: profile.OCI.Runtime, DefaultImage: profile.OCI.DefaultImage, DefaultImageShellStdin: s.Frontend == "gitlab",
-				Platform: profile.OCI.Platform, Privileged: profile.OCI.Privileged,
-				PrivilegedServices: profile.OCI.PrivilegedServices,
-				Limits:             ociLimits(profile.Limits), ServiceLimits: ociLimits(profile.ServiceLimits),
-				RuntimeEnvironment: app.ociRuntimeEnvironment(baseEnv),
-				SecurityOptions:    append(append([]string(nil), profile.OCI.SecurityOptions...), app.securityOptions...),
-				Attach:             app.attach, KeepAttachedShell: app.keepAttachedShell, FailureShell: app.failureShell, FailureShellWait: app.failureShellWait, OnFailureShell: app.openFailureShell,
-			}
-			for _, mount := range profile.OCI.Mounts {
-				readOnly := mount.ReadOnly == nil || *mount.ReadOnly
-				options.Mounts = append(options.Mounts, oci.Mount{Source: mount.Source, Target: mount.Target, ReadOnly: readOnly})
-			}
+			options := profile.ociOptions()
+			options.Workspace = s.Workspace
+			options.Environment = baseEnv
+			options.RuntimeEnvironment = app.ociRuntimeEnvironment(baseEnv)
+			options.Offline = s.Offline
+			options.DefaultImageShellStdin = s.Frontend == "gitlab"
+			options.SecurityOptions = slices.Concat(options.SecurityOptions, app.securityOptions)
+			options.Attach = app.attach
+			options.KeepAttachedShell = app.keepAttachedShell
+			options.FailureShell = app.failureShell
+			options.FailureShellWait = app.failureShellWait
+			options.OnFailureShell = app.openFailureShell
 			for index := range profile.OCI.Devices {
 				device := &profile.OCI.Devices[index]
-				target, permissions := device.Target, device.Permissions
-				if target == "" {
-					target = device.Source
-				}
-				if permissions == "" {
-					permissions = "rw"
-				}
 				device.resolved, device.resolveErr = filepath.EvalSymlinks(device.Source)
 				if device.resolveErr == nil {
 					device.info, device.resolveErr = os.Stat(device.resolved)
 				}
-				source := device.Source
 				if device.resolveErr == nil {
-					source = device.resolved
+					options.Devices[index].Source = device.resolved
 				}
-				options.Devices = append(options.Devices, oci.Device{Source: source, Target: target, Permissions: permissions})
 			}
 			backend, err = oci.New(shell, options)
 			if err != nil {

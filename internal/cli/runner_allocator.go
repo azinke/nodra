@@ -120,7 +120,7 @@ func (app *application) runnersCommand() *cobra.Command {
 			if config != nil {
 				for name, profile := range config.Runners {
 					summaries = append(summaries, ui.RunnerSummary{
-						Name: name, Backend: profile.Backend, Executor: profile.Executor,
+						Name: name, Executor: profile.Executor,
 						Tags: profile.Tags, RunUntagged: profile.RunUntagged,
 						Concurrency: profile.Concurrency, Pool: profile.Pool,
 					})

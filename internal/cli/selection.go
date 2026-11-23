@@ -11,6 +11,12 @@ import (
 	"github.com/spf13/cobra"
 )
 
+func hasJobSelectionFlags(cmd *cobra.Command) bool {
+	request, _ := selectionRequest(cmd, engine.PlanRequest{})
+	return len(request.Stages)+len(request.JobPatterns)+len(request.JobRegexps)+
+		len(request.ExcludeJobs)+len(request.From)+len(request.Until) != 0
+}
+
 func selectionRequest(cmd *cobra.Command, request engine.PlanRequest) (engine.PlanRequest, error) {
 	for _, item := range []struct {
 		name   string

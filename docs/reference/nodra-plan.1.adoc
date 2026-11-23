@@ -36,7 +36,8 @@ For a dependency diagram, use xref:nodra-graph.1.adoc[NODRA-GRAPH(1)].
 `--merged`::
 Print resolved GitLab YAML, including merged includes, filled inputs,
 inherited job configuration and resolved references. This view does not
-select jobs or require an execution backend. With `--format json`, read
+require an execution backend. Job names, selection flags, and
+`--explain` are incompatible with this mode. With `--format json`, read
 `data.content` and `data.media_type`.
 
 `--explain` _JOB_::

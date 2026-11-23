@@ -206,6 +206,23 @@ func watchRunArgs(cmd *cobra.Command, jobs []string) []string {
 	return append(append(args, "--"), jobs...)
 }
 
+func (app *application) validateWatchOptions(cmd *cobra.Command) error {
+	if app.explicitFlag(cmd, "watch-interval") {
+		return errors.New("--watch-interval requires --watch")
+	}
+	if app.explicitFlag(cmd, "watch-content") && workflowFlagRequested(cmd.Flags().Lookup("watch-content")) {
+		return errors.New("--watch-content requires --watch")
+	}
+	return nil
+}
+
+func validateWatchInterval(interval time.Duration) error {
+	if interval < 100*time.Millisecond {
+		return errors.New("--watch-interval must be at least 100ms")
+	}
+	return nil
+}
+
 func (app *application) watchRun(cmd *cobra.Command, jobs []string) error {
 	effective, err := app.configure(cmd)
 	if err != nil {
@@ -229,10 +246,13 @@ func (app *application) watchRun(cmd *cobra.Command, jobs []string) error {
 			return app.failure(fmt.Errorf("--watch cannot be used with --%s", flag), true)
 		}
 	}
+	if app.explicitFlag(cmd, "failure-shell-wait") {
+		return app.failure(errors.New("--watch cannot be used with --failure-shell-wait"), true)
+	}
 	interval, _ := cmd.Flags().GetDuration("watch-interval")
 	content, _ := cmd.Flags().GetBool("watch-content")
-	if interval < 100*time.Millisecond {
-		return app.failure(errors.New("--watch-interval must be at least 100ms"), true)
+	if err := validateWatchInterval(interval); err != nil {
+		return app.failure(err, true)
 	}
 	ctx := cmd.Context()
 	inside, _ := localContextGit(ctx, s.Workspace, "rev-parse", "--is-inside-work-tree")
@@ -255,6 +275,8 @@ func (app *application) watchRun(cmd *cobra.Command, jobs []string) error {
 	}
 	options := app.options
 	options.watchChanges = nil
+	// The replay arguments include saved preferences. Keep their original source.
+	options.replayedSavedFlags = app.savedFlags
 	for {
 		current, err := settings.Load(app.settingsOptions(cmd))
 		if err != nil {

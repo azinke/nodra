@@ -132,7 +132,7 @@ func (app *application) runsDiffCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			store, err := app.openLogStore(effective.Settings.StorageRoot)
+			store, err := storelocal.Open(effective.Settings.StorageRoot)
 			if err != nil {
 				return app.failure(err, false)
 			}
@@ -205,7 +205,7 @@ func (app *application) runsTrendsCommand() *cobra.Command {
 			if limit < 1 || limit > 1000 {
 				return app.failure(errors.New("--limit must be between 1 and 1000"), true)
 			}
-			store, err := app.openLogStore(effective.Settings.StorageRoot)
+			store, err := storelocal.Open(effective.Settings.StorageRoot)
 			if err != nil {
 				return app.failure(err, false)
 			}

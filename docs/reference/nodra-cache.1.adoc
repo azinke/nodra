@@ -5,7 +5,7 @@
 
 == NAME
 
-nodra-cache - extract, remove, and prune stored workspace caches.
+nodra-cache - extract and remove stored workspace caches.
 
 == SYNOPSIS
 
@@ -13,13 +13,13 @@ nodra-cache - extract, remove, and prune stored workspace caches.
 ----
 nod cache extract KEY --output DIR [OPTIONS]
 nod cache remove KEY [OPTIONS]
-nod cache prune [OPTIONS]
 ----
 
 == DESCRIPTION
 
 Manage cache entries by resolved key. Caches are scoped per workspace path;
 use the same `--workspace` and `--storage-root` as the run that saved the cache.
+Use xref:nodra-storage.1.adoc[`nod storage prune --kind cache`] to clean up caches across workspaces.
 
 == COMMANDS
 
@@ -43,14 +43,6 @@ refused while a run is active for this storage root.
 Text output reports whether the entry was removed, absent, or removal was
 canceled. With `--format json`, `data` contains `key` and `removed`.
 
-=== prune
-
-Alias for `storage prune --kind cache`. Expired records of every kind are
-still removed; the fixed cache kind limits only additional age-based removal.
-Unreferenced content is collected. Unlike `cache remove`, age-based pruning
-can cover caches from every workspace in the storage root.
-See xref:nodra-storage.1.adoc[NODRA-STORAGE(1)] for shared maintenance semantics.
-
 == OPTIONS
 
 === Extraction options (extract only)
@@ -61,12 +53,6 @@ include::partials/extract-options.adoc[]
 
 `--yes`::
 Confirm removal of the cache entry. Required in non-interactive mode.
-
-=== Pruning options (prune only)
-
-include::partials/prune-options.adoc[]
-
-The kind is fixed to `cache`; `cache prune` does not accept `--kind`.
 
 === Global options (all subcommands)
 
@@ -93,13 +79,6 @@ Remove the default cache without prompting:
 [source,sh]
 ----
 nod cache remove default --yes --non-interactive
-----
-
-Preview expired cleanup and caches older than thirty days:
-
-[source,sh]
-----
-nod cache prune --older-than 30d --dry-run
 ----
 
 == SEE ALSO
