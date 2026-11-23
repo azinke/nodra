@@ -13,7 +13,7 @@ import (
 
 func (app *application) shellCommand() *cobra.Command {
 	command := &cobra.Command{
-		Use: "shell ATTEMPT-ID", Aliases: []string{"debug"}, Short: "Open a shell in a running job (Linux only)", Args: cobra.ExactArgs(1),
+		Use: "shell ATTEMPT-ID", Aliases: []string{"debug"}, Short: "Open a shell in a running job", Args: cobra.ExactArgs(1),
 		Example: "  nod shell 1a2b3c4d",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			effective, err := app.configure(cmd)
@@ -28,8 +28,10 @@ func (app *application) shellCommand() *cobra.Command {
 			if err != nil {
 				return app.failure(err, true)
 			}
-			if err := liveattach.ValidateShell(shell); err != nil {
-				return app.failure(fmt.Errorf("--shell: %w", err), true)
+			if cmd.Flags().Changed("shell") {
+				if err := liveattach.ValidateShell(shell); err != nil {
+					return app.failure(fmt.Errorf("--shell: %w", err), true)
+				}
 			}
 			if err := app.attachShell(cmd.Context(), args[0], shell); err != nil {
 				return app.failure(err, errors.Is(err, liveattach.ErrInvalidArgument))
@@ -37,14 +39,31 @@ func (app *application) shellCommand() *cobra.Command {
 			return nil
 		},
 	}
-	command.Flags().String("shell", "/bin/sh", "Absolute shell executable path in the job environment")
+	command.Flags().String("shell", "", "Absolute shell executable path (defaults to the job platform's shell)")
 	return command
 }
 
-func (app *application) attachShell(ctx context.Context, attemptID, shell string) (resultErr error) {
+func (app *application) attachShell(ctx context.Context, attemptID, shell string) error {
+	return app.withShellTerminal(func() error {
+		return liveattach.Attach(ctx, "", attemptID, shell, app.options.Stdin, app.options.Stdout, app.options.Stderr)
+	})
+}
+
+func (app *application) withShellTerminal(attach func() error) (resultErr error) {
 	input, ok := app.options.Stdin.(interface{ Fd() uintptr })
 	if !ok || !ui.IsTerminal(input) || !ui.IsTerminal(app.options.Stdout) {
 		return errors.New("shell requires interactive terminal input and output")
+	}
+	restoreOutput, err := ui.PrepareShellOutput(app.options.Stdout)
+	if err != nil {
+		return fmt.Errorf("configure shell terminal output: %w", err)
+	}
+	if restoreOutput != nil {
+		defer func() {
+			if err := restoreOutput(); err != nil {
+				resultErr = errors.Join(resultErr, fmt.Errorf("restore shell terminal output: %w", err))
+			}
+		}()
 	}
 	fd := int(input.Fd())
 	state, err := term.MakeRaw(fd)
@@ -56,5 +75,5 @@ func (app *application) attachShell(ctx context.Context, attemptID, shell string
 			resultErr = errors.Join(resultErr, fmt.Errorf("restore shell terminal: %w", err))
 		}
 	}()
-	return liveattach.Attach(ctx, "", attemptID, shell, app.options.Stdin, app.options.Stdout, app.options.Stderr)
+	return attach()
 }

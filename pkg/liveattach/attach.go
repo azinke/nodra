@@ -1,7 +1,7 @@
 // Package liveattach provides same-user, process-local live job shell discovery
 // and streaming. Only attempt identities cross the discovery socket; job
 // environments and approved secrets remain in the executing backend's memory.
-// Attachment requires Linux pidfds; other platforms are explicitly rejected.
+// Attachment supports Linux with pidfds, macOS, and Windows with ConPTY.
 package liveattach
 
 import (
@@ -14,11 +14,11 @@ import (
 	"io"
 	"net"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/azinke/nodra/pkg/engine"
@@ -58,7 +58,15 @@ type registration struct {
 	ctx     context.Context
 	cancel  context.CancelFunc
 	wg      sync.WaitGroup
+	sealed  bool
+	active  int
 	err     error
+}
+
+// Registration controls admission and cleanup for an attachable execution.
+type Registration struct {
+	server *Server
+	entry  *registration
 }
 
 // Server owns a private endpoint and live registrations. Create it only for an
@@ -88,11 +96,11 @@ func DefaultDirectory() (string, error) {
 }
 
 func directory(root string) (string, error) {
-	if err := platformError(); err != nil {
-		return "", err
-	}
 	if root == "" {
 		return DefaultDirectory()
+	}
+	if err := platformError(); err != nil {
+		return "", err
 	}
 	return filepath.Abs(root)
 }
@@ -102,24 +110,16 @@ func NewServer(root string) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(root, 0700); err != nil {
-		return nil, fmt.Errorf("create attachment directory: %w", err)
-	}
-	if err := checkPrivate(root, true); err != nil {
+	if err := prepareEndpointDirectory(root); err != nil {
 		return nil, err
 	}
 	var nonce [12]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return nil, err
 	}
-	path := filepath.Join(root, hex.EncodeToString(nonce[:])+".sock")
-	listener, err := net.Listen("unix", path)
+	listener, path, err := listenEndpoint(root, hex.EncodeToString(nonce[:]))
 	if err != nil {
 		return nil, fmt.Errorf("listen for live attachment: %w", err)
-	}
-	if err := os.Chmod(path, 0600); err != nil {
-		listener.Close()
-		return nil, err
 	}
 	server := &Server{listener: listener, path: path, entries: make(map[string]*registration), conns: make(map[net.Conn]bool), errors: make(chan error, 16)}
 	server.wg.Add(1)
@@ -133,6 +133,17 @@ func NewServer(root string) (*Server, error) {
 // cleanup. For OCI it does not terminate detached exec descendants: the owning
 // backend must remove the job container before returning from Execute.
 func (server *Server) Register(ctx context.Context, identity engine.JobIdentity, backend string, handler Handler) (retire func() error, err error) {
+	registration, err := server.RegisterRetainable(ctx, identity, backend, handler)
+	if err != nil {
+		return nil, err
+	}
+	return registration.Retire, nil
+}
+
+// RegisterRetainable publishes an execution whose backend can retain its
+// environment after foreground completion, until all current shells exit.
+// Call Retire on cancellation or Wait on ordinary completion before cleanup.
+func (server *Server) RegisterRetainable(ctx context.Context, identity engine.JobIdentity, backend string, handler Handler) (*Registration, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -156,20 +167,46 @@ func (server *Server) Register(ctx context.Context, identity engine.JobIdentity,
 
 	server.entries[id] = entry
 	server.mu.Unlock()
-	var once sync.Once
-	return func() error {
-		once.Do(func() {
-			server.mu.Lock()
-			delete(server.entries, id)
-			cancel()
-			server.mu.Unlock()
-			entry.wg.Wait()
-			server.mu.Lock()
-			entry.handler = nil
-			server.mu.Unlock()
-		})
-		return entry.err
-	}, nil
+	return &Registration{server: server, entry: entry}, nil
+}
+
+// Seal prevents new attachments without interrupting active shells. Its
+// result reports whether an attachment was active when admission closed.
+func (registration *Registration) Seal() bool {
+	server, entry := registration.server, registration.entry
+	server.mu.Lock()
+	defer server.mu.Unlock()
+	entry.sealed = true
+	return entry.active != 0
+}
+
+// Wait seals the registration and waits for active shells to finish.
+// Cancellation of the registration's parent context still stops shells.
+func (registration *Registration) Wait() error {
+	registration.Seal()
+	server, entry := registration.server, registration.entry
+	entry.wg.Wait()
+	entry.cancel()
+	server.mu.Lock()
+	defer server.mu.Unlock()
+	if server.entries[entry.attempt.AttemptID] == entry {
+		delete(server.entries, entry.attempt.AttemptID)
+	}
+	entry.handler = nil
+	return entry.err
+}
+
+// Retire seals the registration, cancels active shells, and waits for cleanup.
+func (registration *Registration) Retire() error {
+	registration.Cancel()
+	return registration.Wait()
+}
+
+// Cancel seals the registration and cancels active shells. Call Wait before
+// cleaning up resources shared by the job and the shells.
+func (registration *Registration) Cancel() {
+	registration.Seal()
+	registration.entry.cancel()
 }
 
 // Errors reports optional attachment-registration failures without affecting
@@ -194,11 +231,15 @@ func (server *Server) Close() error {
 	for _, entry := range server.entries {
 		entry.cancel()
 	}
+	conns := make([]net.Conn, 0, len(server.conns))
 	for conn := range server.conns {
-		conn.Close()
+		conns = append(conns, conn)
 	}
 	server.mu.Unlock()
 	err := server.listener.Close()
+	for _, conn := range conns {
+		conn.Close()
+	}
 	server.wg.Wait()
 	server.mu.Lock()
 	for _, entry := range server.entries {
@@ -273,7 +314,7 @@ func (server *Server) serve(conn net.Conn) {
 	if req.Operation == "list" {
 		var attempts []Attempt
 		for _, entry := range server.entries {
-			if entry.ctx.Err() == nil {
+			if !entry.sealed && entry.ctx.Err() == nil {
 				attempts = append(attempts, entry.attempt)
 			}
 		}
@@ -297,14 +338,20 @@ func (server *Server) serve(conn net.Conn) {
 		return
 	}
 	entry := server.entries[req.AttemptID]
-	if req.Operation != "attach" || entry == nil || entry.ctx.Err() != nil || !validShell(req.Shell) {
+	if req.Operation != "attach" || entry == nil || entry.sealed || entry.ctx.Err() != nil || ValidateShellForBackend(req.Shell, entry.attempt.Backend) != nil {
 		server.mu.Unlock()
 		writeJSON(conn, response{Error: ErrUnavailable.Error()})
 		return
 	}
 	entry.wg.Add(1)
+	entry.active++
 	server.mu.Unlock()
-	defer entry.wg.Done()
+	defer func() {
+		server.mu.Lock()
+		entry.active--
+		server.mu.Unlock()
+		entry.wg.Done()
+	}()
 	if err := writeJSON(conn, response{}); err != nil {
 		return
 	}
@@ -377,10 +424,13 @@ func (server *Server) serve(conn net.Conn) {
 					cancel()
 					return
 				}
+				// Keep the newest size if the backend is still applying an
+				// earlier change. This reader is the only sender.
 				select {
-				case resizes <- size:
+				case <-resizes:
 				default:
 				}
+				resizes <- size
 				continue
 			}
 			if tag != 0 || eof {
@@ -425,15 +475,25 @@ func (server *Server) serve(conn net.Conn) {
 	stream.write(3, []byte(message))
 }
 
-func validShell(shell string) bool {
-	return filepath.IsAbs(shell) && !strings.ContainsAny(shell, "\x00\r\n")
+// ValidateShell validates an explicit shell path. Unlike Attach, it does not
+// interpret an empty path as the default shell. It accepts both local and OCI
+// paths; Attach validates the path against the selected backend as well.
+func ValidateShell(shell string) error {
+	if strings.ContainsAny(shell, "\x00\r\n") || (!filepath.IsAbs(shell) && !path.IsAbs(shell)) {
+		return fmt.Errorf("%w: shell must be an absolute executable path", ErrInvalidArgument)
+	}
+	return nil
 }
 
-// ValidateShell validates an explicit shell path. Unlike Attach, it does not
-// interpret an empty path as the default shell.
-func ValidateShell(shell string) error {
-	if !validShell(shell) {
-		return fmt.Errorf("%w: shell must be an absolute executable path", ErrInvalidArgument)
+// ValidateShellForBackend validates the path in the job's filesystem, which is
+// distinct from the host's filesystem for OCI jobs.
+func ValidateShellForBackend(shell, backend string) error {
+	isAbs := filepath.IsAbs
+	if backend == "oci" {
+		isAbs = path.IsAbs
+	}
+	if !isAbs(shell) || strings.ContainsAny(shell, "\x00\r\n") {
+		return fmt.Errorf("%w: shell must be an absolute executable path in the %s job", ErrInvalidArgument, backend)
 	}
 	return nil
 }
@@ -475,7 +535,7 @@ func discover(ctx context.Context, root string) ([]foundAttempt, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if !strings.HasSuffix(file.Name(), ".sock") {
+		if !endpointName(file.Name()) {
 			continue
 		}
 		socket := filepath.Join(root, file.Name())
@@ -490,7 +550,7 @@ func discover(ctx context.Context, root string) ([]foundAttempt, error) {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED) {
+			if endpointGone(err) {
 				continue
 			}
 			return nil, fmt.Errorf("connect to live attachment endpoint: %w", err)
@@ -512,7 +572,6 @@ func discover(ctx context.Context, root string) ([]foundAttempt, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	sort.Slice(found, func(i, j int) bool { return found[i].AttemptID < found[j].AttemptID })
 	return found, nil
 }
 
@@ -571,16 +630,18 @@ func List(ctx context.Context, root string) ([]Attempt, error) {
 	for i := range found {
 		attempts[i] = found[i].Attempt
 	}
+	sort.Slice(attempts, func(i, j int) bool { return attempts[i].AttemptID < attempts[j].AttemptID })
 	return attempts, err
 }
 
 // Attach selects a unique hexadecimal attempt-ID prefix across active runs.
 // Invalid arguments and an unmatched prefix wrap ErrInvalidArgument. An
-// unmatched prefix also wraps ErrUnavailable. Empty shell defaults to /bin/sh.
+// unmatched prefix also wraps ErrUnavailable. Empty shell selects the job's
+// platform default (the system cmd.exe for native Windows jobs, /bin/sh otherwise).
 // Backends allocate a controlling PTY and its combined output is sent to stdout.
-// The local backend runs the shell non-interactively with a pipe for
+// The Unix local backend runs the shell non-interactively with a pipe for
 // non-terminal input while retaining the controlling PTY and its output.
-// OCI input remains PTY-backed and may require
+// Windows and OCI input remain terminal-backed and may require
 // an explicit exit command when finite input ends. Interactive callers should
 // enter raw mode and restore their terminal afterward. Cancellation interrupts
 // a network stream; stdin must be a file, in-memory reader, or ContextReader.
@@ -592,11 +653,10 @@ func Attach(ctx context.Context, root, attemptPrefix, shell string, stdin io.Rea
 	if _, err := hex.DecodeString(attemptPrefix + strings.Repeat("0", len(attemptPrefix)%2)); err != nil {
 		return fmt.Errorf("%w: attempt ID prefix must be hexadecimal", ErrInvalidArgument)
 	}
-	if shell == "" {
-		shell = "/bin/sh"
-	}
-	if err := ValidateShell(shell); err != nil {
-		return err
+	if shell != "" {
+		if err := ValidateShell(shell); err != nil {
+			return err
+		}
 	}
 	if err := validateInput(stdin); err != nil {
 		return err
@@ -610,8 +670,9 @@ func Attach(ctx context.Context, root, attemptPrefix, shell string, stdin io.Rea
 		return err
 	}
 	var selected *foundAttempt
+	attemptPrefix = strings.ToLower(attemptPrefix)
 	for i := range found {
-		if strings.HasPrefix(found[i].AttemptID, strings.ToLower(attemptPrefix)) {
+		if strings.HasPrefix(found[i].AttemptID, attemptPrefix) {
 			if selected != nil {
 				return fmt.Errorf("%w: attempt ID prefix is ambiguous", ErrInvalidArgument)
 			}
@@ -620,6 +681,41 @@ func Attach(ctx context.Context, root, attemptPrefix, shell string, stdin io.Rea
 	}
 	if selected == nil {
 		return fmt.Errorf("%w: %w", ErrInvalidArgument, ErrUnavailable)
+	}
+	return attachAttempt(ctx, *selected, shell, stdin, stdout, stderr)
+}
+
+// AttachIdentity attaches to an exact attempt published by this server. A
+// run's viewer already knows its server and does not need global discovery.
+func (server *Server) AttachIdentity(ctx context.Context, identity engine.JobIdentity, shell string, stdin io.Reader, stdout, stderr io.Writer) error {
+	if err := validateInput(stdin); err != nil {
+		return err
+	}
+	ctx = context.WithValue(ctx, inputTerminalKey{}, inputIsTerminal(stdin))
+	server.mu.Lock()
+	entry := server.entries[identity.AttemptID()]
+	if server.closed || entry == nil || entry.sealed || entry.ctx.Err() != nil {
+		server.mu.Unlock()
+		return ErrUnavailable
+	}
+	attempt := foundAttempt{Attempt: entry.attempt, socket: server.path}
+	server.mu.Unlock()
+	return attachAttempt(ctx, attempt, shell, stdin, stdout, stderr)
+}
+
+func attachAttempt(ctx context.Context, selected foundAttempt, shell string, stdin io.Reader, stdout, stderr io.Writer) error {
+	if shell == "" {
+		shell = "/bin/sh"
+		if selected.Backend != "oci" {
+			var err error
+			shell, err = defaultLocalShell()
+			if err != nil {
+				return err
+			}
+		}
+	}
+	if err := ValidateShellForBackend(shell, selected.Backend); err != nil {
+		return err
 	}
 	conn, err := dial(ctx, selected.socket)
 	if err != nil {
@@ -632,7 +728,8 @@ func Attach(ctx context.Context, root, attemptPrefix, shell string, stdin io.Rea
 	stopCancel := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stopCancel()
 	conn.SetDeadline(time.Now().Add(5 * time.Second))
-	if err := writeJSON(conn, request{Operation: "attach", AttemptID: selected.AttemptID, Shell: shell, Size: inputSize(stdin), NonTerminalInput: !terminalInput}); err != nil {
+	terminalInput, _ := ctx.Value(inputTerminalKey{}).(bool)
+	if err := writeJSON(conn, request{Operation: "attach", AttemptID: selected.AttemptID, Shell: shell, Size: inputSize(stdin, stdout), NonTerminalInput: !terminalInput}); err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -662,7 +759,7 @@ func Attach(ctx context.Context, root, attemptPrefix, shell string, stdin io.Rea
 		stderr = io.Discard
 	}
 	stream := &streamWriter{conn: conn}
-	stopResize := watchResize(stdin, func(size Size) {
+	stopResize := watchResize(stdin, stdout, func(size Size) {
 		data, _ := json.Marshal(size)
 		stream.write(5, data)
 	})
@@ -714,18 +811,6 @@ func Attach(ctx context.Context, root, attemptPrefix, shell string, stdin io.Rea
 // AttachIdentity selects the exact attempt reported by a viewer.
 func AttachIdentity(ctx context.Context, root string, identity engine.JobIdentity, shell string, stdin io.Reader, stdout, stderr io.Writer) error {
 	return Attach(ctx, root, identity.AttemptID(), shell, stdin, stdout, stderr)
-}
-
-func dial(ctx context.Context, path string) (net.Conn, error) {
-	conn, err := (&net.Dialer{Timeout: time.Second}).DialContext(ctx, "unix", path)
-	if err != nil {
-		return nil, err
-	}
-	if err := sameUser(conn); err != nil {
-		conn.Close()
-		return nil, err
-	}
-	return conn, nil
 }
 
 func writeJSON(writer io.Writer, value any) error {

@@ -3,6 +3,7 @@
 package local
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -49,6 +50,20 @@ func TestWindowsLocalHelper(t *testing.T) {
 	case "sleep":
 		_, _ = fmt.Fprintln(os.Stdout, "ready")
 		time.Sleep(30 * time.Second)
+	case "attach-read":
+		var mode uint32
+		cwd, cwdErr := os.Stat(".")
+		want, wantErr := os.Stat(args[1])
+		if cwdErr != nil || wantErr != nil || !os.SameFile(cwd, want) ||
+			windows.GetConsoleMode(windows.Handle(os.Stdin.Fd()), &mode) != nil ||
+			windows.GetConsoleMode(windows.Handle(os.Stdout.Fd()), &mode) != nil {
+			os.Exit(5)
+		}
+		line, err := bufio.NewReader(os.Stdin).ReadString('\n')
+		if err != nil {
+			os.Exit(6)
+		}
+		_, _ = fmt.Fprintf(os.Stdout, "PTY:%s:%s\n", os.Getenv("NODRA_PTY"), strings.TrimSpace(line))
 	case "tree":
 		exe, _ := os.Executable()
 		childArgs := []string{exe, "-test.run=^TestWindowsLocalHelper$", "--", "--local-windows-helper", "mark", args[1]}
@@ -63,9 +78,15 @@ func TestWindowsLocalHelper(t *testing.T) {
 			_, _ = fmt.Fprintln(os.Stderr, err)
 			os.Exit(2)
 		}
-		_, _ = fmt.Fprintln(os.Stdout, os.Getpid(), child.Pid)
+		pid := child.Pid
+		_, _ = fmt.Fprintln(os.Stdout, os.Getpid(), pid)
 		_ = child.Release()
-		if len(args) > 2 && args[2] == "wait" {
+		if len(args) > 4 {
+			if err := os.WriteFile(args[4], fmt.Appendf(nil, "%d\n", pid), 0600); err != nil {
+				os.Exit(7)
+			}
+			time.Sleep(30 * time.Second)
+		} else if len(args) > 2 && args[2] == "wait" {
 			time.Sleep(300 * time.Millisecond)
 		}
 	case "mark":
@@ -97,6 +118,64 @@ func windowsHelperCommand(t *testing.T, mode string, args ...string) workflow.Co
 		t.Fatal(err)
 	}
 	return workflow.Command{Path: exe, Args: append([]string{"-test.run=^TestWindowsLocalHelper$", "--", "--local-windows-helper", mode}, args...)}
+}
+
+func TestWindowsConPTYConnectsTerminalAndTransfersInput(t *testing.T) {
+	workspace := t.TempDir()
+	probe := windowsHelperCommand(t, "attach-read", workspace)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var output bytes.Buffer
+	err := RunAttachedCommand(ctx, probe.Path, probe.Args, workspace, []string{"NODRA_PTY=approved"}, strings.NewReader("line\r"), &output, nil)
+	if err != nil || ctx.Err() != nil || !strings.Contains(output.String(), "PTY:approved:line") {
+		t.Fatalf("ConPTY returned %v (context %v), output %q", err, ctx.Err(), output.String())
+	}
+}
+
+func TestWindowsConPTYCancellationStopsShellTree(t *testing.T) {
+	workspace := t.TempDir()
+	pidPath := filepath.Join(workspace, "child.pid")
+	probe := windowsHelperCommand(t, "tree", filepath.Join(workspace, "child-survived"), "wait", filepath.Join(workspace, "release"), pidPath)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- RunAttachedCommand(ctx, probe.Path, probe.Args, workspace, nil, nil, io.Discard, nil)
+	}()
+	var child windows.Handle
+	for child == 0 {
+		data, err := os.ReadFile(pidPath)
+		if err == nil {
+			pid, err := strconv.ParseUint(strings.TrimSpace(string(data)), 10, 32)
+			if err == nil && pid > 0 {
+				child, err = windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(pid))
+				if err != nil {
+					t.Fatal(err)
+				}
+				break
+			}
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("ConPTY closed before its descendant was pinned: %v", err)
+		case <-ctx.Done():
+			t.Fatal("ConPTY child was not started")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	defer windows.CloseHandle(child)
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("ConPTY cleanup: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("ConPTY did not shut down on cancellation")
+	}
+	if status, err := windows.WaitForSingleObject(child, 0); err != nil || status != windows.WAIT_OBJECT_0 {
+		t.Fatalf("shell descendant remained alive: wait status %d, error %v", status, err)
+	}
 }
 
 func windowsTestDir(t *testing.T) string {

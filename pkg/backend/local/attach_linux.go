@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -40,25 +41,32 @@ func openTerminal() (*os.File, *os.File, error) {
 	return master, slave, err
 }
 
-// terminalControl runs an ioctl without File.Fd, which would switch the master
-// to blocking mode so that Close could no longer interrupt a pending read.
-func terminalControl(file *os.File, control func(fd int) error) error {
-	conn, err := file.SyscallConn()
-	if err != nil {
-		return err
+func terminateAttached(sid int, _ *os.File, _ bool) error {
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		pids, err := sessionMembers(sid)
+		if err != nil {
+			return err
+		}
+		if len(pids) == 0 {
+			return nil
+		}
+		for _, pid := range pids {
+			if err := killSessionMember(pid, sid); err != nil && !errors.Is(err, unix.ESRCH) {
+				return err
+			}
+		}
+		if time.Now().After(deadline) {
+			return errors.New("attached shell session cleanup timed out")
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
-	var controlErr error
-	if err := conn.Control(func(fd uintptr) { controlErr = control(int(fd)) }); err != nil {
-		return err
-	}
-	return controlErr
 }
 
-func observeAttached(command *exec.Cmd) (<-chan struct{}, func(), error) {
-	done := make(chan struct{})
+func observeAttached(command *exec.Cmd) (<-chan error, func(), error) {
+	done := make(chan error, 1)
 	go func() {
-		waitLeaderExit(command)
-		close(done)
+		done <- waitLeaderExit(command).pinErr
 	}()
 	return done, func() {}, nil
 }

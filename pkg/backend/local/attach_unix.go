@@ -1,4 +1,4 @@
-//go:build linux
+//go:build linux || darwin
 
 package local
 
@@ -18,7 +18,7 @@ import (
 )
 
 // RunAttachedCommand runs an interactive command in a new controlling terminal
-// and session. All terminal job-control groups are killed before it returns.
+// and session. A cleanup error reports when the session could not be stopped.
 // Environment values are passed only through exec's environment, never argv.
 // Stdin is written to the terminal; its EOF is signalled with a single EOT.
 func RunAttachedCommand(ctx context.Context, path string, args []string, dir string, environment []string, stdin io.Reader, stdout, stderr io.Writer) error {
@@ -35,12 +35,18 @@ func runAttachedCommand(ctx context.Context, path string, args []string, dir str
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if stdout == nil {
+		stdout = io.Discard
+	}
 	master, slave, err := openTerminal()
 	if err != nil {
 		return fmt.Errorf("open shell terminal: %w", err)
 	}
 	defer master.Close()
 	defer slave.Close()
+	if err := master.SetDeadline(time.Time{}); err != nil {
+		return fmt.Errorf("register shell terminal for cancellable I/O: %w", err)
+	}
 	size, resizes := liveattach.TerminalSize(ctx)
 	terminalControl(master, func(fd int) error {
 		return unix.IoctlSetWinsize(fd, unix.TIOCSWINSZ, &unix.Winsize{Row: size.Rows, Col: size.Columns})
@@ -90,7 +96,7 @@ func runAttachedCommand(ctx context.Context, path string, args []string, dir str
 	}
 	exited, release, err := observeAttached(command)
 	if err != nil {
-		cleanupErr := terminateSession(command.Process.Pid)
+		cleanupErr := terminateAttached(command.Process.Pid, master, false)
 		command.Process.Kill()
 		command.Wait()
 		if cleanupErr != nil {
@@ -98,7 +104,6 @@ func runAttachedCommand(ctx context.Context, path string, args []string, dir str
 		}
 		return err
 	}
-	defer release()
 	copyDone := make(chan error, 1)
 	go func() {
 		_, err := io.Copy(stdout, terminalReader{master})
@@ -122,11 +127,12 @@ func runAttachedCommand(ctx context.Context, path string, args []string, dir str
 		master.Write([]byte{4})
 	}()
 	var copyErr error
+	var observeErr error
 	leaderExited := false
 	select {
 	case <-ctx.Done():
-	case <-exited:
-		leaderExited = true
+	case observeErr = <-exited:
+		leaderExited = observeErr == nil
 	case copyErr = <-copyDone:
 		// A failed client output also ends the shell.
 		copyDone = nil
@@ -136,13 +142,14 @@ func runAttachedCommand(ctx context.Context, path string, args []string, dir str
 			// own status, even a self-inflicted SIGKILL, is not mistaken for
 			// cleanup's. Terminal sessions end with their terminal.
 			select {
-			case <-exited:
-				leaderExited = true
+			case observeErr = <-exited:
+				leaderExited = observeErr == nil
 			case <-ctx.Done():
 			}
 		}
 	}
-	cleanupErr := terminateSession(command.Process.Pid)
+	release()
+	cleanupErr := terminateAttached(command.Process.Pid, master, leaderExited)
 	if cleanupErr != nil {
 		command.Process.Kill()
 	}
@@ -150,9 +157,8 @@ func runAttachedCommand(ctx context.Context, path string, args []string, dir str
 	if input != nil {
 		input.Close()
 	}
-	// Cleanup closed the session's terminal references; drain the output
-	// they left before closing the master. Only a reference outside the
-	// session (e.g. setsid) or a stuck client writer reaches the bound.
+	// Drain any remaining output before closing the master. A surviving
+	// terminal reference or a stuck client writer can reach the bound.
 	if copyDone != nil {
 		select {
 		case copyErr = <-copyDone:
@@ -179,7 +185,7 @@ func runAttachedCommand(ctx context.Context, path string, args []string, dir str
 	if cleanupErr != nil {
 		cleanupErr = liveattach.ErrShellCleanup
 	}
-	return errors.Join(cleanupErr, waitErr, copyErr)
+	return errors.Join(cleanupErr, waitErr, observeErr, copyErr)
 }
 
 var outputDrainTimeout = 5 * time.Second
@@ -197,24 +203,16 @@ func (reader terminalReader) Read(data []byte) (int, error) {
 	return n, err
 }
 
-func terminateSession(sid int) error {
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		pids, err := sessionMembers(sid)
-		if err != nil {
-			return err
-		}
-		if len(pids) == 0 {
-			return nil
-		}
-		for _, pid := range pids {
-			if err := killSessionMember(pid, sid); err != nil && !errors.Is(err, unix.ESRCH) {
-				return err
-			}
-		}
-		if time.Now().After(deadline) {
-			return errors.New("attached shell session cleanup timed out")
-		}
-		time.Sleep(5 * time.Millisecond)
+// terminalControl runs an ioctl without File.Fd, which would switch the master
+// to blocking mode so that Close could no longer interrupt a pending read.
+func terminalControl(file *os.File, control func(fd int) error) error {
+	conn, err := file.SyscallConn()
+	if err != nil {
+		return err
 	}
+	var controlErr error
+	if err := conn.Control(func(fd uintptr) { controlErr = control(int(fd)) }); err != nil {
+		return err
+	}
+	return controlErr
 }

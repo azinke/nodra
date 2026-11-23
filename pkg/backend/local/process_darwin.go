@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/azinke/nodra/pkg/engine"
+	"github.com/azinke/nodra/pkg/liveattach"
 )
 
 // The leader is never reaped while this hook can still signal its group.
@@ -27,12 +28,18 @@ type darwinProcessRun struct {
 }
 
 func runProcess(ctx context.Context, path string, args []string, dir string, environment []string, output engine.JobOutput, grace time.Duration) (int, bool, error) {
+	exitCode, interrupted, _, err := runProcessAttached(ctx, path, args, dir, environment, output, grace, nil, false, 0)
+	return exitCode, interrupted, err
+}
+
+func runProcessAttached(ctx context.Context, path string, args []string, dir string, environment []string, output engine.JobOutput, grace time.Duration,
+	onStart func() *liveattach.Registration, keepAttachedShell bool, failureShellWait time.Duration) (int, bool, bool, error) {
 	if ctx.Err() != nil {
-		return 0, true, nil
+		return 0, true, false, nil
 	}
 	pipes, err := newOutputPipes(output)
 	if err != nil {
-		return 0, false, fmt.Errorf("create output pipes: %w", err)
+		return 0, false, false, fmt.Errorf("create output pipes: %w", err)
 	}
 	command := exec.Command(path, args...)
 	command.Dir = dir
@@ -44,16 +51,21 @@ func runProcess(ctx context.Context, path string, args []string, dir string, env
 	pipes.closeWriters()
 	if startErr != nil {
 		pipes.closeReaders()
-		return 0, false, fmt.Errorf("start %q: %w", path, startErr)
+		return 0, false, false, fmt.Errorf("start %q: %w", path, startErr)
 	}
 	bound := cleanupBound(grace)
 	pipes.startCopying(bound)
 	watch, observeErr := newDarwinLeaderWatch(command.Process.Pid)
 	defer watch.close()
 	run := &darwinProcessRun{command: command, pgid: command.Process.Pid, watch: watch, observeErr: observeErr}
+	var attachment *liveattach.Registration
+	if onStart != nil && observeErr == nil {
+		attachment = onStart()
+	}
 	ticker := time.NewTicker(5 * time.Millisecond)
 	defer ticker.Stop()
 	interrupted := false
+	finished := false
 wait:
 	for {
 		exited, err := watch.poll()
@@ -61,6 +73,7 @@ wait:
 			run.observeErr = errors.Join(run.observeErr, err)
 		}
 		if exited || run.observeErr != nil {
+			finished = exited && run.observeErr == nil
 			break
 		}
 		select {
@@ -72,12 +85,16 @@ wait:
 		case <-ticker.C:
 		}
 	}
+	ticker.Stop()
+	shells := beginProcessAttachmentCleanup(attachment, keepAttachedShell && finished)
 	cleanupErr := run.terminateGroup(grace, bound)
 	drainErr := pipes.drain(bound)
 	// No more group signals are allowed after this point: Wait releases the
 	// retained PID, and the group ID may immediately be recycled.
 	exitCode, reapErr := run.reap(bound)
-	return exitCode, interrupted, errors.Join(run.observeErr, cleanupErr, drainErr, reapErr)
+	infraErr := errors.Join(run.observeErr, cleanupErr, drainErr, reapErr)
+	shellInterrupted, infraErr := shells.finish(ctx, exitCode, failureShellWait, output.Stderr, infraErr)
+	return exitCode, interrupted || shellInterrupted, shells.retained, infraErr
 }
 
 func (run *darwinProcessRun) drained() bool {

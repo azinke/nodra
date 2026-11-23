@@ -3,12 +3,54 @@
 package liveattach
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
 	"os"
+	"path/filepath"
+	"strings"
 	"syscall"
+	"time"
 )
+
+func prepareEndpointDirectory(root string) error {
+	if err := os.MkdirAll(root, 0700); err != nil {
+		return fmt.Errorf("create attachment directory: %w", err)
+	}
+	return checkPrivate(root, true)
+}
+
+func listenEndpoint(root, nonce string) (net.Listener, string, error) {
+	path := filepath.Join(root, nonce+".sock")
+	listener, err := net.Listen("unix", path)
+	if err != nil {
+		return nil, "", err
+	}
+	if err := os.Chmod(path, 0600); err != nil {
+		listener.Close()
+		return nil, "", err
+	}
+	return listener, path, nil
+}
+
+func endpointName(name string) bool { return strings.HasSuffix(name, ".sock") }
+
+func endpointGone(err error) bool {
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED)
+}
+
+func dial(ctx context.Context, path string) (net.Conn, error) {
+	conn, err := (&net.Dialer{Timeout: time.Second}).DialContext(ctx, "unix", path)
+	if err != nil {
+		return nil, err
+	}
+	if err := sameUser(conn); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	return conn, nil
+}
 
 func checkPrivate(path string, dir bool) error {
 	info, err := os.Lstat(path)

@@ -90,14 +90,15 @@ This viewer requires supported terminal input/output and is disabled by
 `--non-interactive`, `--quiet`, `--verbose`, and JSON output. Runs still exit
 normally on failure; use `nod log show ID` to browse afterward.
 
-On Linux, `F3` opens a shell for the selected running job attempt,
+On Linux, macOS, and Windows, `F3` opens a shell for the selected running job attempt,
 including jobs in child runs. Select a job rather than a stage header or
 trigger; completed and pending jobs cannot be attached. In ungrouped views,
 arrow keys, Page Up/Down, and Home/End select jobs. The viewer pauses while
 the shell owns the terminal and resumes when it exits. Shell errors are
-displayed without stopping the run. The shell ends when the job finishes or
-is canceled. F3 uses `/bin/sh` by default; use `--attach-shell` to select
-another absolute shell path in the job environment. See
+displayed without stopping the run. By default the run waits for attached
+shells to exit after the current command finishes. Cancellation still closes
+the shell. F3 uses the native shell for the job. Use `--attach-shell` to
+select another absolute shell path in the job environment. See
 xref:nodra-shell.1.adoc[NODRA-SHELL(1)] for the separate
 command and secret-handling considerations.
 
@@ -151,9 +152,20 @@ Stream all sanitized job output continuously instead of showing an animated,
 bounded output tail.
 
 `--attach-shell` _PATH_::
-Use an absolute shell executable path for the F3 job shell. Defaults to
-`/bin/sh`; this does not change the job's script shell. The path is checked
-when F3 starts the shell in the job environment.
+Use an absolute shell executable path for the F3 job shell. The default is
+the system `cmd.exe` for native Windows jobs and `/bin/sh` for other jobs.
+This does not change the job's script shell. The path is checked when F3
+starts the shell in the job environment.
+
+`--keep-attached-shell=false`::
+Close attached shells when the current command finishes. The default is to
+keep shells opened with `nod shell` or F3 in the job
+environment after the command exits. Cleanup and later steps wait until all
+open shells exit or disconnect. Cancellation and job or step deadlines still
+end the session. `--shell-on-failure` also bounds the wait after a failure.
+OCI retention uses the POSIX shell the job already runs. An OCI command with
+a non-shell entrypoint keeps its ordinary attachment lifetime. To use a
+POSIX wrapper in that image, pass `--keep-attached-shell --attach-shell PATH`.
 
 `--shell-on-failure`::
 Open a shell after a nonzero command exit in the interactive run viewer.
@@ -162,9 +174,9 @@ With redirected or streaming output, the attempt pauses and prints the
 Closing a successful debug session resumes
 failure handling with the original exit code. The pause keeps the attempt's
 workspace, variables and file-backed secret grants available. OCI uses the
-same running container and services, with the configured `--attach-shell`
-as a POSIX wrapper for the original command. OCI images need that executable.
-This option applies on Linux with text output and interaction enabled.
+same running container and services. It wraps the original command with
+`/bin/sh` or the POSIX executable selected by `--attach-shell`. OCI images
+need that executable. This option requires text output and interaction enabled.
 
 `--failure-shell-wait` _DURATION_::
 Maximum pause after a failure (default `5m`, maximum `1h`). The job or step deadline can end the pause sooner. Infrastructure failures,

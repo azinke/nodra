@@ -53,11 +53,12 @@ type application struct {
 	forcedFormat  bool
 	cancel        context.CancelFunc
 	// securityOptions are the --security-opt values of the current command.
-	securityOptions  []string
-	attach           *liveattach.Server
-	notify           string
-	failureShell     string
-	failureShellWait time.Duration
+	securityOptions   []string
+	attach            *liveattach.Server
+	notify            string
+	failureShell      string
+	failureShellWait  time.Duration
+	keepAttachedShell bool
 }
 
 // Execute owns parsing and reporting, returning a process-independent exit code.
@@ -239,8 +240,9 @@ func (app *application) commands() *cobra.Command {
 		}
 		if operation == "run" {
 			cmd.Flags().BoolP("verbose", "v", false, "Stream all job output permanently instead of animating a bounded tail")
-			cmd.Flags().String("attach-shell", "/bin/sh", "Absolute shell executable path for the F3 job shell")
+			cmd.Flags().String("attach-shell", "", "Absolute executable path for the F3 job shell (defaults to the job platform's shell)")
 			cmd.Flags().Bool("shell-on-failure", false, "Pause a failing command while its job environment is available for a shell")
+			cmd.Flags().Bool("keep-attached-shell", true, "Keep the job environment available until open job shells exit")
 			cmd.Flags().Duration("failure-shell-wait", 5*time.Minute, "Maximum pause for --shell-on-failure")
 			cmd.Flags().Int("concurrency", 0, "Maximum parallel jobs; 0 uses GOMAXPROCS")
 			cmd.Flags().StringArray("approve", nil, "Explicitly approve manual jobs (repeatable)")
@@ -474,6 +476,8 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 		return app.failure(errors.New("--notify expects bell or desktop"), true)
 	}
 	attachShell := ""
+	keepShellExplicit := false
+	attachPlatform := runtime.GOOS == "linux" || runtime.GOOS == "darwin" || runtime.GOOS == "windows"
 	if operation == "run" {
 		attachShell, err = cmd.Flags().GetString("attach-shell")
 		if err != nil {
@@ -485,15 +489,23 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 			}
 		}
 		hold, _ := cmd.Flags().GetBool("shell-on-failure")
+		app.keepAttachedShell, _ = cmd.Flags().GetBool("keep-attached-shell")
+		keepShellExplicit = app.keepAttachedShell && cmd.Flags().Changed("keep-attached-shell")
+		if keepShellExplicit && liveattach.ValidateShellForBackend(attachShell, "oci") == nil {
+			app.failureShell = attachShell
+		}
 		if cmd.Flags().Changed("failure-shell-wait") && !hold {
 			return app.failure(errors.New("--failure-shell-wait requires --shell-on-failure"), true)
 		}
 		if hold {
 			wait, _ := cmd.Flags().GetDuration("failure-shell-wait")
-			if runtime.GOOS != "linux" || s.NonInteractive || s.Format != "text" || wait <= 0 || wait > time.Hour {
-				return app.failure(errors.New("--shell-on-failure requires Linux, interactive text mode and a positive wait up to one hour"), true)
+			if !attachPlatform || s.NonInteractive || s.Format != "text" || wait <= 0 || wait > time.Hour {
+				return app.failure(errors.New("--shell-on-failure requires an attachment-capable platform, interactive text mode and a positive wait up to one hour"), true)
 			}
-			app.failureShell, app.failureShellWait = attachShell, wait
+			app.failureShellWait = wait
+			if liveattach.ValidateShellForBackend(attachShell, "oci") == nil {
+				app.failureShell = attachShell
+			}
 		}
 	}
 	if flag := cmd.Flags().Lookup("security-opt"); flag != nil {
@@ -665,9 +677,12 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 		app.outcome.ExitCode = 2
 		return nil
 	}
-	if operation == "run" && runtime.GOOS == "linux" {
+	if operation == "run" && (attachPlatform || keepShellExplicit) {
 		app.attach, err = liveattach.NewServer("")
 		if err != nil {
+			if keepShellExplicit {
+				return app.failure(fmt.Errorf("initialize --keep-attached-shell: %w", err), false)
+			}
 			if app.failureShellWait > 0 {
 				return app.failure(fmt.Errorf("initialize failure shell: %w", err), false)
 			}
@@ -682,7 +697,9 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 				}
 			}()
 			app.reporter.SetShellHandler(func(ctx context.Context, identity engine.JobIdentity) error {
-				return app.attachShell(ctx, identity.AttemptID(), attachShell)
+				return app.withShellTerminal(func() error {
+					return app.attach.AttachIdentity(ctx, identity, attachShell, app.options.Stdin, app.options.Stdout, app.options.Stderr)
+				})
 			})
 		}
 	}
@@ -1021,7 +1038,7 @@ func (app *application) executionBackend(s settings.Settings, environment map[st
 	baseEnv := app.executionEnvironment(s, environment)
 	localBackend, err := local.New(local.Options{
 		Workspace: s.Workspace, GracePeriod: s.GracePeriod, Environment: baseEnv, Isolated: s.Isolation != "shared",
-		RejectImages: s.Frontend == "json", Attach: app.attach, FailureShellWait: app.failureShellWait, OnFailureShell: app.openFailureShell,
+		RejectImages: s.Frontend == "json", Attach: app.attach, KeepAttachedShell: app.keepAttachedShell, FailureShellWait: app.failureShellWait, OnFailureShell: app.openFailureShell,
 	})
 	if err != nil {
 		return nil, err
@@ -1031,7 +1048,7 @@ func (app *application) executionBackend(s settings.Settings, environment map[st
 	}
 	return ocibackend.New(localBackend, ocibackend.Options{
 		Workspace: s.Workspace, Environment: baseEnv, Offline: s.Offline, SecurityOptions: app.securityOptions,
-		Attach: app.attach, FailureShell: app.failureShell, FailureShellWait: app.failureShellWait, OnFailureShell: app.openFailureShell,
+		Attach: app.attach, KeepAttachedShell: app.keepAttachedShell, FailureShell: app.failureShell, FailureShellWait: app.failureShellWait, OnFailureShell: app.openFailureShell,
 	})
 }
 

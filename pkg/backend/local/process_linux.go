@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/azinke/nodra/pkg/engine"
+	"github.com/azinke/nodra/pkg/liveattach"
 )
 
 // leaderExit reports that the group leader exited. When reaped is false the
@@ -40,16 +41,18 @@ type processRun struct {
 }
 
 func runProcess(ctx context.Context, path string, args []string, dir string, environment []string, output engine.JobOutput, grace time.Duration) (int, bool, error) {
-	return runProcessAttached(ctx, path, args, dir, environment, output, grace, nil)
+	exitCode, interrupted, _, err := runProcessAttached(ctx, path, args, dir, environment, output, grace, nil, false, 0)
+	return exitCode, interrupted, err
 }
 
-func runProcessAttached(ctx context.Context, path string, args []string, dir string, environment []string, output engine.JobOutput, grace time.Duration, onStart func() (func() error, error)) (int, bool, error) {
+func runProcessAttached(ctx context.Context, path string, args []string, dir string, environment []string, output engine.JobOutput, grace time.Duration,
+	onStart func() *liveattach.Registration, keepAttachedShell bool, failureShellWait time.Duration) (exitCode int, interrupted, retainedShell bool, err error) {
 	if ctx.Err() != nil {
-		return 0, true, nil
+		return 0, true, false, nil
 	}
 	pipes, err := newOutputPipes(output)
 	if err != nil {
-		return 0, false, fmt.Errorf("create output pipes: %w", err)
+		return 0, false, false, fmt.Errorf("create output pipes: %w", err)
 	}
 	command := exec.Command(path, args...)
 	command.Dir = dir
@@ -64,39 +67,28 @@ func runProcessAttached(ctx context.Context, path string, args []string, dir str
 	pipes.closeWriters()
 	if startErr != nil {
 		pipes.closeReaders()
-		return 0, false, fmt.Errorf("start %q: %w", path, startErr)
+		return 0, false, false, fmt.Errorf("start %q: %w", path, startErr)
 	}
 	pipes.startCopying(cleanupBound(grace))
 
 	bound := cleanupBound(grace)
 	run := &processRun{command: command, pgid: command.Process.Pid, exited: make(chan leaderExit, 1)}
 	go func() { run.exited <- waitLeaderExit(command) }()
-	retire := func() error { return nil }
-	var attachErr error
+	var attachment *liveattach.Registration
 	if onStart != nil {
-		retire, attachErr = onStart()
-		if retire == nil {
-			retire = func() error { return nil }
-		}
+		attachment = onStart()
 	}
 
-	interrupted := false
-	// Attachment is an optional observation facility. An unavailable server
-	// must not terminate an otherwise healthy foreground command.
-	if attachErr != nil {
-		retire = func() error { return nil }
-	}
+	finished := false
 	select {
 	case state := <-run.exited:
 		run.leaderDone, run.leaderState = true, state
+		finished = state.pinErr == nil
 	case <-ctx.Done():
 		interrupted = true
 	case <-pipes.failed:
 	}
-	retireErr := retire()
-	if retireErr != nil {
-		retireErr = errors.Join(engine.ErrWorkspaceBusy, retireErr)
-	}
+	shells := beginProcessAttachmentCleanup(attachment, keepAttachedShell && finished)
 
 	// Attempt-owned processes must not outlive the attempt, whether it ended
 	// normally, through cancellation or timeout, or through an output failure.
@@ -105,18 +97,17 @@ func runProcessAttached(ctx context.Context, path string, args []string, dir str
 	reapErr := run.reap(bound)
 	// Copy failures, including the one that ended the wait above, are
 	// reported by drain.
-	infraErr := errors.Join(retireErr, run.leaderState.pinErr, cleanupErr, reapErr, drainErr)
-
-	if interrupted {
-		return 0, true, infraErr
-	}
-	exitCode := 0
+	infraErr := errors.Join(run.leaderState.pinErr, cleanupErr, reapErr, drainErr)
 	if reapErr == nil {
 		var waitErr error
 		exitCode, waitErr = exitCodeFromWait(run.leaderState.err)
 		infraErr = errors.Join(infraErr, waitErr)
 	}
-	return exitCode, false, infraErr
+	shellInterrupted, infraErr := shells.finish(ctx, exitCode, failureShellWait, output.Stderr, infraErr)
+	if interrupted || shellInterrupted {
+		return 0, true, shells.retained, infraErr
+	}
+	return exitCode, false, shells.retained, infraErr
 }
 
 func (run *processRun) terminateGroup(grace, bound time.Duration) error {

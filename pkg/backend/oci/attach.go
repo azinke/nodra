@@ -3,6 +3,7 @@ package oci
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os/exec"
 	"strings"
@@ -40,7 +41,9 @@ func attachShell(ctx context.Context, runtimePath string, runtimeEnvironment []s
 	}
 	// Container exit can close the exec's PTY before the foreground runtime
 	// client reports completion and retires this registration.
-	inspect := exec.CommandContext(ctx, runtimePath, "inspect", "--format", "{{.State.Running}}", container)
+	inspectCtx, cancelInspect := context.WithTimeout(ctx, time.Second)
+	defer cancelInspect()
+	inspect := exec.CommandContext(inspectCtx, runtimePath, "inspect", "--format", "{{.State.Running}}", container)
 	inspect.Env = runtimeEnvironment
 	inspect.WaitDelay = cleanupGracePeriod
 	status, inspectErr := inspect.CombinedOutput()
@@ -52,7 +55,7 @@ func attachShell(ctx context.Context, runtimePath string, runtimeEnvironment []s
 	return nil
 }
 
-func (backend *Backend) runAttachable(ctx context.Context, command *exec.Cmd, runtimePath string, runtimeEnvironment []string, name, directory string, identity engine.JobIdentity, shellAttached *atomic.Bool, debug *failureShell, output io.Writer) error {
+func (backend *Backend) runAttachable(ctx context.Context, command *exec.Cmd, runtimePath string, runtimeEnvironment []string, name, directory string, identity engine.JobIdentity, shellAttached *atomic.Bool, debug *failureShell, output io.Writer) (resultErr error) {
 	if backend.attach == nil {
 		return command.Run()
 	}
@@ -61,75 +64,161 @@ func (backend *Backend) runAttachable(ctx context.Context, command *exec.Cmd, ru
 	}
 	done := make(chan error, 1)
 	go func() { done <- command.Wait() }()
-	var retire func() error
-	notified := false
-	var released <-chan struct{}
-	var window context.Context
-	var cancelWindow context.CancelFunc
+
+	// Inspect can take substantially longer than reading the wrapper status
+	// file. Keep completion and failure-pause processing independent of it.
+	probeCtx, cancelProbe := context.WithCancel(ctx)
+	defer cancelProbe()
+	ready := make(chan struct{})
+	go waitContainerReady(probeCtx, runtimePath, runtimeEnvironment, name, ready)
+	containerReady := false
+
+	var registration *liveattach.Registration
 	defer func() {
-		if cancelWindow != nil {
-			cancelWindow()
+		if registration != nil {
+			if err := registration.Retire(); err != nil {
+				resultErr = err
+			}
 		}
 	}()
-	ticker := time.NewTicker(25 * time.Millisecond)
-	defer ticker.Stop()
+	var released <-chan struct{}
+	var window context.Context
+	var statusTicker *time.Ticker
+	var pollStatus <-chan time.Time
+	if debug != nil {
+		statusTicker = time.NewTicker(25 * time.Millisecond)
+		defer statusTicker.Stop()
+		pollStatus = statusTicker.C
+	}
 	for {
 		select {
 		case err := <-done:
-			if retire != nil {
-				if retireErr := retire(); retireErr != nil {
-					return retireErr
-				}
-			}
 			return err
 		case <-released:
 			_ = debug.release.Close()
 			released = nil
-		case <-ticker.C:
-			if ctx.Err() != nil {
-				continue
+			continue
+		case <-ready:
+			ready = nil
+			containerReady = true
+			if statusTicker != nil {
+				statusTicker.Reset(100 * time.Millisecond)
 			}
-			if debug != nil && debug.failed() && window == nil {
-				failureShellNotice(output, identity.AttemptID(), debug.wait)
-				window, cancelWindow = context.WithTimeout(ctx, debug.wait)
-				released = window.Done()
-			}
-			if retire != nil {
-				if window != nil && !notified {
-					notified = true
-					if backend.onFailureShell != nil {
-						backend.onFailureShell(window, identity)
+		case <-pollStatus:
+		}
+		if ctx.Err() != nil {
+			continue
+		}
+		if pollStatus != nil {
+			status, finished := debug.status()
+			if finished {
+				statusTicker.Stop()
+				pollStatus = nil
+				// A status record means the wrapper reached its pause.
+				// There is no need to wait for an inspect before attaching.
+				containerReady = true
+				ready = nil
+				cancelProbe()
+				if status != 0 && debug.wait > 0 {
+					var cancelWindow context.CancelFunc
+					window, cancelWindow = context.WithTimeout(ctx, debug.wait)
+					defer cancelWindow()
+					released = window.Done()
+				}
+				if backend.keepAttachedShell {
+					if registration != nil && registration.Seal() {
+						if window != nil && output != nil {
+							_, _ = fmt.Fprintf(output, "Command failed. Exit the attached shells to continue. The pause expires after %s.\n", debug.wait)
+						}
+						return waitForAttachedShells(ctx, registration, done, released, debug.release)
+					}
+					if window == nil {
+						_ = debug.release.Close()
+						continue
+					}
+					if registration != nil {
+						if err := registration.Retire(); err != nil {
+							_ = debug.release.Close()
+							<-done
+							return err
+						}
+						registration = nil
 					}
 				}
-				if debug == nil || window != nil {
-					ticker.Stop()
+				if window != nil {
+					failureShellNotice(output, identity.AttemptID(), debug.wait)
 				}
-				continue
 			}
-			checkCtx, cancel := context.WithTimeout(ctx, time.Second)
-			inspect := exec.CommandContext(checkCtx, runtimePath, "inspect", "--format", "{{.State.Running}}", name)
-			inspect.Env = runtimeEnvironment
-			inspect.WaitDelay = cleanupGracePeriod
-			status, err := inspect.Output()
-			cancel()
-			if err != nil || strings.TrimSpace(string(status)) != "true" {
-				continue
-			}
-			retire, _ = backend.attach.Register(ctx, identity, "oci", func(ctx context.Context, shell string, stdin io.Reader, stdout, stderr io.Writer) error {
+		}
+		if registration == nil && containerReady {
+			// During a failure pause with no retained shells, the first
+			// completed debug attachment releases the job as usual.
+			releaseOnFailure := debug != nil && (!backend.keepAttachedShell || window != nil)
+			registration, _ = backend.attach.RegisterRetainable(ctx, identity, "oci", func(ctx context.Context, shell string, stdin io.Reader, stdout, stderr io.Writer) error {
 				shellAttached.Store(true)
 				err := attachShell(ctx, runtimePath, runtimeEnvironment, name, directory, shell, stdin, stdout, stderr)
 				var exitErr *exec.ExitError
-				if debug != nil && (err == nil || errors.As(err, &exitErr)) && debug.failed() {
+				if releaseOnFailure && (err == nil || errors.As(err, &exitErr)) && debug.failed() {
 					_ = debug.release.Close()
 				}
 				return err
 			})
-			if debug == nil {
-				ticker.Stop()
-			} else {
-				ticker.Reset(100 * time.Millisecond)
+		}
+		if registration != nil && window != nil && backend.onFailureShell != nil {
+			backend.onFailureShell(window, identity)
+		}
+	}
+}
+
+func waitContainerReady(ctx context.Context, runtimePath string, environment []string, name string, ready chan<- struct{}) {
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if containerRunning(ctx, runtimePath, environment, name) {
+				close(ready)
+				return
 			}
 		}
-
 	}
+}
+
+func containerRunning(ctx context.Context, runtimePath string, environment []string, name string) bool {
+	checkCtx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	command := exec.CommandContext(checkCtx, runtimePath, "inspect", "--format", "{{.State.Running}}", name)
+	command.Env = environment
+	command.WaitDelay = cleanupGracePeriod
+	output, err := command.Output()
+	return err == nil && strings.TrimSpace(string(output)) == "true"
+}
+
+// The wrapper's stdin keeps the container running while already accepted
+// shells drain. Unexpected container exit and the failure window deadline
+// still terminate the attachments through the caller's deferred retirement.
+func waitForAttachedShells(ctx context.Context, registration *liveattach.Registration, commandDone <-chan error, deadline <-chan struct{}, release io.Closer) error {
+	shellsDone := make(chan struct{})
+	go func() {
+		_ = registration.Wait()
+		close(shellsDone)
+	}()
+	interrupt := true
+	select {
+	case err := <-commandDone:
+		return errors.Join(err, ctx.Err())
+	case <-shellsDone:
+		interrupt = false
+	case <-ctx.Done():
+	case <-deadline:
+	}
+	_ = release.Close()
+	if interrupt {
+		_ = registration.Retire()
+	}
+	// The wrapper can exit normally when cancellation closes its stdin.
+	// Preserve the cancellation so Execute reports a job timeout or cancel.
+	return errors.Join(<-commandDone, ctx.Err())
 }

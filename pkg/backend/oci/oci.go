@@ -53,6 +53,11 @@ type Options struct {
 	SecurityOptions []string
 	Limits          Limits
 	ServiceLimits   Limits
+
+	// KeepAttachedShell preserves the container after command exit until its
+	// active shell attachments close. It uses the command's POSIX shell or an
+	// explicit FailureShell. Other commands run with ordinary attachment.
+	KeepAttachedShell bool
 }
 
 // Limits are per-container limits. Zero leaves a resource unlimited.
@@ -95,6 +100,8 @@ type Backend struct {
 	security         []string
 	// relabel shares the workspace SELinux label with containers (:z).
 	relabel bool
+
+	keepAttachedShell bool
 }
 
 var _ engine.Backend = (*Backend)(nil)
@@ -137,18 +144,19 @@ func New(local engine.Backend, options Options) (*Backend, error) {
 	if err := validateOptions(options); err != nil {
 		return nil, err
 	}
-	if options.FailureShellWait > 0 {
-		if options.FailureShell == "" {
-			options.FailureShell = "/bin/sh"
-		}
-		if err := liveattach.ValidateShell(options.FailureShell); err != nil {
+	if options.FailureShellWait > 0 && options.FailureShell == "" {
+		options.FailureShell = "/bin/sh"
+	}
+	if options.FailureShell != "" && (options.FailureShellWait > 0 || options.KeepAttachedShell) {
+		if err := liveattach.ValidateShellForBackend(options.FailureShell, "oci"); err != nil {
 			return nil, err
 		}
 	}
 	return &Backend{
 		onFailureShell: options.OnFailureShell,
 		attach:         options.Attach, failureShell: options.FailureShell, failureShellWait: options.FailureShellWait,
-		local: local, workspace: workspace, runtime: options.Runtime,
+		keepAttachedShell: options.KeepAttachedShell,
+		local:             local, workspace: workspace, runtime: options.Runtime,
 		environment:  cloneEnvironment(options.Environment),
 		runtimeEnv:   cloneEnvironment(options.RuntimeEnvironment),
 		offline:      options.Offline,
@@ -555,10 +563,10 @@ func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvoca
 	}
 	defer cancel()
 	var debug *failureShell
-	if backend.attach != nil && backend.failureShellWait > 0 {
-		debug, err = newFailureShell(backend.failureShell, backend.failureShellWait)
+	if shell := backend.wrapperShell(job.Action); backend.attach != nil && shell != "" {
+		debug, err = newFailureShell(shell, backend.failureShellWait)
 		if err != nil {
-			return engine.JobResult{}, fmt.Errorf("prepare OCI failure shell: %w", err)
+			return engine.JobResult{}, fmt.Errorf("prepare OCI shell wrapper: %w", err)
 		}
 		defer func() { resultErr = errors.Join(resultErr, debug.close()) }()
 	}
@@ -715,7 +723,12 @@ func (backend *Backend) containerArguments(job workflow.Job, target container, v
 		}
 	}
 	if target.failureShell != nil {
-		return target.failureShell.arguments(args, command, job.Action.Image, backend.relabel)
+		if command[0] == "" {
+			// An empty Docker entrypoint resets the image's configured
+			// entrypoint. The wrapper already did so.
+			command = command[1:]
+		}
+		return target.failureShell.arguments(args, command, job.Action.Image, backend.relabel, backend.keepAttachedShell)
 	}
 	args = append(args, "--entrypoint", command[0], job.Action.Image)
 	return append(args, command[1:]...)
@@ -751,6 +764,29 @@ func shellEntrypoint(name string) bool {
 	default:
 		return false
 	}
+}
+
+// Default retention reuses a shell the job already needs, so starting a
+// shell-free image does not gain a dependency on /bin/sh.
+func (backend *Backend) wrapperShell(command workflow.Command) string {
+	if backend.failureShellWait == 0 && !backend.keepAttachedShell {
+		return ""
+	}
+	if backend.failureShell != "" {
+		return backend.failureShell
+	}
+	name := command.Path
+	entrypoint := command.ImageEntrypoint
+	if len(entrypoint) > 0 && entrypoint[0] == "" {
+		entrypoint = entrypoint[1:]
+	}
+	if len(entrypoint) > 0 {
+		name = entrypoint[0]
+	}
+	if shellEntrypoint(name) {
+		return name
+	}
+	return ""
 }
 
 // Shell entrypoints interpret the command as one shell expression, not argv.

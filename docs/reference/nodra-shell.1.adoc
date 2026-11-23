@@ -20,18 +20,26 @@ nod debug ATTEMPT-ID [OPTIONS]
 Open an interactive shell in the workspace of a running job attempt. For an
 OCI job, the shell runs in the job container. The shell can access the job's
 environment and any secrets granted to that job. Commands run in the shell can
-modify the job workspace and affect its results. Live attachment is supported
-on Linux only, requires kernel pidfd support and permission to use it, and is
-accessible to processes running as the same user.
+modify the job workspace and affect its results. Live attachment is available
+on Linux, macOS, and Windows. Linux requires kernel pidfd support and permission
+to use it. Windows requires ConPTY (Windows 10 version 1809, Windows Server 2019,
+or later). Windows attachment uses local named pipes restricted to the user's
+logon session and integrity level. On Linux and macOS, attachment is restricted
+to the same user.
 
-A regular shell ends when the job finishes or is canceled. With
+By default, already-open shells stay available after their command finishes.
+The run waits for those shells to close before continuing. Use
+`nod run --keep-attached-shell=false` to close shells when the command exits.
+Job cancellation and deadlines still close the shell. By default, an OCI job
+needs a POSIX shell as its command or entrypoint to retain open shells. With
 `nod run --shell-on-failure`, a nonzero command exit may pause the attempt
 before cleanup. Attach with either command while the pause is active. The
 pause ends when the debug shell exits or the configured wait expires. Changes
 to shell-local variables do not change the running job process. As with other
 local execution, deliberately detached processes may escape session cleanup.
-For jobs with separate execution steps, a shell also ends when its current step
-finishes; attach again to the next running step if needed.
+For jobs with separate execution steps, a shell belongs to its current step.
+Close the shell to let a finished step advance. Attach again to the next
+running step if needed.
 The attempt ID may be an unambiguous prefix. The interactive shell output is
 not recorded or redacted by Nodra; avoid printing secrets.
 The command requires interactive terminal input and output and text format.
@@ -41,8 +49,9 @@ the job ends. A new attachment starts a new shell.
 == OPTIONS
 
 `--shell` _PATH_::
-Use an absolute shell executable path in the job environment. Defaults to
-`/bin/sh`.
+Use an absolute shell executable path in the job environment. Defaults to the
+system `cmd.exe` for native Windows jobs and `/bin/sh` for other jobs, including
+Linux containers on Windows hosts.
 
 === Global options
 

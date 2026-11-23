@@ -686,6 +686,24 @@ func TestContainerEntrypointOverrides(t *testing.T) {
 	}
 }
 
+func TestRetentionReusesOCICommandShell(t *testing.T) {
+	backend := &Backend{keepAttachedShell: true}
+	for _, test := range []struct {
+		command workflow.Command
+		want    string
+	}{
+		{workflow.Command{Path: "/bin/bash"}, "/bin/bash"},
+		{workflow.Command{Path: "sh", ImageEntrypoint: []string{""}}, "sh"},
+		{workflow.Command{Path: "sh", ImageEntrypoint: []string{"/bin/dash", "-c"}}, "/bin/dash"},
+		{workflow.Command{Path: "/app/program"}, ""},
+		{workflow.Command{Path: "sh", ImageEntrypoint: []string{"/app/entrypoint"}}, ""},
+	} {
+		if got := backend.wrapperShell(test.command); got != test.want {
+			t.Errorf("wrapper for %q with entrypoint %q = %q, want %q", test.command.Path, test.command.ImageEntrypoint, got, test.want)
+		}
+	}
+}
+
 func TestImageExecutionRunsEntrypointCommand(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("fake OCI runtime uses a POSIX executable")

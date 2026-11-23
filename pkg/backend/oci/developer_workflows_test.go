@@ -142,8 +142,39 @@ func TestFailureShellWrapperWaitsAndPreservesCommandStatus(t *testing.T) {
 	if err := <-done; !errors.As(err, &exitErr) || exitErr.ExitCode() != 13 || stdout.String() != "command-output" {
 		t.Fatalf("command after pause = %v, output %q", err, stdout.String())
 	}
-	arguments := debug.arguments(nil, []string{"custom", "job", "one two"}, "image:tag", false)
+	arguments := debug.arguments(nil, []string{"custom", "job", "one two"}, "image:tag", false, false)
 	if got := arguments[len(arguments)-3:]; strings.Join(got, "|") != "custom|job|one two" || !filepath.IsAbs(debug.path) {
 		t.Fatalf("wrapper changed original argv: %v", arguments)
+	}
+}
+
+func TestOCIShellWrappersSupportZsh(t *testing.T) {
+	zsh, err := exec.LookPath("zsh")
+	if err != nil {
+		t.Skip("zsh is not installed")
+	}
+	for _, test := range []struct {
+		name    string
+		wrapper string
+	}{
+		{"retention", retentionWrapper},
+		{"failure pause", failureWrapper},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			marker := filepath.Join(t.TempDir(), "status")
+			// Pass the path as argv[0] so spaces in the test directory
+			// never become part of the shell program.
+			script := strings.ReplaceAll(test.wrapper, failureMarker, `"$0"`)
+			command := exec.Command(zsh, "-f", "-c", script, marker, zsh, "-f", "-c", "exit 13")
+			var exitErr *exec.ExitError
+			output, err := command.CombinedOutput()
+			if !errors.As(err, &exitErr) || exitErr.ExitCode() != 13 {
+				t.Fatalf("wrapper exit = %v, want exit status 13: %s", err, output)
+			}
+			status, err := os.ReadFile(marker)
+			if err != nil || string(status) != "13\n" {
+				t.Fatalf("command completion marker = %q, %v", status, err)
+			}
+		})
 	}
 }

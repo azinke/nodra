@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -14,11 +15,20 @@ const failureMarker = "/nodra-failed-command"
 
 const failureWrapper = `
 "$@" </dev/null
-status=$?
-if [ "$status" -ne 0 ] && printf '%s\n' "$status" > /nodra-failed-command; then
+nodra_exit_code=$?
+if [ "$nodra_exit_code" -ne 0 ] && printf '%s\n' "$nodra_exit_code" > /nodra-failed-command; then
     IFS= read -r unused
 fi
-exit "$status"
+exit "$nodra_exit_code"
+`
+
+const retentionWrapper = `
+nodra_exit_code=0
+(exec "$@") </dev/null || nodra_exit_code=$?
+if printf '%s\n' "$nodra_exit_code" > /nodra-failed-command; then
+    IFS= read -r unused
+fi
+exit "$nodra_exit_code"
 `
 
 type failureShell struct {
@@ -51,8 +61,30 @@ func newFailureShell(shell string, wait time.Duration) (*failureShell, error) {
 }
 
 func (debug *failureShell) failed() bool {
+	if debug.wait <= 0 {
+		return false
+	}
+	status, finished := debug.status()
+	return finished && status != 0
+}
+
+func (debug *failureShell) status() (int, bool) {
 	info, err := os.Lstat(debug.path)
-	return err == nil && info.Mode().IsRegular() && info.Size() > 0
+	if err != nil || !info.Mode().IsRegular() || info.Size() < 2 || info.Size() > 4 {
+		return 0, false
+	}
+	file, err := os.Open(debug.path)
+	if err != nil {
+		return 0, false
+	}
+	defer file.Close()
+	var data [5]byte
+	n, err := io.ReadFull(file, data[:])
+	if err != io.ErrUnexpectedEOF || n < 2 || data[n-1] != '\n' {
+		return 0, false
+	}
+	status, err := strconv.Atoi(string(data[:n-1]))
+	return status, err == nil && status >= 0 && status <= 255
 }
 
 func (debug *failureShell) close() error {
@@ -61,14 +93,18 @@ func (debug *failureShell) close() error {
 	return os.RemoveAll(filepath.Dir(debug.path))
 }
 
-func (debug *failureShell) arguments(args []string, jobArgs []string, image string, relabel bool) []string {
+func (debug *failureShell) arguments(args []string, jobArgs []string, image string, relabel, keepAttached bool) []string {
 	mount := []string{"--mount", "type=bind,source=" + debug.path + ",target=" + failureMarker}
 	if relabel && !strings.Contains(debug.path, ":") {
 		mount = []string{"--volume", debug.path + ":" + failureMarker + ":z"}
 	}
 	args = append(args, "--interactive")
 	args = append(args, mount...)
-	args = append(args, "--entrypoint", debug.shell, image, "-c", failureWrapper, "nodra-failure-shell")
+	wrapper := failureWrapper
+	if keepAttached {
+		wrapper = retentionWrapper
+	}
+	args = append(args, "--entrypoint", debug.shell, image, "-c", wrapper, "nodra-shell-wrapper")
 	return append(args, jobArgs...)
 }
 

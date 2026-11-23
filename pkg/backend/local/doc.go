@@ -32,24 +32,27 @@
 //     command through an explicit handle list; unrelated code in the same
 //     process that concurrently spawns children inheriting all handles may
 //     also inherit them. The bounded output drain then reports it as an
-//     escaped pipe holder.
+//     escaped pipe holder. Interactive attachment uses a pseudoconsole and
+//     requires Windows 10 version 1809 / Windows Server 2019 or later. Each
+//     attached shell has its own Job Object, separate from the command's.
 //   - Other systems: New fails rather than offering weaker cleanup.
 //
 // # Cleanup
 //
-// Processes started for an attempt must not outlive it. The attempt ends when
-// the leader exits, the context is cancelled, the action timeout expires, or
-// writing output fails. In every case the remaining owned processes are asked
+// Processes started for an attempt must not outlive it. Command cleanup starts
+// when the leader exits, the context is cancelled, the action timeout expires,
+// or writing output fails. In every case the remaining command processes are asked
 // to stop, and those left after GracePeriod (two seconds by default) are
 // killed. On Unix the request is SIGTERM to the process group followed by
 // SIGKILL. On Windows a CTRL_BREAK event is sent only when the command shares
 // the backend's console; otherwise the grace period elapses and the Job
 // Object is terminated. Each post-signal wait, and the wait for output to
 // drain, is bounded by max(GracePeriod, one second), and the output drain
-// starts only after cleanup, so it never cuts the grace period short. Execute
-// therefore always returns, even when descendants hold or have closed the
-// output pipes, and background processes a command leaves running are
-// terminated after a normal exit.
+// starts only after cleanup, so it never cuts the grace period short.
+// Background processes a command leaves running are terminated after a normal
+// exit. When KeepAttachedShell is set, existing attachments can keep the
+// attempt workspace available after command cleanup until the last shell exits
+// or the attempt context is canceled.
 //
 // Output is copied from backend-owned pipes rather than by os/exec, so
 // Cmd.WaitDelay is not needed. If a pipe is still open once the owned

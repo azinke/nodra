@@ -1,4 +1,4 @@
-//go:build !linux && !darwin
+//go:build !linux && !darwin && !windows
 
 package liveattach
 
@@ -6,17 +6,14 @@ import (
 	"context"
 	"errors"
 	"io"
-	"net"
 	"os"
 )
 
 func platformError() error {
-	return errors.New("live shell attachment is supported only on Linux with pidfd process identity pinning")
+	return errors.New("live shell attachment requires Linux with pidfd support, macOS, or Windows with ConPTY")
 }
 
-func checkPrivate(string, bool) error                          { return platformError() }
-func sameUser(net.Conn) error                                  { return platformError() }
-func inputSize(io.Reader) Size                                 { return Size{} }
-func watchResize(io.Reader, func(Size)) func()                 { return func() {} }
+func inputSize(io.Reader, io.Writer) Size                      { return Size{} }
+func watchResize(io.Reader, io.Writer, func(Size)) func()      { return func() {} }
 func copyFileInput(context.Context, io.Writer, *os.File) error { return platformError() }
 func inputIsTerminal(io.Reader) bool                           { return false }

@@ -46,7 +46,11 @@ func TestShellIntegrationCLIHelper(t *testing.T) {
 }
 
 func TestLiveShellLocalJob(t *testing.T) {
-	runShellAttachmentIntegration(t, "shell", "")
+	for _, keep := range []bool{false, true} {
+		t.Run(fmt.Sprintf("keep=%t", keep), func(t *testing.T) {
+			runShellAttachmentIntegration(t, "shell", "", keep)
+		})
+	}
 }
 
 func TestLiveShellOCIJob(t *testing.T) {
@@ -62,7 +66,11 @@ func TestLiveShellOCIJob(t *testing.T) {
 	if output, err := exec.CommandContext(ctx, docker, "image", "inspect", "alpine:3.20").CombinedOutput(); err != nil {
 		t.Skipf("alpine:3.20 is not already available locally: %v: %s", err, output)
 	}
-	runShellAttachmentIntegration(t, "oci", docker)
+	for _, keep := range []bool{false, true} {
+		t.Run(fmt.Sprintf("keep=%t", keep), func(t *testing.T) {
+			runShellAttachmentIntegration(t, "oci", docker, keep)
+		})
+	}
 }
 
 func TestViewerUsesConfiguredAttachShell(t *testing.T) {
@@ -134,7 +142,7 @@ func TestShellInvalidArgumentsExitTwo(t *testing.T) {
 	}
 }
 
-func runShellAttachmentIntegration(t *testing.T, backend, runtimePath string) {
+func runShellAttachmentIntegration(t *testing.T, backend, runtimePath string, keep bool) {
 	t.Helper()
 	root := t.TempDir()
 	project := filepath.Join(root, "project")
@@ -158,7 +166,7 @@ func runShellAttachmentIntegration(t *testing.T, backend, runtimePath string) {
 `
 	tags := "shell"
 	if backend == "oci" {
-		image = "  image: alpine:3.20\n"
+		image = "  image:\n    name: alpine:3.20\n    entrypoint: ['']\n"
 		tags = "oci"
 		runner = fmt.Sprintf(`runners:
   oci:
@@ -186,9 +194,14 @@ func runShellAttachmentIntegration(t *testing.T, backend, runtimePath string) {
 	defer cancel()
 	attachRoot := filepath.Join(cache, "nodra", "attach")
 	runCtx, cancelRun := context.WithTimeout(context.Background(), 20*time.Second)
-	run := shellIntegrationCommand(runCtx, project, root, cache,
+	args := []string{
 		"run", "--frontend", "gitlab", "--file", ".gitlab-ci.yml", "--runners", "runners.yaml",
-		"--storage-root", state, "--workspace-seed", "empty", "--no-git-context", "--offline", "--format", "json")
+		"--storage-root", state, "--workspace-seed", "empty", "--no-git-context", "--offline", "--format", "json",
+	}
+	if !keep {
+		args = append(args, "--keep-attached-shell=false")
+	}
+	run := shellIntegrationCommand(runCtx, project, root, cache, args...)
 	runLog, err := os.OpenFile(filepath.Join(root, "run.log"), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		t.Fatal(err)
@@ -304,6 +317,33 @@ func runShellAttachmentIntegration(t *testing.T, backend, runtimePath string) {
 	if _, err := master.Write([]byte("touch .nodra-release\r")); err != nil {
 		t.Fatalf("release job: %v", err)
 	}
+	if keep {
+		// Once the attempt disappears from discovery the foreground command
+		// has finished. Its existing shell can still read the job workspace.
+		waitCtx, stopWaiting := context.WithTimeout(ctx, 5*time.Second)
+		defer stopWaiting()
+		for {
+			attempts, err := liveattach.List(waitCtx, attachRoot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(attempts) == 0 {
+				break
+			}
+			select {
+			case <-waitCtx.Done():
+				t.Fatal("finished job still accepts new attachments")
+			case <-time.After(20 * time.Millisecond):
+			}
+		}
+		if _, err := master.Write([]byte("test -f .job-started && printf '%s\\n' __STILL_\"${ATTACH_TEST_VALUE}\"\r")); err != nil {
+			t.Fatalf("use retained shell: %v", err)
+		}
+		waitForShellTranscript(t, waitCtx, transcriptMu, transcript, "\n__STILL_from-job")
+		if _, err := master.Write([]byte("exit\r")); err != nil {
+			t.Fatalf("exit retained shell: %v", err)
+		}
+	}
 	select {
 	case <-runDoneSignal:
 		if runErr != nil {
@@ -315,6 +355,9 @@ func runShellAttachmentIntegration(t *testing.T, backend, runtimePath string) {
 	}
 	select {
 	case <-session.done:
+		if session.err != nil {
+			t.Fatalf("shell failed: %v\n%s", session.err, shellTranscript(transcriptMu, transcript))
+		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("attached shell stayed alive after its job finished")
 	}

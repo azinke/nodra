@@ -134,6 +134,221 @@ func TestUnavailableAttachmentDoesNotChangeNormalJobExecution(t *testing.T) {
 	}
 }
 
+func TestRetainedShellAfterCommandFailure(t *testing.T) {
+	for _, cancelRun := range []bool{false, true} {
+		name := "failure window expires"
+		if cancelRun {
+			name = "run canceled"
+		}
+		t.Run(name, func(t *testing.T) {
+			root := attachDirectory(t)
+			ipc := filepath.Join(root, "ipc")
+			server, err := liveattach.NewServer(ipc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer server.Close()
+			wait := 200 * time.Millisecond
+			if cancelRun {
+				wait = time.Minute
+			}
+			failurePause := make(chan struct{}, 1)
+			backend, err := New(Options{
+				Workspace: root, Attach: server, KeepAttachedShell: true, FailureShellWait: wait,
+				OnFailureShell: func(context.Context, engine.JobIdentity) { failurePause <- struct{}{} },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			jobCtx, stopJob := context.WithCancel(ctx)
+			defer stopJob()
+			identity := engine.JobIdentity{RunID: "run", JobID: "job", Attempt: 1}
+			type outcome struct {
+				result engine.JobResult
+				err    error
+			}
+			jobDone := make(chan outcome, 1)
+			go func() {
+				result, err := backend.Execute(jobCtx, engine.JobInvocation{
+					Identity: identity, Workspace: root,
+					Job: workflow.Job{ID: identity.JobID, Action: workflow.Command{
+						Path: "/bin/sh", Args: []string{"-c", "while [ ! -f release ]; do /bin/sleep 0.01; done; exit 7"},
+					}},
+				}, engine.JobOutput{})
+				jobDone <- outcome{result, err}
+			}()
+			waitForAttempt := func(wantVisible bool) {
+				t.Helper()
+				for ctx.Err() == nil {
+					attempts, err := liveattach.List(ctx, ipc)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if (len(attempts) != 0) == wantVisible {
+						return
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
+				t.Fatalf("attempt visibility never became %t", wantVisible)
+			}
+			waitForAttempt(true)
+			var output bytes.Buffer
+			started := time.Now()
+			shellDone := make(chan error, 1)
+			go func() {
+				script := strings.NewReader("/bin/touch release; /bin/sleep 100\n")
+				shellDone <- liveattach.AttachIdentity(ctx, ipc, identity, "", script, &output, nil)
+			}()
+			waitForAttempt(false)
+			if cancelRun {
+				stopJob()
+			}
+			select {
+			case err := <-shellDone:
+				if err != nil || !strings.Contains(output.String(), "Job attempt finished") {
+					t.Fatalf("shell shutdown: %v, output %q", err, output.String())
+				}
+			case <-ctx.Done():
+				t.Fatal("retained shell did not close")
+			}
+			select {
+			case result := <-jobDone:
+				if cancelRun {
+					if !errors.Is(result.err, context.Canceled) {
+						t.Fatalf("canceled run returned %+v", result)
+					}
+				} else if result.err != nil || result.result.ExitCode != 7 || time.Since(started) < wait {
+					t.Fatalf("failure window returned %+v after %s", result, time.Since(started))
+				}
+			case <-ctx.Done():
+				t.Fatal("job did not finish after the retained shell closed")
+			}
+			select {
+			case <-failurePause:
+				t.Fatal("opened a second failure pause after retaining the shell")
+			default:
+			}
+		})
+	}
+}
+
+func TestFailureShellReturnsCleanupError(t *testing.T) {
+	root := attachDirectory(t)
+	server, err := liveattach.NewServer(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	identity := engine.JobIdentity{RunID: "run", JobID: "job", Attempt: 1}
+	ready, done := make(chan struct{}), make(chan error, 1)
+	go func() {
+		done <- waitForFailureShell(ctx, server, identity,
+			func(context.Context, string, io.Reader, io.Writer, io.Writer) error {
+				return liveattach.ErrShellCleanup
+			},
+			time.Minute, io.Discard, func(context.Context, engine.JobIdentity) { close(ready) })
+	}()
+	select {
+	case <-ready:
+	case <-ctx.Done():
+		t.Fatal("failure shell not registered")
+	}
+	if err := liveattach.AttachIdentity(ctx, root, identity, "", nil, nil, nil); err == nil {
+		t.Fatal("attachment did not report the cleanup failure")
+	}
+	select {
+	case err := <-done:
+		if !errors.Is(err, liveattach.ErrShellCleanup) {
+			t.Fatalf("failure shell retirement error = %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("failure shell did not finish after the cleanup failure")
+	}
+}
+
+func TestCanceledForegroundStopsBeforeShellFinishesCleanup(t *testing.T) {
+	root := attachDirectory(t)
+	server, err := liveattach.NewServer(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	jobCtx, stopJob := context.WithCancel(ctx)
+	defer stopJob()
+	identity := engine.JobIdentity{RunID: "run", JobID: "job", Attempt: 1}
+	ready, shellStarted, finishShell := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(finishShell) }) }
+	defer release()
+	jobDone := make(chan error, 1)
+	go func() {
+		_, interrupted, _, err := runProcessAttached(jobCtx, "/bin/sh", []string{"-c", "echo $$ > pid; exec /bin/sleep 30"}, root,
+			nil, engine.JobOutput{Stdout: io.Discard, Stderr: io.Discard}, 50*time.Millisecond, func() *liveattach.Registration {
+				attachment, err := server.RegisterRetainable(jobCtx, identity, "local", func(ctx context.Context, _ string, _ io.Reader, _, _ io.Writer) error {
+					close(shellStarted)
+					<-ctx.Done()
+					<-finishShell
+					return nil
+				})
+				if err == nil {
+					close(ready)
+				}
+				return attachment
+			}, true, 0)
+		if !interrupted {
+			err = errors.Join(err, errors.New("foreground was not canceled"))
+		}
+		jobDone <- err
+	}()
+	select {
+	case <-ready:
+	case <-ctx.Done():
+		t.Fatal("attempt not published")
+	}
+	shellDone := make(chan error, 1)
+	go func() { shellDone <- liveattach.AttachIdentity(ctx, root, identity, "", nil, nil, nil) }()
+	select {
+	case <-shellStarted:
+	case err := <-shellDone:
+		t.Fatalf("shell closed before it started: %v", err)
+	case <-ctx.Done():
+		t.Fatal("shell not started")
+	}
+	var pid int
+	waitUntil(t, time.Second, func() bool {
+		data, err := os.ReadFile(filepath.Join(root, "pid"))
+		if err == nil {
+			pid, _ = strconv.Atoi(strings.TrimSpace(string(data)))
+		}
+		return pid > 0
+	}, "foreground PID")
+	stopJob()
+	waitUntil(t, time.Second, func() bool {
+		running, err := processRunning(pid)
+		return err == nil && !running
+	}, "foreground process to stop independently of shell cleanup")
+	select {
+	case err := <-jobDone:
+		t.Fatalf("attempt completed while shell cleanup was still pending: %v", err)
+	default:
+	}
+	release()
+	select {
+	case err := <-jobDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("job did not finish after the shell cleaned up")
+	}
+}
+
 func runPipedShell(t *testing.T, ctx context.Context, stdin io.Reader) (string, error) {
 	t.Helper()
 	var output bytes.Buffer

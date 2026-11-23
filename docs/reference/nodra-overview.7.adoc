@@ -84,11 +84,11 @@ jobs or resolve secrets, but can fetch declared sources unless `--offline` is
 used. See xref:nodra-engine.7.adoc[NODRA-ENGINE(7)] and
 xref:nodra-secrets.7.adoc[NODRA-SECRETS(7)].
 
-The automated CI matrix currently tests Linux; macOS and Windows test jobs are
-disabled while failures are investigated. This is a validation boundary, not a
-claim that every feature works or fails on other platforms. Source installation
-and local builds are documented; automated release artifacts, checksums and
-signatures are not currently provided by the repository's CI.
+The full automated test suite runs on Linux. A separate Windows CI job covers
+live shell attachment. The full macOS and Windows suites are disabled while
+failures are investigated. Source installation and local builds are documented;
+automated release artifacts, checksums, and signatures are not currently
+provided by the repository's CI.
 
 === Roadmap
 

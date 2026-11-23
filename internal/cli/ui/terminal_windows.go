@@ -27,7 +27,7 @@ func setupTerminal(writer io.Writer) (bool, func() error, error) {
 		}
 		return nil
 	}
-	return enableTerminalMode(get, set, unsupportedConsoleMode, windows.ENABLE_VIRTUAL_TERMINAL_PROCESSING)
+	return enableTerminalMode(get, set, unsupportedConsoleMode, windows.ENABLE_PROCESSED_OUTPUT|windows.ENABLE_VIRTUAL_TERMINAL_PROCESSING)
 }
 
 func unsupportedConsoleMode(err error) bool {

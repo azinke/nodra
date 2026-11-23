@@ -1,4 +1,4 @@
-//go:build linux
+//go:build linux || darwin
 
 package liveattach
 
@@ -21,15 +21,13 @@ import (
 
 func testDirectory(t *testing.T) string {
 	t.Helper()
-	path, err := os.MkdirTemp(".", "attach-test-")
+	// macOS Unix sockets have a 104-byte path limit. Use a short private
+	// directory independent of the checkout path and per-test TMPDIR.
+	path, err := os.MkdirTemp("/tmp", "nod-att-")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.RemoveAll(path) })
-	path, err = filepath.Abs(path)
-	if err != nil {
-		t.Fatal(err)
-	}
 	return path
 }
 
@@ -216,6 +214,158 @@ func TestRetirementAndClientCancellationWaitForHandler(t *testing.T) {
 			retire()
 			<-done
 		})
+	}
+}
+
+func TestSealedRegistrationKeepsCurrentShell(t *testing.T) {
+	root := testDirectory(t)
+	server, err := NewServer(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	identity := engine.JobIdentity{RunID: "run", JobID: "job", Attempt: 1}
+	started, exitShell := make(chan struct{}), make(chan struct{})
+	registration, err := server.RegisterRetainable(ctx, identity, "local", func(ctx context.Context, _ string, _ io.Reader, stdout, _ io.Writer) error {
+		close(started)
+		select {
+		case <-exitShell:
+			_, err := io.WriteString(stdout, "shell exited")
+			return err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var output bytes.Buffer
+	attached := make(chan error, 1)
+	go func() { attached <- AttachIdentity(ctx, root, identity, "", nil, &output, nil) }()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("shell did not start")
+	}
+	if !registration.Seal() {
+		t.Fatal("seal did not report the current shell")
+	}
+	if err := AttachIdentity(ctx, root, identity, "", nil, nil, nil); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("sealed registration accepted a new shell: %v", err)
+	}
+	waited := make(chan error, 1)
+	go func() { waited <- registration.Wait() }()
+	close(exitShell)
+	select {
+	case err := <-attached:
+		if err != nil || output.String() != "shell exited" {
+			t.Fatalf("existing shell closed early: output %q, error %v", output.String(), err)
+		}
+	case <-ctx.Done():
+		t.Fatal("attachment did not exit")
+	}
+	select {
+	case err := <-waited:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("registration did not finish")
+	}
+}
+
+func TestServerAttachDoesNotDependOnOtherDiscoveryEndpoints(t *testing.T) {
+	root := testDirectory(t)
+	server, err := NewServer(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	identity := engine.JobIdentity{RunID: "run", JobID: "job", Attempt: 1}
+	retire, err := server.Register(context.Background(), identity, "local", func(_ context.Context, _ string, _ io.Reader, stdout, _ io.Writer) error {
+		_, err := io.WriteString(stdout, "attached")
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer retire()
+	if err := os.WriteFile(filepath.Join(root, "broken.sock"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if _, err := List(ctx, root); err == nil {
+		t.Fatal("global discovery unexpectedly accepted the invalid endpoint")
+	}
+	var output bytes.Buffer
+	if err := server.AttachIdentity(ctx, identity, "", nil, &output, nil); err != nil || output.String() != "attached" {
+		t.Fatalf("attach via owning server: output %q, error %v", output.String(), err)
+	}
+}
+
+func TestAttachKeepsLatestQueuedResize(t *testing.T) {
+	server, err := NewServer(testDirectory(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	identity := engine.JobIdentity{RunID: "run", JobID: "job", Attempt: 1}
+	gotSize := make(chan Size, 1)
+	retire, err := server.Register(context.Background(), identity, "local", func(ctx context.Context, _ string, stdin io.Reader, _, _ io.Writer) error {
+		var data [1]byte
+		if _, err := io.ReadFull(stdin, data[:]); err != nil {
+			return err
+		}
+		_, resizes := TerminalSize(ctx)
+		// The client sends stdin after both sizes, so the last size is queued.
+		select {
+		case size := <-resizes:
+			gotSize <- size
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer retire()
+	conn, err := dial(context.Background(), server.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJSON(conn, request{Operation: "attach", AttemptID: identity.AttemptID(), Shell: "/bin/sh"}); err != nil {
+		t.Fatal(err)
+	}
+	var reply response
+	if err := readJSON(conn, &reply); err != nil || reply.Error != "" {
+		t.Fatalf("attach handshake: %v, %q", err, reply.Error)
+	}
+	latest := Size{Rows: 32, Columns: 120}
+	for _, size := range []Size{{Rows: 24, Columns: 80}, latest} {
+		data, err := json.Marshal(size)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := writeFrame(conn, 5, data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writeFrame(conn, 0, []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	if tag, _, err := readFrame(conn); err != nil || tag != 3 {
+		t.Fatalf("completion frame: tag %d, %v", tag, err)
+	}
+	if size := <-gotSize; size != latest {
+		t.Fatalf("received stale size %v, want %v", size, latest)
 	}
 }
 

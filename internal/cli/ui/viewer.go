@@ -151,7 +151,7 @@ func (v *logViewer) Poll() error {
 		return os.ErrClosed
 	}
 	v.shellKey = false
-	var data [1]byte
+	var data [8]byte
 	// Bound work per tick even if another process continuously writes input.
 	for i := 0; i < 4096; i++ {
 		n, err := viewerReadInput(v.fd, data[:])

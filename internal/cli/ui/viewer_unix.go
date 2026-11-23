@@ -42,7 +42,9 @@ func viewerReadInput(fd int, p []byte) (int, error) {
 	if poll[0].Revents&(unix.POLLIN|unix.POLLHUP) == 0 {
 		return 0, nil
 	}
-	n, err = unix.Read(fd, p)
+	// Stop at the exact end of the F3 sequence so the shell can read any
+	// following keystrokes from the terminal itself.
+	n, err = unix.Read(fd, p[:1])
 	if errors.Is(err, unix.EINTR) || errors.Is(err, unix.EAGAIN) {
 		return 0, nil
 	}

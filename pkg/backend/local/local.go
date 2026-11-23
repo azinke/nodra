@@ -26,12 +26,14 @@ const (
 // Options configures the local process backend.
 type Options struct {
 	// Attach publishes active attempts for same-user live shells. Nil disables it.
-	Attach           *liveattach.Server
-	FailureShellWait time.Duration
-	OnFailureShell   func(context.Context, engine.JobIdentity)
-	Workspace        string
-	Environment      map[string]string
-	GracePeriod      time.Duration
+	Attach *liveattach.Server
+	// KeepAttachedShell preserves existing attachments after the command exits.
+	KeepAttachedShell bool
+	FailureShellWait  time.Duration
+	OnFailureShell    func(context.Context, engine.JobIdentity)
+	Workspace         string
+	Environment       map[string]string
+	GracePeriod       time.Duration
 	// Isolated declares that jobs run in per-attempt copies of Workspace, so
 	// Check rejects command directories outside it.
 	Isolated bool
@@ -42,14 +44,15 @@ type Options struct {
 
 // Backend executes workflow commands in isolated process groups.
 type Backend struct {
-	attach           *liveattach.Server
-	failureShellWait time.Duration
-	onFailureShell   func(context.Context, engine.JobIdentity)
-	workspace        string
-	environment      map[string]string
-	gracePeriod      time.Duration
-	isolated         bool
-	rejectImages     bool
+	attach            *liveattach.Server
+	keepAttachedShell bool
+	failureShellWait  time.Duration
+	onFailureShell    func(context.Context, engine.JobIdentity)
+	workspace         string
+	environment       map[string]string
+	gracePeriod       time.Duration
+	isolated          bool
+	rejectImages      bool
 }
 
 var _ engine.Backend = (*Backend)(nil)
@@ -80,14 +83,15 @@ func New(options Options) (*Backend, error) {
 		return nil, fmt.Errorf("resolve workspace: %w", err)
 	}
 	return &Backend{
-		attach:           options.Attach,
-		failureShellWait: options.FailureShellWait,
-		onFailureShell:   options.OnFailureShell,
-		workspace:        workspace,
-		environment:      cloneEnvironment(options.Environment),
-		gracePeriod:      grace,
-		isolated:         options.Isolated,
-		rejectImages:     options.RejectImages,
+		attach:            options.Attach,
+		keepAttachedShell: options.KeepAttachedShell,
+		failureShellWait:  options.FailureShellWait,
+		onFailureShell:    options.OnFailureShell,
+		workspace:         workspace,
+		environment:       cloneEnvironment(options.Environment),
+		gracePeriod:       grace,
+		isolated:          options.Isolated,
+		rejectImages:      options.RejectImages,
 	}, nil
 }
 
@@ -236,13 +240,17 @@ func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvoca
 		}
 		return runAttachedCommand(ctx, shell, args, workDir, environmentList(environment), stdin, stdout, stderr, pipeInput)
 	}
-	onStart := func() (func() error, error) {
-		if backend.attach == nil {
-			return func() error { return nil }, nil
+	var onStart func() *liveattach.Registration
+	if backend.attach != nil {
+		onStart = func() *liveattach.Registration {
+			// The server reports registration failures separately so an
+			// unavailable attachment never stops the foreground command.
+			attachment, _ := backend.attach.RegisterRetainable(runContext, invocation.Identity, "local", attach)
+			return attachment
 		}
-		return backend.attach.Register(runContext, invocation.Identity, "local", attach)
 	}
-	exitCode, interrupted, runErr := runProcessAttached(runContext, commandPath, job.Action.Args, workDir, environmentList(environment), output, backend.gracePeriod, onStart)
+	exitCode, interrupted, retainedShell, runErr := runProcessAttached(runContext, commandPath, job.Action.Args, workDir, environmentList(environment), output,
+		backend.gracePeriod, onStart, backend.keepAttachedShell, backend.failureShellWait)
 	if interrupted {
 		// The first cancellation decides the outcome: a caller cancellation
 		// arriving during timeout cleanup does not turn the timeout into a
@@ -268,8 +276,10 @@ func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvoca
 		// are infrastructure errors and never reported as a normal result.
 		return engine.JobResult{ExitCode: exitCode}, fmt.Errorf("run local command: %w", shieldContextErrors(runErr))
 	}
-	if exitCode != 0 && backend.attach != nil && backend.failureShellWait > 0 && ctx.Err() == nil {
-		waitForFailureShell(runContext, backend.attach, invocation.Identity, attach, backend.failureShellWait, output.Stderr, backend.onFailureShell)
+	if exitCode != 0 && !retainedShell && backend.attach != nil && backend.failureShellWait > 0 && ctx.Err() == nil {
+		if err := waitForFailureShell(runContext, backend.attach, invocation.Identity, attach, backend.failureShellWait, output.Stderr, backend.onFailureShell); err != nil {
+			return engine.JobResult{ExitCode: exitCode}, fmt.Errorf("close failure shell: %w", errors.Join(engine.ErrWorkspaceBusy, err))
+		}
 	}
 	return engine.JobResult{ExitCode: exitCode}, nil
 }
