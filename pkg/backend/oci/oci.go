@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/azinke/nodra/pkg/backend/local"
@@ -625,9 +626,13 @@ func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvoca
 		}
 	}
 	var script string
+	useImageShell := options != nil && options.ShellStdin && job.Action.UseImageShell
 	if options != nil && options.ShellStdin {
 		body, strict, _ := imageShellScript(job.Action.Args)
 		script = stdinShellCommand(body, strict)
+		if useImageShell {
+			script = imageDefaultShellScript(script)
+		}
 	}
 	var debug *failureShell
 	if shell := backend.wrapperShell(job.Action); backend.attach != nil && shell != "" {
@@ -687,6 +692,11 @@ func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvoca
 
 	command := exec.CommandContext(runContext, runtimePath, args...)
 	configureRunCommand(command)
+	if useImageShell && debug == nil && runtime.GOOS != "windows" {
+		// The init forwards to the selected shell, and Bash can defer SIGINT
+		// while waiting for a foreground command.
+		command.Cancel = func() error { return command.Process.Signal(syscall.SIGTERM) }
+	}
 	command.Env = runtimeEnvironment
 	command.Stdout = output.Stdout
 	command.Stderr = output.Stderr
@@ -791,17 +801,18 @@ func (backend *Backend) containerArguments(job workflow.Job, target container, v
 		args = append(args, "--env", name)
 	}
 	if options != nil && options.ShellStdin {
+		shell := imageScriptShell(job.Action)
 		if target.failureShell != nil {
 			args = target.failureShell.mounts(args, backend.relabel)
 		} else {
 			args = append(args, "--interactive")
 		}
 		if len(entrypoint) == 0 {
-			return append(args, job.Action.Image, job.Action.Path)
+			return append(args, job.Action.Image, shell)
 		}
 		args = append(args, "--entrypoint", entrypoint[0], job.Action.Image)
 		args = append(args, entrypoint[1:]...)
-		return append(args, job.Action.Path)
+		return append(args, shell)
 	}
 	command := append([]string{job.Action.Path}, job.Action.Args...)
 	if len(entrypoint) > 0 {
@@ -870,7 +881,7 @@ func (backend *Backend) wrapperShell(command workflow.Command) string {
 		return backend.failureShell
 	}
 	if options := command.ImageOptions; options != nil && options.ShellStdin {
-		return command.Path
+		return imageScriptShell(command)
 	}
 	name := command.Path
 	entrypoint := command.ImageEntrypoint

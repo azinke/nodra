@@ -24,6 +24,7 @@ const (
 )
 
 type Frontend struct {
+	// Shell overrides the default host and image shell selection.
 	Shell           string
 	Resolver        SourceResolver
 	Projects        map[string]ProjectWorkspace
@@ -164,10 +165,7 @@ func (frontend Frontend) load(ctx context.Context, request engine.LoadRequest, c
 		}, nil
 	}
 	shell := frontend.Shell
-	if shell == "" {
-		shell = "sh"
-	}
-	if strings.TrimSpace(shell) == "" || strings.IndexByte(shell, 0) >= 0 {
+	if shell != "" && (strings.TrimSpace(shell) == "" || strings.IndexByte(shell, 0) >= 0) {
 		return invalid("gitlab.shell.invalid", "shell executable must be non-empty and contain no NUL bytes", ""), nil
 	}
 	var files fs.FS = rootFS.FS()

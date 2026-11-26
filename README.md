@@ -55,7 +55,11 @@ precedence. Use `nod config show --show-origin` to see where settings came from.
 Default project, user, and runner configuration files also accept `.yml`.
 `.yaml` takes precedence when both exist. Explicit paths are used exactly.
 
-This example runs `go version` as a local process, so Go must be installed.
+This example runs `go version` on the host using Bash, so both Bash and Go must
+be installed. For GitLab jobs on OCI runners, Nodra uses the container's
+`SHELL` if set, otherwise Bash if available, then `sh`. Use `--shell` to override
+either default.
+
 You can still select jobs by name (including their dependencies) or adjust
 parallelism:
 

@@ -57,6 +57,7 @@ test:
   stage: test
   needs: [build]
   script: '[[ -n "${BASH_VERSION:-}" ]] && echo verified'
+  after_script: '[[ -n "${BASH_VERSION:-}" ]] && echo "cleanup-$CI_JOB_STATUS"'
 `
 	if err := os.WriteFile(filepath.Join(dir, ".gitlab-ci.yml"), []byte(config), 0600); err != nil {
 		t.Fatal(err)
@@ -82,7 +83,7 @@ test:
 	stdout.Reset()
 	stderr.Reset()
 	code = Execute(context.Background(), []string{
-		"run", "--storage-root", filepath.Join(dir, "state"), "--frontend", "gitlab", "--shell", "bash", "--file", ".gitlab-ci.yml", "--format", "json",
+		"run", "--storage-root", filepath.Join(dir, "state"), "--frontend", "gitlab", "--file", ".gitlab-ci.yml", "--format", "json",
 	}, Options{
 		Dir: dir, UserConfig: filepath.Join(dir, "user.yaml"), Stdout: &stdout, Stderr: &stderr,
 		LookupEnv: func(name string) (string, bool) {
@@ -92,7 +93,7 @@ test:
 			return "", false
 		},
 	})
-	if code != 0 || !strings.Contains(stderr.String(), "verified") {
+	if code != 0 || !strings.Contains(stderr.String(), "verified") || !strings.Contains(stderr.String(), "cleanup-success") {
 		t.Fatalf("GitLab run code=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
 	}
 }
@@ -173,22 +174,46 @@ func TestPlanExplainShowsMatchedWorkflowWhen(t *testing.T) {
 	}
 }
 
-func TestGitLabValidationWarnsForIgnoredRetryReasons(t *testing.T) {
+func TestGitLabIgnoredRetryDiagnosticVisibility(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, ".gitlab-ci.yml")
 	if err := os.WriteFile(path, []byte("job:\n  script: echo ok\n  retry: {max: 1, when: scheduler_failure}\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	for _, format := range []string{"text", "json"} {
-		t.Run(format, func(t *testing.T) {
+	tests := []struct {
+		name    string
+		command string
+		format  string
+		flags   []string
+		visible bool
+	}{
+		{name: "validate text", command: "validate", format: "text", visible: true},
+		{name: "validate json", command: "validate", format: "json", visible: true},
+		{name: "run text", command: "run", format: "text", flags: []string{"--simulate"}},
+		{name: "run verbose", command: "run", format: "text", flags: []string{"--simulate", "--verbose"}, visible: true},
+		{name: "run short verbose", command: "run", format: "text", flags: []string{"--simulate", "-v"}, visible: true},
+		{name: "run json", command: "run", format: "json", flags: []string{"--simulate"}, visible: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
 			var stdout, stderr bytes.Buffer
-			code := Execute(context.Background(), []string{
-				"validate", "--frontend", "gitlab", "--file", ".gitlab-ci.yml", "--format", format,
-			}, Options{Dir: dir, UserConfig: filepath.Join(dir, "user.yaml"), Stdout: &stdout, Stderr: &stderr})
+			args := []string{
+				test.command, "--frontend", "gitlab", "--file", ".gitlab-ci.yml", "--format", test.format,
+				"--storage-root", filepath.Join(t.TempDir(), "state"), "--runners", "",
+			}
+			code := Execute(context.Background(), append(args, test.flags...), Options{
+				Dir: dir, UserConfig: filepath.Join(dir, "user.yaml"), Stdout: &stdout, Stderr: &stderr,
+			})
 			if code != 0 {
 				t.Fatalf("code=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
 			}
-			if format == "text" {
+			if test.format == "text" {
+				if !test.visible {
+					if strings.Contains(stderr.String(), "gitlab.retry.ignored") {
+						t.Fatalf("non-verbose run displayed ignored retry notice: %q", stderr.String())
+					}
+					return
+				}
 				if !strings.Contains(stderr.String(), "gitlab.retry.ignored") ||
 					!strings.Contains(stderr.String(), "scheduler_failure") ||
 					!strings.Contains(stderr.String(), path+":3:3") {

@@ -35,6 +35,8 @@ type Options struct {
 	Quiet   bool
 	NoColor bool
 	Verbose bool
+	// FilterNotices hides unsupported-feature notices in non-verbose text output.
+	FilterNotices bool
 	// Terminal enables styling and, unless Verbose is set, an animated window.
 	// Windows consoles without virtual-terminal support fall back to streaming.
 	Terminal    bool
@@ -381,7 +383,7 @@ func (reporter *Reporter) Finish(outcome Outcome) error {
 		}
 	}
 	for i, diagnostic := range outcome.Diagnostics {
-		if skip[i] {
+		if skip[i] || !reporter.showDiagnostic(diagnostic) {
 			continue
 		}
 		if err := reporter.writeSeverity(diagnostic.Severity, formatDiagnostic(diagnostic)); err != nil {
@@ -399,6 +401,18 @@ func (reporter *Reporter) Finish(outcome Outcome) error {
 	reporter.restoreTerminal()
 	reporter.finishErr = reporter.err
 	return reporter.finishErr
+}
+
+func (reporter *Reporter) showDiagnostic(diagnostic workflow.Diagnostic) bool {
+	if !reporter.options.FilterNotices || reporter.options.Verbose || diagnostic.Severity != workflow.SeverityWarning {
+		return true
+	}
+	switch diagnostic.Code {
+	case "gitlab.artifacts.ignored", "gitlab.keyword.unavailable", "gitlab.pages.ignored", "gitlab.retry.ignored":
+		return false
+	default:
+		return true
+	}
 }
 
 // summaryWarnings counts root-run diagnostics that the final job summary displays.

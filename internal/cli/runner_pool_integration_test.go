@@ -44,7 +44,7 @@ func TestCLIRunnerPoolAcrossProcessesAndRecovery(t *testing.T) {
 	if err := os.Mkdir(bin, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"sh", "sleep"} {
+	for _, name := range []string{"bash", "sleep"} {
 		executable, err := exec.LookPath(name)
 		if err != nil {
 			t.Skipf("requires %s: %v", name, err)

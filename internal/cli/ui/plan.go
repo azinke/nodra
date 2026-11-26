@@ -27,6 +27,9 @@ func (text *textFields) command(label string, command workflow.Command) {
 		text.field("Timeout", command.Timeout)
 	}
 	text.optional("Image", command.Image)
+	if command.UseImageShell {
+		text.field("OCI shell", "auto-detected")
+	}
 	if len(command.ImageEntrypoint) > 0 {
 		text.list("Image entrypoint", command.ImageEntrypoint)
 	}

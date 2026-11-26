@@ -139,9 +139,12 @@ func (app *application) applyCommandDefaults(cmd *cobra.Command, args []string) 
 	}
 	var defaults []option
 	storedGraph := cmd.Name() == "graph" && len(args) > 0
+	if storedGraph {
+		cmd.Annotations["stored-graph"] = "true"
+	}
 	visitCommandFlags(cmd, func(key string, flag *pflag.Flag) {
 		// Stored graphs ignore workflow defaults and warn about explicit flags.
-		if storedGraph && strings.HasPrefix(key, settings.CommandPrefix+commandFlagPath(cmd)) {
+		if storedGraph && flag.Name != "verbose" && strings.HasPrefix(key, settings.CommandPrefix+commandFlagPath(cmd)) {
 			return
 		}
 		if !flag.Changed && app.commandFlags[key] != "" {

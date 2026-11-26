@@ -398,10 +398,14 @@ runtime setup/inspection errors surface, and cancellation interrupts the wait
 with normal cleanup. This is TCP readiness, not application health or a
 Docker `HEALTHCHECK`; scripts must still check application-specific readiness.
 
-GitLab scripts default to `sh`. Use `--shell bash` (or an executable path) with
-`validate`, `plan`, or `run` to select another POSIX-style shell; the executable
-must be available locally or in the job image. The Go frontend API also accepts
-`gitlab.Frontend++{++Shell: "bash"}`.
+GitLab scripts default to `bash` on host shell runners. OCI jobs, including jobs
+using an OCI runner's default image, start `sh` in the container to select the
+script shell. A nonempty container `SHELL` environment variable selects a
+POSIX-style executable; otherwise Nodra looks for `bash` on the container's
+`PATH` and falls back to `sh`. Use `--shell` with an executable name or path to
+override this selection (including for images without `sh`). The selected
+executable must be available locally or in the job image. The Go frontend API
+also accepts `gitlab.Frontend++{++Shell: "sh"}`.
 
 Root and job keywords have distinct scopes: root `services` and `cache` are
 legacy global defaults, while `environment` and `description`

@@ -25,7 +25,7 @@ func addWorkflowFlags(cmd *cobra.Command, operation string) {
 		flags.String("frontend", "", "Workflow frontend (json or gitlab)")
 		flags.StringArray("remote-project", nil, "Authorize a GitLab project checkout for triggers: GROUP/PROJECT (repeatable)")
 	}
-	flags.String("shell", "sh", "GitLab script shell executable")
+	flags.String("shell", "", "GitLab script shell override (default: bash on host, auto-detected in OCI images)")
 	flags.String("backend", "", "Execution backend (local)")
 	flags.String("runners", "", "Explicit trusted runner profile YAML file")
 	flags.String("gitlab-url", "https://gitlab.com", "GitLab HTTPS instance URL (does not grant source trust)")
@@ -60,6 +60,9 @@ func addWorkflowFlags(cmd *cobra.Command, operation string) {
 		flags.String("explain", "", "Explain GitLab rule decisions for this job (or * for all)")
 		flags.Bool("merged", false, "Print merged source configuration")
 	}
+	if operation == "graph" {
+		cmd.PersistentFlags().BoolP("verbose", "v", false, "Show unsupported-feature notices")
+	}
 	if operation == "plan" || operation == "run" || operation == "pull" {
 		flags.StringArray("stage", nil, "Select all jobs in this stage (repeatable)")
 		flags.StringArray("job-pattern", nil, "Select job IDs by glob (repeatable)")
@@ -84,7 +87,7 @@ func addWorkflowFlags(cmd *cobra.Command, operation string) {
 		flags.Bool("publish", false, "Emulate release and generic package publication locally")
 		flags.BoolP("detach", "d", false, "Start a background run and return its ID")
 		flags.Bool("record-project-artifacts", false, "Retain exact project artifact inputs from this run for replay")
-		flags.BoolP("verbose", "v", false, "Stream all job output permanently instead of animating a bounded tail")
+		flags.BoolP("verbose", "v", false, "Stream all job output permanently and show unsupported-feature notices")
 		flags.String("attach-shell", "", "Absolute executable path for the F3 job shell (defaults to the job platform's shell)")
 		flags.Bool("shell-on-failure", false, "Pause a failing command while its job environment is available for a shell")
 		flags.Bool("keep-attached-shell", true, "Keep the job environment available until open job shells exit")

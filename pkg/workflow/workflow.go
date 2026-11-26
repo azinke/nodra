@@ -81,6 +81,9 @@ type Command struct {
 	Image           string            `json:"image,omitempty"`
 	ImageEntrypoint []string          `json:"image_entrypoint,omitempty"`
 	ImageOptions    *ImageOptions     `json:"image_options,omitempty"`
+	// UseImageShell discovers the shell inside the container for ShellStdin
+	// scripts. Path remains the executable for host execution.
+	UseImageShell bool `json:"use_image_shell,omitempty"`
 }
 
 // ImageOptions configures container execution independently of the source format.

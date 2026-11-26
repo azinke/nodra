@@ -166,6 +166,11 @@ command and secret-handling considerations.
 
 `nod run --verbose` (`-v`) disables animation and streams *all* sanitized job
 output live, with job/attempt labels, without clearing or truncating it.
+Notices about ignored or unavailable GitLab features
+are shown only with `--verbose` in text run output. Blocked-job reasons remain
+in the job summary, and errors and other warnings (including unmatched runners)
+are always shown.
+JSON/JSON Lines output and `nod validate` retain all diagnostics.
 Retries retain their own output. Interleaved partial lines are separated and
 relabeled so concurrent jobs remain identifiable. Default tails indicate
 truncated lines as well as omitted lines. The live window is clamped to terminal
@@ -239,7 +244,7 @@ include::partials/selection-options.adoc[]
 
 `--verbose, -v`::
 Stream all sanitized job output continuously instead of showing an animated,
-bounded output tail.
+bounded output tail, and show ignored/unsupported-feature notices.
 
 `--attach-shell` _PATH_::
 Use an absolute shell executable path for the F3 job shell. The default is

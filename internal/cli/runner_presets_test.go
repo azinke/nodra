@@ -20,10 +20,9 @@ func TestCLIPresetRunnersAndUserDefault(t *testing.T) {
   XDG_CACHE_HOME: /workspace/.cache
 shell-job:
   tags: [shell]
-  script: echo ran-on-shell
+  script: '[[ -n "${BASH_VERSION:-}" ]] && echo ran-on-shell'
 container-job:
   tags: [container]
-  image: alpine:3
   script: echo ran-in-container
 `,
 	})
@@ -46,7 +45,7 @@ container-job:
     tags: [container]
     concurrency: 1
     limits: {cpu: 1.5, memory: 2GiB}
-    oci: {runtime: %q, platform: linux/arm64}
+    oci: {runtime: %q, platform: linux/arm64, default_image: "alpine:3"}
 `, runtimePath)
 	file := filepath.Join(dir, "runners.yaml")
 	if err := os.WriteFile(file, []byte(config), 0o600); err != nil {
@@ -64,7 +63,8 @@ container-job:
 	calls, err := os.ReadFile(trace)
 	if err != nil || !bytes.Contains(calls, []byte("--platform\nlinux/arm64\n")) ||
 		!bytes.Contains(calls, []byte("--cpus\n1.5\n")) ||
-		!bytes.Contains(calls, []byte("--env\nXDG_CACHE_HOME=/workspace/.cache\n")) {
+		!bytes.Contains(calls, []byte("--env\nXDG_CACHE_HOME=/workspace/.cache\n")) ||
+		!bytes.Contains(calls, []byte("alpine:3\nsh\n")) {
 		t.Fatalf("container options missing: %s %v", calls, err)
 	}
 	code, output, _ = execute("plan", "--runners", "")

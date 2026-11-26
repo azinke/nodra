@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"strconv"
 	"strings"
 
 	"github.com/azinke/nodra/pkg/workflow"
@@ -91,6 +92,45 @@ func stdinShellCommand(body string, strict bool) string {
 		script = "set -e\n" + script
 	}
 	return script
+}
+
+func imageScriptShell(command workflow.Command) string {
+	if command.UseImageShell {
+		return "sh"
+	}
+	return command.Path
+}
+
+// Bash invoked as sh may synthesize an unexported SHELL. Ignore that value.
+const selectImageShell = `nodra_shell=${SHELL:-}
+if [ -n "$nodra_shell" ] && [ -n "${BASH_VERSION:-}" ]; then
+    case "$(declare -p SHELL 2>/dev/null)" in
+        'declare -x SHELL='*) ;;
+        *) nodra_shell= ;;
+    esac
+fi
+case "$nodra_shell" in
+    '') nodra_shell=$(command -v bash) || nodra_shell=sh ;;
+    -*) printf '%s\n' 'Invalid container SHELL: expected a shell executable' >&2; exit 127 ;;
+esac
+`
+
+func imageDefaultShellScript(script string) string {
+	// Bootstrap via the same stdin and entrypoint as an explicit shell. A
+	// quoted heredoc keeps the job script out of argv and out of the bootstrap
+	// shell's parser.
+	const prefix = "NODRA_JOB_SCRIPT"
+	delimiter := prefix
+	lines := make(map[string]bool)
+	for line := range strings.SplitSeq(script, "\n") {
+		if strings.HasPrefix(line, prefix) {
+			lines[line] = true
+		}
+	}
+	for i := 1; lines[delimiter]; i++ {
+		delimiter = prefix + "_" + strconv.Itoa(i)
+	}
+	return selectImageShell + "exec \"$nodra_shell\" <<'" + delimiter + "'\n" + script + delimiter + "\n"
 }
 
 // pullImage tries configured policies without starting containers. A failure

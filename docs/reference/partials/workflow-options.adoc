@@ -35,7 +35,9 @@ local.
 Select the workflow format: `json` or `gitlab`.
 
 `--shell` _EXECUTABLE_::
-Set the script shell executable for GitLab workflows; defaults to `sh`.
+Override the script shell executable for GitLab workflows. The default is
+`bash` on host shell runners; OCI jobs use the container's `SHELL`, then
+`bash` if available, then `sh`.
 
 `--backend` _BACKEND_::
 Select the execution backend; `local` is supported.

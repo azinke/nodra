@@ -7,10 +7,102 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/azinke/nodra/pkg/engine"
+	"github.com/azinke/nodra/pkg/storage"
+	storelocal "github.com/azinke/nodra/pkg/storage/local"
 	"github.com/azinke/nodra/pkg/workflow"
 )
+
+func TestGraphDiagnosticVisibility(t *testing.T) {
+	dir := t.TempDir()
+	config := "job:\n  script: echo ok\n  tags: [missing-runner]\n  retry: {max: 1, when: scheduler_failure}\n"
+	path := filepath.Join(dir, ".gitlab-ci.yml")
+	if err := os.WriteFile(path, []byte(config), 0600); err != nil {
+		t.Fatal(err)
+	}
+	current := []string{"--frontend", "gitlab", "--file", ".gitlab-ci.yml", "--runners", ""}
+	code, stdout, stderr := logInvocation(t, dir, append([]string{"graph", "--format", "json"}, current...)...)
+	if code != 0 || stderr != "" {
+		t.Fatalf("current graph: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	var decoded struct {
+		Data        engine.RunSnapshot    `json:"data"`
+		Diagnostics []workflow.Diagnostic `json:"diagnostics"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &decoded); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"gitlab.retry.ignored", "plan.runner.no_match"} {
+		found := false
+		for _, diagnostic := range decoded.Diagnostics {
+			found = found || diagnostic.Code == want
+		}
+		if !found {
+			t.Fatalf("missing %s diagnostic: %s", want, stdout)
+		}
+	}
+	id := strings.Repeat("a", 32)
+	decoded.Data.ID = id
+	decoded.Data.Result = &engine.RunResult{ID: id, Outcome: engine.OutcomeIncomplete, Diagnostics: decoded.Diagnostics}
+	data, err := json.Marshal(decoded.Data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := storelocal.Open(filepath.Join(dir, "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	_, publishErr := storage.Publish(store, storage.Record{
+		Version: 1, Kind: "runs", ID: id, Created: now, Expires: now.Add(time.Hour),
+	}, strings.NewReader(string(data)))
+	closeErr := store.Close()
+	if publishErr != nil || closeErr != nil {
+		t.Fatalf("publish=%v close=%v", publishErr, closeErr)
+	}
+	for _, stored := range []bool{false, true} {
+		for _, flag := range []string{"", "--verbose", "-v", "--format=json", "--format=jsonl"} {
+			t.Run(fmt.Sprintf("stored=%t/flag=%s", stored, flag), func(t *testing.T) {
+				args := []string{"graph"}
+				if stored {
+					args = append(args, id)
+				} else {
+					args = append(args, current...)
+				}
+				if flag != "" {
+					args = append(args, flag)
+				}
+				code, stdout, stderr := logInvocation(t, dir, args...)
+				if code != 0 {
+					t.Fatalf("code=%d stdout=%q stderr=%q", code, stdout, stderr)
+				}
+				if strings.HasPrefix(flag, "--format=") {
+					var outcome struct {
+						Diagnostics []workflow.Diagnostic `json:"diagnostics"`
+					}
+					if err := json.Unmarshal([]byte(stdout), &outcome); err != nil {
+						t.Fatal(err)
+					}
+					if len(outcome.Diagnostics) != len(decoded.Diagnostics) || stderr != "" {
+						t.Fatalf("structured diagnostics changed: stdout=%q stderr=%q", stdout, stderr)
+					}
+				} else if strings.Contains(stderr, "gitlab.retry.ignored") != (flag != "") ||
+					!strings.Contains(stderr, "plan.runner.no_match") || strings.Contains(stderr, "cli.graph.stored_flags") {
+					t.Fatalf("unexpected diagnostic visibility: stdout=%q stderr=%q", stdout, stderr)
+				}
+			})
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "user.yaml"), []byte("version: 1\ncommands: {graph: {verbose: true}}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	code, stdout, stderr = logInvocation(t, dir, "graph", id)
+	if code != 0 || !strings.Contains(stderr, "gitlab.retry.ignored") || strings.Contains(stderr, "cli.graph.stored_flags") {
+		t.Fatalf("stored graph verbose default: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+}
 
 func TestGraphResolvesCurrentPlanWithoutRunningAndReplaysStoredRun(t *testing.T) {
 	dir := t.TempDir()

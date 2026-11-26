@@ -346,10 +346,13 @@ func (app *application) configure(cmd *cobra.Command) (settings.Effective, error
 	s := effective.Settings
 	var verbose bool
 	var input io.Reader
-	if cmd.Name() == "run" || cmd.Annotations["run-report"] == "true" {
+	runReport := cmd.Name() == "run" || cmd.Annotations["run-report"] == "true"
+	if runReport {
 		if !s.NonInteractive {
 			input = app.options.Stdin
 		}
+	}
+	if cmd.Flags().Lookup("verbose") != nil {
 		verbose, err = cmd.Flags().GetBool("verbose")
 		if err != nil {
 			return effective, app.failure(err, true)
@@ -358,8 +361,9 @@ func (app *application) configure(cmd *cobra.Command) (settings.Effective, error
 	app.reporter, err = ui.New(ui.Options{
 		Stdout: app.options.Stdout, Stderr: app.options.Stderr, Format: s.Format,
 		Quiet: s.Quiet, NoColor: s.NoColor, Verbose: verbose,
-		Terminal: ui.IsTerminal(app.options.Stdout) && ui.IsTerminal(app.options.Stderr),
-		Stdin:    input, Cancel: app.cancel,
+		FilterNotices: runReport || cmd.Name() == "graph",
+		Terminal:      ui.IsTerminal(app.options.Stdout) && ui.IsTerminal(app.options.Stderr),
+		Stdin:         input, Cancel: app.cancel,
 	})
 	if err != nil {
 		return effective, app.failure(err, false)

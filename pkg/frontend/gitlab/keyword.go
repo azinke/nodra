@@ -379,9 +379,8 @@ func hooksValue(value any, env map[string]string, shell string) (*workflow.Hooks
 	if err != nil || len(commands) == 0 {
 		return nil, errors.New("hooks:pre_get_sources_script requires a non-empty script")
 	}
-	return &workflow.Hooks{PreGetSources: []workflow.Command{{
-		Path: shell, Args: []string{"-e", "-c", strings.Join(commands, "\n")}, Env: env,
-	}}}, nil
+	command := scriptCommand(workflow.Command{}, shell, []string{"-e", "-c", strings.Join(commands, "\n")}, env)
+	return &workflow.Hooks{PreGetSources: []workflow.Command{command}}, nil
 }
 
 func runSteps(value any, env map[string]string, image any, shell string) ([]workflow.Step, bool, error) {
@@ -442,7 +441,8 @@ func runSteps(value any, env map[string]string, image any, shell string) ([]work
 				return nil, false, errors.New("run:inputs must be a mapping")
 			}
 			references = true
-			steps = append(steps, workflow.Step{Name: name, Command: workflow.Command{Path: shell, Args: []string{"-c", "exit 1"}, Env: stepEnv}})
+			command := scriptCommand(workflow.Command{}, shell, []string{"-c", "exit 1"}, stepEnv)
+			steps = append(steps, workflow.Step{Name: name, Command: command})
 			continue
 		}
 		if _, exists := mapping["inputs"]; exists {

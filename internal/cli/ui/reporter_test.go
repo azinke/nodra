@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -125,6 +126,85 @@ func TestJSONOutputIsOneDocumentAndKeepsJobBytesOffStdout(t *testing.T) {
 	}
 	if strings.Contains(stderr.String(), "\x1b") {
 		t.Fatalf("JSON mode emitted terminal control sequences: %q", stderr.String())
+	}
+}
+
+func TestRunDiagnosticVisibility(t *testing.T) {
+	notices := []string{
+		"gitlab.artifacts.ignored", "gitlab.keyword.unavailable", "gitlab.pages.ignored",
+		"gitlab.retry.ignored",
+	}
+	var diagnostics []workflow.Diagnostic
+	for _, code := range notices {
+		diagnostics = append(diagnostics, workflow.Diagnostic{
+			Severity: workflow.SeverityWarning, Code: code, JobID: "build", Message: "notice",
+		})
+	}
+	diagnostics = append(diagnostics,
+		workflow.Diagnostic{Severity: workflow.SeverityWarning, Code: "plan.runner.no_match", Message: "no matching runner"},
+		workflow.Diagnostic{Severity: workflow.SeverityWarning, Code: "run.warning", Message: "runtime warning"},
+		workflow.Diagnostic{Severity: workflow.SeverityError, Code: "gitlab.keyword.unsupported", Message: "invalid keyword"},
+		workflow.Diagnostic{Severity: workflow.SeverityError, Code: "gitlab.retry.ignored", Message: "error with notice code"},
+	)
+	tests := []struct {
+		name      string
+		runReport bool
+		verbose   bool
+		format    string
+		wantAll   bool
+	}{
+		{name: "run", runReport: true},
+		{name: "verbose run", runReport: true, verbose: true, wantAll: true},
+		{name: "validation", wantAll: true},
+		{name: "json run", runReport: true, format: "json", wantAll: true},
+		{name: "jsonl run", runReport: true, format: "jsonl", wantAll: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			reporter, err := New(Options{
+				Stdout: &stdout, Stderr: &stderr, FilterNotices: test.runReport,
+				Verbose: test.verbose, Format: test.format,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reporter.Close()
+			outcome := Outcome{Diagnostics: diagnostics}
+			if test.runReport {
+				reason := "no configured runner matches the job tags"
+				reporter.graph = graphForPlan(engine.PlanSnapshot{Jobs: []engine.JobSnapshot{{
+					ID: "build", BlockedReason: reason,
+				}}})
+				outcome.Data = engine.RunResult{
+					ID: "run", Outcome: engine.OutcomeIncomplete,
+					Jobs: []engine.JobRunResult{{JobID: "build", Status: engine.StatusBlocked, BlockedReason: reason}},
+				}
+			}
+			if err := reporter.Finish(outcome); err != nil {
+				t.Fatal(err)
+			}
+			if test.format != "" {
+				var decoded Outcome
+				if err := json.Unmarshal(stdout.Bytes(), &decoded); err != nil {
+					t.Fatal(err)
+				}
+				if !slices.Equal(decoded.Diagnostics, diagnostics) || stderr.Len() != 0 {
+					t.Fatalf("structured diagnostics changed: %#v, stderr=%q", decoded, stderr.String())
+				}
+			} else {
+				if test.runReport && !strings.Contains(stdout.String(), "Blocked · no configured runner matches the job tags") {
+					t.Fatalf("blocked-job reason missing from summary: %q", stdout.String())
+				}
+				for _, diagnostic := range diagnostics {
+					want := test.wantAll || diagnostic.Severity == workflow.SeverityError ||
+						diagnostic.Code == "run.warning" || diagnostic.Code == "plan.runner.no_match"
+					if got := strings.Contains(stderr.String(), formatDiagnostic(diagnostic)); got != want {
+						t.Errorf("diagnostic %q visible=%t, want %t: %q", diagnostic.Message, got, want, stderr.String())
+					}
+				}
+			}
+		})
 	}
 }
 

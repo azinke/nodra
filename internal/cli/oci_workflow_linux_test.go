@@ -84,6 +84,7 @@ fast_failure:
       entrypoint: ["/bin/sh", "-c"]
       command: ["echo OCI_STARTUP_FAILURE >&2; exit 19"]
   script: exit 17
+  after_script: echo "OCI_AFTER_SCRIPT_$CI_JOB_STATUS"
 
 cancel:
   services: *web
@@ -141,7 +142,8 @@ cancel:
 			t.Fatalf("unexpected script result: %#v", attempt)
 		}
 		code, out, stderr := call(ctx, "log", "show", attempt.ID)
-		if code != 0 || !strings.Contains(out, "OCI_STARTUP_FAILURE") || !strings.Contains(out, `"broken"`) {
+		if code != 0 || !strings.Contains(out, "OCI_STARTUP_FAILURE") || !strings.Contains(out, `"broken"`) ||
+			!strings.Contains(out, "OCI_AFTER_SCRIPT_failed") {
 			t.Fatalf("retained service log returned %d:\n%s\n%s", code, out, stderr)
 		}
 	})

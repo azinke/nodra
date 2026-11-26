@@ -69,8 +69,8 @@ func TestLoadUsesConfiguredShellForScriptsAndAfterScript(t *testing.T) {
 	if !ok {
 		t.Fatal("job missing")
 	}
-	if job.Action.Path != "/bin/bash" {
-		t.Fatalf("shell path = %q, want /bin/bash", job.Action.Path)
+	if job.Action.Path != "/bin/bash" || job.Action.UseImageShell {
+		t.Fatalf("shell path = %q, image auto-detection = %t; want explicit /bin/bash", job.Action.Path, job.Action.UseImageShell)
 	}
 	args := strings.Join(job.Action.Args, " ")
 	if !strings.Contains(args, "'/bin/bash' -e -c") || !strings.Contains(args, "echo \"${BASH_VERSION}\"") ||
@@ -159,7 +159,8 @@ verify:
 	if !ok {
 		t.Fatal("compile job missing")
 	}
-	if compile.Action.Path != "sh" || compile.Action.Image != "alpine:3.20" || compile.Action.Env["PIPELINE"] != "selected" ||
+	if compile.Action.Path != "bash" || !compile.Action.UseImageShell ||
+		compile.Action.Image != "alpine:3.20" || compile.Action.Env["PIPELINE"] != "selected" ||
 		compile.Action.Env["COMMON"] != "from-parent" || compile.Action.Env["JOB_ONLY"] != "yes" {
 		t.Fatalf("compile image/variables = %#v", compile.Action)
 	}

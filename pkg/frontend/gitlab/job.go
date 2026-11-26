@@ -45,7 +45,10 @@ func lowerCommandWithRelease(job map[string]any, environment map[string]string, 
 	if len(after) == 0 && release == "" {
 		args = []string{"-e", "-c", body}
 	} else {
-		shellCommand := shellQuote(shell)
+		shellCommand := `"$0"`
+		if shell != "" {
+			shellCommand = shellQuote(shell)
+		}
 		run := shellCommand + " -e -c " + shellQuote(body) + "; status=$?; "
 		if release != "" {
 			run += "if [ \"$status\" -eq 0 ]; then { " + release + "; }; status=$?; fi; "
@@ -60,8 +63,16 @@ func lowerCommandWithRelease(job map[string]any, environment map[string]string, 
 	if err != nil {
 		return workflow.Command{}, atKeyword("image", err)
 	}
+	return scriptCommand(command, shell, args, environment), nil
+}
+
+func scriptCommand(command workflow.Command, shell string, args []string, environment map[string]string) workflow.Command {
+	if shell == "" {
+		shell = "bash"
+		command.UseImageShell = true
+	}
 	command.Path, command.Args, command.Env = shell, args, environment
-	return command, nil
+	return command
 }
 
 func flattenNestedStringList(value any, field string, maxDepth int) ([]string, error) {
