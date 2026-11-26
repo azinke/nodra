@@ -294,10 +294,13 @@ func checkFrontend(value string, frontends map[string]bool) error {
 	return nil
 }
 
-func validBackend(value string) bool {
+func checkBackend(value string) error {
 	executor, name, qualified := strings.Cut(value, "/")
-	return value == "local" || qualified && (executor == "shell" || executor == "oci") &&
-		name != "" && strings.TrimSpace(name) == name && !strings.ContainsAny(name, "\x00\r\n\t")
+	if value == "local" || qualified && (executor == "shell" || executor == "oci") &&
+		name != "" && strings.TrimSpace(name) == name && !strings.ContainsAny(name, "\x00\r\n\t") {
+		return nil
+	}
+	return invalidf("backend must be local, shell/NAME, or oci/NAME; see 'nod runners list' for profile names")
 }
 
 func canonicalKey(key string) string {
@@ -596,8 +599,18 @@ func load(opts Options, candidate *candidateUserConfig) (Effective, error) {
 	if err := checkFrontend(effective.Settings.Frontend, opts.Frontends); err != nil {
 		return fail(err)
 	}
-	if opts.Frontends != nil && !validBackend(effective.Settings.Backend) {
-		return fail(invalidf("backend must be local, shell/NAME, or oci/NAME"))
+	if opts.Frontends != nil {
+		if err := checkBackend(effective.Settings.Backend); err != nil {
+			switch source := effective.Sources["backend"]; source {
+			case "user", "project":
+				err = fmt.Errorf("%s configuration %s: %w", source, effective.Files[source], err)
+			case "env":
+				err = fmt.Errorf("NOD_BACKEND: %w", err)
+			case "flag":
+				err = fmt.Errorf("--backend: %w", err)
+			}
+			return fail(err)
+		}
 	}
 	if err := validateStorage(effective.Settings.StorageRoot); err != nil {
 		return fail(err)

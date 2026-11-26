@@ -36,6 +36,15 @@ func pipelineDefaults(supplied, predefined map[string]string) map[string]string 
 	if exists {
 		defaults["CI_COMMIT_REF_SLUG"] = slugify(ref)
 	}
+	for _, name := range []string{"CI_PROJECT_PATH", "CI_PROJECT_NAMESPACE"} {
+		value, exists := supplied[name]
+		if !exists {
+			value, exists = predefined[name]
+		}
+		if exists {
+			defaults[name+"_SLUG"] = slugify(value)
+		}
+	}
 	return defaults
 }
 

@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"net/url"
 	"os/exec"
 	"regexp"
 	"strconv"
@@ -53,12 +54,17 @@ type gitContextRequest struct {
 	// sha is a caller-supplied CI_COMMIT_SHA; commit metadata then describes
 	// that commit rather than the ref's or HEAD's.
 	sha string
+	// project is a caller-supplied CI_PROJECT_PATH when projectKnown; it
+	// replaces the origin remote as the source of project variables.
+	project      string
+	projectKnown bool
 }
 
 // newGitContextRequest reads the caller-supplied pipeline identity so that Git
 // deduction never pairs it with contradicting values taken from HEAD.
 func newGitContextRequest(dir string, supplied map[string]string, invocation engine.InvocationContext) gitContextRequest {
 	request := gitContextRequest{dir: dir, sha: supplied["CI_COMMIT_SHA"]}
+	request.project, request.projectKnown = supplied["CI_PROJECT_PATH"]
 	event, ok := supplied["CI_PIPELINE_SOURCE"]
 	if !ok {
 		event = invocation.Event
@@ -126,6 +132,15 @@ func gitContextVariables(ctx context.Context, request gitContextRequest) map[str
 		if branch, found := strings.CutPrefix(strings.TrimSpace(head), "refs/remotes/origin/"); found && branch != "" {
 			variables["CI_DEFAULT_BRANCH"] = branch
 		}
+	}
+	project := request.project
+	if !request.projectKnown {
+		if origin, ok := git("config", "--get", "remote.origin.url"); ok {
+			project = originProjectPath(origin)
+		}
+	}
+	for key, value := range projectVariables(project) {
+		variables[key] = value
 	}
 	pinned := ""
 	if request.sha != "" {
@@ -220,6 +235,63 @@ func gitContextVariables(ctx context.Context, request gitContextRequest) map[str
 		variables[key] = value
 	}
 	return variables
+}
+
+// projectVariableNames lists the project identity variables derived from a
+// project path.
+var projectVariableNames = []string{"CI_PROJECT_PATH", "CI_PROJECT_NAMESPACE", "CI_PROJECT_ROOT_NAMESPACE", "CI_PROJECT_NAME"}
+
+// originProjectPath returns the GROUP/PROJECT path of a Git remote URL in URL
+// form (https://host/group/project.git) or scp-like form
+// (git@host:group/project.git). Local paths, file URLs, and paths without a
+// namespace yield "".
+func originProjectPath(remote string) string {
+	remote = strings.TrimSpace(remote)
+	var path string
+	if strings.Contains(remote, "://") {
+		parsed, err := url.Parse(remote)
+		if err != nil || parsed.Host == "" || strings.EqualFold(parsed.Scheme, "file") {
+			return ""
+		}
+		path = parsed.Path
+	} else {
+		// Git treats "host:path" as scp-like only when no slash precedes the
+		// first colon; a single-letter host is a Windows drive.
+		host, rest, found := strings.Cut(remote, ":")
+		if !found || strings.Contains(host, "/") {
+			return ""
+		}
+		if host = host[strings.LastIndex(host, "@")+1:]; len(host) <= 1 {
+			return ""
+		}
+		path = rest
+	}
+	path = strings.Trim(path, "/")
+	path = strings.TrimSuffix(path, ".git")
+	path = strings.TrimSuffix(path, "/")
+	if len(path) > 1024 || !remoteProjectPath.MatchString(path) {
+		return ""
+	}
+	for segment := range strings.SplitSeq(path, "/") {
+		if segment == "." || segment == ".." {
+			return ""
+		}
+	}
+	return path
+}
+
+// projectVariables derives GitLab's project identity variables from a
+// GROUP/PROJECT path; an empty path yields none.
+func projectVariables(project string) map[string]string {
+	index := strings.LastIndex(project, "/")
+	if index <= 0 {
+		return nil
+	}
+	root, _, _ := strings.Cut(project, "/")
+	return map[string]string{
+		"CI_PROJECT_PATH": project, "CI_PROJECT_NAMESPACE": project[:index],
+		"CI_PROJECT_ROOT_NAMESPACE": root, "CI_PROJECT_NAME": project[index+1:],
+	}
 }
 
 // headRef returns HEAD's branch, or its only tag when detached, unless the

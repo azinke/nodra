@@ -246,12 +246,15 @@ job:
   CI_COMMIT_SHA: from-yaml
 job:
   rules:
-    - if: '$CI_COMMIT_BRANCH == "topic" && $CI_COMMIT_REF_SLUG == "topic"'
+    - if: '$CI_COMMIT_BRANCH == "topic" && $CI_COMMIT_REF_SLUG == "topic" && $CI_PROJECT_PATH_SLUG == "my-group-sub-my-project" && $CI_PROJECT_NAMESPACE_SLUG == "my-group-sub"'
   script: echo ok
 `)
 	result = loadWithRequest(t, root, engine.LoadRequest{
-		Variables:  map[string]string{"CI_COMMIT_TITLE": "from-env"},
-		Predefined: map[string]string{"CI_COMMIT_REF_NAME": "topic", "CI_COMMIT_BRANCH": "topic", "CI_COMMIT_SHA": "from-git", "CI_COMMIT_TITLE": "from-git"},
+		Variables: map[string]string{"CI_COMMIT_TITLE": "from-env"},
+		Predefined: map[string]string{
+			"CI_COMMIT_REF_NAME": "topic", "CI_COMMIT_BRANCH": "topic", "CI_COMMIT_SHA": "from-git", "CI_COMMIT_TITLE": "from-git",
+			"CI_PROJECT_PATH": "My.Group/sub/my_project", "CI_PROJECT_NAMESPACE": "My.Group/sub",
+		},
 	})
 	if len(result.Diagnostics) != 0 {
 		t.Fatal(result.Diagnostics)
@@ -265,7 +268,7 @@ job:
 	write(t, root, ".gitlab-ci.yml", "job:\n  script: echo ok\n")
 	result = load(t, root, ".gitlab-ci.yml")
 	job, _ = result.Workflow.Job("job")
-	for _, key := range []string{"CI_COMMIT_REF_SLUG", "CI_PIPELINE_NAME"} {
+	for _, key := range []string{"CI_COMMIT_REF_SLUG", "CI_PIPELINE_NAME", "CI_PROJECT_PATH_SLUG", "CI_PROJECT_NAMESPACE_SLUG"} {
 		if value, exists := job.Action.Env[key]; exists {
 			t.Errorf("%s = %q without its source context", key, value)
 		}

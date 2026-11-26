@@ -100,6 +100,37 @@ func TestConfigShowReportsSelectedFilesAndMergedEnvironmentOrigins(t *testing.T)
 	}
 }
 
+func TestConfigShowReportsInvalidBackendOrigin(t *testing.T) {
+	for _, source := range []string{"user", "project", "env"} {
+		t.Run(source, func(t *testing.T) {
+			dir := t.TempDir()
+			user := filepath.Join(dir, "user.yaml")
+			project := filepath.Join(dir, ".nod.yml")
+			env := make(map[string]string)
+			var path, wantOrigin string
+			switch source {
+			case "user":
+				path, wantOrigin = user, "user configuration "+user
+			case "project":
+				path, wantOrigin = project, "project configuration "+project
+			case "env":
+				env["NOD_BACKEND"] = "oci"
+				wantOrigin = "NOD_BACKEND"
+			}
+			if path != "" {
+				if err := os.WriteFile(path, []byte("version: 1\nbackend: oci\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			code, output, stderr := configInvocation(t, dir, user, env, "config", "show")
+			if code != 2 || output != "" || !strings.Contains(stderr, wantOrigin) ||
+				!strings.Contains(stderr, "oci/NAME") || !strings.Contains(stderr, "nod runners list") {
+				t.Fatalf("show: code=%d stdout=%s stderr=%s", code, output, stderr)
+			}
+		})
+	}
+}
+
 func TestConfigRepairsInvalidTargetWithoutLoadingBrokenProject(t *testing.T) {
 	dir := t.TempDir()
 	user := filepath.Join(dir, "user.yaml")

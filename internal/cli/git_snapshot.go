@@ -22,8 +22,10 @@ type gitSnapshot struct {
 	commit        string
 	branch        string
 	defaultBranch string
-	changed       []string
-	gitlinks      []snapshotGitlink
+	// project is the source repository's origin project path.
+	project  string
+	changed  []string
+	gitlinks []snapshotGitlink
 }
 
 func snapshotGit(ctx context.Context, dir string, extra []string, args ...string) (string, error) {
@@ -145,6 +147,12 @@ func newGitSnapshot(ctx context.Context, source, ref string, staged bool) (_ git
 	} else if ctx.Err() != nil {
 		return gitSnapshot{}, ctx.Err()
 	}
+	project := ""
+	if origin, err := snapshotGit(ctx, source, nil, "config", "--get", "remote.origin.url"); err == nil {
+		project = originProjectPath(origin)
+	} else if ctx.Err() != nil {
+		return gitSnapshot{}, ctx.Err()
+	}
 	branch := ""
 	if staged {
 		if symbolic, err := snapshotGit(ctx, source, nil, "symbolic-ref", "--quiet", "HEAD"); err == nil && strings.HasPrefix(symbolic, "refs/heads/") {
@@ -244,7 +252,7 @@ func newGitSnapshot(ctx context.Context, source, ref string, staged bool) (_ git
 	if err != nil {
 		return gitSnapshot{}, err
 	}
-	return gitSnapshot{root: repo, source: source, tree: tree + ":" + commit, commit: commit, branch: branch, defaultBranch: defaultBranch, changed: changed, gitlinks: gitlinks}, nil
+	return gitSnapshot{root: repo, source: source, tree: tree + ":" + commit, commit: commit, branch: branch, defaultBranch: defaultBranch, project: project, changed: changed, gitlinks: gitlinks}, nil
 }
 
 func snapshotSettings(s settings.Settings, snapshot gitSnapshot) (settings.Settings, error) {
@@ -274,6 +282,14 @@ func (snapshot gitSnapshot) contextVariables(ctx context.Context, request gitCon
 		delete(variables, "CI_DEFAULT_BRANCH")
 		if snapshot.defaultBranch != "" {
 			variables["CI_DEFAULT_BRANCH"] = snapshot.defaultBranch
+		}
+		if !request.projectKnown {
+			for _, key := range projectVariableNames {
+				delete(variables, key)
+			}
+			for key, value := range projectVariables(snapshot.project) {
+				variables[key] = value
+			}
 		}
 	}
 	if snapshot.branch != "" && snapshot.commit == "" && !request.refKnown && request.sha == "" && request.kind != "tag" && !request.mergeRequest {

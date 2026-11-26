@@ -100,8 +100,38 @@ func TestGitContextVariables(t *testing.T) {
 	git("remote", "add", "origin", "https://example.test/repo.git")
 	git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
 	expect("default branch", derive(nil, engine.InvocationContext{Ref: "missing"}), map[string]string{"CI_DEFAULT_BRANCH": "main"})
+	projectNames := []string{"CI_PROJECT_PATH", "CI_PROJECT_NAMESPACE", "CI_PROJECT_ROOT_NAMESPACE", "CI_PROJECT_NAME"}
+	expect("remote without namespace", derive(nil, engine.InvocationContext{}), nil, projectNames...)
+	git("remote", "set-url", "origin", "git@gitlab.example.test:group/sub/project.git")
+	expect("origin project", derive(nil, engine.InvocationContext{}), map[string]string{
+		"CI_PROJECT_PATH": "group/sub/project", "CI_PROJECT_NAMESPACE": "group/sub",
+		"CI_PROJECT_ROOT_NAMESPACE": "group", "CI_PROJECT_NAME": "project",
+	})
+	expect("supplied project", derive(map[string]string{"CI_PROJECT_PATH": "other/name"}, engine.InvocationContext{}), map[string]string{
+		"CI_PROJECT_PATH": "other/name", "CI_PROJECT_NAMESPACE": "other", "CI_PROJECT_ROOT_NAMESPACE": "other", "CI_PROJECT_NAME": "name",
+	})
+	expect("supplied project without namespace", gitContextVariables(ctx, gitContextRequest{dir: dir, project: "solo", projectKnown: true}), nil, projectNames...)
 	if got := gitContextVariables(ctx, newGitContextRequest(t.TempDir(), nil, engine.InvocationContext{})); len(got) != 0 {
 		t.Errorf("non-repository context = %#v", got)
+	}
+}
+
+func TestOriginProjectPath(t *testing.T) {
+	for remote, want := range map[string]string{
+		"git@gitlab.com:libeigen/eigen.git":             "libeigen/eigen",
+		"gitlab.com:group/sub/project\n":                "group/sub/project",
+		"https://user:token@example.test/a/b.git/":      "a/b",
+		"ssh://git@example.test:2222/group/project.git": "group/project",
+		"https://example.test/project.git":              "",
+		"file:///srv/git/group/project.git":             "",
+		"/srv/git/group/project.git":                    "",
+		"./group:x/project":                             "",
+		"C:/repos/group/project":                        "",
+		"https://example.test/group/../project":         "",
+	} {
+		if got := originProjectPath(remote); got != want {
+			t.Errorf("originProjectPath(%q) = %q, want %q", remote, got, want)
+		}
 	}
 }
 

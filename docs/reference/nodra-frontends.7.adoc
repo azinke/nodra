@@ -574,7 +574,13 @@ unresolvable SHA yields no commit variables. The derived variables are
 `CI++_++COMMIT++_++TAG++_++MESSAGE`, `CI++_++COMMIT++_++MESSAGE`, `CI++_++COMMIT++_++MESSAGE++_++IS++_++TRUNCATED`,
 `CI++_++COMMIT++_++TITLE`, `CI++_++COMMIT++_++DESCRIPTION`, `CI++_++COMMIT++_++AUTHOR`,
 `CI++_++COMMIT++_++TIMESTAMP` (with the committer's UTC offset), and `CI++_++DEFAULT++_++BRANCH` when
-`refs/remotes/origin/HEAD` exists. A detached `HEAD` without exactly one tag gets
+`refs/remotes/origin/HEAD` exists. The `origin` remote URL, in URL or scp-like
+form on any host, supplies `CI++_++PROJECT++_++PATH`, `CI++_++PROJECT++_++NAMESPACE`,
+`CI++_++PROJECT++_++ROOT++_++NAMESPACE`, and `CI++_++PROJECT++_++NAME` when its path has a
+namespace; local paths and `file://` remotes supply none. A `CI++_++PROJECT++_++PATH` given
+with `--env` replaces the remote as their source. `CI++_++PROJECT++_++PATH++_++SLUG` and
+`CI++_++PROJECT++_++NAMESPACE++_++SLUG` follow whichever path and namespace are set.
+A detached `HEAD` without exactly one tag gets
 only the commit variables. As in GitLab, `merge++_++request++_++event` pipelines get neither
 `CI++_++COMMIT++_++BRANCH` nor `CI++_++COMMIT++_++TAG`. Because these values satisfy `rules:if`
 references and legacy `only`/`except` refs, the same configuration can select different

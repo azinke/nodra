@@ -48,16 +48,17 @@ func projectWorkspaces(cmd *cobra.Command, s settings.Settings) (map[string]gitl
 		if err != nil || !info.IsDir() {
 			return nil, fmt.Errorf("project workspace %q must be an existing directory: %w", project, errors.Join(err, errors.New(directory)))
 		}
-		checkout := gitContextVariables(cmd.Context(), gitContextRequest{dir: directory})
+		checkout := gitContextVariables(cmd.Context(), gitContextRequest{dir: directory, project: project, projectKnown: true})
 		predefined := make(map[string]string)
 		if !s.NoGitContext {
 			predefined = checkout
 		}
+		for key, value := range projectVariables(project) {
+			predefined[key] = value
+		}
 		predefined["CI_PROJECT_PATH"] = project
-		if namespace, name, found := strings.Cut(project, "/"); found {
-			index := strings.LastIndex(project, "/")
-			namespace, name = project[:index], project[index+1:]
-			predefined["CI_PROJECT_NAMESPACE"], predefined["CI_PROJECT_NAME"] = namespace, name
+		if index := strings.LastIndex(project, "/"); index >= 0 {
+			predefined["CI_PROJECT_NAMESPACE"], predefined["CI_PROJECT_NAME"] = project[:index], project[index+1:]
 		} else {
 			predefined["CI_PROJECT_NAME"] = project
 		}

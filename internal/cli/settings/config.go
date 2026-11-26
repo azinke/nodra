@@ -348,8 +348,10 @@ func set(opts Options, key, value string, validate func(*yaml.Node, map[string]s
 			return err
 		}
 	}
-	if key == "backend" && opts.Frontends != nil && !validBackend(value) {
-		return invalidf("backend must be local, shell/NAME, or oci/NAME")
+	if key == "backend" && opts.Frontends != nil {
+		if err := checkBackend(value); err != nil {
+			return err
+		}
 	}
 	switch key {
 	case "workspace":
