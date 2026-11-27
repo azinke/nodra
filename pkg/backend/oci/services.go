@@ -85,10 +85,14 @@ func (backend *Backend) startServices(ctx context.Context, runtimePath string, j
 		setEnvironment(environment, name, value)
 		setForwarded(forwarded, name)
 	}
-	for _, service := range job.Services {
-		if err := backend.pullServiceImage(ctx, runtimePath, environment, service, output.Stderr); err != nil {
+	managedImages := make([]bool, len(job.Services))
+	clientEnvironment := environmentList(backend.jobClientEnvironment(environment))
+	for index, service := range job.Services {
+		managed, err := backend.pullServiceImage(ctx, runtimePath, clientEnvironment, service, output.Stderr)
+		if err != nil {
 			return err
 		}
+		managedImages[index] = managed
 	}
 
 	resources.network = jobName + "-network"
@@ -99,12 +103,12 @@ func (backend *Backend) startServices(ctx context.Context, runtimePath string, j
 	args = append(args, resources.network)
 	command := exec.CommandContext(ctx, runtimePath, args...)
 	configureRunCommand(command)
-	command.Env, command.Stderr = environmentList(backend.jobClientEnvironment(environment)), output.Stderr
+	command.Env, command.Stderr = clientEnvironment, output.Stderr
 	if err := command.Run(); err != nil {
 		return fmt.Errorf("create service network: %w", err)
 	}
 
-	for _, service := range job.Services {
+	for index, service := range job.Services {
 		name, err := containerName(runID)
 		if err != nil {
 			return err
@@ -122,7 +126,7 @@ func (backend *Backend) startServices(ctx context.Context, runtimePath string, j
 		for _, alias := range service.Aliases {
 			args = append(args, "--network-alias", alias)
 		}
-		if backend.offline || len(service.PullPolicy) > 0 {
+		if backend.offline || len(service.PullPolicy) > 0 || managedImages[index] {
 			args = append(args, "--pull=never")
 		}
 		platform := backend.platform
@@ -149,7 +153,7 @@ func (backend *Backend) startServices(ctx context.Context, runtimePath string, j
 			setEnvironment(serviceEnvironment, name, strings.ReplaceAll(value, workflow.WorkspacePlaceholder, containerWorkspace))
 			setForwarded(serviceForwarded, name)
 		}
-		variables := containerEnvironmentArguments(serviceEnvironment, serviceForwarded, nil, backend.requireImage)
+		variables := containerEnvironmentArguments(serviceEnvironment, serviceForwarded, nil, backend.isolatesJobEnvironment())
 		for _, name := range variables {
 			args = append(args, "--env", name)
 		}
@@ -240,18 +244,16 @@ func serviceOptionDiagnostics(job workflow.Job) []workflow.Diagnostic {
 	return diagnostics
 }
 
-func (backend *Backend) pullServiceImage(ctx context.Context, runtimePath string, environment map[string]string, service workflow.Service, stderr io.Writer) error {
-	if backend.offline || len(service.PullPolicy) == 0 {
-		return nil
-	}
+func (backend *Backend) pullServiceImage(ctx context.Context, runtimePath string, environment []string, service workflow.Service, stderr io.Writer) (bool, error) {
 	platform := service.Platform
 	if platform == "" {
 		platform = backend.platform
 	}
-	if err := pullImage(ctx, runtimePath, service.Image, platform, false, service.PullPolicy, environmentList(backend.jobClientEnvironment(environment)), stderr); err != nil {
-		return fmt.Errorf("pull service %q: %w", service.Image, err)
+	managed, err := backend.prepareImage(ctx, runtimePath, service.Image, platform, false, service.PullPolicy, environment, stderr)
+	if err != nil {
+		return false, fmt.Errorf("pull service %q: %w", service.Image, err)
 	}
-	return nil
+	return managed, nil
 }
 
 type serviceInspection struct {

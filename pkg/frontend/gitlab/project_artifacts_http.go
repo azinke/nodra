@@ -305,7 +305,7 @@ func (provider *ProjectArtifacts) get(ctx context.Context, address string, downl
 			(request.URL.Scheme != "https" && !(resolver.options.AllowHTTPForTests && request.URL.Scheme == "http")) {
 			return nil, errors.New("GitLab artifact request must use an explicitly trusted HTTPS host")
 		}
-		if token := resolver.tokens[resolver.endpoint.Host]; redirects == 0 && token != "" {
+		if token := resolver.tokens[resolver.endpoint.Host]; redirects == 0 && token != "" && strings.EqualFold(request.URL.Host, resolver.endpoint.Host) {
 			request.Header.Set("PRIVATE-TOKEN", token)
 		}
 		response, err := client.Do(request)

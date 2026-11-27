@@ -3,8 +3,12 @@ package cli
 import (
 	"bytes"
 	"context"
+	"errors"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -21,7 +25,6 @@ func TestCLISourceTrustAndCredentialFlags(t *testing.T) {
 		want  string
 	}{
 		{"insecure endpoint", []string{"--gitlab-url", "http://gitlab.example"}, "HTTPS"},
-		{"token needs trust", []string{"--gitlab-token-env", "SOURCE_TOKEN"}, "explicitly trusted"},
 		{"missing token", []string{"--source-host", "gitlab.com", "--gitlab-token-env", "ABSENT"}, "unset or empty"},
 		{"invalid token name", []string{"--gitlab-token-env", "BAD-NAME"}, "variable name"},
 		{"invalid host", []string{"--source-host", "https://gitlab.com"}, "exact host"},
@@ -41,17 +44,97 @@ func TestCLISourceTrustAndCredentialFlags(t *testing.T) {
 	}
 }
 
-func TestCLIConfiguredGitLabEndpointDoesNotGrantSourceTrust(t *testing.T) {
-	_, execute := capabilityFixture(t, map[string]string{
-		".gitlab-ci.yml": "include:\n  project: group/project\n  file: ci.yml\n  ref: main\n",
+func TestCLIHomeGitLabInstanceIsTrustedAndOtherHostsAreNot(t *testing.T) {
+	dir, execute := capabilityFixture(t, map[string]string{
+		".gitlab-ci.yml": "include:\n  project: group/project\n  file: ci.yml\n  ref: " + strings.Repeat("a", 40) + "\n",
+		"component.yml":  "include:\n  component: other.example/group/project/build@" + strings.Repeat("a", 40) + "\n",
 	})
-	code, output, stderr := execute("validate", "--gitlab-url", "https://gitlab.example")
-	if code != 2 || !bytes.Contains(output, []byte("not explicitly trusted")) {
-		t.Fatalf("code=%d output=%s stderr=%s", code, output, stderr)
+	var hosts []string
+	previous := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = previous })
+	http.DefaultTransport = utilityRoundTripper(func(request *http.Request) (*http.Response, error) {
+		hosts = append(hosts, request.URL.Host)
+		if request.Header.Get("PRIVATE-TOKEN") != "" {
+			t.Fatal("an unmapped host received a credential")
+		}
+		return &http.Response{StatusCode: 200, Header: make(http.Header), Request: request,
+			Body: io.NopCloser(strings.NewReader("job: {script: echo remote}\n"))}, nil
+	})
+	user := filepath.Join(dir, "user.yaml")
+	if err := os.WriteFile(user, []byte("version: 1\ngitlab_url: https://gitlab.example\n"), 0600); err != nil {
+		t.Fatal(err)
 	}
-	code, output, stderr = execute("validate", "--gitlab-url", "https://gitlab.example", "--source-host", "gitlab.example", "--offline")
-	if code != 3 || !bytes.Contains(output, []byte("cache miss")) {
-		t.Fatalf("offline: code=%d output=%s stderr=%s", code, output, stderr)
+	validate := func(args ...string) (int, string) {
+		var output bytes.Buffer
+		code := Execute(t.Context(), append([]string{"validate", "--frontend", "gitlab", "--storage-root", filepath.Join(dir, "state"), "--format", "json"}, args...),
+			Options{Dir: dir, UserConfig: user, Stdout: &output, LookupEnv: func(string) (string, bool) { return "", false }})
+		return code, output.String()
+	}
+	if code, output := validate(); code != 0 || !slices.Equal(hosts, []string{"gitlab.example"}) {
+		t.Fatalf("saved home instance: code=%d hosts=%v output=%s", code, hosts, output)
+	}
+	hosts = nil
+	if code, output := validate("--file", "component.yml"); code != 2 || len(hosts) != 0 || !strings.Contains(output, "not explicitly trusted") {
+		t.Fatalf("other instance: code=%d hosts=%v output=%s", code, hosts, output)
+	}
+	if code, output := validate("--file", "component.yml", "--source-host", "other.example"); code != 0 || !slices.Contains(hosts, "other.example") {
+		t.Fatalf("additional host: code=%d hosts=%v output=%s", code, hosts, output)
+	}
+	hosts = nil
+	if code, output, stderr := execute("validate", "--gitlab-url", "https://gitlab.example", "--offline"); code != 0 || len(hosts) != 0 {
+		t.Fatalf("offline cache: code=%d hosts=%v output=%s stderr=%s", code, hosts, output, stderr)
+	}
+}
+
+func TestCLIProjectGitLabInstanceIsTrustedButUnmappedTokensNeedUserConfirmation(t *testing.T) {
+	dir, _ := capabilityFixture(t, map[string]string{
+		".nod.yaml":      "version: 1\ngitlab_url: https://project.example\n",
+		".gitlab-ci.yml": "include:\n  project: group/project\n  file: ci.yml\n  ref: " + strings.Repeat("a", 40) + "\n",
+	})
+	var tokens []string
+	previous := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = previous })
+	http.DefaultTransport = utilityRoundTripper(func(request *http.Request) (*http.Response, error) {
+		if request.URL.Host != "project.example" {
+			t.Fatalf("unexpected request host %s", request.URL.Host)
+		}
+		tokens = append(tokens, request.Header.Get("PRIVATE-TOKEN"))
+		return &http.Response{StatusCode: 200, Header: make(http.Header), Request: request,
+			Body: io.NopCloser(strings.NewReader("job: {script: echo remote}\n"))}, nil
+	})
+	user, state := filepath.Join(t.TempDir(), "config.yaml"), ""
+	validate := func(userConfig string, args ...string) (int, string) {
+		if !slices.Contains(args, "--offline") {
+			state = filepath.Join(t.TempDir(), "state")
+		}
+		if err := os.WriteFile(user, []byte("version: 1\n"+userConfig), 0600); err != nil {
+			t.Fatal(err)
+		}
+		var output bytes.Buffer
+		code := Execute(t.Context(), append([]string{"validate", "--frontend", "gitlab", "--storage-root", state, "--format", "json"}, args...), Options{
+			Dir: dir, UserConfig: user, Stdout: &output,
+			LookupEnv: func(name string) (string, bool) { return "user-token", name == "USER_TOKEN" },
+		})
+		return code, output.String()
+	}
+	if code, output := validate(""); code != 0 || !slices.Equal(tokens, []string{""}) {
+		t.Fatalf("project instance: code=%d tokens=%v output=%s", code, tokens, output)
+	}
+	tokens = nil
+	if code, output := validate("", "--gitlab-token-env", "USER_TOKEN"); code != 2 || len(tokens) != 0 || !strings.Contains(output, "comes from project configuration") {
+		t.Fatalf("unconfirmed token: code=%d tokens=%v output=%s", code, tokens, output)
+	}
+	if code, output := validate("source_hosts: [project.example]\n", "--gitlab-token-env", "USER_TOKEN"); code != 0 || !slices.Equal(tokens, []string{"user-token"}) {
+		t.Fatalf("confirmed token: code=%d tokens=%v output=%s", code, tokens, output)
+	}
+	tokens = nil
+	if code, output := validate("gitlab_url: https://project.example\n", "--gitlab-token-env", "USER_TOKEN"); code != 0 || !slices.Equal(tokens, []string{"user-token"}) {
+		t.Fatalf("unchanged user instance: code=%d tokens=%v output=%s", code, tokens, output)
+	}
+	tokens = nil
+	// Offline reuses the previous cache and never transmits the token.
+	if code, output := validate("", "--gitlab-token-env", "USER_TOKEN", "--offline"); code != 0 || len(tokens) != 0 {
+		t.Fatalf("offline must not require confirmation: code=%d tokens=%v output=%s", code, tokens, output)
 	}
 }
 
@@ -77,5 +160,71 @@ func TestCLISourceTokenIsNotInheritedByJobs(t *testing.T) {
 	})
 	if code != 0 || !strings.Contains(stderr.String(), "isolated-token") || strings.Contains(stdout.String()+stderr.String(), "private-token-value") {
 		t.Fatalf("code=%d stdout=%s stderr=%s", code, &stdout, &stderr)
+	}
+}
+
+func TestMappedSourceCredentialsGrantTrustAndResolveOnlyOnline(t *testing.T) {
+	dir, _ := capabilityFixture(t, map[string]string{
+		".gitlab-ci.yml": "include:\n  component: other.example/group/project/build@" + strings.Repeat("a", 40) + "\n",
+		"local.yml":      "job: {script: echo local}\n",
+	})
+	user := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(user, []byte("version: 1\ncredentials:\n  other.example:\n    gitlab: {env: MAPPED_TOKEN}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var requests int
+	previous := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = previous })
+	http.DefaultTransport = utilityRoundTripper(func(request *http.Request) (*http.Response, error) {
+		requests++
+		if request.URL.Host != "other.example" || request.Header.Get("PRIVATE-TOKEN") != "mapped-token" {
+			t.Fatalf("unexpected request host %s or credential", request.URL.Host)
+		}
+		return &http.Response{StatusCode: 200, Header: make(http.Header), Request: request,
+			Body: io.NopCloser(strings.NewReader("job: {script: echo remote}\n"))}, nil
+	})
+	var resolved int
+	validate := func(args ...string) (int, string) {
+		var output bytes.Buffer
+		code := Execute(t.Context(), append([]string{"validate", "--frontend", "gitlab", "--storage-root", filepath.Join(dir, "state"), "--format", "json"}, args...), Options{
+			Dir: dir, UserConfig: user, Stdout: &output,
+			LookupEnv: func(name string) (string, bool) {
+				if name == "MAPPED_TOKEN" {
+					resolved++
+					return "mapped-token", true
+				}
+				return "", false
+			},
+		})
+		if strings.Contains(output.String(), "mapped-token") {
+			t.Fatal("credential appeared in CLI output")
+		}
+		return code, output.String()
+	}
+	if code, output := validate("--offline"); code != 3 || resolved != 0 || requests != 0 || !strings.Contains(output, "cache miss") {
+		t.Fatalf("offline: code=%d resolved=%d output=%s", code, resolved, output)
+	}
+	if code, output := validate("--file", "local.yml"); code != 0 || resolved != 0 {
+		t.Fatalf("local validation resolved an unused credential: code=%d %s", code, output)
+	}
+	if code, output := validate(); code != 0 || resolved == 0 || requests == 0 {
+		t.Fatalf("mapped instance: code=%d resolved=%d requests=%d %s", code, resolved, requests, output)
+	}
+}
+
+func TestLocalGitLabValidationDoesNotCreateSourceCache(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, ".gitlab-ci.yml"), []byte("job: {script: echo local}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	state := filepath.Join(dir, "state")
+	var output bytes.Buffer
+	code := Execute(t.Context(), []string{"validate", "--frontend", "gitlab", "--storage-root", state, "--format", "json", "--no-git-context"},
+		Options{Dir: dir, UserConfig: filepath.Join(dir, "user.yaml"), Stdout: &output, LookupEnv: func(string) (string, bool) { return "", false }})
+	if code != 0 {
+		t.Fatalf("local validation: code=%d output=%s", code, output.String())
+	}
+	if _, err := os.Stat(filepath.Join(state, "sources")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("local validation created a source cache: %v", err)
 	}
 }

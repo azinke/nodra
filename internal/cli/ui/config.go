@@ -32,6 +32,8 @@ func (text *textFields) config(content ConfigShow) {
 		{"pages", s.Pages},
 		{"no_git_context", s.NoGitContext},
 		{"scratch_root", s.ScratchRoot},
+		{"gitlab_url", s.GitLabURL},
+		{"source_hosts", s.SourceHosts},
 		{"artifact_source", s.ArtifactSource},
 		{"artifact_url", s.ArtifactURL},
 		{"artifact_token_env", s.ArtifactTokenEnv},
@@ -75,6 +77,25 @@ func (text *textFields) config(content ConfigShow) {
 	}
 	if s.EnvironmentMerge || origin("environment_merge") != "" {
 		text.field("environment_merge", fmt.Sprint(s.EnvironmentMerge)+origin("environment_merge"))
+	}
+	credentials := make(map[string]string)
+	reference := func(source settings.CredentialSource) string {
+		if source.Env != "" {
+			return "env: " + source.Env
+		}
+		return "ref: " + source.Ref
+	}
+	for host, binding := range s.Credentials {
+		if binding.GitLab != nil {
+			credentials[host+".gitlab"] = reference(*binding.GitLab)
+		}
+		if binding.Registry != nil {
+			credentials[host+".registry.username"] = reference(binding.Registry.Username)
+			credentials[host+".registry.password"] = reference(binding.Registry.Password)
+		}
+	}
+	if len(credentials) != 0 {
+		text.stringMap("credentials"+origin("credentials"), credentials)
 	}
 	for _, field := range []struct {
 		key   string

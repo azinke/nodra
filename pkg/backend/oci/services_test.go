@@ -118,7 +118,7 @@ exit 0
 			if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
 				t.Fatal(err)
 			}
-			err := backend.pullServiceImage(context.Background(), path, backend.environment,
+			_, err := backend.pullServiceImage(context.Background(), path, environmentList(backend.jobClientEnvironment(backend.environment)),
 				workflow.Service{Image: "redis", PullPolicy: test.policies}, nil)
 			if (err != nil) != test.wantError {
 				t.Fatalf("pull error = %v, want error %v", err, test.wantError)

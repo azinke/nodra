@@ -636,12 +636,16 @@ decoded nodes and 8 MiB of repeated scalar/key data. `!reference` runs before
 inheritance/defaults across the merged source graph, with limits of 100,000
 references and 8 MiB.
 
-Remote fetching is opt-in through explicit trusted hosts:
+Remote sources are fetched only from trusted hosts: the home GitLab
+instance (`gitlab++_++url` from user or project configuration, or
+`--gitlab-url`; default `https://gitlab.com`), hosts with a user
+`credentials` GitLab binding, and hosts listed in the user-only
+`source++_++hosts` or `--source-host`. For a self-managed instance:
 
 [source,sh]
 ----
-nod validate --frontend gitlab --file .gitlab-ci.yml \
-  --source-host gitlab.com --gitlab-url https://gitlab.com
+nod config set gitlab_url https://gitlab.example.com
+nod validate --frontend gitlab --file .gitlab-ci.yml
 ----
 
 Supported remote source kinds are `include:remote`, `project`, `template` and
@@ -654,7 +658,12 @@ share the resolved revision, even when the frontend is reused.
 Nested local includes retain the remote repository/revision context. A generic
 remote URL has no repository context, so nested local includes are rejected.
 
-Use `--gitlab-token-env NAME` for credentials, never a token literal in YAML.
+Use a user `credentials` host mapping or `--gitlab-token-env NAME` for
+credentials, never a token literal in YAML. Host mappings share GitLab API
+credentials with the artifact provider and trust the mapped host. When a project
+selects `gitlab++_++url`, `--gitlab-token-env` is accepted only if your user
+configuration names that host; see
+xref:nodra-config.5.adoc[NODRA-CONFIG(5)].
 Tokens are scoped to their exact trusted host, omitted from cache/diagnostics,
 and are not forwarded through redirects. Sources share the 32-file/8-MiB
 configuration budget and are recorded by canonical identity and SHA-256 digest.

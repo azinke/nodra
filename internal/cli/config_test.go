@@ -28,6 +28,32 @@ func configInvocation(t *testing.T, dir, user string, env map[string]string, arg
 	return code, stdout.String(), stderr.String()
 }
 
+func TestConfigCredentialMappingCommands(t *testing.T) {
+	dir := t.TempDir()
+	user := filepath.Join(t.TempDir(), "config.yaml")
+	mapping := `{"gitlab.example":{"gitlab":{"env":"SECRET_TOKEN"}},"registry.example":{"registry":{"username":{"env":"REGISTRY_USER"},"password":{"ref":"default/registry"}}}}`
+	if code, output, stderr := configInvocation(t, dir, user, nil, "config", "set", "credentials", mapping); code != 0 {
+		t.Fatalf("set credentials: code=%d %s %s", code, output, stderr)
+	}
+	for _, format := range []string{"text", "json"} {
+		code, output, stderr := configInvocation(t, dir, user, nil, "config", "list", "--show-origin", "--format", format)
+		if code != 0 || !strings.Contains(output, "SECRET_TOKEN") || !strings.Contains(output, "default/registry") {
+			t.Fatalf("list credentials (%s): code=%d %s %s", format, code, output, stderr)
+		}
+		if format == "text" && (!strings.Contains(output, "credentials (origin: user)") || !strings.Contains(output, "registry.example.registry.username")) {
+			t.Fatalf("text credential references or origin missing: %s", output)
+		}
+	}
+	override := map[string]string{"NOD_CREDENTIALS": `{"other.example":{"gitlab":{"ref":"default/other"}}}`}
+	if code, output, stderr := configInvocation(t, dir, user, override, "config", "list", "--format", "json"); code != 0 ||
+		!strings.Contains(output, "other.example") || strings.Contains(output, "SECRET_TOKEN") {
+		t.Fatalf("credential mapping replacement: code=%d %s %s", code, output, stderr)
+	}
+	if code, output, stderr := configInvocation(t, dir, user, nil, "config", "remove", "credentials"); code != 0 {
+		t.Fatalf("remove credentials: code=%d %s %s", code, output, stderr)
+	}
+}
+
 func TestConfigShowOriginsOptIn(t *testing.T) {
 	dir := t.TempDir()
 	user := filepath.Join(dir, "user.yaml")

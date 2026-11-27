@@ -11,7 +11,7 @@ nodra-lint - compare local workflow validation and job selection with a trusted 
 
 [source,text]
 ----
-nod lint [--frontend gitlab] --project PROJECT --source-host HOST [OPTIONS]
+nod lint [--frontend gitlab] --project PROJECT [--gitlab-url URL] [OPTIONS]
 ----
 
 == DESCRIPTION
@@ -27,10 +27,11 @@ pipeline or executing jobs. Nodra translates the local file and reports validity
 selected job names, and differences. Exit status 2 reports invalid configuration
 or differing selection.
 
-The endpoint must use HTTPS and its exact host, including a port when applicable,
-must be explicitly trusted with `--source-host`. Project identity is required
-and is never inferred from Git remotes. `--gitlab-token-env` grants only the
-named environment credential to the selected trusted host. Redirects are not
+The server is the home GitLab instance from `--gitlab-url` or the
+`gitlab++_++url` setting, which must use HTTPS and is trusted. Project identity
+is required and is never inferred from Git remotes. The request uses the
+instance's user `credentials` GitLab binding, or `--gitlab-token-env`, which
+overrides it for this invocation. Redirects are not
 followed, transport errors omit response bodies and credentials, requests and
 responses use the existing 8 MiB source budget, and requests time out after
 15 seconds. `--offline` rejects the command before network access.
@@ -62,13 +63,16 @@ unset. Use `--file` to select a different path. If settings select the JSON
 frontend, also pass `--frontend gitlab`.
 
 `--gitlab-url` _ORIGIN_::
-HTTPS server origin. Default: `https://gitlab.com`.
+HTTPS server origin. Default: the `gitlab++_++url` setting, otherwise
+`https://gitlab.com`.
 
 `--source-host` _HOST_::
-Trust an exact lint or configuration source host. Repeatable.
+Trust an additional exact configuration source host for local translation.
+Repeatable.
 
 `--gitlab-token-env` _NAME_::
-Environment variable holding the server credential. No implicit token lookup.
+Environment variable holding the server credential, overriding the host's
+`credentials` mapping.
 
 `--gitlab-template-ref` _SHA_::
 Pinned GitLab commit for local bundled-template resolution.
@@ -93,11 +97,9 @@ include::partials/global-options.adoc[]
 
 [source,sh]
 ----
-nod lint --project group/project \
-  --source-host gitlab.com --ref main --format json
+nod lint --project group/project --ref main --format json
 nod lint --frontend gitlab --file ci/pipeline.yml --project 123 \
-  --gitlab-url https://gitlab.example --source-host gitlab.example \
-  --gitlab-token-env GITLAB_LINT_TOKEN
+  --gitlab-url https://gitlab.example --gitlab-token-env GITLAB_LINT_TOKEN
 ----
 
 == SEE ALSO

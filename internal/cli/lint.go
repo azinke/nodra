@@ -52,16 +52,16 @@ func (app *application) lintCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "lint",
 		Short:   "Compare local job selection with hosted CI lint",
-		Long:    "Upload the selected GitLab CI file to an explicitly trusted GitLab host and compare job selection. Use nod validate for local validation.",
-		Example: "  nod lint --frontend gitlab --project group/project --source-host gitlab.com",
+		Long:    "Upload the selected GitLab CI file to the configured GitLab instance and compare job selection. Use nod validate for local validation.",
+		Example: "  nod lint --project group/project --gitlab-url https://gitlab.example.com",
 		Args:    cobra.NoArgs,
 	}
 	f := cmd.Flags()
 	f.String("file", "", "Upload workflow from `FILE` (defaults to configured GitLab CI or .gitlab-ci.yml/.yaml)")
 	f.String("frontend", "", "Select the workflow `FRONTEND` (gitlab only, default when unconfigured)")
 	f.String("project", "", "GitLab project ID or namespace/project (required)")
-	f.String("gitlab-url", "https://gitlab.com", "GitLab HTTPS origin")
-	f.StringArray("source-host", nil, "Trust an exact `HOST` (required for the lint server, repeatable for sources)")
+	f.String("gitlab-url", "", "GitLab HTTPS instance URL (default from gitlab_url, else https://gitlab.com)")
+	f.StringArray("source-host", nil, "Trust an additional configuration source `HOST` (repeatable)")
 	f.String("gitlab-token-env", "", "Environment variable holding the GitLab source credential")
 	f.String("gitlab-template-ref", "", "Pinned GitLab commit SHA for bundled CI templates")
 	f.Bool("offline", false, "Forbid network access (incompatible with server lint)")
@@ -93,7 +93,7 @@ func (app *application) lintCommand() *cobra.Command {
 		if err != nil {
 			return app.failure(err, true)
 		}
-		resolver, err := app.sourceResolver(cmd, s)
+		resolver, err := app.sourceResolver(cmd, s, effective)
 		if err != nil {
 			return app.failure(err, true)
 		}

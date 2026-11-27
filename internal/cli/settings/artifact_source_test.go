@@ -22,6 +22,8 @@ func TestPersistArtifactSourceSettings(t *testing.T) {
 		{"artifact_url", "https://GitLab.Example:443/"},
 		{"artifact_source", "gitlab"},
 		{"artifact_hosts", `["CDN.Example", "storage.example:8443", "cdn.example"]`},
+		{"gitlab_url", "https://GitLab.Example:8443/"},
+		{"source_hosts", `["Other.Example", "other.example"]`},
 	} {
 		got, err := SetEffective(opts, setting.key, setting.value)
 		if err != nil {
@@ -40,7 +42,8 @@ func TestPersistArtifactSourceSettings(t *testing.T) {
 	}
 	s := got.Settings
 	if s.ArtifactSource != "gitlab" || s.ArtifactURL != "https://gitlab.example:443" || s.ArtifactTokenEnv != "ARTIFACT_ACCESS_TOKEN" ||
-		s.ArtifactTokenRef != "" || !slices.Equal(s.ArtifactHosts, []string{"cdn.example", "storage.example:8443"}) {
+		s.ArtifactTokenRef != "" || !slices.Equal(s.ArtifactHosts, []string{"cdn.example", "storage.example:8443"}) ||
+		s.GitLabURL != "https://gitlab.example:8443" || !slices.Equal(s.SourceHosts, []string{"other.example"}) {
 		t.Fatalf("artifact settings = %#v", s)
 	}
 	if removed, err := RemoveEffective(opts, "artifact_token_env"); err != nil || !removed {
@@ -51,7 +54,7 @@ func TestPersistArtifactSourceSettings(t *testing.T) {
 		t.Fatalf("set keyring credential: %#v, %v", got.Settings, err)
 	}
 	data, err := os.ReadFile(opts.UserConfig)
-	if err != nil || !strings.Contains(string(data), "artifact_hosts:\n") {
+	if err != nil || !strings.Contains(string(data), "artifact_hosts:\n") || !strings.Contains(string(data), "source_hosts:\n") {
 		t.Fatalf("artifact hosts were not stored as a YAML sequence: %q, %v", data, err)
 	}
 	if got, err := SetEffective(opts, "artifact_source", "none"); err != nil || got.Settings.ArtifactSource != "none" {
@@ -103,6 +106,7 @@ func TestArtifactSourceSettingsAreUserOnly(t *testing.T) {
 		{"artifact_token_env", "TOKEN"},
 		{"artifact_token_ref", "gitlab/token"},
 		{"artifact_hosts", "[cdn.example]"},
+		{"source_hosts", "[gitlab.example]"},
 	} {
 		t.Run(setting.key, func(t *testing.T) {
 			opts := testOptions(t)
@@ -122,6 +126,15 @@ func TestArtifactSourceSettingsAreUserOnly(t *testing.T) {
 	}
 }
 
+func TestProjectConfigurationSelectsGitLabInstance(t *testing.T) {
+	opts := testOptions(t)
+	writeConfig(t, filepath.Join(opts.Dir, ".nod.yaml"), "version: 1\ngitlab_url: https://GitLab.Example/\n")
+	effective, err := Load(opts)
+	if err != nil || effective.Settings.GitLabURL != "https://gitlab.example" || effective.Sources["gitlab_url"] != "project" {
+		t.Fatalf("project gitlab_url: %+v sources=%v err=%v", effective.Settings.GitLabURL, effective.Sources["gitlab_url"], err)
+	}
+}
+
 func TestArtifactSourceRejectsInvalidValues(t *testing.T) {
 	opts := testOptions(t)
 	for _, setting := range []struct{ key, value string }{
@@ -135,6 +148,9 @@ func TestArtifactSourceRejectsInvalidValues(t *testing.T) {
 		{"artifact_hosts", `null`},
 		{"artifact_hosts", `["https://cdn.example"]`},
 		{"artifact_hosts", `[null]`},
+		{"gitlab_url", "http://gitlab.example"},
+		{"gitlab_url", "https://gitlab.example/group"},
+		{"source_hosts", `["https://gitlab.example"]`},
 	} {
 		if _, err := SetEffective(opts, setting.key, setting.value); !IsInvalid(err) || strings.Contains(err.Error(), setting.value) {
 			t.Errorf("set %s=%q returned %v", setting.key, setting.value, err)

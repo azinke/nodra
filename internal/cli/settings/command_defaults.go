@@ -114,7 +114,7 @@ func parseCommandValue(key, kind string, choices []string, value string, encoded
 		}
 		parsed = list
 	default:
-		return nil, invalidf("unknown setting %q", key)
+		return nil, unknownCommandSetting(key)
 	}
 	if err != nil {
 		return nil, invalidf("invalid %s value for %s: %v", kind, key, err)
@@ -203,4 +203,24 @@ func removeCommandValue(mapping *yaml.Node, path []string) bool {
 		removeNode(mapping, path[0])
 	}
 	return true
+}
+
+// movedCommandOptions maps command options that were promoted to shared
+// user settings, so stale saved defaults get an actionable error.
+var movedCommandOptions = map[string]string{
+	"gitlab-url":  "gitlab_url",
+	"source-host": "source_hosts",
+}
+
+func movedCommandOption(key string) bool {
+	_, ok := movedCommandOptions[key[strings.LastIndex(key, ".")+1:]]
+	return ok
+}
+
+func unknownCommandSetting(key string) error {
+	option := key[strings.LastIndex(key, ".")+1:]
+	if setting, ok := movedCommandOptions[option]; ok {
+		return invalidf("unknown setting %q: %s is now the setting %s; run `nod config remove %s` and `nod config set %s` instead", key, option, setting, key, setting)
+	}
+	return invalidf("unknown setting %q", key)
 }

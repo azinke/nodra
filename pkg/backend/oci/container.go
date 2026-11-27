@@ -122,7 +122,7 @@ func (backend *Backend) RemoveRunContainers(ctx context.Context, runIDs []string
 	if err != nil {
 		return err
 	}
-	environment := environmentList(backend.clientEnvironment(backend.environment))
+	environment := environmentList(backend.jobClientEnvironment(backend.environment))
 	for _, runID := range runIDs {
 		command := exec.CommandContext(ctx, runtimePath, "ps", "--all", "--quiet", "--filter", "label="+runLabel+"="+runID)
 		command.Env = environment

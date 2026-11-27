@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"slices"
@@ -69,7 +70,7 @@ func (resolver *HTTPSourceResolver) Lint(ctx context.Context, project string, co
 		return result, errors.New("GitLab server lint is unavailable offline")
 	}
 	if !resolver.trusted[resolver.endpoint.Host] {
-		return result, errors.New("GitLab server lint requires an explicitly trusted source host")
+		return result, errors.New("GitLab server lint requires a trusted GitLab instance")
 	}
 	if project == "" || strings.ContainsAny(project, "?#\\\x00\r\n") || strings.HasPrefix(project, "/") || strings.HasSuffix(project, "/") {
 		return result, errors.New("GitLab lint requires a project ID or namespace/project path")
@@ -100,7 +101,11 @@ func (resolver *HTTPSourceResolver) Lint(ctx context.Context, project string, co
 		return result, errors.New("invalid GitLab lint request")
 	}
 	request.Header.Set("Content-Type", "application/json")
-	if token := resolver.tokens[resolver.endpoint.Host]; token != "" {
+	token, err := resolver.apiToken(ctx, resolver.endpoint.Host)
+	if err != nil {
+		return result, err
+	}
+	if token != "" {
 		request.Header.Set("PRIVATE-TOKEN", token)
 	}
 	response, err := resolver.client.Do(request)
@@ -136,9 +141,9 @@ func (resolver *HTTPSourceResolver) Lint(ctx context.Context, project string, co
 		return result, errors.New("invalid GitLab lint response")
 	}
 	redact := func(value string) string {
-		for _, token := range resolver.tokens {
-			if token != "" {
-				value = strings.ReplaceAll(value, token, "[REDACTED]")
+		for _, secret := range append(slices.Collect(maps.Values(resolver.tokens)), token) {
+			if secret != "" {
+				value = strings.ReplaceAll(value, secret, "[REDACTED]")
 			}
 		}
 		return value

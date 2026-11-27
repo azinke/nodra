@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"path"
 	"regexp"
 	"strings"
@@ -23,9 +24,12 @@ var ErrCacheMiss = errors.New("remote configuration offline cache miss")
 // RemoteOptions opts into trusted configuration transport. Tokens are keyed by
 // exact host (including port), never forwarded on redirects or stored in cache.
 type RemoteOptions struct {
-	Endpoint          string
-	TrustedHosts      []string
-	Tokens            map[string]string
+	Endpoint     string
+	TrustedHosts []string
+	Tokens       map[string]string
+	// TokenProvider resolves an API credential only when a trusted host is
+	// requested. Explicit Tokens take precedence.
+	TokenProvider     func(context.Context, string) (string, error)
 	CacheDir          string
 	Offline           bool
 	AllowHTTPForTests bool
@@ -91,15 +95,16 @@ func NewHTTPSourceResolver(options RemoteOptions) (*HTTPSourceResolver, error) {
 		}},
 		refs: make(map[string]string), components: make(map[string]componentRevision),
 	}
+	// An existing cache is validated eagerly, but it is only created on first
+	// write so purely local workflows never need a writable source cache.
 	if options.CacheDir != "" {
-		root, err := resolver.openCache()
-		if err != nil {
-			if options.Offline && errors.Is(err, ErrCacheMiss) {
-				return resolver, nil
+		if _, err := os.Lstat(options.CacheDir); !errors.Is(err, os.ErrNotExist) {
+			root, err := resolver.openCache()
+			if err != nil {
+				return nil, err
 			}
-			return nil, err
+			root.Close()
 		}
-		root.Close()
 	}
 	return resolver, nil
 }
@@ -278,6 +283,20 @@ func (resolver *HTTPSourceResolver) resolveRef(ctx context.Context, origin, proj
 	return commit.ID, nil
 }
 
+// apiToken returns the explicit token for host, otherwise the lazily resolved
+// mapped credential. Hosts must be trusted before any credential is resolved.
+func (resolver *HTTPSourceResolver) apiToken(ctx context.Context, host string) (string, error) {
+	host = strings.ToLower(host)
+	token := resolver.tokens[host]
+	if token == "" && resolver.options.TokenProvider != nil {
+		if !resolver.trusted[host] {
+			return "", invalidConfig(errors.New("remote source host is not explicitly trusted"))
+		}
+		return resolver.options.TokenProvider(ctx, host)
+	}
+	return token, nil
+}
+
 func (resolver *HTTPSourceResolver) get(ctx context.Context, address string, api bool) ([]byte, error) {
 	data, _, err := resolver.getWithHeaders(ctx, address, api)
 	return data, err
@@ -291,8 +310,14 @@ func (resolver *HTTPSourceResolver) getWithHeaders(ctx context.Context, address 
 	if err != nil {
 		return nil, nil, errors.New("invalid remote configuration request")
 	}
-	if token := resolver.tokens[strings.ToLower(request.URL.Host)]; token != "" && api {
-		request.Header.Set("PRIVATE-TOKEN", token)
+	if api {
+		token, err := resolver.apiToken(ctx, request.URL.Host)
+		if err != nil {
+			return nil, nil, err
+		}
+		if token != "" {
+			request.Header.Set("PRIVATE-TOKEN", token)
+		}
 	}
 	response, err := resolver.client.Do(request)
 	if err != nil {

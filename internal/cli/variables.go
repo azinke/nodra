@@ -24,7 +24,7 @@ import (
 )
 
 type variableSourceIdentity struct {
-	Registry *registryCredentialSources `json:",omitempty"`
+	Registry  *registryCredentialSources `json:",omitempty"`
 	Files     []variableFileIdentity
 	Source    string
 	URL       string
@@ -43,7 +43,7 @@ func addVariableFlags(cmd *cobra.Command) {
 	flags := cmd.Flags()
 	flags.StringArray("vars", nil, "Private scoped variables YAML file (repeatable, highest precedence first)")
 	flags.String("vars-from", "", "Private variable source, e.g. gitlab:GROUP/PROJECT")
-	flags.String("vars-url", "", "HTTPS origin for the selected variable source")
+	flags.String("vars-url", "", "HTTPS origin for the selected variable source (default: gitlab_url)")
 	flags.String("vars-token-env", "", "Environment variable holding the variable source credential")
 	flags.StringArray("vars-group", nil, "Also fetch private variables for this parent group (repeatable)")
 	flags.Bool("vars-instance", false, "Also fetch instance variables using the administrator credential")
@@ -62,7 +62,7 @@ func (source lazyVariables) Variables(ctx context.Context, request engine.Variab
 	return provider.Variables(ctx, request)
 }
 
-func (app *application) runtimeVariables(cmd *cobra.Command, s settings.Settings) (engine.VariableProvider, *variableSourceIdentity, error) {
+func (app *application) runtimeVariables(cmd *cobra.Command, s settings.Settings, effective settings.Effective) (engine.VariableProvider, *variableSourceIdentity, error) {
 	flags := cmd.Flags()
 	files, _ := flags.GetStringArray("vars")
 	source, _ := flags.GetString("vars-from")
@@ -118,14 +118,20 @@ func (app *application) runtimeVariables(cmd *cobra.Command, s settings.Settings
 	if kind != "gitlab" || project == "" || !secret.ValidEnvName(tokenEnv) {
 		return nil, nil, errors.New("--vars-from gitlab:GROUP/PROJECT requires --vars-token-env NAME")
 	}
-	if endpoint == "" {
-		endpoint = "https://gitlab.com"
+	defaulted := endpoint == ""
+	if defaulted {
+		endpoint = gitLabOrigin(s)
 	}
 	identity.URL = endpoint
 	origin, err := url.Parse(endpoint)
 	if err != nil || origin.Scheme != "https" || origin.Host == "" || origin.User != nil || origin.RawQuery != "" ||
 		origin.Fragment != "" || origin.Path != "" && origin.Path != "/" {
 		return nil, nil, errors.New("private variable endpoint must be an HTTPS origin")
+	}
+	if defaulted {
+		if err := confirmHomeCredential(effective, origin.Host, "--vars-token-env"); err != nil {
+			return nil, nil, err
+		}
 	}
 	provider := lazyVariables{load: sync.OnceValues(func() (*variables.Scoped, error) {
 		token, present := app.options.LookupEnv(tokenEnv)

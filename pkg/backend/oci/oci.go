@@ -42,7 +42,12 @@ type Options struct {
 	// RuntimeEnvironment is a non-secret, operator-owned client context. It is
 	// not forwarded into containers and is recorded for workspace cleanup.
 	RuntimeEnvironment map[string]string
-	Offline            bool
+	// RegistryCredentials supplies operator-owned credentials only to image pulls.
+	RegistryCredentials RegistryCredentialProvider
+	// RegistryWorkspaceRoots excludes possible invocation-workspace roots from
+	// registry authentication storage, including before Prefetch starts jobs.
+	RegistryWorkspaceRoots []string
+	Offline                bool
 	// RequireImage disables the legacy fallback to the local backend.
 	RequireImage bool
 	DefaultImage string
@@ -92,6 +97,8 @@ type Backend struct {
 	runtime                string
 	environment            map[string]string
 	runtimeEnv             map[string]string
+	registryCredentials    RegistryCredentialProvider
+	registryWorkspaceRoots []string
 	offline                bool
 	requireImage           bool
 	defaultImage           string
@@ -163,10 +170,12 @@ func New(local engine.Backend, options Options) (*Backend, error) {
 		attach:         options.Attach, failureShell: options.FailureShell, failureShellWait: options.FailureShellWait,
 		keepAttachedShell: options.KeepAttachedShell,
 		local:             local, workspace: workspace, runtime: options.Runtime,
-		environment:  cloneEnvironment(options.Environment),
-		runtimeEnv:   cloneEnvironment(options.RuntimeEnvironment),
-		offline:      options.Offline,
-		requireImage: options.RequireImage, defaultImage: options.DefaultImage, defaultImageShellStdin: options.DefaultImageShellStdin,
+		environment:            cloneEnvironment(options.Environment),
+		runtimeEnv:             cloneEnvironment(options.RuntimeEnvironment),
+		registryCredentials:    options.RegistryCredentials,
+		registryWorkspaceRoots: append([]string(nil), options.RegistryWorkspaceRoots...),
+		offline:                options.Offline,
+		requireImage:           options.RequireImage, defaultImage: options.DefaultImage, defaultImageShellStdin: options.DefaultImageShellStdin,
 		platform: options.Platform, privileged: options.Privileged, privilegedServices: servicePrivileges(options.PrivilegedServices),
 		mounts:  append([]Mount(nil), options.Mounts...),
 		devices: append([]Device(nil), options.Devices...),
@@ -364,7 +373,7 @@ func (backend *Backend) check(ctx context.Context, job workflow.Job, workspace s
 	if strings.ContainsAny(job.Action.Image, "\x00\r\n") || strings.TrimSpace(job.Action.Image) == "" {
 		add("oci.image.invalid", "container image name must be non-empty and contain no control characters")
 	}
-	if (backend.requireImage || job.Action.ImageOptions != nil) && (strings.HasPrefix(job.Action.Image, "-") || strings.ContainsAny(job.Action.Image, "\t ")) {
+	if strings.HasPrefix(job.Action.Image, "-") || (backend.requireImage || job.Action.ImageOptions != nil) && strings.ContainsAny(job.Action.Image, "\t ") {
 		add("oci.image.invalid", "container image name must not contain whitespace or start with a dash")
 	}
 	shellStdin := false
@@ -407,7 +416,7 @@ func (backend *Backend) check(ctx context.Context, job workflow.Job, workspace s
 			add("oci.services.environment", fmt.Sprintf("service %d: %s", index+1, err))
 		}
 		for name := range service.Variables {
-			if !backend.requireImage && runtimeControlVariable(name) {
+			if !backend.isolatesJobEnvironment() && runtimeControlVariable(name) {
 				add("oci.services.environment", fmt.Sprintf("service %d cannot override OCI runtime variable %q; set it at job level", index+1, name))
 				break
 			}
@@ -537,7 +546,7 @@ func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvoca
 	}
 	var pullEnvironment []string
 	options := job.Action.ImageOptions
-	if options != nil && len(options.PullPolicy) > 0 && !backend.offline {
+	if !backend.offline {
 		pullEnvironment = environmentList(backend.jobClientEnvironment(environment))
 	}
 	if err := secretfiles.Validate(invocation.SecretFilePaths, job.SecretFiles); err != nil {
@@ -549,7 +558,7 @@ func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvoca
 		if containsSecretFile(job.SecretFiles, key) {
 			return engine.JobResult{}, fmt.Errorf("file-backed secret %q was also passed as an environment value", key)
 		}
-		if (backend.requireImage || len(job.Services) > 0) && runtimeControlVariable(key) {
+		if (backend.isolatesJobEnvironment() || len(job.Services) > 0) && runtimeControlVariable(key) {
 			return engine.JobResult{}, fmt.Errorf("job cannot bind a secret to OCI runtime variable %q", key)
 		}
 		revealed := string(value.Reveal())
@@ -558,7 +567,7 @@ func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvoca
 		setForwarded(forwarded, key)
 	}
 	for _, key := range job.SecretFiles {
-		if (backend.requireImage || len(job.Services) > 0) && runtimeControlVariable(key) {
+		if (backend.isolatesJobEnvironment() || len(job.Services) > 0) && runtimeControlVariable(key) {
 			return engine.JobResult{}, fmt.Errorf("job cannot bind a secret to OCI runtime variable %q", key)
 		}
 		hostFile := invocation.SecretFilePaths[key]
@@ -577,7 +586,7 @@ func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvoca
 		return engine.JobResult{}, fmt.Errorf("invalid OCI job environment: %w", err)
 	}
 	clientEnvironment := backend.jobClientEnvironment(environment)
-	if backend.requireImage {
+	if backend.isolatesJobEnvironment() {
 		for key, value := range secretEnvironment {
 			setEnvironment(clientEnvironment, key, value)
 		}
@@ -585,7 +594,7 @@ func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvoca
 	runtimeEnvironment := environmentList(clientEnvironment)
 	if invocation.RecordContainerRuntime != nil {
 		runtimeContext := cloneEnvironment(backend.runtimeEnv)
-		if _, ok := lookupEnvironment(runtimeContext, "PATH"); !ok {
+		if _, ok := lookupEnvironment(runtimeContext, "PATH"); !ok && backend.registryCredentials == nil {
 			if path, ok := lookupEnvironment(backend.environment, "PATH"); ok {
 				runtimeContext["PATH"] = path
 			}
@@ -603,27 +612,30 @@ func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvoca
 			return engine.JobResult{}, fmt.Errorf("record OCI runtime for cleanup: %w", err)
 		}
 	}
-	variables := containerEnvironmentArguments(environment, forwarded, secretEnvironment, backend.requireImage)
+	variables := containerEnvironmentArguments(environment, forwarded, secretEnvironment, backend.isolatesJobEnvironment())
 
-	runContext := ctx
+	runContext := context.WithValue(ctx, registryWorkspaceKey{}, workspace)
 	cancel := func() {}
 	if job.Action.Timeout > 0 {
-		runContext, cancel = context.WithTimeout(ctx, job.Action.Timeout)
+		runContext, cancel = context.WithTimeout(runContext, job.Action.Timeout)
 	}
 	defer cancel()
-	if options != nil && len(options.PullPolicy) > 0 && !backend.offline {
-		if err := pullImage(runContext, runtimePath, job.Action.Image, backend.commandPlatform(job.Action), true, options.PullPolicy, pullEnvironment, output.Stderr); err != nil {
-			if ctx.Err() != nil {
-				return engine.JobResult{}, fmt.Errorf("pull OCI job image: %w", ctx.Err())
-			}
-			if errors.Is(runContext.Err(), context.DeadlineExceeded) {
-				return engine.JobResult{ExitCode: timeoutExitCode, FailureKind: workflow.FailureJobTimeout}, nil
-			}
-			if writer := diagnosticOutput(output); writer != nil {
-				_, _ = fmt.Fprintf(writer, "pull job image %q: %v\n", job.Action.Image, err)
-			}
-			return engine.JobResult{FailureKind: workflow.FailureRunnerSystem}, nil
+	var policies []string
+	if options != nil {
+		policies = options.PullPolicy
+	}
+	managed, err := backend.prepareImage(runContext, runtimePath, job.Action.Image, backend.commandPlatform(job.Action), true, policies, pullEnvironment, output.Stderr)
+	if err != nil {
+		if ctx.Err() != nil {
+			return engine.JobResult{}, fmt.Errorf("pull OCI job image: %w", ctx.Err())
 		}
+		if errors.Is(runContext.Err(), context.DeadlineExceeded) {
+			return engine.JobResult{ExitCode: timeoutExitCode, FailureKind: workflow.FailureJobTimeout}, nil
+		}
+		if writer := diagnosticOutput(output); writer != nil {
+			_, _ = fmt.Fprintf(writer, "pull job image %q: %v\n", job.Action.Image, err)
+		}
+		return engine.JobResult{FailureKind: workflow.FailureRunnerSystem}, nil
 	}
 	var script string
 	useImageShell := options != nil && options.ShellStdin && job.Action.UseImageShell
@@ -687,7 +699,7 @@ func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvoca
 
 	args := backend.containerArguments(job, container{
 		name: name, runID: invocation.Identity.RunID, workspace: workspace, directory: containerDirectory, network: resources.network,
-		secretMounts: secretMounts, failureShell: debug,
+		secretMounts: secretMounts, failureShell: debug, imagePrepared: managed,
 	}, variables)
 
 	command := exec.CommandContext(runContext, runtimePath, args...)
@@ -742,13 +754,14 @@ const containerWorkspace = "/workspace"
 
 // container describes one job container and its workspace mount.
 type container struct {
-	name         string
-	runID        string
-	workspace    string
-	directory    string
-	network      string
-	secretMounts []Mount
-	failureShell *failureShell
+	name          string
+	runID         string
+	workspace     string
+	directory     string
+	network       string
+	secretMounts  []Mount
+	failureShell  *failureShell
+	imagePrepared bool
 }
 
 func (backend *Backend) containerArguments(job workflow.Job, target container, variables []string) []string {
@@ -766,7 +779,7 @@ func (backend *Backend) containerArguments(job workflow.Job, target container, v
 	}
 	args = append(args, backend.workspaceMount(target.workspace)...)
 	args = append(args, "--workdir", target.directory)
-	if backend.offline || options != nil && len(options.PullPolicy) > 0 {
+	if backend.offline || target.imagePrepared || options != nil && len(options.PullPolicy) > 0 {
 		args = append(args, "--pull=never")
 	}
 	if platform := backend.commandPlatform(job.Action); platform != "" {
@@ -908,7 +921,7 @@ func shellCommand(command workflow.Command) string {
 
 func (backend *Backend) runtimePath() (string, error) {
 	path, ok := lookupEnvironment(backend.runtimeEnv, "PATH")
-	if !ok {
+	if !ok && backend.registryCredentials == nil {
 		path, _ = lookupEnvironment(backend.environment, "PATH")
 	}
 	return FindRuntime(backend.runtime, path)
@@ -1066,10 +1079,19 @@ func (backend *Backend) clientEnvironment(environment map[string]string) map[str
 }
 
 func (backend *Backend) jobClientEnvironment(environment map[string]string) map[string]string {
+	if backend.registryCredentials != nil {
+		// Workflow variables must not choose the host daemon, registry
+		// configuration, or subprocess environment for operator credentials.
+		return cloneEnvironment(backend.runtimeEnv)
+	}
 	if backend.requireImage {
 		return backend.clientEnvironment(backend.environment)
 	}
 	return backend.clientEnvironment(environment)
+}
+
+func (backend *Backend) isolatesJobEnvironment() bool {
+	return backend.requireImage || backend.registryCredentials != nil
 }
 
 func containerEnvironmentArguments(environment map[string]string, forwarded map[string]bool, secrets map[string]string, explicit bool) []string {

@@ -136,6 +136,12 @@ func imageDefaultShellScript(script string) string {
 // pullImage tries configured policies without starting containers. A failure
 // to start or run a container is therefore never mistaken for a pull failure.
 func pullImage(ctx context.Context, runtimePath, image, platform string, checkPlatform bool, policies []string, environment []string, stderr io.Writer) error {
+	return pullImageUsing(ctx, runtimePath, image, platform, checkPlatform, policies, environment, stderr, nil)
+}
+
+type imagePuller func(context.Context, []string, []string, io.Writer) error
+
+func pullImageUsing(ctx context.Context, runtimePath, image, platform string, checkPlatform bool, policies []string, environment []string, stderr io.Writer, pull imagePuller) error {
 	var failures []error
 	for _, policy := range policies {
 		present := imagePresent(ctx, runtimePath, image, platform, checkPlatform && policy != "always", environment)
@@ -156,19 +162,36 @@ func pullImage(ctx context.Context, runtimePath, image, platform string, checkPl
 		if platform != "" {
 			args = append(args, "--platform", platform)
 		}
-		command := exec.CommandContext(ctx, runtimePath, append(args, image)...)
-		configureRunCommand(command)
-		command.Env, command.Stderr = environment, stderr
-		if err := command.Run(); err == nil {
+		args = append(args, image)
+		var err error
+		if pull != nil {
+			err = pull(ctx, args, environment, stderr)
+		} else {
+			err = runImagePull(ctx, runtimePath, args, environment, stderr)
+		}
+		if err == nil {
 			return nil
 		} else {
 			failures = append(failures, fmt.Errorf("pull policy %s: %w", policy, err))
+			var cleanupError registryCleanupError
+			var tempError registryTempError
+			if errors.As(err, &cleanupError) || errors.As(err, &tempError) {
+				return errors.Join(failures...)
+			}
 		}
+
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 	}
 	return errors.Join(failures...)
+}
+
+func runImagePull(ctx context.Context, runtimePath string, args, environment []string, stderr io.Writer) error {
+	command := exec.CommandContext(ctx, runtimePath, args...)
+	configureRunCommand(command)
+	command.Env, command.Stderr = environment, stderr
+	return command.Run()
 }
 
 func imagePresent(ctx context.Context, runtimePath, image, platform string, checkPlatform bool, environment []string) bool {

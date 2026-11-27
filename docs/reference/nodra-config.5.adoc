@@ -81,7 +81,8 @@ The `environment` map supplies literal, non-secret workflow variable values.
 The GitLab frontend uses them during variable expansion and job selection;
 other frontends forward them to child processes. This map does not express
 GitLab CI/CD variables of type `file`. Project configuration cannot select
-storage roots or grant credentials/trust.
+storage roots or grant credentials, and it can trust only the host of its own
+`gitlab++_++url`.
 
 User-only settings may additionally include `storage++_++root: /private/nod`,
 `scratch++_++root`, `secret++_++provider`, `secret++_++env`, and `secret++_++grants` (see
@@ -97,6 +98,7 @@ Environment variables are `NOD++_++WORKSPACE`, `NOD++_++FRONTEND`, `NOD++_++FILE
 `NOD++_++NO++_++COLOR`, `NOD++_++NON++_++INTERACTIVE`, `NOD++_++STORAGE++_++ROOT`, `NOD++_++GRACE++_++PERIOD`,
 `NOD++_++ISOLATION`, `NOD++_++WORKSPACE++_++SEED`, `NOD++_++KEEP++_++FAILED++_++WORKSPACES`,
 `NOD++_++NO++_++GIT++_++CONTEXT`, `NOD++_++PAGES`, `NOD++_++SCRATCH++_++ROOT`, `NOD++_++SECRET++_++PROVIDER`,
+`NOD++_++GITLAB++_++URL`, `NOD++_++SOURCE++_++HOSTS`,
 `NOD++_++ARTIFACT++_++MAX++_++FILES`, `NOD++_++ARTIFACT++_++MAX++_++FILE++_++SIZE`, and
 `NOD++_++ARTIFACT++_++MAX++_++TOTAL++_++SIZE`, and `NOD++_++PAGES++_++MAX++_++SITE++_++SIZE`.
 
@@ -109,7 +111,46 @@ hard ceilings of 50000 files, 1 GiB per file, and 4 GiB in total. Limits apply
 when artifacts are published; stored artifacts stay readable after a limit is
 lowered. Project configuration may set them.
 
+==== GitLab instance and source trust
+
+`gitlab++_++url` selects the home GitLab instance (default
+`https://gitlab.com`). Nodra trusts its host for GitLab configuration sources
+and lint. It is also the default origin for `include:project` and
+`include:template` and for the artifact provider. Set it once for a
+self-managed instance:
+
+[source,sh]
+----
+nod config set gitlab_url https://gitlab.example.com
+----
+
+Nodra trusts other hosts used by a pipeline, such as a component on another
+instance or an `include:remote` host, when they have a `credentials` GitLab
+binding or are listed in `source++_++hosts`. Use `source++_++hosts` for hosts
+that need no credential, for example
+`nod config set source_hosts '++[++"gitlab.other.example"]'`. In user YAML
+this setting is a sequence. `--gitlab-url` and repeatable `--source-host`
+override these settings for one invocation. The environment overrides are
+`NOD++_++GITLAB++_++URL` and `NOD++_++SOURCE++_++HOSTS` (a JSON array).
+
+A project can select its instance in `.nod.yaml`, for example
+`gitlab++_++url: https://gitlab.example.com`; flags and environment overrides
+still win. Its host is trusted for configuration sources like any home
+instance. `source++_++hosts` stays user-only, so a project cannot widen trust
+beyond its own instance. Credentials not bound to a host (`--gitlab-token-env`,
+`--vars-token-env` without `--vars-url`, and artifact token settings without
+`artifact++_++url`) are sent to a project-selected instance only when your user
+`gitlab++_++url` already selects the same host, or your user `source++_++hosts`
+or `credentials` mapping names it. Otherwise an online command fails before
+any request; `--offline` needs no confirmation. Host `credentials` mappings
+always apply to their own host. Fetched configuration is executable input, so
+trust only instances whose content you would run.
+
 ==== Remote artifact credentials
+
+For shared GitLab API and registry credentials, use the host mappings below.
+The older artifact-specific settings remain supported and override a host
+mapping.
 
 Save artifact settings in the user configuration to reuse them across commands.
 For a token already available in the shell environment:
@@ -142,6 +183,89 @@ Set `artifact++_++url` for a self-managed HTTPS origin. Set
 setting is a sequence. The environment overrides are `NOD++_++ARTIFACT++_++SOURCE`,
 `NOD++_++ARTIFACT++_++URL`, `NOD++_++ARTIFACT++_++TOKEN++_++ENV`,
 `NOD++_++ARTIFACT++_++TOKEN++_++REF`, and `NOD++_++ARTIFACT++_++HOSTS` (a JSON array).
+
+==== Host credential mappings
+
+The user-only `credentials` mapping binds exact hosts to authentication
+purposes. Each value is a reference, never a token or password literal.
+Use exactly one of `env: ENV_NAME` or `ref: SCOPE/NAME` per credential.
+`ref` reads the OS keyring managed by `nod secret`, independently of the
+workflow secret provider.
+
+[source,yaml]
+----
+version: 1
+artifact_source: gitlab
+credentials:
+  gitlab.example.com:
+    gitlab:
+      ref: default/gitlab-api
+  registry.example.com:5050:
+    registry:
+      username:
+        env: GITLAB_USER
+      password:
+        ref: default/gitlab-registry
+----
+
+The `gitlab` binding is shared by remote configuration sources, artifact
+downloads, pipeline status lookups, and remote project checkouts.
+The `registry` binding authenticates job and service image pulls and
+`nod pull`. A GitLab API host and its registry host require separate
+bindings, even when both reference the same keyring entry. API requests use
+`PRIVATE-TOKEN` and need API read access; registry pulls need a valid registry
+username and a token with registry read access. A CI job token is not treated
+as an API access token.
+Mapped credentials are resolved only when the corresponding authenticated
+request or image pull is needed; an unused mapping does not require a token.
+
+Host names are case-insensitive, with exact port matching: `gitlab.example.com`
+and `gitlab.example.com:8443` are different bindings. There is no wildcard,
+subdomain, DNS alias, or Git remote hostname inference. For Docker Hub image
+pulls use `docker.io`. Docker also uses this mapping for unqualified images
+such as `alpine:latest`. With Podman, use `docker.io/library/alpine:latest`
+or another fully qualified image name. Podman resolves short names using
+its own aliases and search registries, so Nodra leaves their authentication
+to Podman. These mappings do not alter DNS or container network aliases.
+
+A host with a `gitlab` binding is also trusted for configuration sources, so
+a pipeline can include projects and components from that instance. Remote
+artifacts still need the provider to be enabled. For example:
+
+[source,sh]
+----
+nod config set gitlab_url https://gitlab.example.com
+nod run --frontend gitlab --artifact-source gitlab
+----
+
+`--artifact-url` or the saved `artifact++_++url` overrides the artifact origin;
+otherwise it is the home GitLab instance. Artifact-specific token settings
+are sent to that origin, so changing `gitlab++_++url` also changes the host
+that receives them. When `gitlab++_++url` comes from project configuration,
+they are sent only if your user configuration names that host (see
+"GitLab instance and source trust" above).
+`--gitlab-token-env` overrides the source credential for the home instance. Artifact-specific credential settings override its host mapping.
+Additional trusted artifact redirect hosts do not receive the API token,
+including same-host redirects.
+
+Unmapped registries retain native Podman/Docker authentication. Mapped pulls
+use a private, temporary Podman auth file or Docker client configuration
+without modifying global login files. When registry mappings are configured,
+workflow variables still reach containers but cannot change the host OCI
+client's environment, including its daemon or registry configuration.
+Credentials are not injected into job variables, recorded in run
+metadata, or cached. Job scripts that run their own `curl`, image builds, or
+pushes still require explicitly granted workflow secrets or the existing
+registry job-variable flags. Missing referenced credentials fail explicitly;
+Nodra does not prompt for tokens or fall back to another credential.
+Authentication temporary directories must be outside workspaces, isolated
+workspace roots, and runner bind mounts. An operator `TMPDIR` or
+`XDG_RUNTIME_DIR` inside such a path is rejected rather than exposing
+credentials through a container mount.
+
+Set the whole mapping with `nod config set credentials JSON`, or override it
+with `NOD++_++CREDENTIALS` containing a JSON host mapping. The override replaces
+the mapping rather than merging it. Remove it with `nod config remove credentials`.
 Project configuration cannot set these fields. `--offline` skips saved remote
 artifact settings. Use `--artifact-source none` to disable the provider for an
 invocation.
@@ -242,8 +366,11 @@ shared settings.
 Mode switches such as `--simulate`, `--detach`, and `--watch`, one-time
 overwrites via `--force`, approvals and confirmations, and secret input via
 `--stdin` are supplied on the command line. Workflow commands also take
-GitLab-only options such as `--gitlab-url` and `--input` on the command line
+GitLab-only options such as `--input` on the command line
 so they can share saved preferences across JSON and GitLab workflows.
+Save the GitLab instance and extra trusted hosts with the shared
+`gitlab++_++url` and `source++_++hosts` settings; they are not saved as
+command defaults.
 Installed Git hooks and automatic environment timer workers use shared settings
 and their invocation flags.
 
@@ -305,7 +432,8 @@ Workflow operations (`validate`, `plan`, `run`, and `graph` without a `RUN-ID`)
 also accept `--file`, `--frontend`, `--shell`, `--backend`, `--runners`,
 `--offline`, `--gitlab-url`, `--source-host`, `--gitlab-token-env`,
 `--gitlab-template-ref`, `--secret-provider`, `--ref`, `--event`, and
-`--no-git-context`. These
+`--no-git-context`. `--gitlab-url` and `--source-host` override the
+`gitlab++_++url` and `source++_++hosts` settings. These
 workflow flags are repeatable: `--source-host`, `--env`, `--secret-env`,
 `--secret-grant`, `--child-secret-grant`, `--input`, `--changed-path`, and
 `--compare-to-changes`. Flag overrides take precedence over matching user

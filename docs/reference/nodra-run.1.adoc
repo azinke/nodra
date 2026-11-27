@@ -223,7 +223,8 @@ used by the run. Repeat for multiple files, highest precedence first.
 
 `--vars-from` _SOURCE_::
 Load variables from an authorized provider. For GitLab use
-`gitlab:GROUP/PROJECT` with `--vars-token-env NAME`. Use
+`gitlab:GROUP/PROJECT` with `--vars-token-env NAME`. The source is read
+from the GitLab instance (`gitlab_url`, see *nodra-config*(5)); use
 `--vars-url ORIGIN` for a different HTTPS instance, repeat
 `--vars-group GROUP` for selected parent groups, and use
 `--vars-instance` with an administrator credential to include instance

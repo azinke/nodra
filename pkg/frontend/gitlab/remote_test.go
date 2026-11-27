@@ -18,6 +18,63 @@ import (
 
 const testCommit = "1234567890123456789012345678901234567890"
 
+func TestRemoteAPITokenProviderIsLazyAndScoped(t *testing.T) {
+	var expectedToken string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		if request.Header.Get("PRIVATE-TOKEN") != expectedToken {
+			t.Errorf("request used an unexpected API credential")
+		}
+		fmt.Fprint(w, "job: {script: echo ok}\n")
+	}))
+	defer server.Close()
+	host := strings.TrimPrefix(server.URL, "http://")
+	for _, test := range []struct {
+		name     string
+		api      bool
+		offline  bool
+		explicit bool
+		reads    int
+	}{
+		{name: "generic source has no API credential"},
+		{name: "API lazily resolves its exact host", api: true, reads: 1},
+		{name: "explicit token takes precedence", api: true, explicit: true},
+		{name: "offline does not resolve credentials", api: true, offline: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			reads := 0
+			options := RemoteOptions{
+				Endpoint: server.URL, TrustedHosts: []string{host}, AllowHTTPForTests: true, Offline: test.offline,
+				TokenProvider: func(_ context.Context, requestedHost string) (string, error) {
+					reads++
+					if requestedHost != host {
+						t.Errorf("credential provider received a different host")
+					}
+					return "mapped-token", nil
+				},
+			}
+			expectedToken = ""
+			if test.api {
+				expectedToken = "mapped-token"
+			}
+			if test.explicit {
+				expectedToken = "explicit-token"
+				options.Tokens = map[string]string{host: expectedToken}
+			}
+			resolver, err := NewHTTPSourceResolver(options)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if reads != 0 {
+				t.Fatal("constructing the resolver read a credential")
+			}
+			_, err = resolver.get(t.Context(), server.URL+"/config.yml", test.api)
+			if test.offline && !errors.Is(err, ErrCacheMiss) || !test.offline && err != nil || reads != test.reads {
+				t.Fatalf("API request: reads=%d err=%v", reads, err)
+			}
+		})
+	}
+}
+
 type resolverFunc func(context.Context, SourceRequest) (ResolvedSource, error)
 
 func (resolve resolverFunc) Resolve(ctx context.Context, request SourceRequest) (ResolvedSource, error) {

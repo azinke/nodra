@@ -48,11 +48,15 @@ YAML file. Relative paths are resolved from the workspace; an explicitly empty
 value disables runner profiles.
 
 `--gitlab-url` _URL_::
-Set the GitLab HTTPS instance URL; defaults to `https://gitlab.com`.
-This does not by itself trust configuration sources.
+Set the home GitLab HTTPS instance for this invocation, overriding the
+`gitlab++_++url` setting (default `https://gitlab.com`). Its host is trusted
+for configuration sources and is the default artifact provider origin.
 
 `--source-host` _HOST_::
-Trust an HTTPS host for GitLab configuration sources. May be repeated.
+Trust an additional HTTPS host for GitLab configuration sources, such as a
+component on another instance. May be repeated and replaces the saved
+`source++_++hosts` list. Hosts with a `credentials` GitLab binding are
+already trusted.
 
 `--project-workspace` _PROJECT=PATH_::
 Explicitly trust a local checkout for `trigger:project`; may be repeated.
@@ -69,7 +73,10 @@ in an isolated child workspace. A local `--project-workspace` mapping for the
 same name takes precedence.
 
 `--gitlab-token-env` _NAME_::
-Name the environment variable containing the GitLab source credential.
+Name the environment variable containing the GitLab source credential for the
+home instance, overriding its user `credentials` mapping. When the instance
+comes from project configuration, your user `gitlab++_++url`,
+`source++_++hosts` or `credentials` must name its host.
 
 `--artifact-source` _NAME_::
 Select a remote artifact provider independently of the workflow format.
@@ -82,15 +89,17 @@ provider. Save a default with `nod config set artifact_source NAME`.
 
 `--artifact-url` _ORIGIN_::
 Set and trust the provider's HTTPS origin. The `gitlab` provider defaults to
-`https://gitlab.com`.
+the home GitLab instance (`--gitlab-url` or `gitlab++_++url`), including when
+an artifact token flag or setting is used.
 
 `--artifact-token-env` _NAME_::
 Read the artifact provider token from this environment variable. The `gitlab`
-provider requires a token with API read access.
+provider requires a token with API read access. Overrides a user host
+credential mapping.
 
 `--artifact-token-ref` _SCOPE/NAME_::
 Read the artifact provider token from the OS keyring. Use one credential flag
-per invocation.
+per invocation. Overrides a user host credential mapping.
 
 `--artifact-host` _HOST_::
 Trust an additional HTTPS artifact redirect host. May be repeated.

@@ -13,7 +13,6 @@ import (
 	"github.com/azinke/nodra/pkg/artifact"
 	"github.com/azinke/nodra/pkg/engine"
 	gitlabfrontend "github.com/azinke/nodra/pkg/frontend/gitlab"
-	"github.com/azinke/nodra/pkg/secret"
 	"github.com/azinke/nodra/pkg/storage"
 	"github.com/azinke/nodra/pkg/transfer"
 	"github.com/azinke/nodra/pkg/workflow"
@@ -76,8 +75,9 @@ func (app *application) projectArtifacts(cmd *cobra.Command, effective settings.
 	switch s.ArtifactSource {
 	case "gitlab":
 		limits := artifact.Limits{Files: s.ArtifactMaxFiles, FileBytes: s.ArtifactMaxFileSize, TotalBytes: s.ArtifactMaxTotalSize}
-		if config.Endpoint == "" {
-			config.Endpoint = "https://gitlab.com"
+		defaulted := config.Endpoint == ""
+		if defaulted {
+			config.Endpoint = gitLabOrigin(s)
 		}
 		origin, err := url.Parse(config.Endpoint)
 		if err != nil {
@@ -86,9 +86,19 @@ func (app *application) projectArtifacts(cmd *cobra.Command, effective settings.
 		origin.Host = strings.ToLower(origin.Host)
 		config.Endpoint = origin.String()
 		config.TrustedHosts = sortedArtifactHosts(config.TrustedHosts, origin.Host)
+		if defaulted && (config.TokenEnvironment != "" || config.TokenRef != "") {
+			if err := confirmHomeCredential(effective, origin.Host, "the artifact token"); err != nil {
+				return nil, nil, err
+			}
+		}
+		if config.TokenEnvironment == "" && config.TokenRef == "" {
+			if source := s.Credentials[origin.Host].GitLab; source != nil {
+				config.TokenEnvironment, config.TokenRef = source.Env, source.Ref
+			}
+		}
 		if config.TokenEnvironment == "" && config.TokenRef == "" {
 			if explicit || record {
-				return nil, nil, errors.New("the GitLab artifact source requires --artifact-token-env or --artifact-token-ref")
+				return nil, nil, errors.New("the GitLab artifact source requires --artifact-token-env, --artifact-token-ref or a host credential mapping")
 			}
 			return nil, nil, nil
 		}
@@ -196,22 +206,9 @@ func selectArtifactCredential(config *projectArtifactConfig, sources map[string]
 }
 
 func (app *application) artifactToken(ctx context.Context, config *projectArtifactConfig) (string, error) {
-	if config.TokenEnvironment != "" {
-		token, present := app.options.LookupEnv(config.TokenEnvironment)
-		if !present || token == "" {
-			return "", errors.New("artifact token environment variable is unset or empty")
-		}
-		return token, nil
-	}
-	scope, name, _ := strings.Cut(config.TokenRef, "/")
-	ref := secret.Ref{Scope: scope, Name: name}
-	store, err := app.secretStore()
+	value, err := app.resolveCredential(ctx, settings.CredentialSource{Env: config.TokenEnvironment, Ref: config.TokenRef}, "artifact token")
 	if err != nil {
-		return "", safeStoreError("read", ref, err)
-	}
-	value, err := store.Resolve(ctx, ref)
-	if err != nil {
-		return "", safeStoreError("read", ref, err)
+		return "", err
 	}
 	buffer := value.Reveal()
 	defer clear(buffer)

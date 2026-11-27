@@ -264,8 +264,9 @@ Trigger jobs cannot import project artifacts. Isolated workspaces restore
 project archives after caches and before ancestor and same-pipeline artifacts.
 +
 Enable the GitLab artifact provider with `--artifact-source gitlab` and reference
-an API access token with `--artifact-token-env` or `--artifact-token-ref`.
-For self-managed GitLab, select its origin with `--artifact-url`. Save these
+an API access token with `--artifact-token-env`, `--artifact-token-ref`, or a
+user `credentials` host mapping. The provider uses the home GitLab instance
+(`gitlab++_++url` or `--gitlab-url`) unless `--artifact-url` is set. Save these
 settings with `nod config set` for repeated use.
 See xref:nodra-config.5.adoc[NODRA-CONFIG(5)]. `--offline` disables artifact
 downloads. To run offline with recorded inputs, use `--artifact-from RUN-ID`.

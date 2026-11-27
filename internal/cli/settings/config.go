@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -118,6 +119,17 @@ func configLayerValues(document *yaml.Node, project, skipCommandDefaults bool) (
 			continue
 		}
 		switch key {
+		case "credentials":
+			data, err := credentialMappingJSON(valueNode)
+			if err != nil {
+				return nil, err
+			}
+			var validation Settings
+			if err := assignCredentials(&validation, string(data)); err != nil {
+				return nil, err
+			}
+			values[key] = string(data)
+			continue
 		case "environment", "secret_env", "secret_grants":
 			value, err := stringMappingJSON(key, valueNode)
 			if err != nil {
@@ -129,7 +141,7 @@ func configLayerValues(document *yaml.Node, project, skipCommandDefaults bool) (
 			}
 			values[key] = value
 			continue
-		case "artifact_hosts":
+		case "artifact_hosts", "source_hosts":
 			value, err := stringSequenceJSON(key, valueNode)
 			if err != nil {
 				return nil, err
@@ -154,7 +166,7 @@ func configLayerValues(document *yaml.Node, project, skipCommandDefaults bool) (
 		case "offline", "quiet", "no_color", "non_interactive", "keep_failed_workspaces", "no_git_context", "pages":
 			tag = "!!bool"
 		case "workspace", "frontend", "file", "backend", "format", "storage_root", "grace_period", "secret_provider",
-			"isolation", "workspace_seed", "scratch_root", "artifact_source", "artifact_url", "artifact_token_env", "artifact_token_ref":
+			"isolation", "workspace_seed", "scratch_root", "gitlab_url", "artifact_source", "artifact_url", "artifact_token_env", "artifact_token_ref":
 		default:
 			return nil, invalidf("unknown setting %q", key)
 		}
@@ -184,7 +196,7 @@ func configLayerValues(document *yaml.Node, project, skipCommandDefaults bool) (
 func userOnlySetting(key string) bool {
 	switch key {
 	case "storage_root", "scratch_root", "secret_provider", "secret_env", "secret_grants",
-		"artifact_source", "artifact_url", "artifact_token_env", "artifact_token_ref", "artifact_hosts":
+		"source_hosts", "artifact_source", "artifact_url", "artifact_token_env", "artifact_token_ref", "artifact_hosts", "credentials":
 		return true
 	default:
 		return false
@@ -242,8 +254,10 @@ func RemoveWithSettings(opts Options, key string) (wasRemoved bool, snapshot *Ef
 	if entry && name == "" {
 		return false, nil, invalidf("setting name is empty")
 	}
-	if commandKey && opts.CommandFlags[key] == "" ||
-		!commandKey && !entry && key != "commands" && !slices.Contains(SupportedKeys(), key) {
+	if commandKey && opts.CommandFlags[key] == "" && !movedCommandOption(key) {
+		return false, nil, unknownCommandSetting(key)
+	}
+	if !commandKey && !entry && key != "commands" && !slices.Contains(SupportedKeys(), key) {
 		return false, nil, invalidf("unknown setting %q", key)
 	}
 	path, err := userConfigPath(opts.UserConfig, dir)
@@ -299,6 +313,11 @@ func RemoveWithSettings(opts Options, key string) (wasRemoved bool, snapshot *Ef
 	if err != nil {
 		return false, nil, fmt.Errorf("configuration %s: %w", path, err)
 	}
+	// Each moved default is removed separately, so the others must not
+	// block validation of the partially migrated candidate.
+	maps.DeleteFunc(values, func(key, _ string) bool {
+		return strings.HasPrefix(key, CommandPrefix) && opts.CommandFlags[key] == "" && movedCommandOption(key)
+	})
 	if err := validateUserValues(values, filepath.Dir(path)); err != nil {
 		return false, nil, fmt.Errorf("configuration %s: %w", path, err)
 	}
@@ -367,6 +386,8 @@ func set(opts Options, key, value string, validate func(*yaml.Node, map[string]s
 		value = setting.ScratchRoot
 	case "artifact_url":
 		value = setting.ArtifactURL
+	case "gitlab_url":
+		value = setting.GitLabURL
 	}
 	path, err := userConfigPath(opts.UserConfig, dir)
 	if err != nil {
@@ -426,10 +447,20 @@ func set(opts Options, key, value string, validate func(*yaml.Node, map[string]s
 			return fmt.Errorf("encode %s setting: %w", field, err)
 		}
 		put(mapping, field, &fieldNode)
-	} else if key == "artifact_hosts" {
+	} else if key == "credentials" {
 		var fieldNode yaml.Node
-		if err := fieldNode.Encode(setting.ArtifactHosts); err != nil {
-			return fmt.Errorf("encode artifact_hosts: %w", err)
+		if err := fieldNode.Encode(setting.Credentials); err != nil {
+			return fmt.Errorf("encode credentials: %w", err)
+		}
+		put(mapping, key, &fieldNode)
+	} else if key == "artifact_hosts" || key == "source_hosts" {
+		hosts := setting.ArtifactHosts
+		if key == "source_hosts" {
+			hosts = setting.SourceHosts
+		}
+		var fieldNode yaml.Node
+		if err := fieldNode.Encode(hosts); err != nil {
+			return fmt.Errorf("encode %s: %w", key, err)
 		}
 		put(mapping, key, &fieldNode)
 	} else {

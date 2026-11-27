@@ -51,22 +51,28 @@ type Settings struct {
 	// ScratchRoot holds isolated workspaces; empty means StorageRoot/workspaces.
 	ScratchRoot string `json:"scratch_root,omitempty"`
 	// Artifact limits bound what one job attempt publishes; sizes are bytes.
-	ArtifactMaxFiles     int               `json:"artifact_max_files"`
-	ArtifactMaxFileSize  int64             `json:"artifact_max_file_size"`
-	ArtifactMaxTotalSize int64             `json:"artifact_max_total_size"`
-	ArtifactSource       string            `json:"artifact_source,omitempty"`
-	ArtifactURL          string            `json:"artifact_url,omitempty"`
-	ArtifactTokenEnv     string            `json:"artifact_token_env,omitempty"`
-	ArtifactTokenRef     string            `json:"artifact_token_ref,omitempty"`
-	ArtifactHosts        []string          `json:"artifact_hosts,omitempty"`
-	PagesMaxSiteSize     int64             `json:"pages_max_site_size"`
-	GracePeriod          time.Duration     `json:"grace_period"`
-	Environment          map[string]string `json:"environment"`
-	EnvironmentMerge     bool              `json:"environment_merge,omitempty"`
-	SecretProvider       string            `json:"secret_provider"`
-	SecretEnv            map[string]string `json:"secret_env"`
-	SecretGrants         map[string]string `json:"secret_grants"`
-	CommandDefaults      map[string]any    `json:"commands,omitempty"`
+	ArtifactMaxFiles     int   `json:"artifact_max_files"`
+	ArtifactMaxFileSize  int64 `json:"artifact_max_file_size"`
+	ArtifactMaxTotalSize int64 `json:"artifact_max_total_size"`
+	// GitLabURL is the home GitLab instance; its host is a trusted source.
+	GitLabURL string `json:"gitlab_url"`
+	// SourceHosts trusts additional GitLab configuration source hosts.
+	SourceHosts      []string          `json:"source_hosts,omitempty"`
+	ArtifactSource   string            `json:"artifact_source,omitempty"`
+	ArtifactURL      string            `json:"artifact_url,omitempty"`
+	ArtifactTokenEnv string            `json:"artifact_token_env,omitempty"`
+	ArtifactTokenRef string            `json:"artifact_token_ref,omitempty"`
+	ArtifactHosts    []string          `json:"artifact_hosts,omitempty"`
+	PagesMaxSiteSize int64             `json:"pages_max_site_size"`
+	GracePeriod      time.Duration     `json:"grace_period"`
+	Environment      map[string]string `json:"environment"`
+	EnvironmentMerge bool              `json:"environment_merge,omitempty"`
+	SecretProvider   string            `json:"secret_provider"`
+	SecretEnv        map[string]string `json:"secret_env"`
+	SecretGrants     map[string]string `json:"secret_grants"`
+	CommandDefaults  map[string]any    `json:"commands,omitempty"`
+
+	Credentials map[string]HostCredentials `json:"credentials,omitempty"`
 }
 
 // MarshalJSON renders durations using the same human-readable syntax as YAML.
@@ -80,10 +86,12 @@ func (s Settings) MarshalJSON() ([]byte, error) {
 
 // Effective includes the origin of each effective field.
 type Effective struct {
-	Settings                   Settings          `json:"settings"`
-	Sources                    map[string]string `json:"sources"`
-	Files                      map[string]string `json:"files,omitempty"`
-	ConfiguredFrontend         string            `json:"-"` // Explicit selection from user or project settings, before overrides.
+	Settings           Settings          `json:"settings"`
+	Sources            map[string]string `json:"sources"`
+	Files              map[string]string `json:"files,omitempty"`
+	ConfiguredFrontend string            `json:"-"` // Explicit selection from user or project settings, before overrides.
+	// UserGitLabURL is gitlab_url from user configuration, before project overrides.
+	UserGitLabURL              string `json:"-"`
 	mergedUserEnvironment      map[string]bool
 	mergedUserEnvironmentWhole bool
 }
@@ -166,6 +174,10 @@ func (e Effective) UserSettingResult(key string) (bool, any, bool) {
 		value = s.ArtifactMaxFileSize
 	case "artifact_max_total_size":
 		value = s.ArtifactMaxTotalSize
+	case "gitlab_url":
+		value = s.GitLabURL
+	case "source_hosts":
+		value = s.SourceHosts
 	case "artifact_source":
 		value = s.ArtifactSource
 	case "artifact_url":
@@ -176,6 +188,8 @@ func (e Effective) UserSettingResult(key string) (bool, any, bool) {
 		value = s.ArtifactTokenRef
 	case "artifact_hosts":
 		value = s.ArtifactHosts
+	case "credentials":
+		value = s.Credentials
 	case "pages_max_site_size":
 		value = s.PagesMaxSiteSize
 	case "grace_period":
@@ -245,11 +259,14 @@ var fields = []struct{ key, env string }{
 	{"artifact_max_files", "NOD_ARTIFACT_MAX_FILES"},
 	{"artifact_max_file_size", "NOD_ARTIFACT_MAX_FILE_SIZE"},
 	{"artifact_max_total_size", "NOD_ARTIFACT_MAX_TOTAL_SIZE"},
+	{"gitlab_url", "NOD_GITLAB_URL"},
+	{"source_hosts", "NOD_SOURCE_HOSTS"},
 	{"artifact_source", "NOD_ARTIFACT_SOURCE"},
 	{"artifact_url", "NOD_ARTIFACT_URL"},
 	{"artifact_token_env", "NOD_ARTIFACT_TOKEN_ENV"},
 	{"artifact_token_ref", "NOD_ARTIFACT_TOKEN_REF"},
 	{"artifact_hosts", "NOD_ARTIFACT_HOSTS"},
+	{"credentials", "NOD_CREDENTIALS"},
 	{"pages_max_site_size", "NOD_PAGES_MAX_SITE_SIZE"},
 	{"grace_period", "NOD_GRACE_PERIOD"},
 	{"secret_provider", "NOD_SECRET_PROVIDER"},
@@ -444,8 +461,8 @@ func load(opts Options, candidate *candidateUserConfig) (Effective, error) {
 			Format: "text", StorageRoot: storage, GracePeriod: 2 * time.Second,
 			Isolation: "isolated", WorkspaceSeed: "copy",
 			ArtifactMaxFiles: limits.Files, ArtifactMaxFileSize: limits.FileBytes, ArtifactMaxTotalSize: limits.TotalBytes,
-			PagesMaxSiteSize: pages.MaxSiteBytes,
-			Environment:      make(map[string]string), SecretProvider: "keyring",
+			PagesMaxSiteSize: pages.MaxSiteBytes, GitLabURL: "https://gitlab.com",
+			Environment: make(map[string]string), SecretProvider: "keyring",
 			SecretEnv: make(map[string]string), SecretGrants: make(map[string]string),
 		},
 		Sources: map[string]string{"version": "default"},
@@ -506,6 +523,9 @@ func load(opts Options, candidate *candidateUserConfig) (Effective, error) {
 	}
 	if err := apply(&effective, user, filepath.Dir(userPath), "user"); err != nil {
 		return fail(err)
+	}
+	if effective.Sources["gitlab_url"] == "user" {
+		effective.UserGitLabURL = effective.Settings.GitLabURL
 	}
 	env := make(map[string]string)
 	if !opts.UserOnly {
@@ -902,8 +922,10 @@ func assign(s *Settings, key, value, dir string) error {
 		} else {
 			s.ArtifactMaxTotalSize = size
 		}
-	case "artifact_source", "artifact_url", "artifact_token_env", "artifact_token_ref", "artifact_hosts":
+	case "gitlab_url", "source_hosts", "artifact_source", "artifact_url", "artifact_token_env", "artifact_token_ref", "artifact_hosts":
 		return assignArtifactSource(s, key, value)
+	case "credentials":
+		return assignCredentials(s, value)
 	case "pages_max_site_size":
 		size, err := parseByteSize(value)
 		if err != nil || size > pages.MaxSiteBytesCeiling {

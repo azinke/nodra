@@ -11,20 +11,24 @@ import (
 
 func assignArtifactSource(s *Settings, key, value string) error {
 	switch key {
+	case "gitlab_url", "artifact_url":
+		origin, err := url.Parse(value)
+		if err != nil || origin.Scheme != "https" || origin.Hostname() == "" || origin.User != nil ||
+			strings.ContainsAny(value, "?#") || (origin.Path != "" && origin.Path != "/") {
+			return invalidf("%s must be an HTTPS origin without credentials, path, query, or fragment", key)
+		}
+		origin.Host = strings.ToLower(origin.Host)
+		origin.Path, origin.RawPath = "", ""
+		if key == "gitlab_url" {
+			s.GitLabURL = origin.String()
+		} else {
+			s.ArtifactURL = origin.String()
+		}
 	case "artifact_source":
 		if !slices.Contains(SettingChoices(key), value) {
 			return invalidf("artifact_source must be gitlab or none")
 		}
 		s.ArtifactSource = value
-	case "artifact_url":
-		origin, err := url.Parse(value)
-		if err != nil || origin.Scheme != "https" || origin.Hostname() == "" || origin.User != nil ||
-			strings.ContainsAny(value, "?#") || (origin.Path != "" && origin.Path != "/") {
-			return invalidf("artifact_url must be an HTTPS origin without credentials, path, query, or fragment")
-		}
-		origin.Host = strings.ToLower(origin.Host)
-		origin.Path, origin.RawPath = "", ""
-		s.ArtifactURL = origin.String()
 	case "artifact_token_env":
 		if !secret.ValidEnvName(value) {
 			return invalidf("artifact_token_env must be an environment variable name")
@@ -36,21 +40,25 @@ func assignArtifactSource(s *Settings, key, value string) error {
 			return invalidf("artifact_token_ref must be an OS keyring reference in SCOPE/NAME form")
 		}
 		s.ArtifactTokenRef = value
-	case "artifact_hosts":
+	case "source_hosts", "artifact_hosts":
 		var hosts []string
 		if err := json.Unmarshal([]byte(value), &hosts); err != nil || hosts == nil {
-			return invalidf("artifact_hosts must be a JSON array of host strings")
+			return invalidf("%s must be a JSON array of host strings", key)
 		}
 		for i, host := range hosts {
 			origin, err := url.Parse("https://" + host)
 			if err != nil || origin.Hostname() == "" || strings.ContainsAny(host, "/@?#") || strings.TrimSpace(host) != host {
-				return invalidf("artifact_hosts entries must be exact host names, optionally with a port")
+				return invalidf("%s entries must be exact host names, optionally with a port", key)
 			}
 			origin.Host = strings.ToLower(origin.Host)
 			hosts[i] = strings.TrimPrefix(origin.String(), "https://")
 		}
 		slices.Sort(hosts)
-		s.ArtifactHosts = slices.Compact(hosts)
+		if key == "source_hosts" {
+			s.SourceHosts = slices.Compact(hosts)
+		} else {
+			s.ArtifactHosts = slices.Compact(hosts)
+		}
 	}
 	return nil
 }

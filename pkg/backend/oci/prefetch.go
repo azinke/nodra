@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os/exec"
 	"strings"
 
 	"github.com/azinke/nodra/pkg/workflow"
@@ -28,12 +27,12 @@ func (backend *Backend) Prefetch(ctx context.Context, job workflow.Job, seen map
 	}
 	var images []request
 	var explicitEnvironment []string
-	if backend.requireImage {
+	if backend.isolatesJobEnvironment() {
 		explicitEnvironment = environmentList(backend.jobClientEnvironment(backend.environment))
 	}
 	add := func(command workflow.Command) {
 		environment := explicitEnvironment
-		if !backend.requireImage {
+		if !backend.isolatesJobEnvironment() {
 			variables := cloneEnvironment(backend.environment)
 			for key, value := range job.Action.Env {
 				setEnvironment(variables, key, strings.ReplaceAll(value, workflow.WorkspacePlaceholder, containerWorkspace))
@@ -95,10 +94,7 @@ func (backend *Backend) Prefetch(ctx context.Context, job workflow.Job, seen map
 		if result.Platform != "" {
 			args = append(args, "--platform", result.Platform)
 		}
-		command := exec.CommandContext(ctx, runtime, append(args, "--", result.Image)...)
-		command.Env = request.environment
-		command.WaitDelay = cleanupGracePeriod
-		if err := command.Run(); err != nil {
+		if err := backend.pullWithCredentials(ctx, runtime, result.Image, append(args, "--", result.Image), request.environment, nil); err != nil {
 			return pulled, fmt.Errorf("pull image %q: %w", result.Image, errors.Join(ctx.Err(), err))
 		}
 		if seen != nil {

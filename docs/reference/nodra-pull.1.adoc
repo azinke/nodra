@@ -20,8 +20,9 @@ Plan the workflow using the same job selection and runner routing as
 `nod run`, then pull the images for the selected OCI jobs, including step
 and service images across all eligible runner profiles. Equivalent requests for the same runtime, client context,
 image and platform are coalesced within an invocation. Shell jobs are skipped.
-Legacy OCI execution uses each command's inherited non-secret client
-environment, including job-specific daemon and authentication settings.
+Without registry credential mappings, legacy OCI execution uses each
+command's inherited non-secret client environment, including job-specific
+daemon and authentication settings.
 Different environments are distinct pull contexts, even for the same image.
 Explicit runner profiles keep their operator-owned runtime context; job and
 service variables cannot replace it. Service image pulls use the command's
@@ -29,7 +30,11 @@ client context before service-specific variables are applied.
 Statically resolved child workflows are included. Child workflows that need
 runtime artifacts or context are reported and skipped.
 
-The command uses the configured runtime and its existing registry credentials.
+The command uses the configured Podman or Docker runtime and any matching
+user host credential mapping; otherwise it uses the runtime's native
+authentication. Use fully qualified image names for mapped Podman pulls.
+With registry mappings configured, workflow variables do not change the
+host client's runtime context. See xref:nodra-config.5.adoc[NODRA-CONFIG(5)].
 It does not start containers, execute job scripts, or resolve job secret grants.
 Use the same runner configuration later with `nod run --offline`. A warm
 image tag can change on the registry, so use digests when reproducibility matters.

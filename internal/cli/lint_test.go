@@ -100,8 +100,8 @@ func TestGitLabLintSelectsOnlyGitLabWorkflowBeforeUpload(t *testing.T) {
 			wantUpload:   gitLabOther,
 		},
 		{
-			name:       "saved lint project and source trust are applied",
-			userConfig: "commands:\n  lint:\n    project: group/project\n    source-host: [gitlab.example]\n",
+			name:       "saved lint project and GitLab instance are applied",
+			userConfig: "gitlab_url: https://gitlab.example\ncommands:\n  lint:\n    project: group/project\n",
 			files:      map[string]string{".gitlab-ci.yml": gitLabYML},
 			wantUpload: gitLabYML,
 		},
@@ -164,10 +164,9 @@ func TestGitLabLintSelectsOnlyGitLabWorkflowBeforeUpload(t *testing.T) {
 					Request:    request,
 				}, nil
 			})
-			args := []string{"lint", "--gitlab-url", "https://gitlab.example",
-				"--storage-root", filepath.Join(dir, "state"), "--format=json", "--no-git-context"}
+			args := []string{"lint", "--storage-root", filepath.Join(dir, "state"), "--format=json", "--no-git-context"}
 			if test.userConfig == "" {
-				args = append(args, "--project", "group/project", "--source-host", "gitlab.example")
+				args = append(args, "--project", "group/project", "--gitlab-url", "https://gitlab.example")
 			}
 			if test.flagFrontend != "" {
 				args = append(args, "--frontend", test.flagFrontend)
@@ -203,7 +202,7 @@ func TestLintRejectsWorkflowOutsideWorkspaceBeforeUpload(t *testing.T) {
 		return nil, nil
 	})
 	for _, file := range [][]string{nil, {"--file", external}} {
-		args := append([]string{"lint", "--project", "group/project", "--source-host", "gitlab.com", "--format=json", "--no-git-context"}, file...)
+		args := append([]string{"lint", "--project", "group/project", "--format=json", "--no-git-context"}, file...)
 		code, output, stderr := configInvocation(t, dir, filepath.Join(dir, "user.yaml"), nil, args...)
 		if code != 2 || stderr != "" || !strings.Contains(output, "escapes the workspace") {
 			t.Fatalf("code=%d stdout=%s stderr=%s", code, output, stderr)
@@ -217,16 +216,21 @@ func (f utilityRoundTripper) RoundTrip(request *http.Request) (*http.Response, e
 	return f(request)
 }
 
-func TestGitLabLintRejectsImplicitTrustAndOfflineBeforeNetwork(t *testing.T) {
+func TestGitLabLintRejectsOfflineAndInsecureBeforeNetwork(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, ".gitlab-ci.yml"), []byte("job: {script: echo safe}\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
+	previous := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = previous })
+	http.DefaultTransport = utilityRoundTripper(func(request *http.Request) (*http.Response, error) {
+		t.Fatalf("unexpected request: %s %s", request.Method, request.URL)
+		return nil, nil
+	})
 	for _, test := range []struct {
 		flags []string
 		want  string
 	}{
-		{nil, "explicitly trusted"},
 		{[]string{"--offline"}, "offline"},
 		{[]string{"--gitlab-url", "http://example.invalid"}, "HTTPS"},
 	} {
@@ -242,10 +246,10 @@ func TestGitLabLintComparesSelectionAndPreservesServerResultOnLocalFailure(t *te
 	previous := http.DefaultTransport
 	t.Cleanup(func() { http.DefaultTransport = previous })
 	http.DefaultTransport = utilityRoundTripper(func(request *http.Request) (*http.Response, error) {
-		if request.Method != "POST" || request.URL.Host != "gitlab.example" {
-			t.Fatalf("unexpected request: %s %s", request.Method, request.URL)
+		if request.Method != "POST" || request.URL.Host != "gitlab.example" || request.Header.Get("PRIVATE-TOKEN") != "mapped-token" {
+			t.Fatalf("unexpected request or credential: %s %s", request.Method, request.URL)
 		}
-		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"valid":true,"jobs":[{"name":"test"}],"errors":[],"warnings":[]}`)), Request: request}, nil
+		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"valid":true,"jobs":[{"name":"test"}],"errors":[],"warnings":["echo mapped-token"]}`)), Request: request}, nil
 	})
 	for _, test := range []struct {
 		workflow string
@@ -260,8 +264,13 @@ func TestGitLabLintComparesSelectionAndPreservesServerResultOnLocalFailure(t *te
 		if err := os.WriteFile(filepath.Join(dir, ".gitlab-ci.yml"), []byte(test.workflow), 0600); err != nil {
 			t.Fatal(err)
 		}
-		code, output, stderr := configInvocation(t, dir, filepath.Join(dir, "user.yaml"), nil, "lint", "--project", "group/project", "--file", ".gitlab-ci.yml", "--gitlab-url", "https://gitlab.example", "--source-host", "gitlab.example", "--storage-root", filepath.Join(dir, "state"), "--format", "json", "--no-git-context")
-		if code != test.code || !strings.Contains(output, test.want) || !strings.Contains(output, `"server":{"valid":true`) {
+		user := filepath.Join(dir, "user.yaml")
+		if err := os.WriteFile(user, []byte("version: 1\ncredentials:\n  gitlab.example:\n    gitlab: {env: MAPPED_TOKEN}\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		code, output, stderr := configInvocation(t, dir, user, map[string]string{"MAPPED_TOKEN": "mapped-token"}, "lint", "--project", "group/project", "--file", ".gitlab-ci.yml", "--gitlab-url", "https://gitlab.example", "--storage-root", filepath.Join(dir, "state"), "--format", "json", "--no-git-context")
+		if code != test.code || !strings.Contains(output, test.want) || !strings.Contains(output, `"server":{"valid":true`) ||
+			strings.Contains(output+stderr, "mapped-token") || !strings.Contains(output, "[REDACTED]") {
 			t.Fatalf("code=%d output=%s stderr=%s", code, output, stderr)
 		}
 	}

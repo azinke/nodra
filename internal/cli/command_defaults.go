@@ -14,10 +14,12 @@ import (
 func sharedFlagSetting(name string) string {
 	switch name {
 	case "workspace", "file", "frontend", "backend", "concurrency", "offline", "format", "quiet", "no-color", "non-interactive", "grace-period", "secret-provider",
-		"isolation", "workspace-seed", "keep-failed-workspaces", "no-git-context", "pages", "storage-root", "artifact-source", "artifact-url", "artifact-token-env", "artifact-token-ref":
+		"isolation", "workspace-seed", "keep-failed-workspaces", "no-git-context", "pages", "storage-root", "artifact-source", "artifact-url", "artifact-token-env", "artifact-token-ref", "gitlab-url":
 		return strings.ReplaceAll(name, "-", "_")
 	case "artifact-host":
 		return "artifact_hosts"
+	case "source-host":
+		return "source_hosts"
 	default:
 		return ""
 	}
@@ -65,7 +67,7 @@ func canSaveCommandFlag(name string) bool {
 		"keep-attached-shell", "key", "limit", "listen", "notify", "output", "probe-runtime", "runtime", "scope", "shell",
 		"shell-on-failure", "show-origin", "token-env", "verbose", "volume", "watch-content", "watch-interval",
 		"exclude", "from", "job-pattern", "job-regex", "stage", "until", "env", "input", "job-input",
-		"gitlab-url", "gitlab-token-env", "gitlab-template-ref", "source-host", "remote-project", "project-workspace", "project",
+		"gitlab-token-env", "gitlab-template-ref", "remote-project", "project-workspace", "project",
 		"submodule-host", "runners", "security-opt", "pages-url", "registry", "registry-image", "registry-user-env", "registry-password-env",
 		"secret-env", "secret-grant", "child-secret-grant", "vars", "vars-from", "vars-group", "vars-instance", "vars-token-env", "vars-url",
 		"kind", "older-than", "no-supersession", "require-clean":

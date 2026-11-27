@@ -71,3 +71,28 @@ func TestConfigRemoveAllCommandDefaults(t *testing.T) {
 		t.Fatalf("configuration after command defaults removed: %q, %v", data, err)
 	}
 }
+
+func TestConfigRemoveRepairsMovedGitLabCommandDefault(t *testing.T) {
+	dir := t.TempDir()
+	user := filepath.Join(dir, "user.yaml")
+	config := "version: 1\nformat: json\ncommands: {run: {gitlab-url: https://gitlab.example.com, source-host: [a.example], notify: bell}}\n"
+	if err := os.WriteFile(user, []byte(config), 0600); err != nil {
+		t.Fatal(err)
+	}
+	code, _, stderr := configInvocation(t, dir, user, nil, "config", "list", "--format=text")
+	if code != 2 || !strings.Contains(stderr, "is now the setting") {
+		t.Fatalf("moved default accepted without hint: code=%d stderr=%s", code, stderr)
+	}
+	code, output, stderr := configInvocation(t, dir, user, nil, "config", "remove", "commands.run.gitlab-url")
+	if code != 0 || stderr != "" {
+		t.Fatalf("remove moved default: code=%d stdout=%s stderr=%s", code, output, stderr)
+	}
+	code, output, stderr = configInvocation(t, dir, user, nil, "config", "remove", "commands.run.source-host")
+	if code != 0 || stderr != "" {
+		t.Fatalf("remove second moved default: code=%d stdout=%s stderr=%s", code, output, stderr)
+	}
+	code, output, stderr = configInvocation(t, dir, user, nil, "config", "list")
+	if code != 0 || strings.Contains(output, "gitlab-url") || strings.Contains(output, "source-host") || !strings.Contains(output, `"run.notify":"bell"`) {
+		t.Fatalf("configuration after repair: code=%d stdout=%s stderr=%s", code, output, stderr)
+	}
+}

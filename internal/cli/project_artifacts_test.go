@@ -127,3 +127,61 @@ func TestCLIPersistentArtifactCredentials(t *testing.T) {
 		t.Fatalf("unexpected credential in user settings or read error: %v", err)
 	}
 }
+
+func TestMappedArtifactCredentialIsResolvedOnlyForRestoration(t *testing.T) {
+	dir, _ := capabilityFixture(t, map[string]string{
+		"workflow.json": `{"version":1,"jobs":[{"id":"job","command":{"path":"echo"},"artifacts":{"projects":[{"project":"group/build","ref":"main","job":"produce"}]}}]}`,
+	})
+	user := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(user, []byte("version: 1\nartifact_source: gitlab\nartifact_url: https://gitlab.example\ncredentials:\n  gitlab.example:\n    gitlab: {env: MAPPED_TOKEN}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, command := range []string{"plan", "run"} {
+		var output bytes.Buffer
+		reads := 0
+		code := Execute(t.Context(), []string{command, "--file", "workflow.json", "--format", "json", "--storage-root", filepath.Join(dir, "state")}, Options{
+			Dir: dir, UserConfig: user, Stdout: &output,
+			LookupEnv: func(name string) (string, bool) {
+				if name == "MAPPED_TOKEN" {
+					reads++
+				}
+				if name == "PATH" {
+					return os.LookupEnv(name)
+				}
+				return "", false
+			},
+		})
+		if command == "plan" && (code != 0 || reads != 0) {
+			t.Fatalf("planning resolved mapped credentials: code=%d reads=%d %s", code, reads, &output)
+		}
+		if command == "run" && (code == 0 || reads != 1 || !strings.Contains(output.String(), "unset or empty")) {
+			t.Fatalf("restoration did not report missing mapped credentials: code=%d reads=%d %s", code, reads, &output)
+		}
+	}
+}
+
+func TestProjectGitLabInstanceNeedsUserConfirmationForArtifactToken(t *testing.T) {
+	dir, _ := capabilityFixture(t, map[string]string{
+		".nod.yaml":     "version: 1\ngitlab_url: https://project.example\n",
+		"workflow.json": `{"version":1,"jobs":[{"id":"job","command":{"path":"echo"}}]}`,
+	})
+	user := filepath.Join(t.TempDir(), "config.yaml")
+	for _, test := range []struct {
+		config string
+		code   int
+	}{
+		{"", 2},
+		{"source_hosts: [project.example]\n", 0},
+	} {
+		if err := os.WriteFile(user, []byte("version: 1\nartifact_source: gitlab\nartifact_token_env: ARTIFACT_TOKEN\n"+test.config), 0600); err != nil {
+			t.Fatal(err)
+		}
+		var output bytes.Buffer
+		code := Execute(t.Context(), []string{"plan", "--file", "workflow.json", "--format", "json", "--storage-root", filepath.Join(dir, "state")}, Options{
+			Dir: dir, UserConfig: user, Stdout: &output, LookupEnv: func(string) (string, bool) { return "", false },
+		})
+		if code != test.code || test.code != 0 && !strings.Contains(output.String(), "comes from project configuration") {
+			t.Fatalf("config %q: code=%d %s", test.config, code, &output)
+		}
+	}
+}

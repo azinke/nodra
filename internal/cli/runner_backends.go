@@ -119,7 +119,13 @@ func (app *application) executionBackends(s settings.Settings, environment map[s
 			options := profile.ociOptions()
 			options.Workspace = s.Workspace
 			options.Environment = baseEnv
-			options.RuntimeEnvironment = app.ociRuntimeEnvironment(baseEnv)
+			options.RegistryCredentials = app.registryPullCredentials(s)
+			runtimeBase := baseEnv
+			if options.RegistryCredentials != nil {
+				runtimeBase = app.executionEnvironment(s, nil)
+			}
+			options.RuntimeEnvironment = app.ociRuntimeEnvironment(runtimeBase)
+			options.RegistryWorkspaceRoots = registryWorkspaceRoots(s)
 			options.Offline = s.Offline
 			options.DefaultImageShellStdin = s.Frontend == "gitlab"
 			options.SecurityOptions = slices.Concat(options.SecurityOptions, app.securityOptions)

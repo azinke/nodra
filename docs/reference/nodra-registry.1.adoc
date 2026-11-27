@@ -93,7 +93,10 @@ For an existing authenticated registry, the workflow options
 `--registry-user-env` and `--registry-password-env` take the names of
 operator environment variables. Use both with `--registry` to supply
 credentials to the job's login command. Configure authentication for job
-and service image pulls on the OCI runtime separately.
+and service image pulls through a user `credentials` host mapping, or on the
+OCI runtime separately. These flags do not authenticate the pull needed to
+start the job. Host mappings also apply to `nod pull`; they do not inject
+credentials into the job. See xref:nodra-config.5.adoc[NODRA-CONFIG(5)].
 
 == SEE ALSO
 

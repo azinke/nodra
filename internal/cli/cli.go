@@ -380,7 +380,7 @@ func (app *application) settingsOptions(cmd *cobra.Command) settings.Options {
 		key := sharedFlagSetting(flag.Name)
 		switch key {
 		case "":
-		case "artifact_hosts":
+		case "artifact_hosts", "source_hosts":
 			hosts, _ := cmd.Flags().GetStringArray(flag.Name)
 			encoded, _ := json.Marshal(hosts)
 			overrides[key] = string(encoded)
@@ -567,7 +567,7 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 	var privateVariables engine.VariableProvider
 	var variableIdentity *variableSourceIdentity
 	if !simulated {
-		privateVariables, variableIdentity, err = app.runtimeVariables(cmd, projectSettings)
+		privateVariables, variableIdentity, err = app.runtimeVariables(cmd, projectSettings, effective)
 		if err != nil {
 			return app.failure(err, true)
 		}
@@ -657,7 +657,7 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 	}
 	var resolver gitlabfrontend.SourceResolver
 	if s.Frontend == "gitlab" && frontends == nil {
-		resolver, err = app.sourceResolver(cmd, s)
+		resolver, err = app.sourceResolver(cmd, s, effective)
 		if err != nil {
 			return app.failure(err, true)
 		}
@@ -1266,10 +1266,16 @@ func (app *application) executionBackend(s settings.Settings, environment map[st
 	if s.Frontend != "gitlab" {
 		return localBackend, nil
 	}
-	return ocibackend.New(localBackend, ocibackend.Options{
+	options := ocibackend.Options{
 		Workspace: s.Workspace, Environment: baseEnv, Offline: s.Offline, SecurityOptions: app.securityOptions,
-		Attach: app.attach, KeepAttachedShell: app.keepAttachedShell, FailureShell: app.failureShell, FailureShellWait: app.failureShellWait, OnFailureShell: app.openFailureShell,
-	})
+		RegistryCredentials:    app.registryPullCredentials(s),
+		RegistryWorkspaceRoots: registryWorkspaceRoots(s),
+		Attach:                 app.attach, KeepAttachedShell: app.keepAttachedShell, FailureShell: app.failureShell, FailureShellWait: app.failureShellWait, OnFailureShell: app.openFailureShell,
+	}
+	if options.RegistryCredentials != nil {
+		options.RuntimeEnvironment = app.ociRuntimeEnvironment(baseEnv)
+	}
+	return ocibackend.New(localBackend, options)
 }
 
 func (app *application) executionEnvironment(s settings.Settings, environment map[string]string) map[string]string {

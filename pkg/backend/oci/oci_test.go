@@ -22,6 +22,9 @@ import (
 // TestMain pins SELinux detection off so argument assertions do not depend
 // on the host.
 func TestMain(m *testing.M) {
+	if handled, code := handleRegistryTestRuntime(); handled {
+		os.Exit(code)
+	}
 	if handled, code := HandleServiceProbe(os.Args[1:]); handled {
 		os.Exit(code)
 	}
