@@ -158,9 +158,9 @@ also set this value.
 defaulting the pipeline source to `push` and deriving commit variables from local
 Git metadata, for reproducible rule evaluation independent of the checkout.
 
-`config show` reports effective settings. Use `config show --show-origin`
+`config list` reports effective settings. Use `config list --show-origin`
 to include the selected configuration paths and setting origins. Use
-`config show --user` to inspect built-in defaults and user settings, with
+`config list --user` to inspect built-in defaults and user settings, with
 explicit overrides and without reading project settings or `NOD++_*++`
 overrides. These commands inspect settings without executing a backend or
 accessing credentials. `config set KEY VALUE` atomically updates
@@ -189,7 +189,7 @@ case are rejected, as are collisions with effective secret environment names.
 An empty project map retains the user map when merging. Flag overrides retain
 their normal higher precedence. Merging happens only in memory and does not
 copy user values to the project file. `environment++_++merge` is not a user
-setting or a `config set` key. For `config show --show-origin`, the environment
+setting or a `config set` key. For `config list --show-origin`, the environment
 field's origin remains the highest-priority layer supplying the whole map.
 Each environment entry also reports its own origin, including user entries
 retained by a project merge. The same entry-update syntax supports
@@ -315,7 +315,7 @@ run and does not resolve a workflow.
 `run` alone accepts `--verbose` (`-v`), `--concurrency`, repeatable `--approve`,
 `--grace-period`, `--isolation`, `--workspace-seed`,
 `--keep-failed-workspaces`, and repeatable `--security-opt`. Settings (not every CLI-only flag) are shown by
-`config show`; settings unrelated to a command's operation have no execution
+`config list`; settings unrelated to a command's operation have no execution
 effect (for example, concurrency never makes `plan` execute).
 
 == SEE ALSO

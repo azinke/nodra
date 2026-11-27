@@ -32,7 +32,7 @@ func TestCommandDefaultsRejectImplicitTrust(t *testing.T) {
 			if err := os.WriteFile(user, []byte("version: 1\ncommands:\n  "+test.yaml+"\n"), 0600); err != nil {
 				t.Fatal(err)
 			}
-			code, _, stderr = configInvocation(t, dir, user, nil, "config", "show")
+			code, _, stderr = configInvocation(t, dir, user, nil, "config", "list")
 			if code != 2 || !strings.Contains(stderr, test.key) || !strings.Contains(stderr, test.diagnostic) {
 				t.Fatalf("show exit=%d stderr=%s", code, stderr)
 			}

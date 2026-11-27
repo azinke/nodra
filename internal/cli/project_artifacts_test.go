@@ -104,7 +104,7 @@ func TestCLIPersistentArtifactCredentials(t *testing.T) {
 	check(0, "gitlab", "config", "set", "artifact_source", "gitlab")
 	check(0, "gitlab.invalid", "config", "set", "artifact_url", "https://gitlab.invalid")
 	check(0, "cdn.invalid", "config", "set", "artifact_hosts", `["cdn.invalid"]`)
-	check(0, "artifact_token_env", "config", "show", "--show-origin")
+	check(0, "artifact_token_env", "config", "list", "--show-origin")
 	check(0, "group/build", "plan", "--file", "remote.json")
 	check(0, "success", "run", "--offline", "--file", "local.json")
 	check(2, "require a configured restorer", "plan", "--file", "remote.json", "--artifact-source", "none")

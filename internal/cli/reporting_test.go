@@ -121,8 +121,8 @@ func TestInvocationOnlyCommandOptionsAndOneShotBypass(t *testing.T) {
 	invoke(2, "commands.run.simulate", "config", "set", "commands.run.simulate", "true")
 	invoke(2, "commands.run.gitlab-url", "config", "set", "commands.run.gitlab-url", "https://gitlab.example")
 	invoke(2, "commands.artifact.extract.force", "config", "set", "commands.artifact.extract.force", "true")
-	invoke(0, `"run.verbose":true`, "config", "show")
-	if stdout := invoke(0, `"quiet":true`, "config", "show", "--no-command-defaults"); strings.Contains(stdout, `"run.verbose"`) {
+	invoke(0, `"run.verbose":true`, "config", "list")
+	if stdout := invoke(0, `"quiet":true`, "config", "list", "--no-command-defaults"); strings.Contains(stdout, `"run.verbose"`) {
 		t.Fatalf("one-shot bypass loaded saved command options: %s", stdout)
 	}
 }

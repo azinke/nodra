@@ -14,7 +14,7 @@ func TestConfigRemoveRepairsInvalidCommandDefault(t *testing.T) {
 	if err := os.WriteFile(user, []byte(config), 0600); err != nil {
 		t.Fatal(err)
 	}
-	code, _, stderr := configInvocation(t, dir, user, nil, "config", "show", "--format=text")
+	code, _, stderr := configInvocation(t, dir, user, nil, "config", "list", "--format=text")
 	if code != 2 || !strings.Contains(stderr, "commands.run.verbose") {
 		t.Fatalf("invalid default accepted: code=%d stderr=%s", code, stderr)
 	}
@@ -25,7 +25,7 @@ func TestConfigRemoveRepairsInvalidCommandDefault(t *testing.T) {
 	if result := document(t, output, 0)["data"].(map[string]any); result["removed"] != true {
 		t.Fatalf("expected removal: %v", result)
 	}
-	code, output, stderr = configInvocation(t, dir, user, nil, "config", "show")
+	code, output, stderr = configInvocation(t, dir, user, nil, "config", "list")
 	if code != 0 || !strings.Contains(output, `"run.notify":"bell"`) || strings.Contains(output, "run.verbose") {
 		t.Fatalf("configuration after repair: code=%d stdout=%s stderr=%s", code, output, stderr)
 	}

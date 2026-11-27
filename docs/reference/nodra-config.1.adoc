@@ -11,6 +11,8 @@ nodra-config - display effective settings or manage user settings.
 
 [source,text]
 ----
+nod config list [OPTIONS]
+nod config ls [OPTIONS]
 nod config show [OPTIONS]
 nod config set KEY VALUE [OPTIONS]
 nod config remove KEY [OPTIONS]
@@ -25,20 +27,22 @@ configuration sources.
 
 == COMMANDS
 
-=== show
+=== list, ls, show
 
-Displays effective settings after applying project settings, environment
+Lists effective settings after applying project settings, environment
 variables, and flags. Use `--show-origin` to see the selected configuration
 paths, the source of each setting, and the source of each environment entry.
 JSON output adds `sources`, `files`, and, when present, `environment_sources`.
 Saved command defaults appear under `settings.commands` in JSON, keyed by
 the command and option path without the `commands.` prefix.
+`ls` and `show` are aliases for `list`; save their options under
+`commands.config.list`, such as `commands.config.list.show-origin`.
 
 === set KEY VALUE
 
 Atomically updates a setting in the user configuration.
 Project settings, environment variables, and flags can override the updated
-value. Use `nod config show --show-origin` to inspect the effective settings
+value. Use `nod config list --show-origin` to inspect the effective settings
 and their origins. Store secrets with `nod secret set`.
 Text output confirms the user-setting update and whether it is effective.
 If a higher-priority scalar value overrides it, the effective value is also
@@ -67,13 +71,13 @@ or `nod config remove commands` to clear all command defaults in one update.
 == OPTIONS
 
 `--show-origin`::
-With `show`, include the origin of each effective setting.
+With `list`, include the origin of each effective setting.
 
 `--user`::
 Use built-in defaults, the user settings file, and explicit flags. Use this
 option to inspect or repair user settings when project settings or
 `NOD++_*++` overrides are invalid. Effective values are relative to this scope.
-This option is available to `show`, `set`, and `remove`. JSON results mark
+This option is available to `list`, `set`, and `remove`. JSON results mark
 this scope with `user_only: true`.
 
 === Global options (all subcommands)
@@ -86,8 +90,8 @@ Include effective setting origins in structured output:
 
 [source,sh]
 ----
-nod config show --show-origin --format json
-nod config show --user --show-origin
+nod config list --show-origin --format json
+nod config list --user --show-origin
 ----
 
 Set the user-default parallel job limit:
@@ -113,7 +117,7 @@ Set the private storage location, then check effective origins:
 [source,sh]
 ----
 nod config set storage_root /private/nod
-nod config show --show-origin
+nod config list --show-origin
 ----
 
 Remove a user default, or one entry in a user map:

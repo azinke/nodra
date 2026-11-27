@@ -225,8 +225,8 @@ func (app *application) commands() *cobra.Command {
 	config := &cobra.Command{Use: "config", Short: "Inspect or update non-secret settings"}
 	config.PersistentFlags().Bool("user", false, "Use the user settings without project or environment overrides")
 	show := &cobra.Command{
-		Use: "show", Short: "Show effective settings", Args: cobra.NoArgs,
-		Example: "  nod config show --format json\n  nod config show --show-origin",
+		Use: "list", Aliases: []string{"ls", "show"}, Short: "List effective settings", Args: cobra.NoArgs,
+		Example: "  nod config list --format json\n  nod config list --show-origin",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			effective, err := app.configure(cmd)
 			if err == nil {

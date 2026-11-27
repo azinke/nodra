@@ -36,7 +36,7 @@ func TestConfigShowOriginsOptIn(t *testing.T) {
 	}
 	for _, format := range []string{"json", "text"} {
 		for _, origin := range []bool{false, true} {
-			args := []string{"config", "show", "--format", format}
+			args := []string{"config", "list", "--format", format}
 			if origin {
 				args = append(args, "--show-origin")
 			}
@@ -88,7 +88,7 @@ func TestConfigShowReportsSelectedFilesAndMergedEnvironmentOrigins(t *testing.T)
 			t.Fatal(err)
 		}
 	}
-	code, output, stderr := configInvocation(t, dir, user, nil, "config", "show", "--show-origin", "--format=json")
+	code, output, stderr := configInvocation(t, dir, user, nil, "config", "list", "--show-origin", "--format=json")
 	if code != 0 || stderr != "" {
 		t.Fatalf("show: code=%d stdout=%s stderr=%s", code, output, stderr)
 	}
@@ -122,7 +122,7 @@ func TestConfigShowReportsInvalidBackendOrigin(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			code, output, stderr := configInvocation(t, dir, user, env, "config", "show")
+			code, output, stderr := configInvocation(t, dir, user, env, "config", "list")
 			if code != 2 || output != "" || !strings.Contains(stderr, wantOrigin) ||
 				!strings.Contains(stderr, "oci/NAME") || !strings.Contains(stderr, "nod runners list") {
 				t.Fatalf("show: code=%d stdout=%s stderr=%s", code, output, stderr)
@@ -148,7 +148,7 @@ func TestConfigRepairsInvalidTargetWithoutLoadingBrokenProject(t *testing.T) {
 		if code != 0 || stderr != "" {
 			t.Fatalf("repair %v: code=%d stdout=%s stderr=%s", args, code, output, stderr)
 		}
-		code, output, stderr = configInvocation(t, dir, user, env, "config", "show", "--user", "--format=json")
+		code, output, stderr = configInvocation(t, dir, user, env, "config", "list", "--user", "--format=json")
 		if code != 0 || stderr != "" {
 			t.Fatalf("show repaired user settings: code=%d stdout=%s stderr=%s", code, output, stderr)
 		}
@@ -421,7 +421,7 @@ func TestCommandDefaultsRoundTrip(t *testing.T) {
 	for key, value := range map[string]string{
 		"commands.storage.prune.dry_run":   "true",
 		"commands.storage.prune.kind":      `["log","run"]`,
-		"commands.config.show.show-origin": "true",
+		"commands.config.list.show-origin": "true",
 		"commands.run.watch-interval":      "1s",
 		"commands.runs.trends.limit":       "2",
 		"commands.secret.list.scope":       "deploy",
@@ -445,7 +445,7 @@ func TestCommandDefaultsRoundTrip(t *testing.T) {
 		shown["sources"].(map[string]any)["commands.storage.prune.dry-run"] != "user" {
 		t.Fatalf("unexpected saved defaults: %v", shown)
 	}
-	if _, showOrigin := invoke("config", "show", "--show-origin=false")["sources"]; showOrigin {
+	if _, showOrigin := invoke("config", "ls", "--show-origin=false")["sources"]; showOrigin {
 		t.Fatal("explicit false did not override saved --show-origin")
 	}
 	if got := invoke("config", "rm", "commands.storage.prune.dry-run")["removed"]; got != true {
@@ -513,7 +513,7 @@ func TestCommandDefaultsRejectInvalidSettings(t *testing.T) {
 	if err := os.WriteFile(project, []byte("version: 1\ncommands: {run: {security-opt: [label=disable]}}\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	code, output, stderr := configInvocation(t, dir, user, nil, "config", "show")
+	code, output, stderr := configInvocation(t, dir, user, nil, "config", "list")
 	if code != 2 || !strings.Contains(stderr, "project configuration cannot set commands") {
 		t.Fatalf("project config: code=%d output=%s stderr=%s", code, output, stderr)
 	}
@@ -545,7 +545,7 @@ func TestConfigRemoveAndAlias(t *testing.T) {
 	if strings.Contains(string(config), "concurrency:") || !strings.Contains(string(config), "environment:") {
 		t.Fatalf("incorrect user config after scalar removal: %s", config)
 	}
-	code, output, stderr = configInvocation(t, dir, user, nil, "config", "show", "--format", "json")
+	code, output, stderr = configInvocation(t, dir, user, nil, "config", "list", "--format", "json")
 	if code != 0 {
 		t.Fatalf("show after removal: code=%d output=%s stderr=%s", code, output, stderr)
 	}

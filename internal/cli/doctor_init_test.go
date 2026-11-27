@@ -90,7 +90,7 @@ func TestInitPreservesNormalDiscoveryAndExplicitSelection(t *testing.T) {
 		if code != 0 || stderr != "" {
 			t.Fatalf("init: code=%d stdout=%s stderr=%s", code, output, stderr)
 		}
-		code, output, stderr = configInvocation(t, dir, user, nil, "config", "show", "--format=json")
+		code, output, stderr = configInvocation(t, dir, user, nil, "config", "list", "--format=json")
 		if code != 0 || stderr != "" {
 			t.Fatalf("show: code=%d stdout=%s stderr=%s", code, output, stderr)
 		}

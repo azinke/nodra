@@ -97,7 +97,7 @@ xref:nodra-runners.1.adoc[`runners`]::
 `recover LEASE-ID --confirm-stopped` releases an inactive allocation after
 confirming execution has stopped.
 xref:nodra-config.1.adoc[`config`]::
-`show` displays effective settings; `set KEY VALUE` atomically updates
+`list` (aliases `ls`, `show`) lists effective settings; `set KEY VALUE` atomically updates
 a non-secret user setting; `remove KEY` (alias `rm`) unsets a user setting.
 xref:nodra-secret.1.adoc[`secret`]::
 `set NAME` stores a keyring secret; `list` (alias `ls`) lists inventoried
@@ -213,7 +213,7 @@ Inspect effective settings and command-specific help:
 
 [source,sh]
 ----
-nod config show --show-origin
+nod config list --show-origin
 nod help run
 ----
 

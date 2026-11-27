@@ -51,7 +51,7 @@ filename, run `nod init --frontend gitlab --file ci/local.yml`.
 
 Use `nod config set concurrency 4` to set a personal default across projects.
 Project settings, environment variables, and command-line options take
-precedence. Use `nod config show --show-origin` to see where settings came from.
+precedence. Use `nod config list --show-origin` to see where settings came from.
 Default project, user, and runner configuration files also accept `.yml`.
 `.yaml` takes precedence when both exist. Explicit paths are used exactly.
 

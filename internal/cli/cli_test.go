@@ -566,7 +566,7 @@ func TestCommandResultsUseSelectedFormat(t *testing.T) {
 	}{
 		{"validate", []string{"validate"}, []string{"release", "1"}, []string{"valid", "jobs", "sources", "name"}},
 		{"plan", []string{"plan"}, []string{"release", "build", "local"}, []string{"jobs", "sources", "name"}},
-		{"config show", []string{"config", "show"}, []string{"concurrency", "format", "text"}, []string{"settings"}},
+		{"config list", []string{"config", "list"}, []string{"concurrency", "format", "text"}, []string{"settings"}},
 		{"config set", []string{"config", "set", "concurrency", "4"}, []string{"concurrency", "4"}, []string{"key", "value", "updated", "effective"}},
 		{"secret list", []string{"secret", "list"}, []string{"secret", "default"}, []string{"scope", "secrets"}},
 		{"runner leases", []string{"runners", "leases"}, []string{"no"}, []string{"leases"}},
@@ -741,7 +741,7 @@ func TestManualApprovalPreservesLiteralJobID(t *testing.T) {
 
 func TestConfigAndHelpJSON(t *testing.T) {
 	for _, args := range [][]string{
-		{"config", "show", "--format", "json"},
+		{"config", "list", "--format", "json"},
 		{"--help", "--format", "json"},
 		{"run", "--help", "--format", "json"},
 		{"help", "run", "--format", "json"},
@@ -766,7 +766,7 @@ func TestSettingsFailureKeepsConfiguredJSONFormat(t *testing.T) {
 			t.Fatal(err)
 		}
 		var stdout bytes.Buffer
-		code := Execute(context.Background(), []string{"config", "show"}, Options{
+		code := Execute(context.Background(), []string{"config", "list"}, Options{
 			Dir: dir, UserConfig: userConfig, Stdout: &stdout, Stderr: io.Discard,
 			LookupEnv: func(string) (string, bool) { return "", false },
 		})
@@ -803,7 +803,7 @@ type failingWriter struct{}
 func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("broken output") }
 
 func TestCLIOutputFailure(t *testing.T) {
-	code := Execute(context.Background(), []string{"config", "show"}, Options{
+	code := Execute(context.Background(), []string{"config", "list"}, Options{
 		Dir: t.TempDir(), UserConfig: filepath.Join(t.TempDir(), "missing"),
 		Stdout: failingWriter{}, Stderr: io.Discard, LookupEnv: func(string) (string, bool) { return "", false },
 	})

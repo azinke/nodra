@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Nodra project settings v1",
-  "description": "Editor assistance for .nod.yaml/.nod.yml; nod config show remains the authoritative semantic validator. Project settings cannot grant trust or credentials.",
+  "description": "Editor assistance for .nod.yaml/.nod.yml; nod config list remains the authoritative semantic validator. Project settings cannot grant trust or credentials.",
   "$id": "https://github.com/azinke/nodra/schemas/nod-project.schema.json",
   "type": "object",
   "additionalProperties": false,
