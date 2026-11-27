@@ -132,6 +132,45 @@ func TestWindowsConPTYConnectsTerminalAndTransfersInput(t *testing.T) {
 	}
 }
 
+func TestWindowsConPTYPipeCloseCancelsPendingRead(t *testing.T) {
+	host, guest, err := consolePipe(windows.PIPE_ACCESS_INBOUND, windows.GENERIC_WRITE, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = windows.CloseHandle(guest)
+		_ = host.Close()
+	}()
+	readDone := make(chan error, 1)
+	go func() {
+		_, err := host.Read(make([]byte, 1))
+		readDone <- err
+	}()
+	select {
+	case err := <-readDone:
+		t.Fatalf("read returned before either endpoint closed: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- host.Close() }()
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("closing the overlapped host end waited for the open guest end")
+	}
+	select {
+	case err := <-readDone:
+		if !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("canceled read returned %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("read remained blocked after Close")
+	}
+}
+
 func TestWindowsConPTYCancellationStopsShellTree(t *testing.T) {
 	workspace := t.TempDir()
 	pidPath := filepath.Join(workspace, "child.pid")

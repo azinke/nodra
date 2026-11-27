@@ -349,25 +349,36 @@ func TestCanceledForegroundStopsBeforeShellFinishesCleanup(t *testing.T) {
 	}
 }
 
-func runPipedShell(t *testing.T, ctx context.Context, stdin io.Reader) (string, error) {
+func runPipedShell(t *testing.T, ctx context.Context, stdin io.Reader, args ...string) (string, error) {
 	t.Helper()
 	var output bytes.Buffer
-	err := runAttachedCommand(ctx, "/bin/sh", nil, attachDirectory(t), []string{"PATH=" + os.Getenv("PATH")}, stdin, &output, &output, true)
+	err := runAttachedCommand(ctx, "/bin/sh", args, attachDirectory(t), []string{"PATH=" + os.Getenv("PATH")}, stdin, &output, &output, true)
 	return output.String(), err
 }
 
 func TestPipedShellInputIsExactAndEnds(t *testing.T) {
-	for name, test := range map[string]struct{ input, want string }{
+	for name, test := range map[string]struct {
+		args        []string
+		input, want string
+	}{
 		// A terminal cannot end an unterminated line held by a line editor.
 		// The terminal stays controlling: /dev/tty has the attachment size.
-		"newline-free command": {"[ -t 0 ] || stty size </dev/tty; echo A$((1+1))", "24 80\r\nA2"},
-		// The reader gets the exact unterminated bytes, then EOF; so does the shell.
-		"command reads stdin": {"od -An -tx1\nab\x01c", " 61 62 01 63\r\n"},
+		"newline-free command": {
+			input: "[ -t 0 ] || stty size </dev/tty; echo A$((1+1))",
+			want:  "24 80\r\nA2",
+		},
+		// Keep the script separate so shells that read ahead do not consume
+		// the bytes meant for the command.
+		"command reads stdin": {
+			args:  []string{"-c", "exec od -An -tx1"},
+			input: "ab\x01c",
+			want:  " 61 62 01 63\r\n",
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
-			output, err := runPipedShell(t, ctx, strings.NewReader(test.input))
+			output, err := runPipedShell(t, ctx, strings.NewReader(test.input), test.args...)
 			if err != nil || ctx.Err() != nil || !strings.Contains(output, test.want) {
 				t.Fatalf("err=%v ctx=%v output %q", err, ctx.Err(), output)
 			}

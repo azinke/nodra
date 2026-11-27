@@ -48,12 +48,18 @@ jobs:
 
   linux-oci:
     name: Linux OCI / ${{ matrix.runtime }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        runtime: [docker, podman]
+        include:
+          - runtime: docker
+            os: ubuntu-latest
+          - runtime: podman
+            # Ubuntu 26.04's pasta profile can block rootless Podman network cleanup.
+            # https://github.com/actions/runner-images/issues/15182
+            os: ubuntu-24.04
     env:
       CGO_ENABLED: '0'
       GOFLAGS: '-mod=readonly -trimpath -ldflags=-s'
@@ -99,3 +105,5 @@ jobs:
         run: go test -timeout 3m ./pkg/liveattach
       - name: Test Windows console lifecycle
         run: go test -timeout 3m ./pkg/backend/local ./internal/cli ./internal/cli/ui -run '^TestWindows.*(Attach|Shell|ConPTY)'
+      - name: Test Windows private file locking
+        run: go test -timeout 3m ./internal/filelock

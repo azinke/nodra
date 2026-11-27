@@ -104,6 +104,9 @@ func testWindowsAttachedShellCLI(t *testing.T, viaF3 bool) {
 	waitWindowsAttach(t, ctx, func() (bool, error) {
 		select {
 		case <-run:
+			if viaF3 {
+				return false, fmt.Errorf("F3 console stopped before attachment (%v): %s", shellErr, console.String())
+			}
 			return false, fmt.Errorf("workflow stopped before attachment (exit %d): %s", runExit, runOutput.String())
 		default:
 		}

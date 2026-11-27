@@ -29,7 +29,7 @@ func Check(file *os.File, directory bool) error {
 	if err != nil {
 		return err
 	}
-	tokenOwner, err := windowsTokenOwner(token)
+	tokenOwner, err := WindowsTokenOwner(token)
 	if err != nil {
 		return err
 	}
@@ -44,13 +44,7 @@ func Check(file *os.File, directory bool) error {
 	if !owner.Equals(tokenOwner) {
 		return fmt.Errorf("storage paths must be owned by the current user")
 	}
-	// OWNER RIGHTS suppresses the implicit owner WRITE_DAC grant if the token's
-	// default owner is a group rather than the user SID.
-	descriptor, err := windows.SecurityDescriptorFromString("D:P(A;OICI;FA;;;" + user.User.Sid.String() + ")(A;OICI;0x0;;;OW)")
-	if err != nil {
-		return err
-	}
-	dacl, _, err := descriptor.DACL()
+	dacl, err := WindowsPrivateDACL(user.User.Sid, true)
 	if err != nil {
 		return err
 	}
@@ -60,7 +54,25 @@ func Check(file *os.File, directory bool) error {
 		nil, nil, dacl, nil)
 }
 
-func windowsTokenOwner(token windows.Token) (*windows.SID, error) {
+// WindowsPrivateDACL grants access only to the token user, optionally inherited
+// by children. OWNER RIGHTS suppresses the implicit owner WRITE_DAC
+// grant when the token's default owner is a group.
+func WindowsPrivateDACL(user *windows.SID, inherit bool) (*windows.ACL, error) {
+	flags := ""
+	if inherit {
+		flags = "OICI"
+	}
+	descriptor, err := windows.SecurityDescriptorFromString("D:P(A;" + flags + ";FA;;;" + user.String() + ")(A;" + flags + ";0x0;;;OW)")
+	if err != nil {
+		return nil, err
+	}
+	dacl, _, err := descriptor.DACL()
+	return dacl, err
+}
+
+// WindowsTokenOwner returns the default owner SID Windows assigns to files
+// created under token. It can differ from the token's user SID.
+func WindowsTokenOwner(token windows.Token) (*windows.SID, error) {
 	var size uint32
 	err := windows.GetTokenInformation(token, windows.TokenOwner, nil, 0, &size)
 	if !errors.Is(err, windows.ERROR_INSUFFICIENT_BUFFER) {

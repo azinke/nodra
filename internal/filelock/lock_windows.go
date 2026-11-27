@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"path/filepath"
 
+	"github.com/azinke/nodra/internal/privatefs"
 	"golang.org/x/sys/windows"
 )
 
@@ -13,13 +14,13 @@ func Acquire(dir, name string) (func() error, error) {
 	if err != nil {
 		return nil, fmt.Errorf("identify current user: %w", err)
 	}
-	private, err := windows.SecurityDescriptorFromString("D:P(A;;FA;;;" + user.User.Sid.String() + ")")
+	tokenOwner, err := privatefs.WindowsTokenOwner(token)
+	if err != nil {
+		return nil, fmt.Errorf("identify current token's default owner: %w", err)
+	}
+	dacl, err := privatefs.WindowsPrivateDACL(user.User.Sid, false)
 	if err != nil {
 		return nil, fmt.Errorf("create private security descriptor: %w", err)
-	}
-	dacl, _, err := private.DACL()
-	if err != nil {
-		return nil, err
 	}
 	openPrivate := func(path string, flags, disposition uint32) (windows.Handle, error) {
 		name, err := windows.UTF16PtrFromString(path)
@@ -58,8 +59,8 @@ func Acquire(dir, name string) (func() error, error) {
 		if err != nil {
 			return windows.InvalidHandle, err
 		}
-		if !owner.Equals(user.User.Sid) {
-			return windows.InvalidHandle, fmt.Errorf("configuration directory and lock file must be owned by the current user")
+		if !owner.Equals(user.User.Sid) && !owner.Equals(tokenOwner) {
+			return windows.InvalidHandle, fmt.Errorf("%s must be owned by the current user or token's default owner", path)
 		}
 		if err := windows.SetSecurityInfo(handle, windows.SE_FILE_OBJECT,
 			windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,

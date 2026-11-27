@@ -12,6 +12,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/Microsoft/go-winio"
 	"github.com/azinke/nodra/pkg/liveattach"
 	"golang.org/x/sys/windows"
 )
@@ -125,7 +126,7 @@ func windowsConsoleSize(size liveattach.Size) windows.Coord {
 	return windows.Coord{X: int16(min(size.Columns, math.MaxInt16)), Y: int16(min(size.Rows, math.MaxInt16))}
 }
 
-func startWindowsAttachment(ctx context.Context, job windows.Handle, size windows.Coord, path string, args []string, dir string, environment []string) (windows.Handle, *os.File, *os.File, windows.Handle, uint32, error) {
+func startWindowsAttachment(ctx context.Context, job windows.Handle, size windows.Coord, path string, args []string, dir string, environment []string) (windows.Handle, io.WriteCloser, io.ReadCloser, windows.Handle, uint32, error) {
 	user, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {
 		return 0, nil, nil, 0, 0, err
@@ -169,7 +170,7 @@ func startWindowsAttachment(ctx context.Context, job windows.Handle, size window
 
 // ConPTY requires synchronous handles. Use a private pipe pair so the host
 // end can still be overlapped and interrupted when closing the attachment.
-func consolePipe(direction, access uint32, attributes *windows.SecurityAttributes) (*os.File, windows.Handle, error) {
+func consolePipe(direction, access uint32, attributes *windows.SecurityAttributes) (io.ReadWriteCloser, windows.Handle, error) {
 	id, err := windows.GenerateGUID()
 	if err != nil {
 		return nil, 0, err
@@ -195,13 +196,12 @@ func consolePipe(direction, access uint32, attributes *windows.SecurityAttribute
 		windows.CloseHandle(host)
 		return nil, 0, errors.New("ConPTY pipe did not connect to this process")
 	}
-	file := os.NewFile(uintptr(host), "nodra-conpty")
-	// NewFile can fall back to blocking I/O if IOCP registration fails.
-	// Refuse to start a shell if Close might wait for an outstanding read
-	// or write that the console host cannot complete during shutdown.
-	if err := file.SetDeadline(time.Time{}); err != nil {
+	// Register our private overlapped handle directly. os.NewFile may leave
+	// a named pipe unassociated when it cannot query its completion modes.
+	file, err := winio.NewOpenFile(host)
+	if err != nil {
 		windows.CloseHandle(guest)
-		file.Close()
+		windows.CloseHandle(host)
 		return nil, 0, fmt.Errorf("register ConPTY pipe for cancellable I/O: %w", err)
 	}
 	return file, guest, nil
@@ -228,7 +228,7 @@ func startWindowsConsoleProcess(job, console windows.Handle, path string, args [
 // Older ConPTY versions can block in ClosePseudoConsole until the output
 // pipe is drained or closed. Keep draining in parallel and close the pipe
 // after the drain bound even if stdout or a resize request stalls.
-func closeWindowsConsole(console windows.Handle, output *os.File, resizeDone <-chan struct{}, outputDone <-chan error) error {
+func closeWindowsConsole(console windows.Handle, output io.Closer, resizeDone <-chan struct{}, outputDone <-chan error) error {
 	if outputDone == nil {
 		// The copier already stopped or never started. No one else can
 		// drain this pipe while the console closes.
