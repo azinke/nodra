@@ -75,11 +75,7 @@ func (app *application) startDetached(cmd *cobra.Command, settings settings.Sett
 	ticker := time.NewTicker(50 * time.Millisecond)
 	defer ticker.Stop()
 	started := func() (bool, error) {
-		_, err := store.Lookup("runs", id, time.Now())
-		if errors.Is(err, storage.ErrNotFound) {
-			return false, nil
-		}
-		return err == nil, err
+		return app.detachedRunStarted(store, id)
 	}
 	for {
 		if ready, err := started(); ready || err != nil {
@@ -111,6 +107,18 @@ func (app *application) startDetached(cmd *cobra.Command, settings settings.Sett
 			return app.failure(fmt.Errorf("detached run %s exited before execution (%v)", id, workerErr), false)
 		}
 	}
+}
+
+func (app *application) detachedRunStarted(store storage.Store, id string) (bool, error) {
+	snapshot, err := readRunSnapshot(store, id)
+	if errors.Is(err, storage.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	app.outcome.Diagnostics = append(app.outcome.Diagnostics, runnerFallbackDiagnostics(snapshot.Plan)...)
+	return true, nil
 }
 
 func workerExitedWithUsageError(err error) bool {

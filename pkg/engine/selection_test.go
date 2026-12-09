@@ -79,6 +79,7 @@ func TestRetryChildReusesSuccessfulJobsAndRejectsChangedPlan(t *testing.T) {
 	if err != nil || first.Outcome != OutcomeFailed || len(first.Children) != 1 {
 		t.Fatalf("initial child: %#v %v", first, err)
 	}
+
 	priorChild := first.Children[0]
 	retry := &RetryState{SourceRunID: first.ID, Jobs: []RetryJob{{JobID: "trigger", Status: StatusFailed}}, Children: map[string]*RetryState{
 		"trigger": {SourceRunID: priorChild.ID, ExecutionDigest: priorChild.ExecutionDigest, Jobs: []RetryJob{{JobID: "build", Status: StatusSuccess}, {JobID: "test", Status: StatusFailed}}},
@@ -103,5 +104,33 @@ func TestRetryChildReusesSuccessfulJobsAndRejectsChangedPlan(t *testing.T) {
 	third, err := runner.Run(context.Background(), plan(t, runner, changedParent), RunOptions{Retry: retry})
 	if err != nil || third.Outcome != OutcomeFailed || len(backend.executions) != before {
 		t.Fatalf("changed child executed: %#v %v", third, err)
+	}
+}
+
+func TestRetryChildRejectsChangedFallbackPlacement(t *testing.T) {
+	backend := &fakeBackend{exitCodes: map[string][]int{"child": {1}}}
+	child := newWorkflow(t, workflow.Job{ID: "child", Action: workflow.Command{Path: "run"}})
+	parent := newWorkflow(t, workflow.Job{ID: "trigger", Trigger: &workflow.Trigger{Workflow: &child, Strategy: "mirror"}})
+	firstEngine := extensionEngine(t, backend, Options{})
+	first, err := firstEngine.Run(context.Background(), plan(t, firstEngine, parent), RunOptions{})
+	if err != nil || first.Outcome != OutcomeFailed || len(first.Children) != 1 {
+		t.Fatalf("initial child: %#v %v", first, err)
+	}
+	priorChild := first.Children[0]
+	retry := &RetryState{SourceRunID: first.ID, Jobs: []RetryJob{{JobID: "trigger", Status: StatusFailed}}, Children: map[string]*RetryState{
+		"trigger": {SourceRunID: priorChild.ID, ExecutionDigest: priorChild.ExecutionDigest, Jobs: []RetryJob{{JobID: "child", Status: StatusFailed}}},
+	}}
+	secondEngine := extensionEngine(t, backend, Options{
+		FallbackBackend: "fake",
+		Runners:         map[string]RunnerProfile{"tagged": {Backend: "fake", Tags: []string{"other"}, Concurrency: 1}},
+	})
+	secondPlan := plan(t, secondEngine, parent)
+	if !secondPlan.Jobs()[0].Child().Jobs()[0].Fallback() {
+		t.Fatal("child did not use fallback")
+	}
+	before := len(backend.executions)
+	second, err := secondEngine.Run(context.Background(), secondPlan, RunOptions{Retry: retry})
+	if err != nil || second.Outcome != OutcomeFailed || len(backend.executions) != before {
+		t.Fatalf("changed fallback placement executed during retry: %#v %v", second, err)
 	}
 }

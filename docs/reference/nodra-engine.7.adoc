@@ -240,10 +240,48 @@ loads runner profiles from the project directory.
 
 `--runners FILE` replaces the default with an explicitly trusted file; a
 relative path is resolved from the workspace. `--runners=""` disables runner
-profiles for that invocation. An explicitly named file must exist. Without
-profiles, untagged jobs use the automatic executor and tagged jobs cannot be planned.
+profiles for that invocation. An explicitly named file must exist.
 Use `nod runners list` (alias `ls`) to inspect the selected profiles; it accepts
 the same `--runners` option.
+
+With no loaded profiles (including when the default file is absent or
+`--runners=""` is used), tagged jobs use the automatic executor on a
+best-effort basis, with a planning warning. Tags are routing labels, not
+capabilities: they do not verify the host, architecture, devices, or isolation
+available to the automatic executor. The automatic executor runs GitLab image
+jobs in OCI containers and other supported jobs on the host. Neither path is a
+sandbox; jobs run with caller-controlled permissions. A tag does not grant or
+isolate access, and does not make an untrusted workflow or image safe. See
+xref:nodra-run.1.adoc[NODRA-RUN(1)] for execution security details.
+
+When profiles are loaded, unmatched tagged jobs are blocked by default. To
+opt in to automatic execution for tagged jobs with no matching configured
+runner, set `fallback_to_auto: true` at the top level of the trusted
+`runners.yaml` file:
+
+[source,yaml]
+----
+fallback_to_auto: true
+runners:
+  linux:
+    executor: oci
+    tags: [linux]
+    concurrency: 2
+----
+
+Configured profiles are strict by default. Fallback is considered only when no configured runner
+matches all of the job's tags. It does not bypass workflow restrictions or
+backend compatibility checks on a tag-matching runner. A matching runner's
+capacity and queue policy still apply; fallback does not bypass them.
+Fallback does not replace an explicitly selected non-automatic backend.
+Untagged jobs can also use the fallback if no profile accepts untagged jobs.
+Automatic execution does not inherit any
+configured profile's privileges, mounts, devices, or other executor settings.
+Keep this switch only in trusted runner configuration, never in a workflow or
+project configuration.
+Detached runs report fallback placement when their plan is available. Use
+`nod graph RUN-ID` or `nod inspect ATTEMPT-ID` to see retained fallback
+placements, including jobs in dynamically generated child pipelines.
 
 A named automatic profile can apply tags and concurrency to both host and
 GitLab image jobs.
@@ -315,11 +353,13 @@ Adjust the paths, runtimes, capacity and tags for the machine. Use
 tagged `++[++linux, arm64, board-a]` can use `arm-board`; every job tag must
 match exactly, including case, and the runner may have additional tags.
 GitLab `tags: ++[]++` clears inherited tags. Untagged jobs require
-`run++_++untagged: true` when profiles exist. Eligible runners are considered
+`run++_++untagged: true` when profiles exist, unless the fallback is enabled.
+Eligible runners are considered
 in name order, and execution may use another eligible runner if it is free.
 The optional `workflows` list restricts profiles to exact canonical
 workflow-file paths, not YAML display names. An empty list is unrestricted.
-An unmatched job fails planning.
+An unmatched job is blocked unless `fallback_to_auto: true` is set in the
+trusted runner file; see the fallback policy above.
 
 `concurrency` is a positive per-runner attempt limit. `queue++_++limit` defaults
 to zero, so a busy runner fails immediately. Set a positive queue limit to wait;

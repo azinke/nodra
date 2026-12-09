@@ -94,6 +94,187 @@ func TestRunRechecksRunnerRestrictionsAcrossEngineInstances(t *testing.T) {
 	}
 }
 
+func TestRunnerFallbackPlacementAndRecheck(t *testing.T) {
+	ctx := context.Background()
+	graph := newWorkflow(t, workflow.Job{ID: "job", Tags: []string{"new"}, Action: workflow.Command{Path: "run"}})
+	backend := &fakeBackend{}
+	profile := RunnerProfile{Backend: "fake", Tags: []string{"known"}, Concurrency: 1}
+	options := Options{Runners: map[string]RunnerProfile{"configured": profile}, FallbackBackend: "fake"}
+	runner := extensionEngine(t, backend, options)
+	request := PlanRequest{Workflow: graph, Backend: "fake"}
+	planned, err := runner.Plan(ctx, request)
+	if err != nil || planned.Plan == nil || !planned.Plan.Jobs()[0].Fallback() ||
+		planned.Plan.Jobs()[0].Runner() != "" || len(planned.Diagnostics) != 1 ||
+		planned.Diagnostics[0].Code != "plan.runner.fallback" {
+		t.Fatalf("fallback placement: %#v %v", planned, err)
+	}
+	if !NewPlanSnapshot(planned.Plan).Jobs[0].RunnerFallback {
+		t.Fatal("snapshot omitted fallback placement")
+	}
+	result, err := runner.Run(ctx, planned.Plan, RunOptions{})
+	if err != nil || result.Outcome != OutcomeSuccess || len(backend.executions) != 1 {
+		t.Fatalf("fallback execution: %#v %v", result, err)
+	}
+	request.BackendOverrides = map[string]string{"job": "other"}
+	overridden, err := runner.Plan(ctx, request)
+	if err != nil || overridden.Plan == nil || overridden.Plan.Jobs()[0].Fallback() || overridden.Plan.Jobs()[0].BlockedReason() == "" {
+		t.Fatalf("fallback ignored unmatched backend override: %#v %v", overridden, err)
+	}
+	request.BackendOverrides = nil
+	request.Backend = "other"
+	overridden, err = runner.Plan(ctx, request)
+	if err != nil || overridden.Plan == nil || overridden.Plan.Jobs()[0].Fallback() || overridden.Plan.Jobs()[0].BlockedReason() == "" {
+		t.Fatalf("fallback ignored default backend: %#v %v", overridden, err)
+	}
+	request.Backend = "fake"
+
+	profile.Tags = []string{"new"}
+	options.Runners["configured"] = profile
+	matching := extensionEngine(t, &fakeBackend{}, options)
+	result, err = matching.Run(ctx, planned.Plan, RunOptions{})
+	if err != nil || result.Outcome != OutcomeFailed || !hasErrors(result.Diagnostics) {
+		t.Fatalf("fallback plan bypassed newly matching profile: %#v %v", result, err)
+	}
+	matched, err := matching.Plan(ctx, request)
+	if err != nil || matched.Plan == nil || matched.Plan.Jobs()[0].Runner() != "configured" || matched.Plan.Jobs()[0].Fallback() {
+		t.Fatalf("matching profile not preferred: %#v %v", matched, err)
+	}
+	options.FallbackBackend = ""
+	strict := extensionEngine(t, &fakeBackend{}, options)
+	result, err = strict.Run(ctx, planned.Plan, RunOptions{})
+	if err != nil || result.Outcome != OutcomeFailed || !hasErrors(result.Diagnostics) {
+		t.Fatalf("fallback plan bypassed disabled fallback: %#v %v", result, err)
+	}
+
+	profile.Workflows = []string{"/trusted"}
+	options.FallbackBackend = "fake"
+	options.Runners["configured"] = profile
+	restricted := extensionEngine(t, &fakeBackend{}, options)
+	resultPlan, err := restricted.Plan(ctx, request)
+	if err != nil || resultPlan.Plan != nil || !hasErrors(resultPlan.Diagnostics) {
+		t.Fatalf("fallback bypassed workflow restrictions: %#v %v", resultPlan, err)
+	}
+	request.BackendOverrides = map[string]string{"job": "other"}
+	resultPlan, err = restricted.Plan(ctx, request)
+	if err != nil || resultPlan.Plan != nil || !hasErrors(resultPlan.Diagnostics) {
+		t.Fatalf("fallback bypassed backend override: %#v %v", resultPlan, err)
+	}
+}
+
+func TestRunnerFallbackRechecksBackendAcrossEngines(t *testing.T) {
+	backends := map[string]Backend{"first": &fakeBackend{}, "second": &fakeBackend{}}
+	first, err := New(Options{Backends: backends, FallbackBackend: "first"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	graph := newWorkflow(t, workflow.Job{ID: "job", Tags: []string{"new"}, Action: workflow.Command{Path: "run"}})
+	planned, err := first.Plan(context.Background(), PlanRequest{Workflow: graph, Backend: "first"})
+	if err != nil || planned.Plan == nil {
+		t.Fatalf("fallback plan: %#v %v", planned, err)
+	}
+	second, err := New(Options{Backends: backends, FallbackBackend: "second"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := second.Run(context.Background(), planned.Plan, RunOptions{})
+	if err != nil || result.Outcome != OutcomeFailed || !hasErrors(result.Diagnostics) {
+		t.Fatalf("changed fallback backend was accepted: %#v %v", result, err)
+	}
+}
+
+func TestRunnerFallbackForUntaggedJobs(t *testing.T) {
+	runner := extensionEngine(t, &fakeBackend{}, Options{
+		FallbackBackend: "fake",
+		Runners:         map[string]RunnerProfile{"tagged": {Backend: "fake", Tags: []string{"known"}, Concurrency: 1}},
+	})
+	graph := newWorkflow(t, workflow.Job{ID: "job", Action: workflow.Command{Path: "run"}})
+	planned, err := runner.Plan(context.Background(), PlanRequest{Workflow: graph, Backend: "fake"})
+	if err != nil || planned.Plan == nil || !planned.Plan.Jobs()[0].Fallback() ||
+		len(planned.Diagnostics) != 1 || planned.Diagnostics[0].Code != "plan.runner.fallback" {
+		t.Fatalf("untagged fallback: %#v %v", planned, err)
+	}
+	result, err := runner.Run(context.Background(), planned.Plan, RunOptions{})
+	if err != nil || result.Outcome != OutcomeSuccess {
+		t.Fatalf("untagged fallback run: %#v %v", result, err)
+	}
+}
+
+func TestRunnerFallbackDoesNotBypassUnsupportedMatch(t *testing.T) {
+	unsupported := &fakeBackend{checkResult: []workflow.Diagnostic{{Severity: workflow.SeverityError, Code: "backend.image", Message: "images unavailable"}}}
+	runner, err := New(Options{
+		Backends: map[string]Backend{"automatic": &fakeBackend{}, "unsupported": unsupported},
+		Runners: map[string]RunnerProfile{
+			"configured": {Backend: "unsupported", Tags: []string{"linux"}, Concurrency: 1},
+		},
+		FallbackBackend: "automatic",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	graph := newWorkflow(t, workflow.Job{ID: "job", Tags: []string{"linux"}, Action: workflow.Command{Path: "run"}})
+	planned, err := runner.Plan(context.Background(), PlanRequest{Workflow: graph, Backend: "automatic"})
+	if err != nil || planned.Plan != nil || !hasErrors(planned.Diagnostics) {
+		t.Fatalf("unsupported match fell back: %#v %v", planned, err)
+	}
+}
+
+func TestRunnerFallbackChecksBackendCapabilities(t *testing.T) {
+	backend := &fakeBackend{checkResult: []workflow.Diagnostic{{Severity: workflow.SeverityError, Code: "backend.unsupported", Message: "unsupported"}}}
+	runner := extensionEngine(t, backend, Options{FallbackBackend: "fake"})
+	graph := newWorkflow(t, workflow.Job{ID: "job", Tags: []string{"new"}, Action: workflow.Command{Path: "run"}})
+	planned, err := runner.Plan(context.Background(), PlanRequest{Workflow: graph, Backend: "fake"})
+	if err != nil || planned.Plan != nil || !hasErrors(planned.Diagnostics) || len(backend.checks) != 1 {
+		t.Fatalf("fallback ignored backend capabilities: %#v %v", planned, err)
+	}
+}
+
+func TestRunnerFallbackDoesNotBypassBusyMatch(t *testing.T) {
+	configured, automatic := &fakeBackend{}, &fakeBackend{}
+	runner, err := New(Options{
+		Backends: map[string]Backend{"automatic": automatic, "configured": configured},
+		Runners: map[string]RunnerProfile{
+			"configured": {Backend: "configured", Tags: []string{"linux"}, Concurrency: 1},
+		},
+		FallbackBackend: "automatic",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	graph := newWorkflow(t, workflow.Job{ID: "job", Tags: []string{"linux"}, Action: workflow.Command{Path: "run"}})
+	planned, err := runner.Plan(context.Background(), PlanRequest{Workflow: graph, Backend: "automatic"})
+	if err != nil || planned.Plan == nil || planned.Plan.Jobs()[0].Fallback() {
+		t.Fatalf("configured placement: %#v %v", planned, err)
+	}
+	_, release, err := runner.(*engine).acquireRunner(context.Background(), []string{"configured"}, JobIdentity{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release(false)
+	result, err := runner.Run(context.Background(), planned.Plan, RunOptions{})
+	if err == nil || result.Outcome != OutcomeFailed || len(automatic.executions) != 0 {
+		t.Fatalf("busy match fell back: %#v %v", result, err)
+	}
+}
+
+func TestRunnerFallbackInMappedChild(t *testing.T) {
+	child := newWorkflow(t, workflow.Job{ID: "child", Tags: []string{"new"}, Action: workflow.Command{Path: "run"}})
+	runner := extensionEngine(t, &fakeBackend{}, Options{
+		FallbackBackend: "fake",
+		ChildWorkspaces: map[string]ChildWorkspace{"project": {Workspaces: newFakeWorkspaces(t)}},
+	})
+	graph := newWorkflow(t, workflow.Job{ID: "bridge", Trigger: &workflow.Trigger{
+		Workflow: &child, Workspace: "project", Strategy: "mirror",
+	}})
+	planned, err := runner.Plan(context.Background(), PlanRequest{Workflow: graph, Backend: "fake"})
+	if err != nil || planned.Plan == nil || !planned.Plan.Jobs()[0].Child().Jobs()[0].Fallback() {
+		t.Fatalf("mapped child fallback placement: %#v %v", planned, err)
+	}
+	result, err := runner.Run(context.Background(), planned.Plan, RunOptions{})
+	if err != nil || result.Outcome != OutcomeSuccess {
+		t.Fatalf("mapped child fallback execution: %#v %v", result, err)
+	}
+}
+
 func TestRunnerFiltersBackendCapabilitiesBeforeChoosing(t *testing.T) {
 	unsupported := &fakeBackend{checkResult: []workflow.Diagnostic{{Severity: workflow.SeverityError, Code: "backend.image", Message: "images unavailable"}}}
 	capable := &fakeBackend{}

@@ -868,6 +868,9 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 		RunnerAllocator: allocator, Deployments: &environmentLifecycle{}, Pages: s.Pages,
 		ProjectArtifacts: projectArtifacts, Variables: privateVariables,
 	}
+	if runnerConfig == nil || runnerConfig.FallbackToAuto {
+		runnerOptions.FallbackBackend = "local"
+	}
 	if privateVariables != nil {
 		for name := range environment {
 			if publications != nil && (name == gitlabfrontend.LocalPublishToken || name == "CI_JOB_TOKEN") {

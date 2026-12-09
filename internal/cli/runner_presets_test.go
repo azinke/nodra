@@ -68,14 +68,14 @@ container-job:
 		t.Fatalf("container options missing: %s %v", calls, err)
 	}
 	code, output, _ = execute("plan", "--runners", "")
-	if code != 0 || !bytes.Contains(output, []byte(`"status":"blocked"`)) ||
-		!bytes.Contains(output, []byte("no configured runner matches")) {
-		t.Fatalf("explicit empty runner selection should disable default and show blocked jobs: code=%d output=%s", code, output)
+	if code != 0 || bytes.Contains(output, []byte(`"status":"blocked"`)) ||
+		!bytes.Contains(output, []byte(`"code":"plan.runner.fallback"`)) {
+		t.Fatalf("explicit empty runner selection should use automatic backend: code=%d output=%s", code, output)
 	}
 	code, output, _ = execute("run", "--runners", "", "--format", "json")
-	if code != 1 || !bytes.Contains(output, []byte(`"outcome":"incomplete"`)) ||
-		!bytes.Contains(output, []byte(`"status":"blocked"`)) {
-		t.Fatalf("run without matching runners did not complete as blocked: code=%d output=%s", code, output)
+	if code != 0 || bytes.Contains(output, []byte(`"status":"blocked"`)) ||
+		!bytes.Contains(output, []byte(`"code":"plan.runner.fallback"`)) {
+		t.Fatalf("run without configured runners did not use automatic backend: code=%d output=%s", code, output)
 	}
 	if err := os.Chmod(file, 0o644); err != nil {
 		t.Fatal(err)

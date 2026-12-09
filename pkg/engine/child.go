@@ -56,7 +56,7 @@ func (e *engine) childEngine(binding string) (*engine, error) {
 	// changes to the controller's explicitly authorized project.
 	child := &engine{
 		pipelineStatuses: e.pipelineStatuses,
-		runnerNames:      e.runnerNames, runners: e.runners, allocator: e.allocator,
+		runnerNames:      e.runnerNames, runners: e.runners, fallbackBackend: e.fallbackBackend, allocator: e.allocator,
 		runnerWake: e.runnerWake, sources: workspace.Sources, deployments: e.deployments,
 		backends: e.backends, events: e.events, output: e.output, secrets: e.secrets,
 		variables: e.crossProjectVariables, crossProjectVariables: e.crossProjectVariables,

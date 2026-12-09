@@ -55,8 +55,42 @@ func (app *application) storedGraph(cmd *cobra.Command, id string) error {
 	if snapshot.Result != nil {
 		app.outcome.Diagnostics = append(app.outcome.Diagnostics, snapshot.Result.Diagnostics...)
 	}
+	app.outcome.Diagnostics = appendRunnerFallbackDiagnostics(app.outcome.Diagnostics, snapshot.Plan)
 	app.outcome.Data = ui.NewGraphContent(snapshot)
 	return nil
+}
+
+func appendRunnerFallbackDiagnostics(diagnostics []workflow.Diagnostic, plan engine.PlanSnapshot) []workflow.Diagnostic {
+	existing := make(map[string]int)
+	for _, diagnostic := range diagnostics {
+		if diagnostic.Code == "plan.runner.fallback" {
+			existing[diagnostic.JobID]++
+		}
+	}
+	for _, diagnostic := range runnerFallbackDiagnostics(plan) {
+		if existing[diagnostic.JobID] > 0 {
+			existing[diagnostic.JobID]--
+			continue
+		}
+		diagnostics = append(diagnostics, diagnostic)
+	}
+	return diagnostics
+}
+
+func runnerFallbackDiagnostics(plan engine.PlanSnapshot) []workflow.Diagnostic {
+	var diagnostics []workflow.Diagnostic
+	for _, job := range plan.Jobs {
+		if job.RunnerFallback {
+			diagnostics = append(diagnostics, workflow.Diagnostic{
+				Severity: workflow.SeverityWarning, Code: "plan.runner.fallback", JobID: job.ID,
+				Message: "automatic fallback was selected; runner tags and capabilities are not verified",
+			})
+		}
+		if job.Child != nil {
+			diagnostics = append(diagnostics, runnerFallbackDiagnostics(*job.Child)...)
+		}
+	}
+	return diagnostics
 }
 
 func readRunSnapshot(store storage.Store, id string) (engine.RunSnapshot, error) {

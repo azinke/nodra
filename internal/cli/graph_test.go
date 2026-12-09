@@ -2,6 +2,7 @@ package cli
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -22,7 +23,11 @@ func TestGraphDiagnosticVisibility(t *testing.T) {
 	if err := os.WriteFile(path, []byte(config), 0600); err != nil {
 		t.Fatal(err)
 	}
-	current := []string{"--frontend", "gitlab", "--file", ".gitlab-ci.yml", "--runners", ""}
+	runners := "runners:\n  shell:\n    executor: shell\n    concurrency: 1\n    tags: [configured]\n"
+	if err := os.WriteFile(filepath.Join(dir, "runners.yaml"), []byte(runners), 0600); err != nil {
+		t.Fatal(err)
+	}
+	current := []string{"--frontend", "gitlab", "--file", ".gitlab-ci.yml", "--runners", "runners.yaml"}
 	code, stdout, stderr := logInvocation(t, dir, append([]string{"graph", "--format", "json"}, current...)...)
 	if code != 0 || stderr != "" {
 		t.Fatalf("current graph: code=%d stdout=%q stderr=%q", code, stdout, stderr)
@@ -101,6 +106,77 @@ func TestGraphDiagnosticVisibility(t *testing.T) {
 	code, stdout, stderr = logInvocation(t, dir, "graph", id)
 	if code != 0 || !strings.Contains(stderr, "gitlab.retry.ignored") || strings.Contains(stderr, "cli.graph.stored_flags") {
 		t.Fatalf("stored graph verbose default: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+}
+
+func TestDetachedStartReportsStoredFallbacks(t *testing.T) {
+	store, err := storelocal.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	id := strings.Repeat("a", 32)
+	app := &application{}
+	if ready, err := app.detachedRunStarted(store, id); err != nil || ready {
+		t.Fatalf("unpublished run: ready=%v err=%v", ready, err)
+	}
+	snapshot := engine.RunSnapshot{Version: 1, ID: id, Plan: engine.PlanSnapshot{Jobs: []engine.JobSnapshot{
+		{ID: "host", RunnerFallback: true},
+		{ID: "bridge", Child: &engine.PlanSnapshot{Jobs: []engine.JobSnapshot{{ID: "child", RunnerFallback: true}}}},
+		{ID: "configured"},
+	}}}
+	data, err := json.Marshal(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	if _, err := storage.Publish(store, storage.Record{
+		Version: 1, Kind: "runs", ID: id, Created: now, Expires: now.Add(time.Hour),
+	}, strings.NewReader(string(data))); err != nil {
+		t.Fatal(err)
+	}
+	ready, err := app.detachedRunStarted(store, id)
+	if err != nil || !ready || len(app.outcome.Diagnostics) != 2 ||
+		app.outcome.Diagnostics[0].JobID != "host" || app.outcome.Diagnostics[1].JobID != "child" ||
+		app.outcome.Diagnostics[0].Code != "plan.runner.fallback" {
+		t.Fatalf("detached fallback warnings: ready=%v diagnostics=%#v err=%v", ready, app.outcome.Diagnostics, err)
+	}
+}
+
+func TestStoredGraphDoesNotDuplicateFallbackDiagnostics(t *testing.T) {
+	dir := t.TempDir()
+	store, err := storelocal.Open(filepath.Join(dir, "store"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := strings.Repeat("b", 32)
+	snapshot := engine.RunSnapshot{
+		Version: 1, ID: id,
+		Plan: engine.PlanSnapshot{Jobs: []engine.JobSnapshot{
+			{ID: "job", RunnerFallback: true},
+			{ID: "bridge", Child: &engine.PlanSnapshot{Jobs: []engine.JobSnapshot{{ID: "job", RunnerFallback: true}}}},
+		}},
+		Result: &engine.RunResult{ID: id, Diagnostics: []workflow.Diagnostic{
+			{Code: "plan.runner.fallback", JobID: "job", Severity: workflow.SeverityWarning, Message: "retained warning"},
+		}},
+	}
+	data, err := json.Marshal(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	_, publishErr := storage.Publish(store, storage.Record{
+		Version: 1, Kind: "runs", ID: id, Created: now, Expires: now.Add(time.Hour),
+	}, strings.NewReader(string(data)))
+	if err := errors.Join(publishErr, store.Close()); err != nil {
+		t.Fatal(err)
+	}
+	code, stdout, stderr := logInvocation(t, dir, "graph", id, "--storage-root", filepath.Join(dir, "store"), "--format=json")
+	var outcome struct {
+		Diagnostics []workflow.Diagnostic `json:"diagnostics"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &outcome); err != nil || code != 0 || stderr != "" || len(outcome.Diagnostics) != 2 {
+		t.Fatalf("stored graph: code=%d diagnostics=%#v stderr=%s err=%v", code, outcome.Diagnostics, stderr, err)
 	}
 }
 

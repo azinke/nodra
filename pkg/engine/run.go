@@ -226,7 +226,11 @@ func (e *engine) recheckBackends(ctx context.Context, plan *Plan) ([]workflow.Di
 			continue
 		}
 		if planned.job.Trigger == nil {
-			if planned.runner == "" && len(e.runners) > 0 {
+			if planned.fallback && (e.fallbackBackend == "" || e.fallbackBackend != planned.backend || e.hasRunnerForTags(planned.job)) {
+				diagnostics = append(diagnostics, errorDiagnostic("run.runner.changed", "automatic fallback is no longer permitted for this job", planned.job.ID))
+				continue
+			}
+			if planned.runner == "" && len(e.runners) > 0 && !planned.fallback {
 				diagnostics = append(diagnostics, errorDiagnostic("run.runner.unplanned", "execution requires a plan routed through this engine's runner profiles", planned.job.ID))
 				continue
 			}

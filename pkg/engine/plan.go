@@ -36,6 +36,7 @@ type PlannedJob struct {
 	runner        string
 	candidates    []string
 	overridden    bool
+	fallback      bool
 	child         *Plan
 	childRequest  PlanRequest
 	job           workflow.Job
@@ -45,6 +46,9 @@ type PlannedJob struct {
 }
 
 func (job PlannedJob) Runner() string { return job.runner }
+
+// Fallback reports whether the job is routed through the fallback backend.
+func (job PlannedJob) Fallback() bool { return job.fallback }
 
 // CandidateRunners lists the profiles eligible to execute this job, in
 // preference order. A job without explicit routing has no candidates.
@@ -109,7 +113,18 @@ func (plan *Plan) Jobs() []PlannedJob {
 	}
 	jobs := make([]PlannedJob, len(plan.jobs))
 	for i, job := range plan.jobs {
-		jobs[i] = PlannedJob{job: cloneWorkflowJob(job.job), backend: job.backend, runner: job.runner, candidates: append([]string(nil), job.candidates...), overridden: job.overridden, child: job.child, childRequest: job.childRequest, grants: cloneGrants(job.grants), blockedReason: job.blockedReason}
+		jobs[i] = PlannedJob{
+			job:           cloneWorkflowJob(job.job),
+			backend:       job.backend,
+			runner:        job.runner,
+			candidates:    append([]string(nil), job.candidates...),
+			overridden:    job.overridden,
+			fallback:      job.fallback,
+			child:         job.child,
+			childRequest:  job.childRequest,
+			grants:        cloneGrants(job.grants),
+			blockedReason: job.blockedReason,
+		}
 	}
 	return jobs
 }

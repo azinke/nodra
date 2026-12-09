@@ -96,6 +96,45 @@ bridge:
 	}
 }
 
+func TestGitLabDynamicChildUsesAutomaticRunnerFallback(t *testing.T) {
+	dir := t.TempDir()
+	source := `generate:
+  script:
+    - "printf '%s\n' 'child:' '  tags: [new-runner]' '  script: echo child-fallback' > child.yml"
+  artifacts:
+    paths: [child.yml]
+bridge:
+  needs: [generate]
+  trigger:
+    include:
+      - artifact: child.yml
+        job: generate
+    strategy: mirror
+`
+	if err := os.WriteFile(filepath.Join(dir, ".gitlab-ci.yml"), []byte(source), 0600); err != nil {
+		t.Fatal(err)
+	}
+	code, result, output := runChildFixture(t, dir)
+	if code != 0 || result.Outcome != engine.OutcomeSuccess || len(result.Children) != 1 ||
+		!strings.Contains(output, "child-fallback") || !strings.Contains(output, "plan.runner.fallback") {
+		t.Fatalf("dynamic child fallback code=%d result=%#v output=%s", code, result, output)
+	}
+	code, graph, stderr := logInvocation(t, dir, "graph", result.ID, "--storage-root", filepath.Join(dir, "store"), "--format=json")
+	if code != 0 || stderr != "" || !strings.Contains(graph, `"runner_fallback":true`) ||
+		!strings.Contains(graph, `"code":"plan.runner.fallback"`) {
+		t.Fatalf("stored dynamic child graph: code=%d output=%s stderr=%s", code, graph, stderr)
+	}
+	attempt := result.Children[0].Jobs[0].Attempts[0].ID
+	code, inspect, stderr := logInvocation(t, dir, "inspect", attempt, "--storage-root", filepath.Join(dir, "store"))
+	if code != 0 || !strings.Contains(inspect, "Runner fallback: automatic") {
+		t.Fatalf("stored dynamic child inspect: code=%d output=%s stderr=%s", code, inspect, stderr)
+	}
+	code, inspect, stderr = logInvocation(t, dir, "inspect", attempt, "--storage-root", filepath.Join(dir, "store"), "--format=json")
+	if code != 0 || stderr != "" || !strings.Contains(inspect, `"runner_fallback":true`) {
+		t.Fatalf("stored dynamic child JSON inspect: code=%d output=%s stderr=%s", code, inspect, stderr)
+	}
+}
+
 func TestGitLabProjectTriggerHonorsNoGitContextAndRootInputs(t *testing.T) {
 	project, git, write := mrRepository(t)
 	git("checkout", "--quiet", "-b", "release")

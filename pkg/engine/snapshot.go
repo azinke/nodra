@@ -53,6 +53,7 @@ type JobSnapshot struct {
 	Delay                 time.Duration               `json:"delay_ns,omitempty"`
 	Interruptible         bool                        `json:"interruptible,omitempty"`
 	Backend               string                      `json:"backend"`
+	RunnerFallback        bool                        `json:"runner_fallback,omitempty"`
 	Image                 string                      `json:"image,omitempty"`
 	ImageOptions          *workflow.ImageOptions      `json:"image_options,omitempty"`
 	// Child is the display-only plan of a trigger job's child workflow.
@@ -80,7 +81,7 @@ func NewPlanSnapshot(plan *Plan) PlanSnapshot {
 			AllowFailure: job.AllowFailure, AllowFailureExitCodes: job.AllowFailureExitCodes,
 			Manual: job.Manual, ManualConfirmation: job.ManualConfirmation, Environment: job.Environment, Retries: job.Retries,
 			RetryPolicy: job.RetryPolicy, Delay: job.Delay, Interruptible: job.Interruptible,
-			Backend: planned.Backend(), Image: job.Action.Image, ImageOptions: job.Action.ImageOptions, PipelineStatus: job.PipelineStatus,
+			Backend: planned.Backend(), RunnerFallback: planned.Fallback(), Image: job.Action.Image, ImageOptions: job.Action.ImageOptions, PipelineStatus: job.PipelineStatus,
 		}
 		if job.Artifacts != nil {
 			item.Upstream = job.Artifacts.Upstream

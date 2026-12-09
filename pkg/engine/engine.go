@@ -36,6 +36,9 @@ type Options struct {
 	ChildLoader     ChildLoader
 	ChildWorkspaces map[string]ChildWorkspace
 	Runners         map[string]RunnerProfile
+	// FallbackBackend optionally runs jobs with no matching runner tags.
+	// It does not bypass matching runners' restrictions or capabilities.
+	FallbackBackend string
 	// RunnerAllocator optionally coordinates runner capacity with other engines.
 	RunnerAllocator RunnerAllocator
 	Sources         SourcePreparer
@@ -84,6 +87,7 @@ type engine struct {
 	runnerMu              sync.Mutex
 	runnerWake            chan struct{}
 	runners               map[string]*runnerState
+	fallbackBackend       string
 	allocator             RunnerAllocator
 	sources               SourcePreparer
 	deployments           DeploymentProvider
@@ -114,6 +118,9 @@ func New(options Options) (Engine, error) {
 			return nil, fmt.Errorf("backend %q must not be nil", name)
 		}
 		backends[name] = backend
+	}
+	if options.FallbackBackend != "" && backends[options.FallbackBackend] == nil {
+		return nil, fmt.Errorf("fallback backend %q is not configured", options.FallbackBackend)
 	}
 	runners := make(map[string]*runnerState, len(options.Runners))
 	for name, profile := range options.Runners {
@@ -150,7 +157,7 @@ func New(options Options) (Engine, error) {
 		childLoader:      options.ChildLoader, childWorkspaces: cloneChildWorkspaces(options.ChildWorkspaces),
 		runnerNames: runnerNames,
 		runnerWake:  make(chan struct{}),
-		runners:     runners, allocator: options.RunnerAllocator,
+		runners:     runners, fallbackBackend: options.FallbackBackend, allocator: options.RunnerAllocator,
 		sources: options.Sources, deployments: options.Deployments,
 		backends:  backends,
 		events:    options.Events,
@@ -224,6 +231,9 @@ func (e *engine) Plan(ctx context.Context, request PlanRequest) (PlanResult, err
 		runnerName := ""
 		var candidates []string
 		blockedReason := ""
+		fallback := false
+		canFallback := e.fallbackBackend != "" &&
+			(backendName == e.fallbackBackend || (!overridden && backendName == ""))
 		if job.Trigger == nil && len(e.runners) > 0 {
 			matches := e.matchingRunners(job, request.WorkflowIdentity, backendName, overridden)
 			if len(matches) == 0 {
@@ -231,10 +241,14 @@ func (e *engine) Plan(ctx context.Context, request PlanRequest) (PlanResult, err
 					diagnostics = append(diagnostics, errorDiagnostic("plan.runner.no_match", "no runner matches all tags and workflow restrictions", job.ID))
 					continue
 				}
-				blockedReason = "no configured runner matches the job tags and workflow restrictions"
-				diagnostics = append(diagnostics, workflow.Diagnostic{
-					Severity: workflow.SeverityWarning, Code: "plan.runner.no_match", Message: blockedReason, JobID: job.ID,
-				})
+				if canFallback {
+					backendName, fallback = e.fallbackBackend, true
+				} else {
+					blockedReason = "no configured runner matches the job tags and workflow restrictions"
+					diagnostics = append(diagnostics, workflow.Diagnostic{
+						Severity: workflow.SeverityWarning, Code: "plan.runner.no_match", Message: blockedReason, JobID: job.ID,
+					})
+				}
 			}
 			checked := make(map[string]bool)
 			supported := make(map[string]bool)
@@ -274,10 +288,14 @@ func (e *engine) Plan(ctx context.Context, request PlanRequest) (PlanResult, err
 			}
 		} else if job.Trigger == nil {
 			if len(job.Tags) > 0 {
-				blockedReason = "no configured runner matches the job tags"
-				diagnostics = append(diagnostics, workflow.Diagnostic{
-					Severity: workflow.SeverityWarning, Code: "plan.runner.no_match", Message: blockedReason, JobID: job.ID,
-				})
+				if canFallback {
+					backendName, fallback = e.fallbackBackend, true
+				} else {
+					blockedReason = "no configured runner matches the job tags"
+					diagnostics = append(diagnostics, workflow.Diagnostic{
+						Severity: workflow.SeverityWarning, Code: "plan.runner.no_match", Message: blockedReason, JobID: job.ID,
+					})
+				}
 			} else {
 				var err error
 				backendName, runnerName, err = e.placement(job, request.WorkflowIdentity, backendName, overridden)
@@ -286,6 +304,16 @@ func (e *engine) Plan(ctx context.Context, request PlanRequest) (PlanResult, err
 					continue
 				}
 			}
+		}
+		if fallback {
+			message := "using the automatic fallback runner; job tags are not enforced and required capabilities may be unavailable"
+			if len(job.Tags) == 0 {
+				message = "no configured runner accepts this untagged job; using the automatic fallback runner"
+			}
+			diagnostics = append(diagnostics, workflow.Diagnostic{
+				Severity: workflow.SeverityWarning, Code: "plan.runner.fallback",
+				Message: message, JobID: job.ID,
+			})
 		}
 		backend, ok := e.backends[backendName]
 		if !ok && job.Trigger == nil && blockedReason == "" {
@@ -341,7 +369,7 @@ func (e *engine) Plan(ctx context.Context, request PlanRequest) (PlanResult, err
 		}
 		planned = append(planned, PlannedJob{
 			job: cloneWorkflowJob(job), backend: backendName, runner: runnerName, candidates: candidates,
-			overridden: overridden, child: child, childRequest: childRequest, grants: cloneGrants(grants[job.ID]), blockedReason: blockedReason,
+			overridden: overridden, fallback: fallback, child: child, childRequest: childRequest, grants: cloneGrants(grants[job.ID]), blockedReason: blockedReason,
 		})
 	}
 	if hasErrors(diagnostics) {

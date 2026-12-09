@@ -19,8 +19,9 @@ import (
 const maxRunnerConfigBytes = 1 << 20
 
 type runnerConfig struct {
-	Pools   map[string]runnerPool    `yaml:"pools"`
-	Runners map[string]runnerProfile `yaml:"runners"`
+	FallbackToAuto bool                     `yaml:"fallback_to_auto" json:",omitempty"`
+	Pools          map[string]runnerPool    `yaml:"pools"`
+	Runners        map[string]runnerProfile `yaml:"runners"`
 }
 
 type runnerPool struct {

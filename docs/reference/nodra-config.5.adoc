@@ -425,6 +425,10 @@ out. No runner file is discovered automatically in a project. Profiles can
 grant device and host access, so do not select a file from an untrusted
 checkout. For the schema, examples, scheduling and recovery, see
 xref:nodra-engine.7.adoc[NODRA-ENGINE(7)].
+`fallback_to_auto: true` is an opt-in top-level key in this trusted file; it
+allows best-effort automatic execution for tagged jobs with no matching
+configured runner. It is not a project or workflow setting. Without loaded
+profiles, tagged jobs use the automatic executor best-effort with a warning.
 
 Global flags are settings/output selection (`--config`, `--workspace`,
 `--format`, `--quiet`, `--no-color`, `--non-interactive`, `--storage-root`).

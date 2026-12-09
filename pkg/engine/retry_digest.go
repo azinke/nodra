@@ -17,6 +17,7 @@ func executionDigest(plan *Plan, options RunOptions) (string, error) {
 		Backend    string
 		Runner     string
 		Candidates []string
+		Fallback   bool `json:",omitempty"`
 		Grants     any
 		Child      any
 	}
@@ -41,7 +42,7 @@ func executionDigest(plan *Plan, options RunOptions) (string, error) {
 				trigger.RunID, trigger.Workflow = "", nil
 				job.Trigger = &trigger
 			}
-			result.Jobs = append(result.Jobs, entry{job, planned.backend, planned.runner, planned.candidates, planned.grants, capture(planned.child)})
+			result.Jobs = append(result.Jobs, entry{job, planned.backend, planned.runner, planned.candidates, planned.fallback, planned.grants, capture(planned.child)})
 		}
 		return result
 	}

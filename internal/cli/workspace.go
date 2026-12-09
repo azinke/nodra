@@ -37,8 +37,8 @@ func storeScope(s settings.Settings) string {
 }
 
 // workspaceProvider returns nil in shared mode, where every job runs in the
-// configured workspace itself. Runs of loaded that may start containers are
-// marked so that prune removes their containers first.
+// configured workspace itself. Known container jobs are marked up front;
+// deferred children record and sync their runtime before starting containers.
 func workspaceProvider(s settings.Settings, loaded workflow.Workflow, hasOCI bool, poolRoot string) (engine.WorkspaceProvider, error) {
 	if s.Isolation == "shared" {
 		return nil, nil

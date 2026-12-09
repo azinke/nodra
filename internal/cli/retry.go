@@ -375,10 +375,11 @@ type fingerprintPlan struct {
 }
 
 type fingerprintJob struct {
-	Job     workflow.Job
-	Backend string
-	Runner  string
-	Child   *fingerprintPlan
+	Job      workflow.Job
+	Backend  string
+	Runner   string
+	Fallback bool `json:",omitempty"`
+	Child    *fingerprintPlan
 }
 
 func planForFingerprint(plan *engine.Plan) fingerprintPlan {
@@ -402,7 +403,7 @@ func planForFingerprint(plan *engine.Plan) fingerprintPlan {
 				job.Artifacts.Upstream[i].RunID = ""
 			}
 		}
-		item := fingerprintJob{Job: job, Backend: planned.Backend(), Runner: planned.Runner()}
+		item := fingerprintJob{Job: job, Backend: planned.Backend(), Runner: planned.Runner(), Fallback: planned.Fallback()}
 		if child := planned.Child(); child != nil {
 			childPlan := planForFingerprint(child)
 			item.Child = &childPlan
@@ -439,6 +440,8 @@ func normalizeRunIDs(plan *engine.PlanSnapshot) {
 	for i := range plan.Jobs {
 		// This live-control field does not change how a foreground retry runs.
 		plan.Jobs[i].LinkedEnvironmentStop = false
+		// Fallback placement is already captured by the executable plan.
+		plan.Jobs[i].RunnerFallback = false
 		for j := range plan.Jobs[i].Upstream {
 			plan.Jobs[i].Upstream[j].RunID = ""
 		}

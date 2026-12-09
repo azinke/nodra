@@ -48,6 +48,7 @@ func TestRunnerConfiguration(t *testing.T) {
 		"duplicate":        "runners:\n  shell: {executor: auto}\n  shell: {executor: auto}\n",
 		"duplicate key":    "runners:\n  shell: {executor: auto, executor: auto}\n",
 		"negative":         "runners:\n  shell: {executor: auto, concurrency: -1}\n",
+		"bad fallback":     "fallback_to_auto: always\nrunners:\n  shell: {executor: auto, concurrency: 1}\n",
 		"bad timeout":      "runners:\n  shell: {executor: auto, concurrency: 1, queue_timeout: later}\n",
 		"number timeout":   "runners:\n  shell: {executor: auto, concurrency: 1, queue_timeout: 2}\n",
 		"extra document":   "runners:\n  shell: {executor: auto}\n---\n{}\n",
