@@ -271,7 +271,7 @@ runners:
     tags: [linux, amd64, shell]
     concurrency: 2
     queue_limit: 8
-    queue_timeout: 30s
+    queue_timeout: 8h
     pool: workstation
     resources: {cpu: 1, memory: 1GiB}
   build:
@@ -280,7 +280,7 @@ runners:
     run_untagged: true
     concurrency: 2
     queue_limit: 8
-    queue_timeout: 30s
+    queue_timeout: 8h
     pool: workstation
     resources: {cpu: 3, memory: 5GiB}
     limits: {cpu: 2, memory: 4GiB}
@@ -297,7 +297,7 @@ runners:
     tags: [linux, arm64, emulated, board-a]
     concurrency: 1
     queue_limit: 4
-    queue_timeout: 30s
+    queue_timeout: 8h
     pool: workstation
     resources: {cpu: 2, memory: 4GiB, exclusive: [board-a]}
     limits: {cpu: 2, memory: 4GiB}
@@ -322,8 +322,9 @@ workflow-file paths, not YAML display names. An empty list is unrestricted.
 An unmatched job fails planning.
 
 `concurrency` is a positive per-runner attempt limit. `queue++_++limit` defaults
-to zero, so a busy runner fails immediately. Set a positive queue limit and a
-positive Go-duration `queue++_++timeout` to wait; queue limits are per engine,
+to zero, so a busy runner fails immediately. Set a positive queue limit to wait;
+`queue++_++timeout` defaults to 8 hours when a queue is enabled and can be set
+to another positive Go-duration. Queue limits are per engine,
 and waiting is not guaranteed FIFO across processes. A waiting job occupies a
 run concurrency slot but not a runner or root execution slot; it also holds any
 `resource++_++group` lock acquired before admission. `nod run --concurrency`

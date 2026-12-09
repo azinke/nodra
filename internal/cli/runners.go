@@ -204,6 +204,9 @@ func loadRunners(workspace, file string) (*runnerConfig, error) {
 			return nil, fmt.Errorf("runner %q requires positive concurrency and nonnegative queue_limit", name)
 		}
 		timeout := time.Duration(0)
+		if profile.QueueLimit > 0 {
+			timeout = 8 * time.Hour
+		}
 		if profile.QueueTimeout != "" {
 			timeout, err = time.ParseDuration(string(profile.QueueTimeout))
 			if err != nil || timeout < 0 {

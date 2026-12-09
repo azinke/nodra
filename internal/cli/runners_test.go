@@ -35,6 +35,14 @@ func TestRunnerConfiguration(t *testing.T) {
 		profile.Concurrency != 2 || !profile.RunUntagged || len(profile.Tags) != 1 {
 		t.Fatalf("profile = %#v", profile)
 	}
+	write("runners:\n  shell: {executor: auto, concurrency: 1, queue_limit: 2}\n")
+	config, err = loadRunners(dir, "runners.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if timeout := config.profiles()["shell"].QueueTimeout; timeout != 8*time.Hour {
+		t.Fatalf("default queue timeout = %v, want 8h", timeout)
+	}
 	for name, data := range map[string]string{
 		"unknown":          "runners:\n  shell: {executor: auto, command: touch}\n",
 		"duplicate":        "runners:\n  shell: {executor: auto}\n  shell: {executor: auto}\n",
@@ -47,7 +55,7 @@ func TestRunnerConfiguration(t *testing.T) {
 		"unknown executor": "runners:\n  shell: {executor: absent}\n",
 		"unsupported key":  "runners:\n  shell: {backend: local, concurrency: 1}\n",
 		"duplicate tags":   "runners:\n  shell: {executor: auto, concurrency: 1, tags: [linux, linux]}\n",
-		"unbounded queue":  "runners:\n  shell: {executor: auto, concurrency: 1, queue_limit: 2}\n",
+		"zero timeout":     "runners:\n  shell: {executor: auto, concurrency: 1, queue_limit: 2, queue_timeout: 0s}\n",
 		"oversize":         strings.Repeat(" ", maxRunnerConfigBytes+1),
 	} {
 		t.Run(name, func(t *testing.T) {
