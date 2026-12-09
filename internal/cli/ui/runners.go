@@ -5,6 +5,15 @@ import (
 	"strings"
 )
 
+const (
+	runnerNameWidth        = 16
+	runnerExecutorWidth    = 8
+	runnerTagsWidth        = 18
+	runnerUntaggedWidth    = 8
+	runnerConcurrencyWidth = 11
+	runnerPoolWidth        = 12
+)
+
 type RunnerSummary struct {
 	Name        string   `json:"name"`
 	Executor    string   `json:"executor"`
@@ -24,23 +33,35 @@ func (reporter *Reporter) writeRunnerList(content RunnerList) error {
 	}
 
 	var output strings.Builder
+	fmt.Fprintf(&output, "%-*s %-*s %-*s %-*s %-*s %s\n",
+		runnerNameWidth, "NAME", runnerExecutorWidth, "EXECUTOR",
+		runnerTagsWidth, "TAGS", runnerUntaggedWidth, "UNTAGGED",
+		runnerConcurrencyWidth, "CONCURRENCY", "POOL")
 	for _, runner := range content.Runners {
 		tags := "-"
 		if len(runner.Tags) > 0 {
-			safeTags := make([]string, len(runner.Tags))
-			for i, tag := range runner.Tags {
-				safeTags[i] = safeInline(tag)
-			}
-			tags = strings.Join(safeTags, ", ")
+			tags = strings.Join(runner.Tags, ", ")
 		}
-		if _, err := fmt.Fprintf(&output, "%s  executor=%s  tags=%s  untagged=%t  concurrency=%d  pool=%s\n",
-			safeInline(runner.Name), safeInline(runner.Executor),
-			tags, runner.RunUntagged, runner.Concurrency,
-			runnerListField(runner.Pool)); err != nil {
+		if _, err := fmt.Fprintf(&output, "%-*s %-*s %-*s %-*t %-*d %s\n",
+			runnerNameWidth, runnerListColumn(runner.Name, runnerNameWidth),
+			runnerExecutorWidth, runnerListColumn(runner.Executor, runnerExecutorWidth),
+			runnerTagsWidth, runnerListColumn(tags, runnerTagsWidth),
+			runnerUntaggedWidth, runner.RunUntagged,
+			runnerConcurrencyWidth, runner.Concurrency,
+			runnerListColumn(runnerListField(runner.Pool), runnerPoolWidth)); err != nil {
 			return err
 		}
 	}
 	return writeFull(reporter.options.Stdout, []byte(output.String()))
+}
+
+func runnerListColumn(value string, width int) string {
+	value = safeInline(value)
+	runes := []rune(value)
+	if len(runes) <= width {
+		return value
+	}
+	return string(runes[:width-3]) + "..."
 }
 
 func runnerListField(value string) string {

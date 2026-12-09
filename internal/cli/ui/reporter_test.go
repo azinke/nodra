@@ -708,8 +708,9 @@ func TestRunnerListTextDoesNotAmplifyLongFields(t *testing.T) {
 	if err := reporter.Finish(Outcome{Data: RunnerList{Runners: runners}}); err != nil {
 		t.Fatal(err)
 	}
-	if stdout.Len() > 32768 || strings.Count(stdout.String(), long) != 2 {
-		t.Fatalf("long runner fields amplified or truncated: output size=%d", stdout.Len())
+	text := stdout.String()
+	if stdout.Len() > 32768 || strings.Count(text, "...") != 2 || strings.Contains(text, long) {
+		t.Fatalf("long runner fields were not bounded in text output: size=%d", stdout.Len())
 	}
 }
 

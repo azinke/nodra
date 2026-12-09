@@ -260,27 +260,12 @@ runners:
 	if code != 0 || stderr != "" || json.Valid([]byte(text)) {
 		t.Fatalf("text listing: code=%d stdout=%s stderr=%s", code, text, stderr)
 	}
-	lines := strings.Split(strings.TrimSpace(text), "\n")
-	if len(lines) != 3 {
-		t.Fatalf("expected three runner lines, got %q", text)
-	}
-	for i, row := range []struct {
-		name   string
-		values []string
-	}{
-		{"alpha", []string{"executor=auto", "tags=-", "untagged=false", "concurrency=1", "pool=-"}},
-		{"middle", []string{"executor=shell", "tags=-", "untagged=false", "concurrency=2", "pool=shared"}},
-		{"zulu", []string{"executor=oci", "tags=linux, container", "untagged=true", "concurrency=3", "pool=-"}},
-	} {
-		fields := strings.Fields(lines[i])
-		if len(fields) == 0 || fields[0] != row.name {
-			t.Fatalf("runner order or name in row %q; want %q", lines[i], row.name)
-		}
-		for _, value := range row.values {
-			if !strings.Contains(lines[i], value) {
-				t.Errorf("runner %q missing %q in %q", row.name, value, lines[i])
-			}
-		}
+	wantText := "NAME             EXECUTOR TAGS               UNTAGGED CONCURRENCY POOL\n" +
+		"alpha            auto     -                  false    1           -\n" +
+		"middle           shell    -                  false    2           shared\n" +
+		"zulu             oci      linux, container   true     3           -"
+	if got := strings.TrimSpace(text); got != wantText {
+		t.Fatalf("text listing:\n%s\nwant:\n%s", got, wantText)
 	}
 	for _, args := range [][]string{
 		{"runners", "list", "--format", "text"},
