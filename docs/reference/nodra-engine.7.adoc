@@ -404,11 +404,70 @@ passes `--privileged` only to matching service containers. Profiles with
 privileged jobs or services, devices, security options, or writable mounts
 require job tags. A failed runtime option fails the job.
 
-For Docker-in-Docker, configure a tagged OCI runner with the exact Docker
-daemon image reference in `privileged++_++services`. The job uses the Docker
-CLI image, declares that daemon as a service with alias `docker`, and sends
-commands to its job-network endpoint. Here is a local pipeline with a
-per-job Distribution registry.
+===== Docker daemon access
+
+Docker jobs need both a Docker CLI in the job environment and access to a
+daemon. Selecting an OCI runtime for nod does not itself give the job access
+to that runtime's daemon. Choose either a per-job Docker-in-Docker service or
+an existing host daemon. Both configurations below grant elevated access and
+must be used only with trusted workflows and images. Runner tags select a
+profile; they are not an authorization boundary.
+
+====== Docker-in-Docker
+
+Add a tagged OCI profile to the trusted runner file, for example
+`~/.config/nod/runners.yaml` on Linux:
+
+[source,yaml]
+----
+runners:
+  dind:
+    executor: oci
+    tags: [local-dind]
+    concurrency: 1
+    oci:
+      privileged_services:
+        - docker.io/library/docker:28-dind
+----
+
+Merge the profile into an existing runner file if one is already configured.
+The default file and directory must be private as described above; alternatively,
+select a trusted file explicitly with `--runners FILE`. This profile is
+opt-in: nod does not create it or grant privileged service access by default.
+The allowlist entry must match the service image reference exactly. The job
+container itself is not made privileged by this setting.
+
+The job uses the Docker CLI image, declares the daemon as a service with alias
+`docker`, and connects to it on the per-job network:
+
+[source,yaml]
+----
+build:
+  tags: [local-dind]
+  image: docker.io/library/docker:28-cli
+  variables:
+    DOCKER_HOST: tcp://docker:2375
+    DOCKER_TLS_CERTDIR: ""
+  services:
+    - name: docker.io/library/docker:28-dind
+      alias: docker
+      variables:
+        HEALTHCHECK_TCP_PORT: "2375"
+  script:
+    - docker info
+    - docker build -t my-image:local .
+----
+
+Check placement and run the job:
+
+[source,sh]
+----
+nod plan --frontend gitlab --file .gitlab-ci.yml
+nod run --frontend gitlab --file .gitlab-ci.yml build
+----
+
+To push to a per-job Distribution registry, add a registry service and configure
+the Docker daemon to use it:
 
 [source,yaml]
 ----
@@ -433,13 +492,65 @@ build:
     - docker push "$CI_REGISTRY_IMAGE:$CI_COMMIT_SHORT_SHA"
 ----
 
-Configure the runner with tag `local-dind` and
-`oci.privileged++_++services: [docker.io/library/docker:28-dind]`.
-Run with `--registry registry:5000 --registry-image local/example`.
-The daemon and registry ports belong to the per-job network. The
-service-container registry is removed at the end of the job. For a persistent
+Run this version with registry variables:
+
+[source,sh]
+----
+nod run --frontend gitlab --file .gitlab-ci.yml \
+  --registry registry:5000 --registry-image local/example build
+----
+
+The daemon and registry ports belong to the per-job network; the example
+disables Docker TLS on that network. The service containers are removed at
+the end of the job, so their daemons are not available to later jobs. Depending
+on the runtime and image, anonymous volumes may remain and require separate
+cleanup. For a persistent
 registry accessible to host jobs, use xref:nodra-registry.1.adoc[`nod registry serve`]
 and its named volume.
+
+====== Host Docker socket
+
+To use an existing local Docker daemon instead, add a separate tagged OCI
+profile to the trusted runner file:
+
+[source,yaml]
+----
+runners:
+  docker-host:
+    executor: oci
+    tags: [docker-host]
+    concurrency: 1
+    oci:
+      mounts:
+        - source: /var/run/docker.sock
+          target: /var/run/docker.sock
+          read_only: false
+----
+
+Select it from a job with the Docker CLI installed:
+
+[source,yaml]
+----
+build:
+  tags: [docker-host]
+  image: docker.io/library/docker:28-cli
+  variables:
+    DOCKER_HOST: unix:///var/run/docker.sock
+  script:
+    - docker info
+    - docker build -t my-image:local .
+----
+
+The socket path, its permissions, and host security policy must allow the job
+container to connect. Docker bind-mount source paths are resolved by the daemon
+on its host, not inside the job container. Access to the host socket effectively
+grants control over the host Docker daemon and can permit host compromise;
+a read-only socket mount does not make Docker API access safe. Images and
+containers created through this daemon are not automatically removed by nod.
+A shell runner can instead use the host's Docker CLI and daemon directly when
+the invoking user has access.
+
+===== Resource limits and pools
 
 `limits` apply per job container; `service++_++limits` apply separately to
 each service container. CPU values have at most three decimal places; memory
