@@ -144,7 +144,8 @@ Run 8cffec788e: failed
 While a run is active, `F2` opens output in a separate scrollable terminal
 screen that adjusts to the terminal size. In grouped views it shows only the
 selected job, including its attempts; select a job rather than a stage header.
-Other views show all job output.
+If the selected job's run has not started yet, its output appears as the run
+starts. Other views show all job output.
 Arrow keys, Page Up/Down, Home/End navigate; `F2`, `q`, or Esc returns to
 the run. Output is spooled to private temporary files, not retained unboundedly
 in memory; the spool is removed and terminal input restored on completion.
@@ -175,6 +176,7 @@ Retries retain their own output. Interleaved partial lines are separated and
 relabeled so concurrent jobs remain identifiable. Default tails indicate
 truncated lines as well as omitted lines. The live window is clamped to terminal
 dimensions and falls back to streaming on a single-row terminal.
+Output streamed during this fallback remains available in the F2 viewer.
 Complete, secret-redacted and terminal-sanitized logs are persisted for every
 attempt, including empty logs, failures, retries, and cancellation.
 Redirecting either output stream disables animation and ANSI output;

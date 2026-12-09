@@ -113,14 +113,63 @@ func (reporter *Reporter) SetPlan(plan *engine.Plan) error {
 					reporter.viewer.jobSource = func() (string, string) { return "", "" }
 					return
 				}
-				key, name := logKey(job.run.runID, job.id), job.id
+				runID, name := job.run.runID, job.id
+				var path []graphJobKey
+				if runID == "" {
+					path = reporter.graph.pathToJob(job)
+				}
 				reporter.viewer.jobSource = func() (string, string) {
-					return key, name
+					if runID == "" {
+						if selected := reporter.graph.jobAtPath(path); selected != nil && selected.run.runID != "" {
+							runID = selected.run.runID
+							reporter.viewerJobTarget = &graphJobKey{runID: runID, jobID: name}
+							reporter.viewer.revision++
+						}
+					}
+					return logKey(runID, name), name
 				}
 			}
 		}
 	}
 	return reporter.err
+}
+
+func (graph *runGraph) pathToJob(target *graphJob) []graphJobKey {
+	for _, job := range graph.jobs {
+		key := graphJobKey{runID: graph.runID, jobID: job.id}
+		if job == target {
+			return []graphJobKey{key}
+		}
+		if job.child != nil {
+			if path := job.child.pathToJob(target); path != nil {
+				return append([]graphJobKey{key}, path...)
+			}
+		}
+	}
+	return nil
+}
+
+func (graph *runGraph) jobAtPath(path []graphJobKey) *graphJob {
+	for i := range path {
+		if path[i].runID != "" && path[i].runID != graph.runID {
+			return nil
+		}
+		if path[i].runID == "" {
+			path[i].runID = graph.runID
+		}
+		job := graph.jobs[path[i].jobID]
+		if job == nil {
+			return nil
+		}
+		if i == len(path)-1 {
+			return job
+		}
+		graph = job.child
+		if graph == nil {
+			return nil
+		}
+	}
+	return nil
 }
 
 func newRunGraph(plan *engine.Plan) *runGraph {

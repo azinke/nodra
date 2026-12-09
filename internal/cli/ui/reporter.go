@@ -240,6 +240,10 @@ func (reporter *Reporter) Emit(_ context.Context, event engine.Event) error {
 	if reporter.graph != nil {
 		reporter.graph.update(event)
 	}
+	if event.Type == engine.EventRunStarted && reporter.viewer != nil &&
+		reporter.viewer.Active() && reporter.viewer.jobSource != nil {
+		reporter.viewer.jobSource()
+	}
 	if event.Type == engine.EventWarning {
 		// Warnings are also run diagnostics, reported once when finishing.
 		return nil
@@ -1224,46 +1228,36 @@ func (writer *streamWriter) Write(data []byte) (int, error) {
 	if reporter.err != nil {
 		return 0, reporter.err
 	}
-	if reporter.tty && reporter.windowLines() == 0 && reporter.shellDone == nil {
+	direct := reporter.tty && reporter.windowLines() == 0 && reporter.shellDone == nil
+	if direct {
 		reporter.clearWindow()
 		if reporter.err != nil {
 			return 0, reporter.err
 		}
+	}
+	if direct && reporter.viewer == nil {
 		if err := writer.writeSanitized(data, true); err != nil {
 			reporter.recordError(err)
 			return 0, reporter.err
 		}
 	} else if reporter.tty {
 		var full strings.Builder
+		chunk := make([]byte, 0, writeChunkBytes)
+		flush := func() error {
+			err := writeFull(reporter.options.Stderr, chunk)
+			chunk = chunk[:0]
+			return err
+		}
 		grouped := reporter.graph != nil && len(reporter.graph.groups) > 0
 		key := logKey(writer.job.identity.RunID, writer.job.identity.JobID)
 		previous := reporter.viewerStream
 		if grouped {
 			previous = reporter.viewerJobStreams[key]
 		}
-		for _, value := range data {
-			safe, ok := writer.sanitize(value)
-			if !ok {
-				continue
+		flushViewer := func() error {
+			if full.Len() == 0 {
+				return nil
 			}
-			if safe == '\r' {
-				safe = '\n'
-			}
-			writer.consumeSafe(safe)
-			if reporter.viewer != nil && (safe >= 0x20 && safe != 0x7f || safe == '\n' || safe == '\t') {
-				if previous != nil && previous != writer.viewerState && !previous.lineStart {
-					full.WriteByte('\n')
-					previous.lineStart = true
-				}
-				previous = writer.viewerState
-				if writer.viewerState.lineStart {
-					fmt.Fprintf(&full, "[%s · attempt %d] ", safeInline(writer.job.identity.JobID), writer.job.identity.Attempt)
-				}
-				full.WriteByte(safe)
-				writer.viewerState.lineStart = safe == '\n'
-			}
-		}
-		if reporter.viewer != nil && full.Len() > 0 {
 			var err error
 			if grouped {
 				if reporter.viewerJobStreams == nil {
@@ -1275,9 +1269,58 @@ func (writer *streamWriter) Write(data []byte) (int, error) {
 				reporter.viewerStream = previous
 				_, err = reporter.viewer.Write([]byte(full.String()))
 			}
+			full.Reset()
+			return err
+		}
+		for _, value := range data {
+			safe, ok := writer.sanitize(value)
+			if !ok {
+				continue
+			}
+			if safe == '\r' {
+				safe = '\n'
+			}
+			writer.consumeSafe(safe)
+			if direct && (safe >= 0x20 && safe != 0x7f || safe == '\n' || safe == '\t') {
+				writer.lineStart = safe == '\n'
+				chunk = append(chunk, safe)
+				if len(chunk) >= writeChunkBytes {
+					if err := flush(); err != nil {
+						reporter.recordError(err)
+						return 0, reporter.err
+					}
+				}
+			}
+			if reporter.viewer != nil && (safe >= 0x20 && safe != 0x7f || safe == '\n' || safe == '\t') {
+				if previous != nil && previous != writer.viewerState && !previous.lineStart {
+					full.WriteByte('\n')
+					previous.lineStart = true
+				}
+				previous = writer.viewerState
+				if writer.viewerState.lineStart {
+					fmt.Fprintf(&full, "[%s · attempt %d] ", safeInline(writer.job.identity.JobID), writer.job.identity.Attempt)
+				}
+				full.WriteByte(safe)
+				writer.viewerState.lineStart = safe == '\n'
+				if full.Len() >= writeChunkBytes {
+					if err := flushViewer(); err != nil {
+						reporter.recordError(err)
+						return 0, reporter.err
+					}
+				}
+			}
+		}
+		if direct && len(chunk) > 0 {
+			if err := flush(); err != nil {
+				reporter.recordError(err)
+				return 0, reporter.err
+			}
+		}
+		if reporter.viewer != nil {
+			err := flushViewer()
 			reporter.recordError(err)
 		}
-		if reporter.err == nil && !reporter.options.Quiet {
+		if !direct && reporter.err == nil && !reporter.options.Quiet {
 			reporter.pendingRender = true
 		}
 	} else {

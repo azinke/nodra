@@ -131,6 +131,119 @@ func TestGroupedViewerShowsOnlySelectedJob(t *testing.T) {
 	}
 }
 
+func TestGroupedViewerFollowsJobSelectedBeforeRunStarts(t *testing.T) {
+	for _, child := range []bool{false, true} {
+		t.Run(fmt.Sprintf("child=%v", child), func(t *testing.T) {
+			v := testLogViewer(t)
+			reporter := &Reporter{
+				tty: true, viewer: v, format: "text",
+				options: Options{Stderr: io.Discard, WindowLines: 12},
+				jobs:    make(map[string]*jobView),
+			}
+			job := workflow.Job{ID: "target", Group: &workflow.Group{Name: "stage"}}
+			if child {
+				job.ID = "trigger"
+			}
+			if err := reporter.SetPlan(graphPlan(t, job)); err != nil {
+				t.Fatal(err)
+			}
+			childPlan := engine.PlanSnapshot{Jobs: []engine.JobSnapshot{{ID: "target"}}}
+			if child {
+				reporter.graph.jobs["trigger"].child = graphForPlan(childPlan)
+				reporter.graph.cacheDescendants()
+				reporter.graph.cursor = 2
+			} else {
+				reporter.graph.cursor = 1
+			}
+			viewerKeys(v, "\x1bOQ")
+			ctx := context.Background()
+			if err := reporter.Emit(ctx, engine.Event{Type: engine.EventRunStarted, RunID: "root"}); err != nil {
+				t.Fatal(err)
+			}
+			runID := "root"
+			if child {
+				runID = "child"
+				if err := reporter.Emit(ctx, engine.Event{
+					Type: engine.EventRunStarted, RunID: runID, ParentRunID: "root",
+					ParentJobID: "trigger", Plan: &childPlan,
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if target := reporter.viewerJobTarget; target == nil || target.runID != runID || target.jobID != "target" {
+				t.Fatalf("selected shell target = %#v", target)
+			}
+			output, err := reporter.Output(ctx, engine.JobIdentity{RunID: runID, JobID: "target", Attempt: 1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := io.WriteString(output.Stdout, "live stdout\n"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := io.WriteString(output.Stderr, "live stderr\n"); err != nil {
+				t.Fatal(err)
+			}
+			lines, err := v.Lines(120, 12)
+			if err != nil {
+				t.Fatal(err)
+			}
+			text := strings.Join(lines, "\n")
+			if !strings.Contains(text, "live stdout") || !strings.Contains(text, "live stderr") {
+				t.Fatalf("viewer did not follow selected job: %q", text)
+			}
+			if child {
+				if err := reporter.Emit(ctx, engine.Event{
+					Type: engine.EventRunStarted, RunID: "retry", ParentRunID: "root",
+					ParentJobID: "trigger", Plan: &childPlan,
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if key, _ := v.jobSource(); key != logKey(runID, "target") {
+					t.Fatalf("viewer switched to another run: %q", key)
+				}
+			}
+		})
+	}
+}
+
+func TestGroupedViewerPendingChildDoesNotFollowReplacedAncestor(t *testing.T) {
+	v := testLogViewer(t)
+	reporter := &Reporter{
+		tty: true, viewer: v, format: "text",
+		options: Options{Stderr: io.Discard, WindowLines: 12},
+		jobs:    make(map[string]*jobView),
+	}
+	if err := reporter.SetPlan(graphPlan(t, workflow.Job{ID: "trigger", Group: &workflow.Group{Name: "stage"}})); err != nil {
+		t.Fatal(err)
+	}
+	childPlan := engine.PlanSnapshot{Jobs: []engine.JobSnapshot{{
+		ID: "nested-trigger", Child: &engine.PlanSnapshot{Jobs: []engine.JobSnapshot{{ID: "target"}}},
+	}}}
+	ctx := context.Background()
+	for _, event := range []engine.Event{
+		{Type: engine.EventRunStarted, RunID: "root"},
+		{Type: engine.EventRunStarted, RunID: "child", ParentRunID: "root", ParentJobID: "trigger", Plan: &childPlan},
+	} {
+		if err := reporter.Emit(ctx, event); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reporter.graph.cursor = 3
+	viewerKeys(v, "\x1bOQ")
+	for _, event := range []engine.Event{
+		{Type: engine.EventRunStarted, RunID: "retry", ParentRunID: "root", ParentJobID: "trigger", Plan: &childPlan},
+		{Type: engine.EventRunStarted, RunID: "grandchild", ParentRunID: "retry", ParentJobID: "nested-trigger",
+			Plan: &engine.PlanSnapshot{Jobs: []engine.JobSnapshot{{ID: "target"}}}},
+	} {
+		if err := reporter.Emit(ctx, event); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if key, name := v.jobSource(); key != logKey("", "target") || name != "target" {
+		t.Fatalf("viewer switched to replacement ancestor: %q, %q", key, name)
+	}
+}
+
 func TestViewerRedrawsAfterDirectTerminalOutput(t *testing.T) {
 	v := testLogViewer(t)
 	var stderr bytes.Buffer

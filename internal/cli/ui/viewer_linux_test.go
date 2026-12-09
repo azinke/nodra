@@ -108,6 +108,63 @@ func TestViewerPollAndTerminalRestoration(t *testing.T) {
 	}
 }
 
+func TestViewerRetainsOutputDuringSingleRowFallback(t *testing.T) {
+	for _, grouped := range []bool{false, true} {
+		t.Run(fmt.Sprintf("grouped=%v", grouped), func(t *testing.T) {
+			_, slave := viewerPTY(t)
+			v := testLogViewer(t)
+			stderr := &sizedWriter{file: slave}
+			reporter := &Reporter{
+				tty: true, viewer: v, format: "text",
+				options: Options{Stderr: stderr, WindowLines: 12},
+				jobs:    make(map[string]*jobView),
+			}
+			job := workflow.Job{ID: "target"}
+			if grouped {
+				job.Group = &workflow.Group{Name: "stage"}
+			}
+			if err := reporter.SetPlan(graphPlan(t, job)); err != nil {
+				t.Fatal(err)
+			}
+			ctx := context.Background()
+			if err := reporter.Emit(ctx, engine.Event{Type: engine.EventRunStarted, RunID: "run"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := unix.IoctlSetWinsize(int(slave.Fd()), unix.TIOCSWINSZ, &unix.Winsize{Col: 80, Row: 1}); err != nil {
+				t.Fatal(err)
+			}
+			output, err := reporter.Output(ctx, engine.JobIdentity{RunID: "run", JobID: "target", Attempt: 1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := io.WriteString(output.Stdout, "fallback stdout\n"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := io.WriteString(output.Stderr, "fallback stderr\n"); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(stderr.String(), "fallback stdout\nfallback stderr\n") {
+				t.Fatalf("single-row output was not streamed: %q", stderr.String())
+			}
+			if err := unix.IoctlSetWinsize(int(slave.Fd()), unix.TIOCSWINSZ, &unix.Winsize{Col: 80, Row: 24}); err != nil {
+				t.Fatal(err)
+			}
+			if grouped {
+				reporter.graph.cursor = 1
+			}
+			viewerKeys(v, "\x1bOQ")
+			lines, err := v.Lines(80, 24)
+			if err != nil {
+				t.Fatal(err)
+			}
+			text := strings.Join(lines, "\n")
+			if !strings.Contains(text, "fallback stdout") || !strings.Contains(text, "fallback stderr") {
+				t.Fatalf("viewer lost output during fallback: %q", text)
+			}
+		})
+	}
+}
+
 type viewerTestOutput struct {
 	file *os.File
 	bytes.Buffer
