@@ -434,8 +434,15 @@ Merge the profile into an existing runner file if one is already configured.
 The default file and directory must be private as described above; alternatively,
 select a trusted file explicitly with `--runners FILE`. This profile is
 opt-in: nod does not create it or grant privileged service access by default.
-The allowlist entry must match the service image reference exactly. The job
-container itself is not made privileged by this setting.
+The allowlist entry must match the service image reference exactly, regardless
+of whether the OCI runtime is Docker or Podman. For example, `docker:28-dind`
+does not match `docker.io/library/docker:28-dind`. Use the same spelling in
+the job and allowlist, or list both references if trusted jobs use both.
+The job container itself is not made privileged by this service setting.
+
+Set `oci.runtime` to `docker` or `podman` to select a runtime explicitly;
+otherwise nod selects the first available one. Runtime and host restrictions
+still apply to privileged services, particularly with rootless Podman.
 
 The job uses the Docker CLI image, declares the daemon as a service with alias
 `docker`, and connects to it on the per-job network:
