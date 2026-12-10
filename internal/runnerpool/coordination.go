@@ -242,10 +242,24 @@ func (coordination *Coordination) RegisterRun(ctx context.Context, scope string,
 				return
 			case <-ticker.C:
 				canceled := false
-				err := coordination.allocator.transaction(waitCtx, true, func(dir *stateDir) error {
+				err := func() (err error) {
+					dir, err := openStateDir(coordination.allocator.root)
+					if err != nil {
+						return err
+					}
+					defer func() { err = errors.Join(err, dir.close()) }()
 					info, err := dir.stat()
 					if err != nil || !os.SameFile(info, rootInfo) {
 						return errors.Join(err, errors.New("local coordination root changed"))
+					}
+					lock, err := dir.openExisting(transactionName, true)
+					if err != nil {
+						return fmt.Errorf("open transaction lock: %w", err)
+					}
+					defer func() { err = errors.Join(err, closeFile(lock, "transaction lock")) }()
+					acquired, err := filelock.Shared(lock)
+					if err != nil || !acquired {
+						return err
 					}
 					state, err := readCoordinatedRuns(dir)
 					if err != nil {
@@ -258,7 +272,7 @@ func (coordination *Coordination) RegisterRun(ctx context.Context, scope string,
 						}
 					}
 					return errors.New("active local coordination registration disappeared")
-				})
+				}()
 				if err != nil {
 					if waitCtx.Err() == nil && failed != nil {
 						failed(err)

@@ -203,6 +203,103 @@ func TestExternalCoordinatorWaitingDoesNotConsumeCapacity(t *testing.T) {
 	}
 }
 
+func TestPendingResourceGroupDoesNotBlockAnotherRunWithoutCapacity(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	external := &externalCoordinationTest{held: make(map[string]bool)}
+	firstCoordinator := NewCoordinatorWithExternal(external)
+	secondCoordinator := NewCoordinatorWithExternal(external)
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	firstBackend := extensionBackend{execute: func(ctx context.Context, invocation JobInvocation, _ JobOutput) (JobResult, error) {
+		if invocation.Job.ID == "a-busy" {
+			close(firstStarted)
+			select {
+			case <-releaseFirst:
+			case <-ctx.Done():
+				return JobResult{}, ctx.Err()
+			}
+		}
+		return JobResult{}, nil
+	}}
+	first := newTestEngine(t, firstBackend)
+	firstPlan := plan(t, first, newWorkflow(t,
+		workflow.Job{ID: "a-busy", Action: workflow.Command{Path: "run"}},
+		workflow.Job{ID: "b-waiting", ResourceGroup: "deploy", Action: workflow.Command{Path: "run"}},
+	))
+	type runResult struct {
+		result RunResult
+		err    error
+	}
+	firstDone := make(chan runResult, 1)
+	go func() {
+		result, err := first.Run(ctx, firstPlan, RunOptions{
+			Concurrency: 1, Coordinator: firstCoordinator, CoordinationScope: "project",
+		})
+		firstDone <- runResult{result, err}
+	}()
+	select {
+	case <-firstStarted:
+	case <-ctx.Done():
+		t.Fatal("first job did not start")
+	}
+	for {
+		firstCoordinator.mu.Lock()
+		state := firstCoordinator.resources["project\x00deploy"]
+		held, queued := state != nil && state.held, state != nil && len(state.waiters) > 0
+		firstCoordinator.mu.Unlock()
+		if held {
+			t.Fatal("pending job acquired the resource group without run capacity")
+		}
+		if queued {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("resource-group waiter was not queued")
+		case <-time.After(time.Millisecond):
+		}
+	}
+
+	secondStarted := make(chan struct{})
+	second := newTestEngine(t, extensionBackend{execute: func(context.Context, JobInvocation, JobOutput) (JobResult, error) {
+		close(secondStarted)
+		return JobResult{}, nil
+	}})
+	secondPlan := plan(t, second, newWorkflow(t, workflow.Job{
+		ID: "other-run", ResourceGroup: "deploy", Action: workflow.Command{Path: "run"},
+	}))
+	secondDone := make(chan runResult, 1)
+	go func() {
+		result, err := second.Run(ctx, secondPlan, RunOptions{
+			Concurrency: 1, Coordinator: secondCoordinator, CoordinationScope: "project",
+		})
+		secondDone <- runResult{result, err}
+	}()
+	select {
+	case <-secondStarted:
+	case <-ctx.Done():
+		t.Fatal("pending job blocked another run's resource group")
+	}
+	select {
+	case run := <-secondDone:
+		if run.err != nil || run.result.Outcome != OutcomeSuccess {
+			t.Fatalf("second run: %#v %v", run.result, run.err)
+		}
+	case <-ctx.Done():
+		t.Fatal("second run did not finish")
+	}
+	close(releaseFirst)
+	select {
+	case run := <-firstDone:
+		if run.err != nil || run.result.Outcome != OutcomeSuccess {
+			t.Fatalf("first run: %#v %v", run.result, run.err)
+		}
+	case <-ctx.Done():
+		t.Fatal("first run did not finish")
+	}
+}
+
 func TestExternalCoordinatorRetriesAfterAnotherInstanceReleases(t *testing.T) {
 	external := &externalCoordinationTest{held: make(map[string]bool)}
 	first, second := NewCoordinatorWithExternal(external), NewCoordinatorWithExternal(external)

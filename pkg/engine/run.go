@@ -442,8 +442,10 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 	}
 	executions := make(chan executionResult, limit)
 	grants := make(chan resourceGrant, len(plan.jobs))
+	admissions := make(chan runnerAdmission, len(plan.jobs))
 	slots := &slotCounter{limit: limit, coordinator: coordinator}
 	var pendingGrants atomic.Int64
+	pendingAdmissions := 0
 	delays := make(delayQueue, 0)
 	heap.Init(&delays)
 	var delayTimer Timer
@@ -614,14 +616,26 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 		}
 	}
 	// published maps each job to the attempt whose artifacts consumers use.
-	startExecution := func(jobID string, slot *slotReservation, lease *ResourceLease) {
+	startExecution := func(admission runnerAdmission) {
+		jobID, slot, lease := admission.jobID, admission.slot, admission.lease
 		planned := plannedByID[jobID]
 		attempt := len(result.Jobs[resultIndex[jobID]].Attempts) + 1
+		releaseBeforeStart := func() error {
+			var cleanupErr error
+			if admission.release != nil {
+				if err := admission.release(false); err != nil {
+					cleanupErr = errors.Join(errRunnerCleanup, err)
+				}
+			}
+			slot.release()
+			if err := lease.Release(); err != nil {
+				cleanupErr = errors.Join(cleanupErr, fmt.Errorf("release resource group: %w", err))
+			}
+			return cleanupErr
+		}
 		secrets, err := e.resolveSecrets(runCtx, planned, registry)
 		if err != nil {
-			slot.release()
-			releaseResource(lease)
-			recordError(err)
+			recordError(errors.Join(err, releaseBeforeStart()))
 			finish(jobID, StatusFailed, 0, 0, workflow.FailureInfrastructure, false)
 			return
 		}
@@ -629,9 +643,7 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 		if e.output != nil {
 			preparedOutput, err := e.output(runCtx, JobIdentity{RunID: runID, JobID: jobID, Attempt: attempt})
 			if err != nil {
-				slot.release()
-				releaseResource(lease)
-				recordError(fmt.Errorf("prepare output for job %q: %w", jobID, err))
+				recordError(errors.Join(fmt.Errorf("prepare output for job %q: %w", jobID, err), releaseBeforeStart()))
 				finish(jobID, StatusFailed, 0, 0, workflow.FailureOutput, false)
 				return
 			}
@@ -648,9 +660,7 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 			secretFileSet, err = secretfiles.New(secrets, planned.job.SecretFiles)
 		}
 		if err != nil {
-			slot.release()
-			releaseResource(lease)
-			recordError(fmt.Errorf("prepare secret files for job %q: %w", jobID, err))
+			recordError(errors.Join(fmt.Errorf("prepare secret files for job %q: %w", jobID, err), releaseBeforeStart()))
 			finish(jobID, StatusFailed, 0, 0, workflow.FailureInfrastructure, false)
 			return
 		}
@@ -661,21 +671,21 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 			if cleanupErr := secretFileSet.Close(); cleanupErr != nil {
 				err = errors.Join(err, fmt.Errorf("remove secret files for job %q: %w", jobID, cleanupErr))
 			}
-			slot.release()
-			releaseResource(lease)
-			recordError(err)
+			recordError(errors.Join(err, releaseBeforeStart()))
 			finish(jobID, StatusFailed, 0, 0, workflow.FailureInfrastructure, false)
 			return
 		}
 		statuses[jobID] = StatusRunning
 		result.Jobs[resultIndex[jobID]].Status = StatusRunning
+		if admission.runner != "" {
+			result.Jobs[resultIndex[jobID]].Runner = admission.runner
+		}
 		running++
 		if !planned.job.Interruptible {
 			startedNonInterruptible = true
 		}
 		jobCtx, jobCancel := context.WithCancel(runCtx)
 		jobCancels[jobID] = jobCancel
-		backend := e.backends[planned.backend]
 		identity := JobIdentity{RunID: runID, JobID: jobID, Attempt: attempt}
 		var diagnosticMu sync.Mutex
 		var diagnosticFlushes []func()
@@ -695,7 +705,7 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 		if planned.job.Trigger != nil {
 			jobOptions.upstream = options.upstream.with(runID, statuses, published)
 		}
-		go func(jobID string, number int, backend Backend, invocation JobInvocation, output JobOutput, tracked runOutput, finalize func() error, jobCtx context.Context, secretFileSet *secretfiles.Set) {
+		go func(jobID string, number int, invocation JobInvocation, output JobOutput, tracked runOutput, finalize func() error, jobCtx context.Context, secretFileSet *secretfiles.Set) {
 			started := time.Now()
 			var run attemptRun
 			var children []RunResult
@@ -716,7 +726,17 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 					}
 				}
 				if run.err == nil {
-					run, children = e.executeExtended(jobCtx, planned, invocation, output, producers, jobOptions, plan.Name(), plan.identity, registry)
+					run, children = e.executeExtended(jobCtx, planned, invocation, output, producers, jobOptions, plan.Name(), plan.identity, admission.runner, registry)
+				}
+			}
+			if admission.release != nil {
+				quarantine := run.backendInvoked && run.err != nil && !onlyCancellation(run.err)
+				releaseErr := admission.release(quarantine)
+				if releaseErr != nil && (errors.Is(run.err, context.Canceled) || errors.Is(run.err, context.DeadlineExceeded)) {
+					run.warn("runner allocation cleanup: %v", releaseErr)
+				}
+				if releaseErr != nil {
+					run.err = errors.Join(run.err, errRunnerCleanup, releaseErr)
 				}
 			}
 			diagnosticMu.Lock()
@@ -755,7 +775,24 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 				duration: time.Since(started), slot: slot, lease: lease, canceled: executionCanceled,
 				published: run.published, warnings: run.warnings,
 			}
-		}(jobID, attempt, backend, invocation, wrappedOutput, tracked, finalizeOutput, jobCtx, secretFileSet)
+		}(jobID, attempt, invocation, wrappedOutput, tracked, finalizeOutput, jobCtx, secretFileSet)
+	}
+
+	startAdmission := func(jobID string, slot *slotReservation, lease *ResourceLease) {
+		planned := plannedByID[jobID]
+		identity := JobIdentity{RunID: runID, JobID: jobID, Attempt: len(result.Jobs[resultIndex[jobID]].Attempts) + 1}
+		waitCtx, cancelWait := context.WithCancel(runCtx)
+		waitingCancels[jobID] = cancelWait
+		pendingAdmissions++
+		initial := make(chan struct{})
+		var once sync.Once
+		probed := func() { once.Do(func() { close(initial) }) }
+		go func() {
+			admission := e.admitJob(waitCtx, planned, identity, options.root, slots, slot, probed)
+			admission.lease = lease
+			admissions <- admission
+		}()
+		<-initial
 	}
 
 	runDone := runCtx.Done()
@@ -783,13 +820,12 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 			}
 		}
 	}
-	for terminalCount < len(plan.jobs) || slots.count() > 0 || pendingGrants.Load() > 0 {
+	for terminalCount < len(plan.jobs) || slots.count() > 0 || pendingGrants.Load() > 0 || pendingAdmissions > 0 {
 		if runCtx.Err() != nil {
 			cancelPending(StatusCanceled)
 			runDone = nil
 		}
 		if !hasError() && runCtx.Err() == nil {
-			var deferred []string
 			for readyHead < len(ready) && runCtx.Err() == nil && !hasError() {
 				id := ready[readyHead]
 				readyHead++
@@ -839,14 +875,7 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 						pendingGrants.Add(1)
 						return true
 					}, func(lease *ResourceLease) {
-						grant := resourceGrant{jobID: id, slot: reserved, lease: lease, waitCanceled: cancelWait}
-						select {
-						case grants <- grant:
-						case <-waitCtx.Done():
-							grant.slot.release()
-							releaseResource(grant.lease)
-							pendingGrants.Add(-1)
-						}
+						grants <- resourceGrant{jobID: id, slot: reserved, lease: lease, waitCanceled: cancelWait}
 					}, func(err error) {
 						if waitCtx.Err() != nil && errors.Is(err, waitCtx.Err()) {
 							return
@@ -856,24 +885,19 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 					waitingResources[id] = waiterID
 					continue
 				}
-				slot := slots.reserve()
-				if slot == nil {
-					deferred = append(deferred, id)
-					continue
-				}
-				startExecution(id, slot, nil)
+				startAdmission(id, nil, nil)
 			}
 			if readyHead == len(ready) {
-				ready = append(ready[:0], deferred...)
+				ready = ready[:0]
 				readyHead = 0
 			}
 		}
 
-		if terminalCount == len(plan.jobs) && slots.count() == 0 && pendingGrants.Load() == 0 {
+		if terminalCount == len(plan.jobs) && slots.count() == 0 && pendingGrants.Load() == 0 && pendingAdmissions == 0 {
 			break
 		}
 		if len(waitingManual) != 0 && len(ready) == 0 && running == 0 &&
-			len(delays) == 0 && len(waitingResources) == 0 && pendingGrants.Load() == 0 {
+			len(delays) == 0 && len(waitingResources) == 0 && pendingGrants.Load() == 0 && pendingAdmissions == 0 {
 			blocking := false
 			for id := range waitingManual {
 				if !plannedByID[id].job.AllowFailure {
@@ -935,7 +959,42 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 				grant.slot.release()
 				continue
 			}
-			startExecution(grant.jobID, grant.slot, grant.lease)
+			startAdmission(grant.jobID, grant.slot, grant.lease)
+		case admission := <-admissions:
+			pendingAdmissions--
+			if cancelWait := waitingCancels[admission.jobID]; cancelWait != nil {
+				cancelWait()
+				delete(waitingCancels, admission.jobID)
+			}
+			if admission.err != nil {
+				failed := !onlyCancellation(admission.err) ||
+					(statuses[admission.jobID] == StatusPending && runCtx.Err() == nil && !errors.Is(admission.err, context.Canceled))
+				if failed {
+					recordError(fmt.Errorf("acquire runner %q for job %q: %w", plannedByID[admission.jobID].runner, admission.jobID, admission.err))
+				} else if admission.err != context.Canceled && admission.err != context.DeadlineExceeded {
+					warn(admission.jobID, 0, fmt.Sprintf("runner admission: %v", admission.err))
+				}
+				releaseResource(admission.lease)
+				if statuses[admission.jobID] == StatusPending {
+					if !failed {
+						finishWithoutAttempt(admission.jobID, StatusCanceled)
+					} else {
+						finish(admission.jobID, StatusFailed, 0, 0, workflow.FailureInfrastructure, false)
+					}
+				}
+				continue
+			}
+			if statuses[admission.jobID] != StatusPending || runCtx.Err() != nil || hasError() {
+				if admission.release != nil {
+					if err := admission.release(false); err != nil {
+						recordError(errors.Join(errRunnerCleanup, err))
+					}
+				}
+				admission.slot.release()
+				releaseResource(admission.lease)
+				continue
+			}
+			startExecution(admission)
 		case <-timerC:
 			delayTimerDue = time.Time{}
 			promoteDue(&delays, clock.Now(), func(id string) {

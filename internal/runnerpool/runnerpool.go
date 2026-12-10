@@ -104,13 +104,19 @@ func (a *Allocator) TryAcquire(ctx context.Context, req Request) (*Lease, bool, 
 		admitted  bool
 		published bool
 	)
-	err := a.transaction(ctx, true, func(dir *stateDir) error {
+	err := a.transactionMode(ctx, true, true, func(dir *stateDir, syncTransaction func() error) error {
 		snapshot, totals, err := readLedger(ctx, dir)
 		if err != nil {
 			return err
 		}
 		available, err := totals.available(req)
 		if err != nil || !available {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := syncTransaction(); err != nil {
 			return err
 		}
 		if err := ctx.Err(); err != nil {
@@ -323,6 +329,12 @@ const (
 )
 
 func (a *Allocator) transaction(ctx context.Context, nonblocking bool, fn func(*stateDir) error) (err error) {
+	return a.transactionMode(ctx, nonblocking, false, func(dir *stateDir, _ func() error) error {
+		return fn(dir)
+	})
+}
+
+func (a *Allocator) transactionMode(ctx context.Context, nonblocking, lazySync bool, fn func(*stateDir, func() error) error) (err error) {
 	if a == nil {
 		return errors.New("nil runner pool allocator")
 	}
@@ -337,7 +349,12 @@ func (a *Allocator) transaction(ctx context.Context, nonblocking bool, fn func(*
 		return err
 	}
 	defer func() { err = errors.Join(err, dir.close()) }()
-	lock, err := transactionLock(ctx, dir, nonblocking)
+	var lock *os.File
+	if lazySync {
+		lock, err = acquireTransactionLock(ctx, dir, nonblocking)
+	} else {
+		lock, err = transactionLock(ctx, dir, nonblocking)
+	}
 	if err != nil {
 		return err
 	}
@@ -348,10 +365,33 @@ func (a *Allocator) transaction(ctx context.Context, nonblocking bool, fn func(*
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return fn(dir)
+	syncTransaction := func() error { return syncTransactionLock(dir, lock) }
+	return fn(dir, syncTransaction)
 }
 
 func transactionLock(ctx context.Context, dir *stateDir, nonblocking bool) (*os.File, error) {
+	lock, err := acquireTransactionLock(ctx, dir, nonblocking)
+	if err != nil || lock == nil {
+		return lock, err
+	}
+	if err := syncTransactionLock(dir, lock); err != nil {
+		return nil, errors.Join(err, closeFile(lock, "transaction lock"))
+	}
+	return lock, nil
+}
+
+func syncTransactionLock(dir *stateDir, lock *os.File) error {
+	// A peer may have just created any component and not yet synced its parent.
+	if err := dir.syncAncestors(); err != nil {
+		return err
+	}
+	if err := lock.Sync(); err != nil {
+		return fmt.Errorf("sync transaction lock: %w", err)
+	}
+	return dir.sync()
+}
+
+func acquireTransactionLock(ctx context.Context, dir *stateDir, nonblocking bool) (*os.File, error) {
 	lock, err := dir.openLock(transactionName)
 	if err != nil {
 		return nil, fmt.Errorf("open transaction lock: %w", err)
@@ -371,17 +411,6 @@ func transactionLock(ctx context.Context, dir *stateDir, nonblocking bool) (*os.
 		if acquired {
 			if err := wait.Err(); err != nil {
 				return nil, errors.Join(fmt.Errorf("wait for transaction lock: %w", err), closeFile(lock, "transaction lock"))
-			}
-			// A peer may have just created any component and not yet synced
-			// its parent. Sync the pinned ancestors before publishing state.
-			if err := dir.syncAncestors(); err != nil {
-				return nil, errors.Join(err, closeFile(lock, "transaction lock"))
-			}
-			if err := lock.Sync(); err != nil {
-				return nil, errors.Join(fmt.Errorf("sync transaction lock: %w", err), closeFile(lock, "transaction lock"))
-			}
-			if err := dir.sync(); err != nil {
-				return nil, errors.Join(err, closeFile(lock, "transaction lock"))
 			}
 			return lock, nil
 		}

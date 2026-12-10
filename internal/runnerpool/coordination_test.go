@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/azinke/nodra/internal/filelock"
 	"github.com/azinke/nodra/pkg/engine"
 	"github.com/azinke/nodra/pkg/workflow"
 )
@@ -237,6 +238,60 @@ func TestCoordinationDisabledPolicyAndCanceledRegistration(t *testing.T) {
 	}
 	if _, err := first.RegisterRun(context.Background(), "project", engine.SupersessionContext{Ref: "main", Commit: strings.Repeat("a", 32), NewCommit: true}, workflow.AutoCancelPolicy{}, func() {}, nil); err == nil {
 		t.Fatal("random run identity accepted as superseding Git commit")
+	}
+}
+
+func TestCoordinationPollingSharesTransactionLock(t *testing.T) {
+	root := coordinationTestRoot(t)
+	coordination, err := NewCoordination(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	notified := make(chan struct{}, 1)
+	closeRun, err := coordination.RegisterRun(context.Background(), "project",
+		engine.SupersessionContext{Ref: "main", Commit: strings.Repeat("a", 40)},
+		workflow.AutoCancelPolicy{OnNewCommit: workflow.AutoCancelInterruptible},
+		func() { notified <- struct{}{} }, func(err error) { t.Error(err) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := closeRun(); err != nil {
+			t.Error(err)
+		}
+	}()
+	err = func() (err error) {
+		dir, err := openStateDir(root)
+		if err != nil {
+			return err
+		}
+		defer func() { err = errors.Join(err, dir.close()) }()
+		lock, err := transactionLock(context.Background(), dir, false)
+		if err != nil {
+			return err
+		}
+		defer func() { err = errors.Join(err, closeFile(lock, "test transaction lock")) }()
+		state, err := readCoordinatedRuns(dir)
+		if err != nil {
+			return err
+		}
+		state.Runs[0].Canceled = true
+		if err := writeCoordinatedRuns(dir, state); err != nil {
+			return err
+		}
+		shared, err := filelock.Shared(lock)
+		if err != nil || !shared {
+			return errors.Join(err, errors.New("failed to hold shared transaction lock"))
+		}
+		select {
+		case <-notified:
+			return nil
+		case <-time.After(time.Second):
+			return errors.New("supersession polling blocked on a shared transaction lock")
+		}
+	}()
+	if err != nil {
+		t.Fatal(err)
 	}
 }
 

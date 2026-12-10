@@ -2,6 +2,7 @@ package engine
 
 import (
 	"container/heap"
+	"context"
 	"sync"
 	"time"
 )
@@ -65,6 +66,81 @@ func (reservation *slotReservation) release() {
 		counter.mu.Unlock()
 		counter.coordinator.NotifyCapacity()
 	})
+}
+
+type runnerAdmission struct {
+	jobID   string
+	runner  string
+	slot    *slotReservation
+	release func(bool) error
+	lease   *ResourceLease
+	err     error
+}
+
+func (e *engine) admitJob(ctx context.Context, planned PlannedJob, identity JobIdentity, root *rootExecution, slots *slotCounter, initial *slotReservation, probed func()) runnerAdmission {
+	admission := runnerAdmission{jobID: identity.JobID}
+	defer probed()
+	defer func() {
+		if initial != nil {
+			initial.release()
+		}
+	}()
+	reserve := func() *slotReservation {
+		if initial != nil {
+			slot := initial
+			initial = nil
+			return slot
+		}
+		return slots.reserve()
+	}
+	if planned.job.Trigger == nil && planned.job.PipelineStatus == nil && planned.runner != "" {
+		reserveRunner := func() func() {
+			admission.slot = reserve()
+			if admission.slot == nil {
+				return nil
+			}
+			return admission.slot.release
+		}
+		admission.runner, admission.release, admission.err = e.acquireRunnerWithSlot(ctx, planned.candidates, identity, root, reserveRunner, probed)
+		if admission.err != nil {
+			admission.slot = nil
+		}
+		return admission
+	}
+
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if err := ctx.Err(); err != nil {
+			admission.err = err
+			return admission
+		}
+		slot := reserve()
+		if slot != nil {
+			if planned.job.Trigger != nil || planned.job.PipelineStatus != nil {
+				admission.slot = slot
+				return admission
+			}
+			select {
+			case root.slots <- struct{}{}:
+				admission.slot = slot
+				admission.release = func(bool) error {
+					<-root.slots
+					return nil
+				}
+				return admission
+			default:
+				slot.release()
+			}
+		}
+		probed()
+		select {
+		case <-ctx.Done():
+			admission.err = ctx.Err()
+			return admission
+		case <-ticker.C:
+		}
+	}
 }
 
 type systemClock struct{}

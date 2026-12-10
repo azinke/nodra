@@ -10,7 +10,7 @@ import (
 
 var errRunnerCleanup = errors.New("runner allocation cleanup failed")
 
-func (e *engine) executeExtended(ctx context.Context, planned PlannedJob, invocation JobInvocation, output JobOutput, producers []JobIdentity, options RunOptions, workflowName, workflowIdentity string, registry *redactions) (outcome attemptRun, children []RunResult) {
+func (e *engine) executeExtended(ctx context.Context, planned PlannedJob, invocation JobInvocation, output JobOutput, producers []JobIdentity, options RunOptions, workflowName, workflowIdentity, runnerName string, registry *redactions) (outcome attemptRun, children []RunResult) {
 	job := invocation.Job
 	if job.PipelineStatus != nil {
 		return e.executePipelineStatus(ctx, job), nil
@@ -112,31 +112,9 @@ func (e *engine) executeExtended(ctx context.Context, planned PlannedJob, invoca
 		return run, []RunResult{child}
 	}
 	var err error
-	runnerName := ""
 	backendName := planned.backend
-	if planned.runner != "" {
-		name, release, err := e.acquireRunner(ctx, planned.candidates, invocation.Identity, options.root)
-		if err != nil {
-			return attemptRun{err: fmt.Errorf("acquire runner %q: %w", planned.runner, err)}, nil
-		}
-		defer func() {
-			quarantine := outcome.backendInvoked && outcome.err != nil && !onlyCancellation(outcome.err)
-			releaseErr := release(quarantine)
-			if releaseErr != nil && (errors.Is(outcome.err, context.Canceled) || errors.Is(outcome.err, context.DeadlineExceeded)) {
-				outcome.warn("runner allocation cleanup: %v", releaseErr)
-			}
-			if releaseErr != nil {
-				outcome.err = errors.Join(outcome.err, errRunnerCleanup, releaseErr)
-			}
-		}()
-		runnerName = name
-		backendName = e.runners[name].profile.Backend
-	} else {
-		releaseRoot, err := options.root.acquire(ctx)
-		if err != nil {
-			return attemptRun{err: err}, nil
-		}
-		defer releaseRoot()
+	if runnerName != "" {
+		backendName = e.runners[runnerName].profile.Backend
 	}
 	attemptCtx := ctx
 	if job.Action.Timeout > 0 {

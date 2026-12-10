@@ -74,12 +74,25 @@ type runnerState struct {
 	waiting int
 }
 
-func (e *engine) acquireRunner(ctx context.Context, candidates []string, identity JobIdentity, root *rootExecution) (string, func(bool) error, error) {
+func (e *engine) acquireRunnerWithSlot(ctx context.Context, candidates []string, identity JobIdentity, root *rootExecution, reserve func() func(), probed func()) (string, func(bool) error, error) {
 	if e.runnerParent != nil {
-		return e.runnerParent.acquireRunner(ctx, candidates, identity, root)
+		return e.runnerParent.acquireRunnerWithSlot(ctx, candidates, identity, root, reserve, probed)
 	}
 	e.runnerMu.Lock()
 	try := func() (string, RunnerLease, bool, error) {
+		var releaseSlot func()
+		if reserve != nil {
+			releaseSlot = reserve()
+			if releaseSlot == nil {
+				return "", nil, true, nil
+			}
+		}
+		admitted := false
+		defer func() {
+			if !admitted && releaseSlot != nil {
+				releaseSlot()
+			}
+		}()
 		if root != nil {
 			select {
 			case root.slots <- struct{}{}:
@@ -106,6 +119,7 @@ func (e *engine) acquireRunner(ctx context.Context, candidates []string, identit
 						continue
 					}
 				}
+				admitted = true
 				return name, lease, false, nil
 			default:
 			}
@@ -154,18 +168,18 @@ func (e *engine) acquireRunner(ctx context.Context, candidates []string, identit
 			e.runnerMu.Unlock()
 		}
 	}()
-	var poll <-chan time.Time
-	if e.allocator != nil || root != nil {
-		ticker := time.NewTicker(100 * time.Millisecond)
-		defer ticker.Stop()
-		poll = ticker.C
-	}
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
 	for {
 		if err := ctx.Err(); err != nil {
 			e.runnerMu.Unlock()
 			return "", nil, err
 		}
 		name, lease, rootBusy, err := try()
+		if probed != nil {
+			probed()
+			probed = nil
+		}
 		if err != nil {
 			e.runnerMu.Unlock()
 			return "", nil, err
@@ -182,13 +196,11 @@ func (e *engine) acquireRunner(ctx context.Context, candidates []string, identit
 					break
 				}
 			}
-			if owner == nil {
-				e.runnerMu.Unlock()
-				return "", nil, errors.New("matching runner queues are full")
+			if owner != nil {
+				owner.waiting++
+				timer = time.NewTimer(owner.profile.QueueTimeout)
+				timeout = timer.C
 			}
-			owner.waiting++
-			timer = time.NewTimer(owner.profile.QueueTimeout)
-			timeout = timer.C
 		}
 		wake := e.runnerWake
 		e.runnerMu.Unlock()
@@ -198,7 +210,7 @@ func (e *engine) acquireRunner(ctx context.Context, candidates []string, identit
 		case <-timeout:
 			return "", nil, errors.New("runner queue wait timed out")
 		case <-wake:
-		case <-poll:
+		case <-ticker.C:
 		}
 		e.runnerMu.Lock()
 	}
@@ -357,13 +369,4 @@ type rootExecution struct {
 	mu       sync.Mutex
 	children int
 	runIDs   map[string]bool
-}
-
-func (root *rootExecution) acquire(ctx context.Context) (func(), error) {
-	select {
-	case root.slots <- struct{}{}:
-		return func() { <-root.slots }, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
 }

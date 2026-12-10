@@ -250,8 +250,10 @@ func TestRunnerFallbackDoesNotBypassBusyMatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer release(false)
-	result, err := runner.Run(context.Background(), planned.Plan, RunOptions{})
-	if err == nil || result.Outcome != OutcomeFailed || len(automatic.executions) != 0 {
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	result, err := runner.Run(ctx, planned.Plan, RunOptions{})
+	if err != nil || result.Outcome != OutcomeCanceled || len(automatic.executions) != 0 || len(result.Jobs[0].Attempts) != 0 {
 		t.Fatalf("busy match fell back: %#v %v", result, err)
 	}
 }
@@ -371,8 +373,11 @@ func TestRunnerBoundedQueueTimeoutAndCancellation(t *testing.T) {
 			time.Sleep(time.Millisecond)
 		}
 	}
-	if _, _, err := runner.acquireRunner(context.Background(), []string{"runner"}, JobIdentity{}, nil); err == nil {
-		t.Fatal("full bounded queue accepted work")
+	fullCtx, cancelFull := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	_, _, fullErr := runner.acquireRunner(fullCtx, []string{"runner"}, JobIdentity{}, nil)
+	cancelFull()
+	if !errors.Is(fullErr, context.DeadlineExceeded) {
+		t.Fatalf("job outside full queue did not stay pending: %v", fullErr)
 	}
 	cancel()
 	if err := <-canceled; !errors.Is(err, context.Canceled) {

@@ -361,13 +361,17 @@ workflow-file paths, not YAML display names. An empty list is unrestricted.
 An unmatched job is blocked unless `fallback_to_auto: true` is set in the
 trusted runner file; see the fallback policy above.
 
-`concurrency` is a positive per-runner attempt limit. `queue++_++limit` defaults
-to zero, so a busy runner fails immediately. Set a positive queue limit to wait;
+`concurrency` is a positive per-runner attempt limit. Jobs remain pending while
+matching runners or run capacity are busy; they do not consume execution slots
+or start their job timeout until admitted. `queue++_++limit` defaults to zero,
+which leaves runner waiting unbounded. With a positive limit, up to that many
+waiting jobs enter the runner queue; additional jobs remain pending outside it.
 `queue++_++timeout` defaults to 8 hours when a queue is enabled and can be set
-to another positive Go-duration. Queue limits are per engine,
-and waiting is not guaranteed FIFO across processes. A waiting job occupies a
-run concurrency slot but not a runner or root execution slot; it also holds any
-`resource++_++group` lock acquired before admission. `nod run --concurrency`
+to another positive Go-duration. A queued job fails if this timeout expires.
+Queue limits are per engine, and waiting is not guaranteed FIFO across processes.
+A waiting job holds any `resource++_++group` lock acquired before admission;
+the lock is acquired only when the run has execution capacity.
+`nod run --concurrency`
 also limits jobs in that run tree, defaulting to `GOMAXPROCS`, but does not
 limit the CPU used by their processes. Without a pool, runner concurrency is
 shared only among runs in the same engine.

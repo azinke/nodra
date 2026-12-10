@@ -19,6 +19,10 @@ type testRunnerAllocator struct {
 	releaseErr error
 }
 
+func (e *engine) acquireRunner(ctx context.Context, candidates []string, identity JobIdentity, root *rootExecution) (string, func(bool) error, error) {
+	return e.acquireRunnerWithSlot(ctx, candidates, identity, root, nil, nil)
+}
+
 func (allocator *testRunnerAllocator) TryAcquire(_ context.Context, runner string, _ JobIdentity) (RunnerLease, bool, error) {
 	allocator.mu.Lock()
 	defer allocator.mu.Unlock()
@@ -108,6 +112,170 @@ func TestRunnerAllocationWaitsForExternalRelease(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("external release was not observed")
+	}
+}
+
+func TestRunnerWaitStaysPendingAndDoesNotBlockOtherRunners(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	started := make(chan string, 3)
+	release := make(chan struct{})
+	backend := extensionBackend{execute: func(ctx context.Context, invocation JobInvocation, _ JobOutput) (JobResult, error) {
+		started <- invocation.Job.ID
+		if invocation.Job.ID == "a-running" {
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return JobResult{}, ctx.Err()
+			}
+		}
+		return JobResult{}, nil
+	}}
+	events := make(channelEventSink, 32)
+	runner := extensionEngine(t, backend, Options{
+		Events: events,
+		Runners: map[string]RunnerProfile{
+			"slow": {Backend: "fake", Tags: []string{"slow"}, Concurrency: 1},
+			"fast": {Backend: "fake", Tags: []string{"fast"}, Concurrency: 1},
+		},
+	})
+	graph := newWorkflow(t,
+		workflow.Job{ID: "a-running", Tags: []string{"slow"}, Action: workflow.Command{Path: "run"}},
+		workflow.Job{ID: "a-waiting", Tags: []string{"slow"}, ResourceGroup: "deploy", Action: workflow.Command{Path: "run", Timeout: 75 * time.Millisecond}},
+		workflow.Job{ID: "b-free", Tags: []string{"fast"}, Action: workflow.Command{Path: "run"}},
+	)
+	planned := plan(t, runner, graph)
+	done := make(chan RunResult, 1)
+	go func() {
+		result, err := runner.Run(ctx, planned, RunOptions{Concurrency: 2})
+		if err != nil {
+			t.Error(err)
+		}
+		done <- result
+	}()
+	seen := map[string]bool{}
+	for len(seen) < 2 {
+		select {
+		case id := <-started:
+			if id == "a-waiting" {
+				t.Fatal("job started before its runner was free")
+			}
+			seen[id] = true
+		case <-ctx.Done():
+			t.Fatal("available runner was blocked by waiting job")
+		}
+	}
+	select {
+	case id := <-started:
+		t.Fatalf("unexpected start while runner busy: %s", id)
+	case <-time.After(150 * time.Millisecond):
+	}
+	for len(events) > 0 {
+		event := <-events
+		if event.Type == EventJobStarted && event.JobID == "a-waiting" {
+			t.Fatal("waiting job was reported as running")
+		}
+	}
+	close(release)
+	select {
+	case result := <-done:
+		if result.Outcome != OutcomeSuccess {
+			t.Fatalf("runner wait consumed job timeout: %#v", result)
+		}
+	case <-ctx.Done():
+		t.Fatal("run did not complete after runner was released")
+	}
+}
+
+func TestCanceledRunnerWaitHasNoAttempt(t *testing.T) {
+	started := make(chan struct{})
+	backend := extensionBackend{execute: func(ctx context.Context, _ JobInvocation, _ JobOutput) (JobResult, error) {
+		close(started)
+		<-ctx.Done()
+		return JobResult{}, ctx.Err()
+	}}
+	runner := extensionEngine(t, backend, Options{
+		Runners: map[string]RunnerProfile{"runner": {Backend: "fake", RunUntagged: true, Concurrency: 1}},
+	})
+	graph := newWorkflow(t,
+		workflow.Job{ID: "a-running", Action: workflow.Command{Path: "run"}},
+		workflow.Job{ID: "b-waiting", ResourceGroup: "deploy", Action: workflow.Command{Path: "run"}},
+	)
+	planned := plan(t, runner, graph)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	coordinator := NewCoordinator()
+	done := make(chan RunResult, 1)
+	go func() {
+		result, _ := runner.Run(ctx, planned, RunOptions{
+			Concurrency: 2, Coordinator: coordinator, CoordinationScope: "project",
+		})
+		done <- result
+	}()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("first job did not start")
+	}
+	for {
+		coordinator.mu.Lock()
+		state := coordinator.resources["project\x00deploy"]
+		held := state != nil && state.held
+		coordinator.mu.Unlock()
+		if held {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("waiting job did not acquire its resource group")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	cancel()
+	select {
+	case result := <-done:
+		if result.Outcome != OutcomeCanceled || result.Jobs[1].Status != StatusCanceled || len(result.Jobs[1].Attempts) != 0 {
+			t.Fatalf("canceled waiting job: %#v", result)
+		}
+		coordinator.mu.Lock()
+		state := coordinator.resources["project\x00deploy"]
+		held := state != nil && state.held
+		coordinator.mu.Unlock()
+		if held {
+			t.Fatal("canceled waiting job retained its resource group")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("canceled admission did not finish")
+	}
+}
+
+func TestRunnerQueueTimeoutFailsWithoutStartingAttempt(t *testing.T) {
+	started := make(chan struct{})
+	backend := extensionBackend{execute: func(ctx context.Context, _ JobInvocation, _ JobOutput) (JobResult, error) {
+		close(started)
+		<-ctx.Done()
+		return JobResult{}, ctx.Err()
+	}}
+	runner := extensionEngine(t, backend, Options{
+		Runners: map[string]RunnerProfile{"runner": {
+			Backend: "fake", RunUntagged: true, Concurrency: 1, QueueLimit: 1, QueueTimeout: 75 * time.Millisecond,
+		}},
+	})
+	graph := newWorkflow(t,
+		workflow.Job{ID: "a-running", Action: workflow.Command{Path: "run"}},
+		workflow.Job{ID: "b-waiting", Action: workflow.Command{Path: "run"}},
+	)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	result, err := runner.Run(ctx, plan(t, runner, graph), RunOptions{Concurrency: 2})
+	if err == nil || !strings.Contains(err.Error(), "runner queue wait timed out") ||
+		result.Jobs[1].Status != StatusFailed || len(result.Jobs[1].Attempts) != 0 {
+		t.Fatalf("queued job timeout: %#v %v", result, err)
+	}
+	select {
+	case <-started:
+	default:
+		t.Fatal("first job did not start")
 	}
 }
 
