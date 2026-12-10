@@ -719,7 +719,8 @@ job:
 		t.Fatalf("load diagnostics: %#v", result.Diagnostics)
 	}
 	job, _ := result.Workflow.Job("job")
-	if strings.Join(job.Action.Args, " ") != "-e -c echo root" ||
+	if len(job.Action.Args) != 3 || job.Action.Args[0] != "-e" || job.Action.Args[1] != "-c" ||
+		!strings.HasSuffix(job.Action.Args[2], "echo root") ||
 		job.Action.Env["BASE"] != "yes" || job.Action.Env["ROOT"] != "yes" {
 		t.Fatalf("include merge result = %#v", job.Action)
 	}

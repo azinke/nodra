@@ -995,11 +995,20 @@ func (graph *runGraph) jobOutputWithTail(reporter *Reporter, job *graphJob, fina
 		if hasCurrent {
 			count--
 		}
-		for _, text := range tail.lines[len(tail.lines)-count:] {
-			lines = append(lines, "   "+text)
+		start := len(tail.lines) - count
+		for index, text := range tail.lines[start:] {
+			line := "   " + text
+			if start+index < len(tail.previewLines) && tail.previewLines[start+index] {
+				line = reporter.colorCommandPreview(line)
+			}
+			lines = append(lines, line)
 		}
 		if hasCurrent {
-			lines = append(lines, "   "+tail.currentLine())
+			line := "   " + tail.currentLine()
+			if tail.linePreview {
+				line = reporter.colorCommandPreview(line)
+			}
+			lines = append(lines, line)
 		}
 	}
 	if final && job.status == string(engine.StatusFailed) {

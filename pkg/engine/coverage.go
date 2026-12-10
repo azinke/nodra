@@ -109,5 +109,6 @@ func coverageOutput(pattern string, output JobOutput) (JobOutput, *coverageStrea
 		Stdout:      coverageWriter{collector: collector, writer: output.Stdout},
 		Stderr:      coverageWriter{collector: collector, stream: 1, writer: output.Stderr},
 		Diagnostics: output.Diagnostics,
+		Preview:     output.Preview,
 	}, collector
 }

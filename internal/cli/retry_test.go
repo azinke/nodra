@@ -35,7 +35,7 @@ func TestRetryUsesLatestMatchingRunAndSupportsExplicitSource(t *testing.T) {
 	run := func(args ...string) (int, engine.RunResult) {
 		t.Helper()
 		code, output, stderr := retryInvocation(t, dir, state, args...)
-		if stderr != "" {
+		if !onlyCommandPreviews(stderr) {
 			t.Fatalf("stderr for %v: %s", args, stderr)
 		}
 		doc := document(t, output, code)
@@ -101,14 +101,14 @@ func TestRetryRejectsChangedWorkflowAndMissingHistory(t *testing.T) {
 	if err := os.WriteFile(path, []byte(firstSource), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if code, output, stderr := retryInvocation(t, dir, state, "run", "--file", path, "--format", "json"); code != 1 || stderr != "" {
+	if code, output, stderr := retryInvocation(t, dir, state, "run", "--file", path, "--format", "json"); code != 1 || !onlyCommandPreviews(stderr) {
 		t.Fatalf("initial run: code=%d output=%s stderr=%s", code, output, stderr)
 	}
 	changedSource := fmt.Sprintf(`{"version":1,"jobs":[{"id":"publish","command":%s,"manual":true}]}`, testCommand(t, "output"))
 	if err := os.WriteFile(path, []byte(changedSource), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if code, output, stderr := retryInvocation(t, dir, state, "run", "--file", path, "--format", "json"); code != 1 || stderr != "" {
+	if code, output, stderr := retryInvocation(t, dir, state, "run", "--file", path, "--format", "json"); code != 1 || !onlyCommandPreviews(stderr) {
 		t.Fatalf("changed fresh run: code=%d output=%s stderr=%s", code, output, stderr)
 	}
 	if err := os.WriteFile(path, []byte(firstSource), 0600); err != nil {
@@ -128,7 +128,7 @@ func TestRetryRejectsChangedWorkspaceFiles(t *testing.T) {
 	if err := os.WriteFile(path, []byte(source), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if code, output, stderr := retryInvocation(t, dir, state, "run", "--file", path, "--format", "json"); code != 1 || stderr != "" {
+	if code, output, stderr := retryInvocation(t, dir, state, "run", "--file", path, "--format", "json"); code != 1 || !onlyCommandPreviews(stderr) {
 		t.Fatalf("initial run: code=%d output=%s stderr=%s", code, output, stderr)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "source.txt"), []byte("changed"), 0600); err != nil {
@@ -213,7 +213,7 @@ func TestRetryPreservesArtifactProvenanceAcrossRetries(t *testing.T) {
 	run := func(args ...string) engine.RunResult {
 		t.Helper()
 		code, output, stderr := retryInvocation(t, dir, state, args...)
-		if code != 1 || stderr != "" {
+		if code != 1 || !onlyCommandPreviews(stderr) {
 			t.Fatalf("run %v: code=%d output=%s stderr=%s", args, code, output, stderr)
 		}
 		doc := document(t, output, code)
@@ -265,12 +265,12 @@ func TestRetryWarnsAboutSharedWorkspaceOutputs(t *testing.T) {
 		t.Fatal(err)
 	}
 	args := []string{"run", "--file", path, "--isolation", "shared", "--concurrency", "1", "--format", "json"}
-	if code, output, stderr := retryInvocation(t, dir, state, args...); code != 1 || stderr != "" {
+	if code, output, stderr := retryInvocation(t, dir, state, args...); code != 1 || !onlyCommandPreviews(stderr) {
 		t.Fatalf("initial run: code=%d output=%s stderr=%s", code, output, stderr)
 	}
 	args = append(args, "--retry", "--approve", "publish")
 	code, output, stderr := retryInvocation(t, dir, state, args...)
-	if code != 0 || stderr != "" || !strings.Contains(output, "retry.shared_workspace") {
+	if code != 0 || !onlyCommandPreviews(stderr) || !strings.Contains(output, "retry.shared_workspace") {
 		t.Fatalf("shared workspace retry: code=%d output=%s stderr=%s", code, output, stderr)
 	}
 }
@@ -297,7 +297,7 @@ func TestFingerprintFailureDoesNotPreventOrdinaryRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	code, output, stderr := retryInvocation(t, dir, state, "run", "--file", path, "--format", "json")
-	if code != 0 || stderr != "" || !strings.Contains(output, "retry validation is unavailable") {
+	if code != 0 || !onlyCommandPreviews(stderr) || !strings.Contains(output, "retry validation is unavailable") {
 		t.Fatalf("ordinary run with unavailable retry validation: code=%d output=%s stderr=%s", code, output, stderr)
 	}
 }

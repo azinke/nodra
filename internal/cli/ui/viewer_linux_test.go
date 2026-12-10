@@ -194,7 +194,7 @@ func TestViewLogRestoresScreenOnRenderError(t *testing.T) {
 	}
 
 	output := &viewerTestOutput{file: slave, failRender: true}
-	err = ViewLog(context.Background(), slave, output, func(w io.Writer) error {
+	err = ViewLog(context.Background(), slave, output, false, func(w io.Writer) error {
 		_, err := io.WriteString(w, "log")
 		return err
 	})
@@ -215,7 +215,7 @@ func TestViewLogRestoresScreenOnCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	output := &viewerTestOutput{file: slave, onEnter: cancel}
-	err := ViewLog(ctx, slave, output, func(w io.Writer) error {
+	err := ViewLog(ctx, slave, output, false, func(w io.Writer) error {
 		_, err := io.WriteString(w, "\x1b[31msafe\x1b[0m")
 		return err
 	})

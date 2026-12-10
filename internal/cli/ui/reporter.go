@@ -107,7 +107,9 @@ type jobView struct {
 	identity      engine.JobIdentity
 	status        string
 	lines         []string
+	previewLines  []bool
 	current       []byte
+	linePreview   bool
 	failed        bool
 	active        bool
 	order         uint64
@@ -121,6 +123,7 @@ type streamWriter struct {
 	job         *jobView
 	filter      termsafe.Filter
 	lineStart   bool
+	preview     bool
 	viewerState *viewerStreamState
 }
 
@@ -186,6 +189,9 @@ func newReporter(options Options, setup func(io.Writer) (bool, func() error, err
 		if err != nil {
 			reporter.restoreTerminal()
 			return nil, errors.Join(err, reporter.err)
+		}
+		if reporter.viewer != nil {
+			reporter.viewer.color = reporter.color
 		}
 		go reporter.animate()
 	} else {
@@ -339,7 +345,8 @@ func (reporter *Reporter) Output(_ context.Context, identity engine.JobIdentity)
 	}
 	stdout := &streamWriter{reporter: reporter, job: job, lineStart: true, viewerState: &viewerStreamState{lineStart: true}}
 	stderr := &streamWriter{reporter: reporter, job: job, lineStart: true, viewerState: &viewerStreamState{lineStart: true}}
-	return engine.JobOutput{Stdout: stdout, Stderr: stderr}, nil
+	preview := &streamWriter{reporter: reporter, job: job, lineStart: true, preview: true, viewerState: &viewerStreamState{lineStart: true}}
+	return engine.JobOutput{Stdout: stdout, Stderr: stderr, Preview: preview}, nil
 }
 
 // Finish writes the command result exactly once.
@@ -1080,8 +1087,17 @@ func (reporter *Reporter) displayLines() []string {
 		if len(job.current) != 0 {
 			tail = append(tail, job.currentLine())
 		}
-		for _, line := range tail[max(0, len(tail)-jobTailLines):] {
-			lines = append(lines, "  "+line)
+		start := max(0, len(tail)-jobTailLines)
+		for index, line := range tail[start:] {
+			previewLine := start+index < len(job.previewLines) && job.previewLines[start+index]
+			if start+index == len(job.lines) {
+				previewLine = job.linePreview
+			}
+			line = "  " + line
+			if previewLine {
+				line = reporter.colorCommandPreview(line)
+			}
+			lines = append(lines, line)
 		}
 	}
 	return lines
@@ -1108,8 +1124,10 @@ func (reporter *Reporter) persistTail(job *jobView, exitCode int) {
 		return
 	}
 	lines := append([]string(nil), job.lines...)
+	previewLines := append([]bool(nil), job.previewLines...)
 	if len(job.current) > 0 {
 		lines = append(lines, job.currentLine())
+		previewLines = append(previewLines, job.linePreview)
 	}
 	if len(lines) > jobTailLines || job.truncated {
 		hint := "… output truncated; use --verbose for full output"
@@ -1117,8 +1135,12 @@ func (reporter *Reporter) persistTail(job *jobView, exitCode int) {
 			hint = "… earlier output saved in the log"
 		}
 		lines = append([]string{hint}, lines[max(0, len(lines)-jobTailLines):]...)
+		previewLines = append([]bool{false}, previewLines[max(0, len(previewLines)-jobTailLines):]...)
 	}
-	for _, line := range lines {
+	for index, line := range lines {
+		if index < len(previewLines) && previewLines[index] {
+			line = reporter.colorCommandPreview(line)
+		}
 		if err := writeFull(reporter.options.Stderr, []byte("  "+strings.ToValidUTF8(line, "�")+"\n")); err != nil {
 			reporter.recordError(err)
 			return
@@ -1264,10 +1286,18 @@ func (writer *streamWriter) Write(data []byte) (int, error) {
 					reporter.viewerJobStreams = make(map[string]*viewerStreamState)
 				}
 				reporter.viewerJobStreams[key] = previous
-				err = reporter.viewer.writeJob(key, []byte(full.String()))
+				if writer.preview {
+					err = reporter.viewer.writeJobPreview(key, []byte(full.String()))
+				} else {
+					err = reporter.viewer.writeJob(key, []byte(full.String()))
+				}
 			} else {
 				reporter.viewerStream = previous
-				_, err = reporter.viewer.Write([]byte(full.String()))
+				if writer.preview {
+					_, err = reporter.viewer.writePreview([]byte(full.String()))
+				} else {
+					_, err = reporter.viewer.Write([]byte(full.String()))
+				}
 			}
 			full.Reset()
 			return err
@@ -1374,6 +1404,12 @@ func (writer *streamWriter) writeSanitized(data []byte, retainTail bool) error {
 				reporter.stream = nil
 			}
 		}
+		if writer.preview && reporter.color && writer.lineStart {
+			chunk = append(chunk, "\x1b[36m"...)
+		}
+		if writer.preview && reporter.color && safe == '\n' {
+			chunk = append(chunk, "\x1b[0m"...)
+		}
 		writer.lineStart = safe == '\n'
 		if retainTail {
 			writer.consumeSafe(safe)
@@ -1411,6 +1447,9 @@ func (writer *streamWriter) consumeSafe(safe byte) {
 		return
 	}
 	writer.job.appendByte(safe)
+	if writer.preview {
+		writer.job.linePreview = true
+	}
 }
 
 func (writer *streamWriter) sanitize(value byte) (byte, bool) {
@@ -1450,11 +1489,21 @@ func (job *jobView) currentLine() string {
 
 func (job *jobView) appendLine() {
 	job.lines = append(job.lines, job.currentLine())
+	job.previewLines = append(job.previewLines, job.linePreview)
 	if len(job.lines) > maxWindowLines {
 		job.lines = job.lines[len(job.lines)-maxWindowLines:]
+		job.previewLines = job.previewLines[len(job.previewLines)-maxWindowLines:]
 	}
 	job.current = job.current[:0]
 	job.lineTruncated = false
+	job.linePreview = false
+}
+
+func (reporter *Reporter) colorCommandPreview(line string) string {
+	if !reporter.color {
+		return line
+	}
+	return "\x1b[36m" + line + "\x1b[0m"
 }
 
 func writeFull(writer io.Writer, data []byte) error {

@@ -81,6 +81,51 @@ func TestTextSeverityMarkers(t *testing.T) {
 	}
 }
 
+func TestCommandPreviewColor(t *testing.T) {
+	tests := []struct {
+		name    string
+		noColor bool
+	}{
+		{name: "terminal"},
+		{name: "no color", noColor: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var stderr bytes.Buffer
+			reporter, err := newReporter(Options{
+				Stderr: &stderr, Terminal: true, Verbose: true, NoColor: test.noColor,
+			}, func(io.Writer) (bool, func() error, error) {
+				return true, nil, nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			output, err := reporter.Output(context.Background(), engine.JobIdentity{JobID: "build", Attempt: 1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := io.WriteString(output.Preview, "$ echo first\n$ echo second\n"); err != nil {
+				t.Fatal(err)
+			}
+			if err := reporter.Finish(Outcome{Version: 1, Command: "run"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := reporter.Close(); err != nil {
+				t.Fatal(err)
+			}
+			got := stderr.String()
+			for _, line := range []string{"$ echo first", "$ echo second"} {
+				if !strings.Contains(got, line) {
+					t.Fatalf("stderr = %q, missing preview %q", got, line)
+				}
+			}
+			if strings.Contains(got, "\x1b[36m") == test.noColor {
+				t.Fatalf("stderr color state does not match noColor=%t: %q", test.noColor, got)
+			}
+		})
+	}
+}
+
 func TestJSONOutputIsOneDocumentAndKeepsJobBytesOffStdout(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	reporter, err := New(Options{Stdout: &stdout, Stderr: &stderr, Format: "json", Terminal: true})

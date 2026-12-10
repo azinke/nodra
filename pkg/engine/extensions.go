@@ -1,9 +1,14 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -349,19 +354,264 @@ func (e *engine) checkJob(ctx context.Context, backend Backend, job workflow.Job
 type stepsBackend struct{ Backend }
 
 func (backend stepsBackend) Execute(ctx context.Context, invocation JobInvocation, output JobOutput) (JobResult, error) {
-	for _, command := range commands(invocation.Job) {
+	for index, command := range commands(invocation.Job) {
 		if err := ctx.Err(); err != nil {
 			return JobResult{}, err
 		}
 		step := invocation
 		step.Job = workflow.CloneJob(invocation.Job)
 		step.Job.Action, step.Job.Steps = command, nil
-		result, err := backend.Backend.Execute(ctx, step, output)
+		stepOutput := output
+		var runtimePreview *runtimePreviewWriter
+		if command.PreviewAtRuntime {
+			preview := output.Preview
+			if preview == nil {
+				preview = output.Stderr
+			}
+			if preview == nil {
+				preview = io.Discard
+			}
+			stdout := output.Stdout
+			if stdout == nil {
+				stdout = io.Discard
+			}
+			runtimePreview = &runtimePreviewWriter{
+				stdout: stdout, preview: preview,
+				lines:  strings.Split(command.Preview, "\n"),
+				starts: command.PreviewLineStarts, ends: command.PreviewLineEnds,
+				current: -1,
+			}
+			stepOutput.Stdout = runtimePreview
+		} else {
+			writer := output.Preview
+			if writer == nil {
+				writer = output.Stderr
+			}
+			if writer == nil {
+				writer = io.Discard
+			}
+			for _, line := range strings.Split(commandPreview(command), "\n") {
+				if _, err := fmt.Fprintf(writer, "$ %s\n", line); err != nil {
+					err = fmt.Errorf("write command preview: %w", err)
+					if index == 0 {
+						err = errors.Join(ErrExecutionNotStarted, err)
+					}
+					return JobResult{}, err
+				}
+			}
+		}
+		result, err := backend.Backend.Execute(ctx, step, stepOutput)
+		if runtimePreview != nil {
+			if closeErr := runtimePreview.Close(); closeErr != nil {
+				err = errors.Join(err, fmt.Errorf("close runtime command previews: %w", closeErr))
+			}
+		}
 		if err != nil || result.ExitCode != 0 || result.FailureKind != "" {
 			return result, err
 		}
 	}
 	return JobResult{}, nil
+}
+
+const runtimePreviewMarker = "\x1eNODRA_TRACE\x1e"
+const maxRuntimePreviewLine = 1024
+
+var runtimePreviewMarkerBytes = []byte(runtimePreviewMarker)
+
+type runtimePreviewWriter struct {
+	mu      sync.Mutex
+	stdout  io.Writer
+	preview io.Writer
+	lines   []string
+	starts  []int
+	ends    []int
+	// current is the script entry whose preview was shown last. A preview is
+	// shown on every change, so commands revisited after a multi-line user eval
+	// (whose $LINENO overlaps later entries) still get their own preview.
+	current        int
+	pending        []byte
+	inPreview      bool
+	stdoutLineOpen bool
+}
+
+func (writer *runtimePreviewWriter) Write(data []byte) (int, error) {
+	writer.mu.Lock()
+	defer writer.mu.Unlock()
+	var output []byte
+	flush := func() error {
+		if len(output) == 0 {
+			return nil
+		}
+		err := writer.writeStdout(output)
+		output = output[:0]
+		return err
+	}
+	for _, value := range data {
+		if writer.inPreview {
+			if value == '\n' {
+				if err := flush(); err != nil {
+					return 0, err
+				}
+				if err := writer.routePreview(writer.pending); err != nil {
+					return 0, err
+				}
+				writer.pending = writer.pending[:0]
+				writer.inPreview = false
+				continue
+			}
+			writer.pending = append(writer.pending, value)
+			if len(writer.pending) > maxRuntimePreviewLine {
+				output = append(output, runtimePreviewMarker...)
+				output = append(output, writer.pending...)
+				writer.pending = writer.pending[:0]
+				writer.inPreview = false
+			}
+			continue
+		}
+		if len(writer.pending) > 0 {
+			writer.pending = append(writer.pending, value)
+			if bytes.HasPrefix(runtimePreviewMarkerBytes, writer.pending) {
+				if len(writer.pending) == len(runtimePreviewMarker) {
+					if err := flush(); err != nil {
+						return 0, err
+					}
+					writer.pending = writer.pending[:0]
+					writer.inPreview = true
+				}
+				continue
+			}
+			output = append(output, writer.pending...)
+			writer.pending = writer.pending[:0]
+			continue
+		}
+		if value == runtimePreviewMarkerBytes[0] {
+			writer.pending = append(writer.pending, value)
+			continue
+		}
+		output = append(output, value)
+	}
+	if err := flush(); err != nil {
+		return 0, err
+	}
+	return len(data), nil
+}
+
+func (writer *runtimePreviewWriter) routePreview(line []byte) error {
+	if len(line) > 0 && line[0] == 'i' {
+		index, err := strconv.Atoi(string(line[1:]))
+		if err == nil {
+			return writer.emitPreview(index)
+		}
+	}
+	lineNumber, err := strconv.Atoi(string(line))
+	if err == nil {
+		index := sort.Search(len(writer.starts), func(index int) bool {
+			return writer.starts[index] > lineNumber
+		}) - 1
+		if index >= 0 && index < len(writer.ends) && lineNumber <= writer.ends[index] {
+			return writer.emitPreview(index)
+		}
+	}
+	// Internal trace markers never belong in job output, even when unmapped.
+	return nil
+}
+
+func (writer *runtimePreviewWriter) emitPreview(index int) error {
+	if index < 0 || index >= len(writer.lines) || index == writer.current {
+		return nil
+	}
+	if writer.stdoutLineOpen {
+		if err := writeAll(writer.preview, []byte{'\n'}); err != nil {
+			return err
+		}
+	}
+	writer.current = index
+	if _, err := fmt.Fprintf(writer.preview, "$ %s\n", writer.lines[index]); err != nil {
+		return fmt.Errorf("write runtime command preview: %w", err)
+	}
+	return nil
+}
+
+func (writer *runtimePreviewWriter) writeStdout(data []byte) error {
+	if err := writeAll(writer.stdout, data); err != nil {
+		return err
+	}
+	if len(data) > 0 {
+		writer.stdoutLineOpen = data[len(data)-1] != '\n'
+	}
+	return nil
+}
+
+func (writer *runtimePreviewWriter) Close() error {
+	writer.mu.Lock()
+	defer writer.mu.Unlock()
+	if writer.inPreview {
+		err := writer.routePreview(writer.pending)
+		writer.pending = nil
+		writer.inPreview = false
+		return err
+	}
+	if len(writer.pending) == 0 {
+		return nil
+	}
+	err := writer.writeStdout(writer.pending)
+	writer.pending = nil
+	return err
+}
+
+func writeAll(destination io.Writer, data []byte) error {
+	for len(data) > 0 {
+		written, err := destination.Write(data)
+		if written > 0 {
+			data = data[written:]
+		}
+		if err != nil {
+			return err
+		}
+		if written == 0 {
+			return io.ErrShortWrite
+		}
+	}
+	return nil
+}
+
+func commandPreview(command workflow.Command) string {
+	preview := command.Preview
+	if preview != "" {
+		return preview
+	}
+	parts := make([]string, 0, len(command.Args)+1)
+	for _, part := range append([]string{command.Path}, command.Args...) {
+		first, _, multiline := strings.Cut(part, "\n")
+		if first == "" || strings.ContainsAny(first, " \t\r'\"\\$`;&|<>()*?![]{}") {
+			first = strconv.Quote(first)
+		}
+		parts = append(parts, first)
+		if multiline {
+			parts = append(parts, "# collapsed multi-line command")
+			break
+		}
+	}
+	preview = strings.Join(parts, " ")
+	preview, _, multiline := strings.Cut(strings.TrimSpace(preview), "\n")
+	preview = strings.TrimSpace(preview)
+	const collapsed = " # collapsed multi-line command"
+	if strings.HasSuffix(preview, collapsed) {
+		preview = strings.TrimSuffix(preview, collapsed)
+		multiline = true
+	}
+	count := 0
+	for index := range preview {
+		if count == 256 {
+			preview = preview[:index] + "..."
+			break
+		}
+		count++
+	}
+	if multiline {
+		preview += collapsed
+	}
+	return preview
 }
 
 type rootExecution struct {

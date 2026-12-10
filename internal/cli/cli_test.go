@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -44,6 +45,15 @@ func testSource(t *testing.T, mode string) string {
 	return fmt.Sprintf(`{"version":1,"jobs":[{"id":"x","command":%s}]}`, testCommand(t, mode))
 }
 
+func onlyCommandPreviews(output string) bool {
+	for _, line := range strings.Split(strings.TrimSuffix(output, "\n"), "\n") {
+		if line != "" && !strings.HasPrefix(line, "$ ") {
+			return false
+		}
+	}
+	return true
+}
+
 func TestGitLabFrontendValidationUsesSharedWorkflowAPI(t *testing.T) {
 	dir := t.TempDir()
 	config := `stages: [build, test]
@@ -52,7 +62,10 @@ variables:
 build:
   stage: build
   script:
-    - echo "$MODE"
+    - printf 'first-%s\n' "$MODE"
+    - printf 'second-%s\n' "$MODE"
+    - printf 'stderr-%s\n' "$MODE" >&2
+    - printf 'third-%s\n' "$MODE"
 test:
   stage: test
   needs: [build]
@@ -95,6 +108,77 @@ test:
 	})
 	if code != 0 || !strings.Contains(stderr.String(), "verified") || !strings.Contains(stderr.String(), "cleanup-success") {
 		t.Fatalf("GitLab run code=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stderr.String(), `$ printf 'first-%s\n' "$MODE"`) ||
+		!strings.Contains(stderr.String(), "first-test") ||
+		!strings.Contains(stderr.String(), `$ printf 'second-%s\n' "$MODE"`) ||
+		!strings.Contains(stderr.String(), "second-test") ||
+		!strings.Contains(stderr.String(), "$ printf 'stderr-%s\\n' \"$MODE\" >&2") ||
+		!strings.Contains(stderr.String(), "stderr-test") ||
+		!strings.Contains(stderr.String(), "$ printf 'third-%s\\n' \"$MODE\"") ||
+		!strings.Contains(stderr.String(), `$ [[ -n "${BASH_VERSION:-}" ]] && echo verified`) {
+		t.Fatalf("command previews missing from live output: %s", stderr.String())
+	}
+	var response struct {
+		Data engine.RunResult `json:"data"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &response); err != nil || len(response.Data.Jobs) != 2 || len(response.Data.Jobs[0].Attempts) == 0 {
+		t.Fatalf("run response = %s, error = %v", stdout.String(), err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	code = Execute(context.Background(), []string{
+		"log", "show", response.Data.Jobs[0].Attempts[0].ID, "--storage-root", filepath.Join(dir, "state"),
+	}, Options{Dir: dir, UserConfig: filepath.Join(dir, "user.yaml"), Stdout: &stdout, Stderr: &stderr,
+		LookupEnv: func(string) (string, bool) { return "", false }})
+	wantInterleaved := "$ printf 'first-%s\\n' \"$MODE\"\nfirst-test\n" +
+		"$ printf 'second-%s\\n' \"$MODE\"\nsecond-test\n" +
+		"$ printf 'stderr-%s\\n' \"$MODE\" >&2\nstderr-test\n" +
+		"$ printf 'third-%s\\n' \"$MODE\"\nthird-test\n"
+	if code != 0 || !strings.Contains(stdout.String(), wantInterleaved) ||
+		strings.Contains(stdout.String(), "NODRA_TRACE") {
+		t.Fatalf("saved log code=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	}
+}
+
+func TestJSONJobCommandPreviewAppearsInSavedLog(t *testing.T) {
+	shell, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("sh is unavailable")
+	}
+	dir := t.TempDir()
+	data, err := json.Marshal(map[string]any{
+		"version": 1,
+		"jobs": []any{map[string]any{"id": "job", "command": map[string]any{
+			"path": shell, "args": []string{"-c", "printf 'json-output\\n'"},
+		}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "nod.workflow.json"), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	options := Options{Dir: dir, UserConfig: filepath.Join(dir, "user.yaml"), Stdout: &stdout, Stderr: &stderr,
+		LookupEnv: func(string) (string, bool) { return "", false }}
+	state := filepath.Join(dir, "state")
+	code := Execute(context.Background(), []string{"run", "--frontend", "json", "--file", "nod.workflow.json",
+		"--storage-root", state, "--format", "json"}, options)
+	if code != 0 || !strings.Contains(stderr.String(), "$ "+shell+" -c ") || !strings.Contains(stderr.String(), "json-output") {
+		t.Fatalf("run code=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	}
+	var response struct {
+		Data engine.RunResult `json:"data"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &response); err != nil || len(response.Data.Jobs) != 1 || len(response.Data.Jobs[0].Attempts) == 0 {
+		t.Fatalf("run response=%s error=%v", stdout.String(), err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	code = Execute(context.Background(), []string{"log", "show", response.Data.Jobs[0].Attempts[0].ID, "--storage-root", state}, options)
+	if code != 0 || !strings.Contains(stdout.String(), "$ "+shell+" -c ") || !strings.Contains(stdout.String(), "json-output\n") {
+		t.Fatalf("saved log code=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
 	}
 }
 
@@ -472,7 +556,9 @@ func TestVerboseRunKeepsJobOutputAndJobSummary(t *testing.T) {
 	}
 	code, out, stderr := invocation(t, testSource(t, "output"), "run", "--verbose", "--format", "json")
 	document(t, out, code)
-	if code != 0 || stderr != "tool-output\ntool-error\n" && stderr != "tool-error\ntool-output\n" {
+	lines := strings.SplitN(stderr, "\n", 2)
+	if code != 0 || len(lines) != 2 || !strings.HasPrefix(lines[0], "$ ") ||
+		lines[1] != "tool-output\ntool-error\n" && lines[1] != "tool-error\ntool-output\n" {
 		t.Fatalf("verbose changed JSON streams: code=%d stdout=%q stderr=%q", code, out, stderr)
 	}
 }

@@ -66,7 +66,7 @@ publish:
 		args := []string{"run", "--frontend", "gitlab", "--file", ".gitlab-ci.yml", "--no-git-context", "--format", "json"}
 		args = append(args, extra...)
 		code, output, stderr := retryInvocation(t, dir, state, args...)
-		if stderr != "" {
+		if !onlyCommandPreviews(stderr) {
 			t.Fatalf("stderr=%s", stderr)
 		}
 		var result engine.RunResult

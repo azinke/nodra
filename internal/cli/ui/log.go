@@ -17,6 +17,75 @@ type LogContent struct {
 	Copy   func(io.Writer) error
 }
 
+type commandPreviewColorWriter struct {
+	output    io.Writer
+	prefix    [2]byte
+	prefixLen int
+	lineStart bool
+	colored   bool
+	err       error
+}
+
+func (writer *commandPreviewColorWriter) Write(data []byte) (int, error) {
+	if writer.err != nil {
+		return 0, writer.err
+	}
+	output := make([]byte, 0, len(data)+16)
+	for _, value := range data {
+		if writer.lineStart {
+			if value == '\n' {
+				output = append(output, writer.prefix[:writer.prefixLen]...)
+				output = append(output, value)
+				writer.prefixLen = 0
+				continue
+			}
+			writer.prefix[writer.prefixLen] = value
+			writer.prefixLen++
+			if writer.prefixLen < len(writer.prefix) {
+				continue
+			}
+			if writer.prefix == [2]byte{'$', ' '} {
+				output = append(output, "\x1b[36m"...)
+				writer.colored = true
+			}
+			output = append(output, writer.prefix[:]...)
+			writer.prefixLen = 0
+			writer.lineStart = false
+			continue
+		}
+		if value == '\n' {
+			if writer.colored {
+				output = append(output, "\x1b[0m"...)
+				writer.colored = false
+			}
+			writer.lineStart = true
+		}
+		output = append(output, value)
+	}
+	if err := writeFull(writer.output, output); err != nil {
+		writer.err = err
+		return 0, err
+	}
+	return len(data), nil
+}
+
+func (writer *commandPreviewColorWriter) Close() error {
+	if writer.err != nil {
+		return writer.err
+	}
+	var output []byte
+	if writer.prefixLen > 0 {
+		output = append(output, writer.prefix[:writer.prefixLen]...)
+		writer.prefixLen = 0
+	}
+	if writer.colored {
+		output = append(output, "\x1b[0m"...)
+		writer.colored = false
+	}
+	writer.err = writeFull(writer.output, output)
+	return writer.err
+}
+
 type jsonLogWriter struct {
 	output  io.Writer
 	prefix  []byte
@@ -95,7 +164,16 @@ func (writer *jsonLogWriter) finish(sourceErr error) error {
 
 func (reporter *Reporter) writeLog(outcome Outcome, log LogContent) error {
 	if reporter.format == "text" {
-		err := log.Copy(termsafe.NewWriter(reporter.options.Stdout))
+		var colorWriter *commandPreviewColorWriter
+		output := reporter.options.Stdout
+		if reporter.color {
+			colorWriter = &commandPreviewColorWriter{output: output, lineStart: true}
+			output = colorWriter
+		}
+		err := log.Copy(termsafe.NewWriter(output))
+		if colorWriter != nil {
+			err = errors.Join(err, colorWriter.Close())
+		}
 		if err != nil {
 			reporter.recordError(err)
 			return errors.Join(err, reporter.writeSeverity(workflow.SeverityError, "error: "+err.Error()+"\n"))

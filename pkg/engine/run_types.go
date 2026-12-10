@@ -29,6 +29,9 @@ func (identity JobIdentity) AttemptID() string {
 type JobOutput struct {
 	Stdout io.Writer
 	Stderr io.Writer
+	// Preview receives command previews, redacted and excluded from coverage.
+	// Nil defaults to Stderr when the engine prepares output writers.
+	Preview io.Writer
 	// Diagnostics is retained and redacted like stderr, but does not feed
 	// command-output interpretation such as coverage extraction. Nil defaults
 	// to Stderr when the engine prepares output writers.
@@ -254,14 +257,18 @@ type runOutput struct {
 	stdout      *trackingWriter
 	stderr      *trackingWriter
 	diagnostics *trackingWriter
+	preview     *trackingWriter
 }
 
 func (output runOutput) Error() error {
-	var diagnosticErr error
+	var diagnosticErr, previewErr error
 	if output.diagnostics != nil && output.diagnostics != output.stderr {
 		diagnosticErr = output.diagnostics.Error()
 	}
-	return errors.Join(output.stdout.Error(), output.stderr.Error(), diagnosticErr)
+	if output.preview != nil && output.preview != output.stderr {
+		previewErr = output.preview.Error()
+	}
+	return errors.Join(output.stdout.Error(), output.stderr.Error(), diagnosticErr, previewErr)
 }
 
 type trackingWriter struct {
@@ -319,5 +326,9 @@ func outputWriters(output JobOutput, onError func(error)) (JobOutput, runOutput)
 	if output.Diagnostics != nil {
 		tracked.diagnostics = &trackingWriter{writer: output.Diagnostics, onError: onError}
 	}
-	return JobOutput{Stdout: tracked.stdout, Stderr: tracked.stderr, Diagnostics: tracked.diagnostics}, tracked
+	tracked.preview = tracked.stderr
+	if output.Preview != nil {
+		tracked.preview = &trackingWriter{writer: output.Preview, onError: onError}
+	}
+	return JobOutput{Stdout: tracked.stdout, Stderr: tracked.stderr, Diagnostics: tracked.diagnostics, Preview: tracked.preview}, tracked
 }

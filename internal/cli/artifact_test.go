@@ -32,7 +32,7 @@ func runArtifactJob(t *testing.T, dir string, publish bool) engine.RunResult {
 		t.Fatal(err)
 	}
 	code, stdout, stderr := logInvocation(t, dir, "run", "--format", "json")
-	if code != 0 || stderr != "" {
+	if code != 0 || !onlyCommandPreviews(stderr) {
 		t.Fatalf("run: %d %q %q", code, stdout, stderr)
 	}
 	var result struct {
@@ -258,7 +258,7 @@ func TestArtifactExtractChildPipelineAttempt(t *testing.T) {
 		t.Fatal(err)
 	}
 	code, stdout, stderr := logInvocation(t, dir, "run", "--format", "json")
-	if code != 0 || stderr != "" {
+	if code != 0 || !onlyCommandPreviews(stderr) {
 		t.Fatalf("run child: %d %q %q", code, stdout, stderr)
 	}
 	var result struct {

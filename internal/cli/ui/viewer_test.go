@@ -33,6 +33,109 @@ func testLogViewer(t *testing.T) *logViewer {
 	return v
 }
 
+func TestLogViewerColorsPreviewLines(t *testing.T) {
+	tests := []struct {
+		name         string
+		writePreview func(*logViewer, []byte) error
+		writeOutput  func(*logViewer, []byte) error
+		view         func(*logViewer)
+	}{
+		{
+			name: "full output",
+			writePreview: func(viewer *logViewer, data []byte) error {
+				_, err := viewer.writePreview(data)
+				return err
+			},
+			writeOutput: func(viewer *logViewer, data []byte) error {
+				_, err := viewer.Write(data)
+				return err
+			},
+		},
+		{
+			name: "selected job",
+			writePreview: func(viewer *logViewer, data []byte) error {
+				return viewer.writeJobPreview("build", data)
+			},
+			writeOutput: func(viewer *logViewer, data []byte) error {
+				return viewer.writeJob("build", data)
+			},
+			view: func(viewer *logViewer) {
+				viewer.jobSource = func() (string, string) { return "build", "build" }
+			},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			viewer := testLogViewer(t)
+			viewer.color = true
+			if test.view != nil {
+				test.view(viewer)
+			}
+			if err := test.writePreview(viewer, []byte("[build · attempt 1] $ echo first\n")); err != nil {
+				t.Fatal(err)
+			}
+			if err := test.writeOutput(viewer, []byte("[build · attempt 1] ordinary output\n")); err != nil {
+				t.Fatal(err)
+			}
+			lines, err := viewer.Lines(120, 12)
+			if err != nil {
+				t.Fatal(err)
+			}
+			text := strings.Join(lines, "\n")
+			if !strings.Contains(text, "\x1b[36m[build · attempt 1] $ echo first\x1b[0m") ||
+				strings.Contains(text, "\x1b[36m[build · attempt 1] ordinary output") {
+				t.Fatalf("viewer lines = %q", text)
+			}
+		})
+	}
+}
+
+func TestSavedLogPreviewSplitterMarksCommandLines(t *testing.T) {
+	viewer := testLogViewer(t)
+	viewer.color = true
+	splitter := &savedPreviewSplitter{viewer: viewer, lineStart: true}
+	for _, chunk := range []string{"$", " echo first\nfirst\n", "\n$x\n$ ", "echo second\nsecond $ no\n"} {
+		if _, err := io.WriteString(splitter, chunk); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := splitter.close(); err != nil {
+		t.Fatal(err)
+	}
+	lines, err := viewer.Lines(120, 12)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"\x1b[36m$ echo first\x1b[0m", "first", "", "$x", "\x1b[36m$ echo second\x1b[0m", "second $ no"}
+	if got := lines[1:]; strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("viewer lines = %q, want %q", got, want)
+	}
+}
+
+func TestReporterColorsPreviewsInFullOutputViewer(t *testing.T) {
+	viewer := testLogViewer(t)
+	viewer.color = true
+	reporter := &Reporter{
+		tty: true, color: true, viewer: viewer, format: "text",
+		options: Options{Stderr: io.Discard, WindowLines: 12},
+		jobs:    make(map[string]*jobView),
+	}
+	output, err := reporter.Output(context.Background(), engine.JobIdentity{JobID: "build", Attempt: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(output.Preview, "$ echo first\n"); err != nil {
+		t.Fatal(err)
+	}
+	lines, err := viewer.Lines(120, 12)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if text := strings.Join(lines, "\n"); !strings.Contains(text, "\x1b[36m[build · attempt 1] $ echo first\x1b[0m") {
+		t.Fatalf("viewer lines = %q", text)
+	}
+}
+
 func TestGroupedViewerShowsOnlySelectedJob(t *testing.T) {
 	v := testLogViewer(t)
 	reporter := &Reporter{

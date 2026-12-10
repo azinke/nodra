@@ -1,6 +1,7 @@
 package gitlab
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"os/exec"
@@ -109,6 +110,286 @@ func TestLowerCommandExposesJobStatusToAfterScript(t *testing.T) {
 			t.Errorf("script %q: CI_JOB_STATUS = %q, %v; want %q", script, got, err, want)
 		}
 	}
+}
+
+func TestLowerCommandPreservesScriptExecution(t *testing.T) {
+	command, err := lowerCommand(map[string]any{
+		"before_script": []any{`value=shared`},
+		"script": []any{
+			"printf '%s\\n' \"$value\"\nprintf '%s\\n' \"second\"",
+			`printf '%s\n' 'quoted $value'`,
+			"false",
+			"echo must-not-run",
+		},
+		"after_script": []any{`printf 'cleanup %s\n' "$CI_JOB_STATUS"`},
+	}, nil, "sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	output, err := runLoweredCommand(command.Path, command.Args...)
+	if err == nil {
+		t.Fatal("expected the main script to fail")
+	}
+	want := "shared\nsecond\nquoted $value\ncleanup failed\n"
+	if string(output) != want {
+		t.Fatalf("output = %q, want %q", output, want)
+	}
+	if command.Preview != "value=shared\nprintf '%s\\n' \"$value\" # collapsed multi-line command\nprintf '%s\\n' 'quoted $value'\nfalse\necho must-not-run # collapsed multi-line command" {
+		t.Fatalf("preview = %q", command.Preview)
+	}
+}
+
+func TestScriptPreviewBoundsAndIgnoresTrailingNewlines(t *testing.T) {
+	command := strings.Repeat("é", maxScriptPreviewRunes+1)
+	if got := scriptPreview([]string{"echo single\n"}, false); got != "echo single" {
+		t.Fatalf("single-line preview = %q", got)
+	}
+	if got, want := scriptPreview([]string{command + "\necho second", "echo final"}, false),
+		strings.Repeat("é", maxScriptPreviewRunes)+"... # collapsed multi-line command\necho final"; got != want {
+		t.Fatalf("long preview = %q, want %q", got, want)
+	}
+}
+
+func TestScriptPreviewShowsEachArrayEntry(t *testing.T) {
+	got := scriptPreview([]string{"echo first", "echo second"}, false)
+	if want := "echo first\necho second"; got != want {
+		t.Fatalf("script preview = %q, want %q", got, want)
+	}
+}
+
+func TestLowerCommandPreservesPreviousExitStatus(t *testing.T) {
+	command, err := lowerCommand(map[string]any{
+		"script": []any{"set +e", "sh -c 'exit 42'", `printf 'status=%s\n' "$?"`},
+	}, nil, "sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	output, err := runLoweredCommand(command.Path, command.Args...)
+	if err != nil || string(output) != "status=42\n" {
+		t.Fatalf("exit status changed: output=%q error=%v", output, err)
+	}
+}
+
+func TestLowerCommandPreservesShellStateAndSplitSyntax(t *testing.T) {
+	shell, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash is unavailable")
+	}
+	for _, test := range []struct {
+		name     string
+		commands []any
+		want     string
+	}{
+		{"errexit", []any{"! true", "echo reached"}, "reached\n"},
+		{"pipeline status", []any{"false | true", `printf '%s\n' "${PIPESTATUS[*]}"`}, "1 0\n"},
+		{"split heredoc", []any{"cat <<EOF", "hello", "EOF"}, "hello\n"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			command, err := lowerCommand(map[string]any{"script": test.commands}, nil, shell)
+			if err != nil {
+				t.Fatal(err)
+			}
+			output, err := runLoweredCommand(command.Path, command.Args...)
+			if err != nil || string(output) != test.want {
+				t.Fatalf("output=%q error=%v, want %q", output, err, test.want)
+			}
+		})
+	}
+}
+
+func TestLowerCommandDoesNotInflateScriptArguments(t *testing.T) {
+	commands := make([]any, 5000)
+	for i := range commands {
+		commands[i] = ":"
+	}
+	command, err := lowerCommand(map[string]any{"script": commands}, nil, "sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if output, err := runLoweredCommand(command.Path, command.Args...); err != nil {
+		t.Fatalf("large script failed: %v: %s", err, output)
+	}
+}
+
+func TestLowerCommandInterleavesBashScriptPreviews(t *testing.T) {
+	command, err := lowerCommand(map[string]any{
+		"script": []any{"printf 'first output\\n'", "printf 'second output\\n'"},
+	}, nil, "bash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	output, err := exec.Command(command.Path, command.Args...).CombinedOutput()
+	if err != nil {
+		t.Fatalf("script failed: %v: %s", err, output)
+	}
+	want := "\x1eNODRA_TRACE\x1e1\nfirst output\n\x1eNODRA_TRACE\x1e2\nsecond output\n"
+	if string(output) != want {
+		t.Fatalf("script output = %q, want %q", output, want)
+	}
+	// Backends such as OCI wrap the body, which shifts $LINENO.
+	body := command.Args[len(command.Args)-1]
+	wrapped := "set -e\n\n: | eval '" + strings.ReplaceAll(body, "'", `'"'"'`) + "'\n"
+	output, err = exec.Command(command.Path, "-c", wrapped).CombinedOutput()
+	if err != nil {
+		t.Fatalf("wrapped script failed: %v: %s", err, output)
+	}
+	if string(output) != want {
+		t.Fatalf("wrapped script output = %q, want %q", output, want)
+	}
+}
+
+func TestLowerCommandInterleavesBashSubshellAndStderrOutput(t *testing.T) {
+	command, err := lowerCommand(map[string]any{
+		"script": []any{"(printf 'subshell output\\n')", "printf 'stderr output\\n' >&2"},
+	}, nil, "bash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	process := exec.Command(command.Path, command.Args...)
+	process.Stdout, process.Stderr = &stdout, &stderr
+	if err := process.Run(); err != nil {
+		t.Fatalf("script failed: %v: stdout=%q stderr=%q", err, stdout.String(), stderr.String())
+	}
+	wantStdout := "\x1eNODRA_TRACE\x1e1\nsubshell output\n\x1eNODRA_TRACE\x1e2\nstderr output\n"
+	wantStderr := ""
+	if stdout.String() != wantStdout || stderr.String() != wantStderr {
+		t.Fatalf("stdout=%q, stderr=%q; want stdout=%q, stderr=%q",
+			stdout.String(), stderr.String(), wantStdout, wantStderr)
+	}
+	body := command.Args[len(command.Args)-1]
+	wrapped := "set -e\n\n: | eval '" + strings.ReplaceAll(body, "'", `'"'"'`) + "'\n"
+	output, err := exec.Command(command.Path, "-c", wrapped).CombinedOutput()
+	if err != nil {
+		t.Fatalf("wrapped script failed: %v: %s", err, output)
+	}
+	if string(output) != wantStdout {
+		t.Fatalf("wrapped script output = %q, want %q", output, wantStdout)
+	}
+}
+
+func TestLowerCommandDoesNotTraceInsideBashFunctionBodies(t *testing.T) {
+	command, err := lowerCommand(map[string]any{
+		"script": []any{"f() {\n  printf 'from function\\n'\n}", "f", "printf 'after\\n'"},
+	}, nil, "bash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	output, err := exec.Command(command.Path, command.Args...).CombinedOutput()
+	if err != nil {
+		t.Fatalf("script failed: %v: %s", err, output)
+	}
+	want := "\x1eNODRA_TRACE\x1e4\nfrom function\n\x1eNODRA_TRACE\x1e5\nafter\n"
+	if string(output) != want {
+		t.Fatalf("script output = %q, want %q", output, want)
+	}
+}
+
+func TestLowerCommandKeepsBashPreviewsOutOfCapturedOutput(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		script string
+	}{
+		{"command substitution", `value=$(printf payload)`},
+		{"combined streams", `value=$(printf payload 2>&1)`},
+		{"nested substitution", `value=$(printf '%s' "$(printf payload)")`},
+		{"pipeline", `value=$(printf payload | cat)`},
+		{"process substitution", `read -r value < <(printf 'payload\n')`},
+		{"redirected group", `{ printf payload; } > "$OUT"; value=$(cat "$OUT")`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			command, err := lowerCommand(map[string]any{
+				"script": []any{test.script, `[ "$value" = payload ]`, `printf '<%s>\n' "$value"`},
+			}, nil, "bash")
+			if err != nil {
+				t.Fatal(err)
+			}
+			body := command.Args[len(command.Args)-1]
+			for _, wrapped := range []bool{false, true} {
+				t.Run(fmt.Sprint("wrapped=", wrapped), func(t *testing.T) {
+					args := command.Args
+					if wrapped {
+						args = []string{"-c", "set -e\n\n: | eval " + shellQuote(body) + "\n"}
+					}
+					process := exec.Command(command.Path, args...)
+					out := t.TempDir() + "/output"
+					process.Env = append(os.Environ(), "OUT="+out)
+					output, err := process.CombinedOutput()
+					if err != nil {
+						t.Fatalf("script failed: %v: %q", err, output)
+					}
+					if got := string(stripRuntimePreviewMarkers(output)); got != "<payload>\n" {
+						t.Fatalf("script output = %q, want captured payload only", got)
+					}
+					for _, marker := range []string{"\x1eNODRA_TRACE\x1e1\n", "\x1eNODRA_TRACE\x1e2\n", "\x1eNODRA_TRACE\x1e3\n"} {
+						if !bytes.Contains(output, []byte(marker)) {
+							t.Fatalf("missing preview marker %q in %q", marker, output)
+						}
+					}
+					if test.name == "redirected group" {
+						data, err := os.ReadFile(out)
+						if err != nil || string(data) != "payload" {
+							t.Fatalf("redirected output = %q, %v, want payload", data, err)
+						}
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestLowerCommandFallsBackForBashWithoutDescriptorAllocation(t *testing.T) {
+	command, err := lowerCommand(map[string]any{
+		"script": []any{`value=$(printf payload)`, `printf '<%s>\n' "$value"`},
+	}, nil, "bash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := command.Args[len(command.Args)-1]
+	for _, version := range []string{"3.2.57(1)-release", "4.0.44(1)-release"} {
+		t.Run(version, func(t *testing.T) {
+			output, err := exec.Command(command.Path, "-e", "-c", "BASH_VERSION="+shellQuote(version)+"; "+body).CombinedOutput()
+			want := "\x1eNODRA_TRACE\x1ei0\n\x1eNODRA_TRACE\x1ei1\n<payload>\n"
+			if err != nil || string(output) != want {
+				t.Fatalf("fallback output = %q, %v; want %q", output, err, want)
+			}
+		})
+	}
+}
+
+func TestLowerCommandPreservesExistingBashDescriptors(t *testing.T) {
+	command, err := lowerCommand(map[string]any{
+		"script": []any{`printf payload >&10`, `value=$(cat "$OUT")`, `[ "$value" = payload ]`},
+	}, nil, "bash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := command.Args[len(command.Args)-1]
+	process := exec.Command(command.Path, "-e", "-c", `exec 10>"$OUT"; set -u; shopt -s varredir_close 2>/dev/null || :; `+body)
+	out := t.TempDir() + "/output"
+	process.Env = append(os.Environ(), "OUT="+out)
+	output, err := process.CombinedOutput()
+	if err != nil || len(stripRuntimePreviewMarkers(output)) != 0 {
+		t.Fatalf("script failed or descriptors were clobbered: %v: %q", err, output)
+	}
+	if !bytes.Contains(output, []byte("\x1eNODRA_TRACE\x1e3\n")) {
+		t.Fatalf("preview descriptor did not remain open: %q", output)
+	}
+}
+
+func runLoweredCommand(path string, args ...string) ([]byte, error) {
+	output, err := exec.Command(path, args...).CombinedOutput()
+	return stripRuntimePreviewMarkers(output), err
+}
+
+func stripRuntimePreviewMarkers(output []byte) []byte {
+	var clean bytes.Buffer
+	for _, line := range strings.SplitAfter(string(output), "\n") {
+		if !strings.HasPrefix(line, "\x1eNODRA_TRACE\x1e") {
+			_, _ = clean.WriteString(line)
+		}
+	}
+	return clean.Bytes()
 }
 
 func TestImageNameBoundsVariableExpansion(t *testing.T) {

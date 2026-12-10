@@ -73,14 +73,21 @@ type Dependency struct {
 }
 
 type Command struct {
-	Path            string            `json:"path"`
-	Args            []string          `json:"args,omitempty"`
-	Dir             string            `json:"dir,omitempty"`
-	Env             map[string]string `json:"env,omitempty"`
-	Timeout         time.Duration     `json:"timeout_ns,omitempty"`
-	Image           string            `json:"image,omitempty"`
-	ImageEntrypoint []string          `json:"image_entrypoint,omitempty"`
-	ImageOptions    *ImageOptions     `json:"image_options,omitempty"`
+	Path string   `json:"path"`
+	Args []string `json:"args,omitempty"`
+	// Preview describes a generated command without changing its execution.
+	Preview string `json:"preview,omitempty"`
+	// PreviewAtRuntime routes runtime markers emitted by the command through Preview.
+	PreviewAtRuntime bool `json:"preview_at_runtime,omitempty"`
+	// PreviewLineStarts and PreviewLineEnds map Bash line markers to preview entries.
+	PreviewLineStarts []int             `json:"preview_line_starts,omitempty"`
+	PreviewLineEnds   []int             `json:"preview_line_ends,omitempty"`
+	Dir               string            `json:"dir,omitempty"`
+	Env               map[string]string `json:"env,omitempty"`
+	Timeout           time.Duration     `json:"timeout_ns,omitempty"`
+	Image             string            `json:"image,omitempty"`
+	ImageEntrypoint   []string          `json:"image_entrypoint,omitempty"`
+	ImageOptions      *ImageOptions     `json:"image_options,omitempty"`
 	// UseImageShell discovers the shell inside the container for ShellStdin
 	// scripts. Path remains the executable for host execution.
 	UseImageShell bool `json:"use_image_shell,omitempty"`
@@ -188,8 +195,11 @@ func (spec CacheSpec) Pushes() bool { return spec.Policy != CachePull }
 func BindWorkspace(command Command, root string) Command {
 	bind := func(value string) string { return strings.ReplaceAll(value, WorkspacePlaceholder, root) }
 	command.Path = bind(command.Path)
+	command.Preview = bind(command.Preview)
 	command.Dir = bind(command.Dir)
 	command.Args = append([]string(nil), command.Args...)
+	command.PreviewLineStarts = append([]int(nil), command.PreviewLineStarts...)
+	command.PreviewLineEnds = append([]int(nil), command.PreviewLineEnds...)
 	for index, arg := range command.Args {
 		command.Args[index] = bind(arg)
 	}

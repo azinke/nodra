@@ -379,7 +379,13 @@ func hooksValue(value any, env map[string]string, shell string) (*workflow.Hooks
 	if err != nil || len(commands) == 0 {
 		return nil, errors.New("hooks:pre_get_sources_script requires a non-empty script")
 	}
-	command := scriptCommand(workflow.Command{}, shell, []string{"-e", "-c", strings.Join(commands, "\n")}, env)
+	previews := scriptPreviewLines(commands, false)
+	body, lineStarts, lineEnds := scriptWithPreviews(commands, previews)
+	command := scriptCommand(workflow.Command{}, shell, []string{"-e", "-c", body}, env)
+	command.Preview = strings.Join(previews, "\n")
+	command.PreviewAtRuntime = true
+	command.PreviewLineStarts = lineStarts
+	command.PreviewLineEnds = lineEnds
 	return &workflow.Hooks{PreGetSources: []workflow.Command{command}}, nil
 }
 

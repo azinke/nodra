@@ -204,6 +204,13 @@ job:
 	command := exec.CommandContext(context.Background(), job.Action.Path, job.Action.Args...)
 	command.Env = []string{"PATH=" + os.Getenv("PATH"), "MESSAGE=" + job.Action.Env["MESSAGE"]}
 	output, err := command.CombinedOutput()
+	var clean strings.Builder
+	for _, line := range strings.SplitAfter(string(output), "\n") {
+		if !strings.HasPrefix(line, "\x1eNODRA_TRACE\x1e") {
+			clean.WriteString(line)
+		}
+	}
+	output = []byte(clean.String())
 	if err != nil {
 		t.Fatalf("job failed: %v: %s", err, output)
 	}
@@ -251,7 +258,7 @@ job:
 		t.Fatal("job script missing")
 	}
 	want := "echo ONE\necho TWO\necho THREE\necho FOUR\necho FIVE"
-	if got := job.Action.Args[len(job.Action.Args)-1]; got != want {
+	if got := job.Action.Args[len(job.Action.Args)-1]; !strings.HasSuffix(got, want) {
 		t.Fatalf("referenced script = %q, want %q", got, want)
 	}
 }

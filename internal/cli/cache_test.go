@@ -25,7 +25,7 @@ func TestCacheExtractRestoresKeyAndRejectsConflicts(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "nod.workflow.json"), []byte(source), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if code, stdout, stderr := logInvocation(t, dir, "run", "--format", "json"); code != 0 || stderr != "" {
+	if code, stdout, stderr := logInvocation(t, dir, "run", "--format", "json"); code != 0 || !onlyCommandPreviews(stderr) {
 		t.Fatalf("run: %d %q %q", code, stdout, stderr)
 	}
 	code, stdout, stderr := logInvocation(t, dir, "cache", "extract", "deps", "--output", "extracted", "--format", "json")

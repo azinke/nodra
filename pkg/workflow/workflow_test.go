@@ -8,11 +8,16 @@ import (
 func TestNewDefensivelyCopiesJobs(t *testing.T) {
 	args := []string{"-c", "echo hello"}
 	entrypoint := []string{WorkspacePlaceholder + "/entrypoint", "-c"}
+	previewStarts := []int{1, 3}
+	previewEnds := []int{2, 3}
 	env := map[string]string{"MODE": "original"}
 	dependencies := []Dependency{{JobID: "build", Condition: OnSuccess}}
 	group := &Group{Name: "Build", Order: 2}
 	jobs := []Job{
-		{ID: "build", Action: Command{Path: "sh", Args: args, Env: env, ImageEntrypoint: entrypoint}, Group: group},
+		{ID: "build", Action: Command{
+			Path: "sh", Args: args, Env: env, ImageEntrypoint: entrypoint,
+			PreviewAtRuntime: true, PreviewLineStarts: previewStarts, PreviewLineEnds: previewEnds,
+		}, Group: group},
 		{ID: "test", Action: Command{Path: "go"}, Dependencies: dependencies},
 	}
 
@@ -22,6 +27,8 @@ func TestNewDefensivelyCopiesJobs(t *testing.T) {
 	}
 	args[1] = "changed"
 	entrypoint[0] = "changed"
+	previewStarts[0] = 99
+	previewEnds[0] = 99
 	env["MODE"] = "changed"
 	dependencies[0].JobID = "changed"
 	jobs[0].Action.Path = "changed"
@@ -33,6 +40,8 @@ func TestNewDefensivelyCopiesJobs(t *testing.T) {
 	}
 	returned.Action.Args[0] = "changed"
 	returned.Action.ImageEntrypoint[1] = "changed"
+	returned.Action.PreviewLineStarts[0] = 98
+	returned.Action.PreviewLineEnds[0] = 98
 	returned.Action.Env["MODE"] = "returned"
 	returned.Group.Name = "returned"
 	returnedDependencies, ok := workflow.Job("test")
@@ -45,6 +54,7 @@ func TestNewDefensivelyCopiesJobs(t *testing.T) {
 	testJob, _ := workflow.Job("test")
 	if original.Action.Path != "sh" || original.Action.Args[1] != "echo hello" || original.Action.Env["MODE"] != "original" ||
 		original.Action.ImageEntrypoint[0] != WorkspacePlaceholder+"/entrypoint" || original.Action.ImageEntrypoint[1] != "-c" ||
+		!original.Action.PreviewAtRuntime || original.Action.PreviewLineStarts[0] != 1 || original.Action.PreviewLineEnds[0] != 2 ||
 		original.Group == nil || *original.Group != (Group{Name: "Build", Order: 2}) {
 		t.Fatalf("workflow retained caller-owned command data: %#v", original.Action)
 	}

@@ -188,6 +188,12 @@ containers). In isolated mode, command directories must stay inside the workspac
 backend names and labels job and service containers and per-attempt service networks with their
 run ID. It removes the containers and network after each attempt, and only then gives
 foreign-owned files back to the owner of the mount, which also holds for rootless runtimes.
+Each container removal has its own one-minute deadline, independent of job cancellation.
+Podman's PID-stop timeout is retried within that deadline; other removal errors fail
+immediately. Containers are removed sequentially, so attempts with multiple services
+can take more than one minute to clean up. Network removal and ownership restoration
+then share a separate 30-second deadline. Explicit workspace pruning uses the same
+per-container deadlines, also bounded by its caller's cancellation.
 When container removal cannot be confirmed it wraps `engine.ErrWorkspaceBusy`, and the
 engine leaves that workspace unreleased. Runs that may use containers record so in their lease
 file; `nod workspace prune` removes their containers and networks before their directory and keeps

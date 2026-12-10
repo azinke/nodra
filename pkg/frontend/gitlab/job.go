@@ -14,6 +14,7 @@ import (
 const (
 	maxNestedScriptDepth    = 10
 	maxNestedScriptItems    = 100_000
+	maxScriptPreviewRunes   = 256
 	maxTimeoutLength        = 256
 	maxTimeoutComponents    = 32
 	gitLabHumanTimeoutLimit = 30 * 24 * time.Hour
@@ -40,7 +41,8 @@ func lowerCommandWithRelease(job map[string]any, environment map[string]string, 
 		return workflow.Command{}, atKeyword("after_script", err)
 	}
 	main := append(before, script...)
-	body := strings.Join(main, "\n")
+	previews := scriptPreviewLines(main, len(after) > 0 || release != "")
+	body, lineStarts, lineEnds := scriptWithPreviews(main, previews)
 	var args []string
 	if len(after) == 0 && release == "" {
 		args = []string{"-e", "-c", body}
@@ -63,7 +65,61 @@ func lowerCommandWithRelease(job map[string]any, environment map[string]string, 
 	if err != nil {
 		return workflow.Command{}, atKeyword("image", err)
 	}
-	return scriptCommand(command, shell, args, environment), nil
+	command = scriptCommand(command, shell, args, environment)
+	command.Preview = strings.Join(previews, "\n")
+	command.PreviewAtRuntime = true
+	command.PreviewLineStarts = lineStarts
+	command.PreviewLineEnds = lineEnds
+	return command, nil
+}
+
+func scriptPreview(commands []string, more bool) string {
+	return strings.Join(scriptPreviewLines(commands, more), "\n")
+}
+
+func scriptPreviewLines(commands []string, more bool) []string {
+	previews := make([]string, 0, len(commands))
+	for _, command := range commands {
+		preview, _, multiline := strings.Cut(strings.TrimSpace(command), "\n")
+		preview = strings.TrimSpace(preview)
+		count := 0
+		for index := range preview {
+			if count == maxScriptPreviewRunes {
+				preview = preview[:index] + "..."
+				break
+			}
+			count++
+		}
+		if multiline {
+			preview += " # collapsed multi-line command"
+		}
+		previews = append(previews, preview)
+	}
+	if len(previews) == 0 {
+		return []string{"(empty script)"}
+	}
+	if more && !strings.HasSuffix(previews[len(previews)-1], " # collapsed multi-line command") {
+		previews[len(previews)-1] += " # collapsed multi-line command"
+	}
+	return previews
+}
+
+func scriptWithPreviews(commands, previews []string) (string, []int, []int) {
+	lineStarts := make([]int, len(commands))
+	lineEnds := make([]int, len(commands))
+	line := 1
+	for index, command := range commands {
+		lineStarts[index] = line
+		lineEnds[index] = line + strings.Count(command, "\n")
+		line = lineEnds[index] + 1
+	}
+	fallback := fmt.Sprintf(`__NODRA_PREVIEW_INDEX=0; while [ "$__NODRA_PREVIEW_INDEX" -lt %d ]; do printf '\036NODRA_TRACE\036i%%s\n' "$__NODRA_PREVIEW_INDEX" >&1; __NODRA_PREVIEW_INDEX=$((__NODRA_PREVIEW_INDEX + 1)); done`, len(previews))
+	// Backends may wrap the body (for example in eval), which offsets $LINENO;
+	// report lines relative to the body's first line.
+	// Bash 4.1+ can allocate a descriptor without clobbering script-owned FDs.
+	// Keep markers out of command substitutions, pipelines, and redirected files.
+	prefix := `case "${BASH_VERSION:-}" in ''|[123].*|4.0.*) ` + fallback + `; exec 2>&1 ;; *) exec 2>&1; exec {__NODRA_PREVIEW_FD}>&1; __NODRA_PREVIEW_BASE=$LINENO; __NODRA_PREVIEW_TRACE() { if [ -z "${FUNCNAME[1]:-}" ]; then printf '\036NODRA_TRACE\036%s\n' "$(($1 - __NODRA_PREVIEW_BASE + 1))" >&"$__NODRA_PREVIEW_FD"; fi; }; set -T; trap '__NODRA_PREVIEW_TRACE "$LINENO"' DEBUG ;; esac; `
+	return prefix + strings.Join(commands, "\n"), lineStarts, lineEnds
 }
 
 func scriptCommand(command workflow.Command, shell string, args []string, environment map[string]string) workflow.Command {

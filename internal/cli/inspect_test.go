@@ -171,7 +171,7 @@ image-info:
 	checkGraph(stdout)
 
 	code, stdout, stderr = invoke("run", "--frontend", "gitlab", "--file", path, "--offline", "--format", "json")
-	if code != 0 || stderr != "" {
+	if code != 0 || !onlyCommandPreviews(stderr) {
 		t.Fatalf("run: %d %q %q", code, stdout, stderr)
 	}
 	var result struct {
@@ -294,7 +294,7 @@ func TestInspectListsPublishedArtifacts(t *testing.T) {
 		t.Fatal(err)
 	}
 	code, stdout, stderr := logInvocation(t, dir, "run", "--format", "json")
-	if code != 0 || stderr != "" {
+	if code != 0 || !onlyCommandPreviews(stderr) {
 		t.Fatalf("run: %d %q %q", code, stdout, stderr)
 	}
 	var run struct {

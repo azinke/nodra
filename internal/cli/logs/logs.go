@@ -226,10 +226,18 @@ func (recorder *Recorder) Output(ctx context.Context, identity engine.JobIdentit
 	if diagnostics == nil {
 		diagnostics = io.Discard
 	}
+	preview := output.Preview
+	if preview == nil {
+		preview = output.Stderr
+	}
+	if preview == nil {
+		preview = io.Discard
+	}
 	return engine.JobOutput{
 		Stdout:      &stream{attempt: job, output: output.Stdout, persist: termsafe.NewWriter(writer)},
 		Stderr:      &stream{attempt: job, output: output.Stderr, persist: termsafe.NewWriter(writer)},
 		Diagnostics: &stream{attempt: job, output: diagnostics, persist: termsafe.NewWriter(writer)},
+		Preview:     &stream{attempt: job, output: preview, persist: termsafe.NewWriter(writer)},
 	}, nil
 }
 

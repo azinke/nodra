@@ -131,14 +131,14 @@ func TestEnvironmentTimerReusesVerifiedDeployment(t *testing.T) {
 	if err := os.WriteFile(path, []byte(config), 0600); err != nil {
 		t.Fatal(err)
 	}
-	user := []byte(fmt.Sprintf(`version: 1
+	user := fmt.Appendf(nil, `version: 1
 commands:
   env:
     reap:
       runners: %q
     stop:
       shell-on-failure: true
-`, filepath.Join(dir, "missing-runners.yaml")))
+`, filepath.Join(dir, "missing-runners.yaml"))
 	if err := os.WriteFile(filepath.Join(dir, "user.yaml"), user, 0600); err != nil {
 		t.Fatal(err)
 	}

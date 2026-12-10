@@ -82,7 +82,7 @@ func TestSecretsRequireGrantsAndResolveOnlyOnAttempts(t *testing.T) {
 	runner, err := New(Options{
 		Backends: map[string]Backend{"fake": backend}, Secrets: provider,
 		Output: func(context.Context, JobIdentity) (JobOutput, error) {
-			return JobOutput{Stdout: &stdout, Stderr: &stderr}, nil
+			return JobOutput{Stdout: &stdout, Stderr: &stderr, Preview: io.Discard}, nil
 		},
 	})
 	if err != nil {

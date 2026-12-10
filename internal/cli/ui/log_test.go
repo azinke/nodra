@@ -58,6 +58,30 @@ func TestLogReplayStreamsSanitizedTextAndJSON(t *testing.T) {
 	}
 }
 
+func TestLogReplayColorsCommandPreviewLines(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	reporter, err := newReporter(Options{Stdout: &stdout, Stderr: &stderr, Terminal: true}, func(io.Writer) (bool, func() error, error) {
+		return true, nil, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	log := LogContent{Copy: func(output io.Writer) error {
+		_, err := io.WriteString(output, "$ echo first\nordinary output\n$ echo second")
+		return err
+	}}
+	if err := reporter.Finish(Outcome{Version: 1, Command: "nod log show", Data: log}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reporter.Close(); err != nil {
+		t.Fatal(err)
+	}
+	want := "\x1b[36m$ echo first\x1b[0m\nordinary output\n\x1b[36m$ echo second\x1b[0m"
+	if got := stdout.String(); got != want {
+		t.Fatalf("replayed text = %q, want %q", got, want)
+	}
+}
+
 func TestLogReplayFailuresDoNotBecomeSuccessfulDocuments(t *testing.T) {
 	failure := errors.New("corrupt blob")
 	var stdout bytes.Buffer

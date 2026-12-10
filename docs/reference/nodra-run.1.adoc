@@ -179,6 +179,25 @@ dimensions and falls back to streaming on a single-row terminal.
 Output streamed during this fallback remains available in the F2 viewer.
 Complete, secret-redacted and terminal-sanitized logs are persisted for every
 attempt, including empty logs, failures, retries, and cancellation.
+Each job command is shown before execution with a `$` prefix. GitLab scripts
+run in one shell invocation, but each script-array entry is shown on its own
+`$` line. Multi-line entries show their first line and a collapsed-command
+marker. Under Bash 4.1 or later, including subshells, previews appear immediately before
+the first executed command in each entry, interleaved with its output; entries
+skipped by shell control flow are not shown. Within a multi-line `eval` string,
+a later entry's preview can appear early or twice, because Bash reports those
+lines as later script lines. Older Bash versions and other shells show all entry
+previews before the script runs. Runtime markers use a separate output descriptor
+so they do not enter command substitutions, pipelines, or redirected files.
+Child processes inherit this descriptor. A deliberately detached descendant can
+therefore keep job output open even after redirecting its stdout and stderr;
+normal descendants remain subject to backend process or container cleanup.
+Preview lines are colored on supported terminals, including in
+`nod log show`. Scripted steps
+and pre-source hooks each have their own preview. Long previews are truncated.
+GitLab script stdout and stderr are combined so previews remain ordered before
+either stream's output. Avoid putting literal secrets in commands, since
+previews are logged.
 Redirecting either output stream disables animation and ANSI output;
 nonterminal job output streams directly with backpressure rather than growing
 an in-memory log. Use `2++>++tools.log` to capture full tool output in a

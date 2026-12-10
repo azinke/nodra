@@ -905,6 +905,105 @@ func TestCoverageRedactionChunkBoundariesAndLastAttempt(t *testing.T) {
 	}
 }
 
+func TestCommandPreviewIsRedactedAndExcludedFromCoverage(t *testing.T) {
+	var stdout, diagnostics bytes.Buffer
+	backend := extensionBackend{execute: func(_ context.Context, _ JobInvocation, out JobOutput) (JobResult, error) {
+		_, err := io.WriteString(out.Stdout, "coverage 75%\n")
+		return JobResult{}, err
+	}}
+	runner := extensionEngine(t, backend, Options{
+		Secrets: &testSecrets{},
+		Output: func(context.Context, JobIdentity) (JobOutput, error) {
+			return JobOutput{Stdout: &stdout, Preview: &diagnostics}, nil
+		},
+	})
+	graph := newWorkflow(t, workflow.Job{
+		ID: "job", Action: workflow.Command{Path: "run", Preview: "coverage 99% credential-1\necho second"},
+		Coverage: `coverage [0-9]+%`, Secrets: map[string]string{"binding": "TOKEN"},
+	})
+	planned, err := runner.Plan(context.Background(), PlanRequest{
+		Workflow: graph, Backend: "fake",
+		SecretGrants: []SecretGrant{{JobID: "job", Binding: "binding", Ref: secret.Ref{Scope: "default", Name: "token"}}},
+	})
+	if err != nil || planned.Plan == nil {
+		t.Fatalf("plan = %#v, error = %v", planned, err)
+	}
+	result, err := runner.Run(context.Background(), planned.Plan, RunOptions{})
+	if err != nil || result.Jobs[0].Coverage == nil || *result.Jobs[0].Coverage != 75 ||
+		diagnostics.String() != "$ coverage 99% [REDACTED]\n$ echo second\n" {
+		t.Fatalf("coverage=%#v diagnostics=%q error=%v", result.Jobs[0].Coverage, diagnostics.String(), err)
+	}
+}
+
+func TestCommandPreviewFailureStopsExecution(t *testing.T) {
+	writeErr := errors.New("preview write failed")
+	executed := false
+	backend := stepsBackend{extensionBackend{execute: func(context.Context, JobInvocation, JobOutput) (JobResult, error) {
+		executed = true
+		return JobResult{}, nil
+	}}}
+	_, err := backend.Execute(context.Background(), JobInvocation{Job: workflow.Job{
+		Action: workflow.Command{Path: "run"},
+	}}, JobOutput{Preview: failingWriter{err: writeErr}})
+	if !errors.Is(err, writeErr) || !errors.Is(err, ErrExecutionNotStarted) || executed {
+		t.Fatalf("error=%v executed=%t", err, executed)
+	}
+}
+
+func TestRuntimeCommandPreviewsAreInterleavedWithOutput(t *testing.T) {
+	var stdout, previews bytes.Buffer
+	backend := stepsBackend{extensionBackend{execute: func(_ context.Context, _ JobInvocation, output JobOutput) (JobResult, error) {
+		for _, chunk := range []string{
+			"prefix", runtimePreviewMarker[:5], runtimePreviewMarker[5:] + "1",
+			"\nfirst output\n", runtimePreviewMarker + "99\n", runtimePreviewMarker + "i1\nsecond output\n",
+		} {
+			if _, err := io.WriteString(output.Stdout, chunk); err != nil {
+				return JobResult{}, err
+			}
+		}
+		return JobResult{}, nil
+	}}}
+	_, err := backend.Execute(context.Background(), JobInvocation{Job: workflow.Job{
+		Action: workflow.Command{
+			Path: "run", Preview: "echo first\necho second", PreviewAtRuntime: true,
+			PreviewLineStarts: []int{1, 2}, PreviewLineEnds: []int{1, 2},
+		},
+	}}, JobOutput{Stdout: &stdout, Preview: &previews})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stdout.String() != "prefixfirst output\nsecond output\n" ||
+		previews.String() != "\n$ echo first\n$ echo second\n" {
+		t.Fatalf("stdout=%q previews=%q", stdout.String(), previews.String())
+	}
+}
+
+func TestRuntimeCommandPreviewsRepeatWhenEntryIsRevisited(t *testing.T) {
+	var combined bytes.Buffer
+	backend := stepsBackend{extensionBackend{execute: func(_ context.Context, _ JobInvocation, output JobOutput) (JobResult, error) {
+		// A multi-line user eval on line 2 reports $LINENO 3 before line 3 runs.
+		for _, line := range []string{"1", "2", "3", "2", "3", "3"} {
+			if _, err := io.WriteString(output.Stdout, runtimePreviewMarker+line+"\nout "+line+"\n"); err != nil {
+				return JobResult{}, err
+			}
+		}
+		return JobResult{}, nil
+	}}}
+	_, err := backend.Execute(context.Background(), JobInvocation{Job: workflow.Job{
+		Action: workflow.Command{
+			Path: "run", Preview: "a\nb\nc", PreviewAtRuntime: true,
+			PreviewLineStarts: []int{1, 2, 3}, PreviewLineEnds: []int{1, 2, 3},
+		},
+	}}, JobOutput{Stdout: &combined, Preview: &combined})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "$ a\nout 1\n$ b\nout 2\n$ c\nout 3\n$ b\nout 2\n$ c\nout 3\nout 3\n"
+	if combined.String() != want {
+		t.Fatalf("output = %q, want %q", combined.String(), want)
+	}
+}
+
 func TestCoverageOversizedLineIsBoundedAndReported(t *testing.T) {
 	out, collector := coverageOutput(`coverage [0-9.]+%`, JobOutput{Stdout: io.Discard, Stderr: io.Discard})
 	_, _ = io.WriteString(out.Stdout, strings.Repeat("x", maxCoverageLine*3)+"coverage 99%\ncoverage 42%\n")
@@ -1013,7 +1112,7 @@ func TestSourceHooksRequireRealPreparerAndRunBeforeSources(t *testing.T) {
 
 func TestHookAndStepOutputSecretsAreRedactedBeforeCoverage(t *testing.T) {
 	var order []string
-	var output bytes.Buffer
+	var output, diagnostics bytes.Buffer
 	backend := extensionBackend{execute: func(_ context.Context, invocation JobInvocation, out JobOutput) (JobResult, error) {
 		if invocation.Job.Action.Image != "base" || !reflect.DeepEqual(invocation.Job.Action.ImageEntrypoint, []string{""}) {
 			t.Errorf("hook/step did not inherit image: %#v", invocation.Job.Action)
@@ -1033,7 +1132,9 @@ func TestHookAndStepOutputSecretsAreRedactedBeforeCoverage(t *testing.T) {
 	runner := extensionEngine(t, backend, Options{
 		Secrets: &testSecrets{}, Workspaces: lifecycleWorkspace{&order},
 		Sources: sourcePreparerFunc(func(context.Context, JobInvocation, JobOutput) error { return nil }),
-		Output:  func(context.Context, JobIdentity) (JobOutput, error) { return JobOutput{Stdout: &output}, nil },
+		Output: func(context.Context, JobIdentity) (JobOutput, error) {
+			return JobOutput{Stdout: &output, Preview: &diagnostics}, nil
+		},
 	})
 	graph := newWorkflow(t, workflow.Job{ID: "private", Action: workflow.Command{Image: "base", ImageEntrypoint: []string{""}}, Steps: []workflow.Step{{Command: workflow.Command{Path: "step"}}},
 		Secrets: map[string]string{"binding": "TOKEN"}, Hooks: &workflow.Hooks{PreGetSources: []workflow.Command{{Path: "hook"}}}, Coverage: `credential-[0-9]+`})
@@ -1043,8 +1144,9 @@ func TestHookAndStepOutputSecretsAreRedactedBeforeCoverage(t *testing.T) {
 	}
 	result, err := runner.Run(context.Background(), planned.Plan, RunOptions{})
 	if err != nil || result.Outcome != OutcomeSuccess || result.Jobs[0].Coverage != nil || strings.Contains(output.String(), "credential") ||
-		strings.Count(output.String(), "[REDACTED]") != 2 || !reflect.DeepEqual(order, []string{"workspace", "hook", "step", "release"}) {
-		t.Fatalf("secret hook/step pipeline: %#v %v output=%q order=%v", result, err, output.String(), order)
+		strings.Count(output.String(), "[REDACTED]") != 2 || diagnostics.String() != "$ hook\n$ step\n" ||
+		!reflect.DeepEqual(order, []string{"workspace", "hook", "step", "release"}) {
+		t.Fatalf("secret hook/step pipeline: %#v %v output=%q diagnostics=%q order=%v", result, err, output.String(), diagnostics.String(), order)
 	}
 }
 

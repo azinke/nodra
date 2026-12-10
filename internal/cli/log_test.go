@@ -62,7 +62,7 @@ func TestRunPersistsDistinctAttemptIDsAndReplaysLogs(t *testing.T) {
 	}
 	for _, attempt := range attempts {
 		code, stdout, stderr := logInvocation(t, dir, "log", "show", attempt.ID[:8])
-		if code != 0 || stdout != "attempt-output\n" || stderr != "" {
+		if code != 0 || !strings.HasPrefix(stdout, "$ ") || !strings.HasSuffix(stdout, "\nattempt-output\n") || stderr != "" {
 			t.Fatalf("text replay: %d %q %q", code, stdout, stderr)
 		}
 		code, stdout, stderr = logInvocation(t, dir, "log", "show", attempt.ID, "--format", "json")
@@ -81,7 +81,7 @@ func TestRunPersistsDistinctAttemptIDsAndReplaysLogs(t *testing.T) {
 			t.Fatal(err)
 		}
 		retained := replay.Data.Record.Expires.Sub(replay.Data.Record.Created)
-		if code != 0 || replay.Data.Content != "attempt-output\n" || metadata.Attempt != attempt.Number ||
+		if code != 0 || !strings.HasPrefix(replay.Data.Content, "$ ") || !strings.HasSuffix(replay.Data.Content, "\nattempt-output\n") || metadata.Attempt != attempt.Number ||
 			retained < logs.Retention || retained > logs.Retention+time.Minute {
 			t.Fatalf("JSON replay: %d %q %q", code, stdout, stderr)
 		}

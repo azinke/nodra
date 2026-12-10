@@ -218,7 +218,12 @@ func (r *redactions) wrap(output JobOutput) (JobOutput, func() error) {
 		diagnosticDestination = output.Stderr
 	}
 	diagnostics := &redactingWriter{registry: r, writer: diagnosticDestination}
-	return JobOutput{Stdout: stdout, Stderr: stderr, Diagnostics: diagnostics}, func() error {
-		return errors.Join(stdout.close(), stderr.close(), diagnostics.close())
+	previewDestination := output.Preview
+	if previewDestination == nil {
+		previewDestination = output.Stderr
+	}
+	preview := &redactingWriter{registry: r, writer: previewDestination}
+	return JobOutput{Stdout: stdout, Stderr: stderr, Diagnostics: diagnostics, Preview: preview}, func() error {
+		return errors.Join(stdout.close(), stderr.close(), diagnostics.close(), preview.close())
 	}
 }

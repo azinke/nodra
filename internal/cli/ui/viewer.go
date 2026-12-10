@@ -2,6 +2,7 @@ package ui
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -25,7 +26,10 @@ type logViewer struct {
 	jobFiles    []viewerJobFile
 	index       viewerIndex
 	jobIndexes  map[string]*viewerIndex
+	preview     viewerPreviewLines
+	jobPreviews map[string]*viewerPreviewLines
 	jobSource   func() (string, string)
+	color       bool
 	fd          int
 	state       *term.State
 	suspended   bool
@@ -43,6 +47,103 @@ type logViewer struct {
 	onOpen      func()
 	shellKey    bool
 	notice      string
+}
+
+type viewerPreviewLines struct {
+	lines   map[int]struct{}
+	line    int
+	current bool
+}
+
+func (lines *viewerPreviewLines) append(data []byte, preview bool) {
+	for _, value := range data {
+		if preview && value != '\n' {
+			lines.current = true
+		}
+		if value == '\n' {
+			if lines.current {
+				if lines.lines == nil {
+					lines.lines = make(map[int]struct{})
+				}
+				lines.lines[lines.line] = struct{}{}
+			}
+			lines.line++
+			lines.current = false
+		}
+	}
+}
+
+// savedPreviewSplitter marks saved-log lines starting with "$ " as command
+// previews, since persisted logs do not retain the preview stream.
+type savedPreviewSplitter struct {
+	viewer    *logViewer
+	prefix    []byte
+	lineStart bool
+	preview   bool
+}
+
+func (s *savedPreviewSplitter) Write(data []byte) (int, error) {
+	n := len(data)
+	for len(data) > 0 {
+		if s.lineStart {
+			value := data[0]
+			data = data[1:]
+			s.prefix = append(s.prefix, value)
+			if value != '\n' && len(s.prefix) < 2 {
+				continue
+			}
+			s.preview = string(s.prefix) == "$ "
+			s.lineStart = value == '\n'
+			if err := s.flush(); err != nil {
+				return 0, err
+			}
+			continue
+		}
+		end := bytes.IndexByte(data, '\n') + 1
+		if end == 0 {
+			end = len(data)
+		} else {
+			s.lineStart = true
+		}
+		if err := s.write(data[:end]); err != nil {
+			return 0, err
+		}
+		data = data[end:]
+	}
+	return n, nil
+}
+
+func (s *savedPreviewSplitter) flush() error {
+	if len(s.prefix) == 0 {
+		return nil
+	}
+	err := s.write(s.prefix)
+	s.prefix = s.prefix[:0]
+	return err
+}
+
+func (s *savedPreviewSplitter) close() error {
+	s.preview = false
+	return s.flush()
+}
+
+func (s *savedPreviewSplitter) write(data []byte) error {
+	write := s.viewer.Write
+	if s.preview {
+		write = s.viewer.writePreview
+	}
+	_, err := write(data)
+	return err
+}
+
+func (lines *viewerPreviewLines) isPreview(line int) bool {
+	if lines == nil {
+		return false
+	}
+	if _, ok := lines.lines[line]; ok {
+		return true
+	}
+	return line == lines.line && lines.current
 }
 
 type viewerJobFile struct {
@@ -86,12 +187,33 @@ func (v *logViewer) Write(p []byte) (int, error) {
 	}
 	n, err := v.file.Write(p)
 	if n > 0 {
+		v.preview.append(p[:n], false)
+		v.revision++
+	}
+	return n, err
+}
+
+func (v *logViewer) writePreview(p []byte) (int, error) {
+	if v.closed {
+		return 0, os.ErrClosed
+	}
+	n, err := v.file.Write(p)
+	if n > 0 {
+		v.preview.append(p[:n], true)
 		v.revision++
 	}
 	return n, err
 }
 
 func (v *logViewer) writeJob(key string, p []byte) error {
+	return v.writeJobWithPreview(key, p, false)
+}
+
+func (v *logViewer) writeJobPreview(key string, p []byte) error {
+	return v.writeJobWithPreview(key, p, true)
+}
+
+func (v *logViewer) writeJobWithPreview(key string, p []byte, preview bool) error {
 	if v.closed {
 		return os.ErrClosed
 	}
@@ -106,6 +228,7 @@ func (v *logViewer) writeJob(key string, p []byte) error {
 				return err
 			}
 			if len(p) > 0 {
+				v.jobPreviewState(key).append(p, preview)
 				v.revision++
 			}
 			return nil
@@ -136,9 +259,20 @@ func (v *logViewer) writeJob(key string, p []byte) error {
 	v.jobFiles = append(v.jobFiles, viewerJobFile{key: key, file: file})
 	err = writeFull(file, p)
 	if err == nil && len(p) > 0 {
+		v.jobPreviewState(key).append(p, preview)
 		v.revision++
 	}
 	return err
+}
+
+func (v *logViewer) jobPreviewState(key string) *viewerPreviewLines {
+	if v.jobPreviews == nil {
+		v.jobPreviews = make(map[string]*viewerPreviewLines)
+	}
+	if v.jobPreviews[key] == nil {
+		v.jobPreviews[key] = &viewerPreviewLines{}
+	}
+	return v.jobPreviews[key]
 }
 
 func (v *logViewer) Active() bool { return v.active }
@@ -324,6 +458,7 @@ func (v *logViewer) Lines(width, height int) ([]string, error) {
 	v.page = max(1, rows)
 	file := v.file
 	index := &v.index
+	previewLines := &v.preview
 	title := "Full output"
 	if v.jobSource != nil {
 		key, name := v.jobSource()
@@ -336,6 +471,7 @@ func (v *logViewer) Lines(width, height int) ([]string, error) {
 			v.total, v.top = 0, 0
 			return frame(title+"  0-0/0  F2/Esc/q close", nil), nil
 		}
+		previewLines = v.jobPreviews[key]
 		var err error
 		file, err = os.Open(path)
 		if err != nil {
@@ -389,7 +525,11 @@ func (v *logViewer) Lines(width, height int) ([]string, error) {
 	var next viewerCheckpoint
 	emit := func() {
 		if position >= v.top && len(selected) < rows {
-			selected = append(selected, line.String())
+			text := line.String()
+			if v.color && previewLines.isPreview(position) {
+				text = "\x1b[36m" + text + "\x1b[0m"
+			}
+			selected = append(selected, text)
 		}
 		position++
 		line.Reset()
@@ -483,7 +623,7 @@ func (v *logViewer) Close() error {
 }
 
 // ViewLog displays a complete log in an alternate screen until closed or cancelled.
-func ViewLog(ctx context.Context, input io.Reader, output io.Writer, copyLog func(io.Writer) error) (result error) {
+func ViewLog(ctx context.Context, input io.Reader, output io.Writer, color bool, copyLog func(io.Writer) error) (result error) {
 	v, err := newLogViewer(input)
 	if err != nil {
 		return err
@@ -492,6 +632,7 @@ func ViewLog(ctx context.Context, input io.Reader, output io.Writer, copyLog fun
 		return errors.New("interactive log viewer requires a terminal input")
 	}
 	defer func() { result = errors.Join(result, v.Close()) }()
+	v.color = color
 	outFile, ok := output.(interface{ Fd() uintptr })
 	if !ok || !term.IsTerminal(int(outFile.Fd())) {
 		return errors.New("interactive log viewer requires a terminal output")
@@ -499,7 +640,11 @@ func ViewLog(ctx context.Context, input io.Reader, output io.Writer, copyLog fun
 	if copyLog == nil {
 		return errors.New("interactive log viewer requires a log source")
 	}
-	if err := copyLog(termsafe.NewWriter(&viewerContextWriter{ctx: ctx, output: v})); err != nil {
+	splitter := &savedPreviewSplitter{viewer: v, lineStart: true}
+	if err := copyLog(termsafe.NewWriter(&viewerContextWriter{ctx: ctx, output: splitter})); err != nil {
+		return err
+	}
+	if err := splitter.close(); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {

@@ -177,7 +177,7 @@ func (app *application) runsCommand() *cobra.Command {
 			page := !effective.Settings.NonInteractive && ui.IsTerminal(app.options.Stdin) && ui.IsTerminal(app.options.Stdout)
 			app.outcome.Data = ui.LogContent{Copy: func(output io.Writer) error {
 				if page {
-					return ui.Page(cmd.Context(), app.options.Stdin, app.options.Stdout, app.options.Stderr, copySummaries)
+					return ui.Page(cmd.Context(), app.options.Stdin, app.options.Stdout, app.options.Stderr, false, copySummaries)
 				}
 				return copySummaries(output)
 			}}

@@ -1220,7 +1220,7 @@ func TestPruneRemovesRunServiceNetworks(t *testing.T) {
 				t.Fatal(err)
 			}
 			want := "ps --all --quiet --filter label=nod.run=run-1\n" +
-				"rm --force job-id service-id\n" +
+				"rm --force job-id\nrm --force service-id\n" +
 				"network ls --quiet --filter label=nod.run=run-1\n" +
 				"network rm network-id\n"
 			if string(data) != want {
@@ -1252,6 +1252,101 @@ func TestMissingServiceNetworkIsAlreadyRemoved(t *testing.T) {
 			err := removeNetwork(context.Background(), fakeRuntime, nil, "missing")
 			if (err == nil) != test.missing {
 				t.Fatalf("remove error = %v, want already removed %v", err, test.missing)
+			}
+		})
+	}
+}
+
+func TestContainerCleanupRetriesPodmanStopTimeout(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake OCI runtime uses a POSIX executable")
+	}
+	for _, mode := range []string{"removed", "missing", "failure"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			trace := filepath.Join(dir, "trace")
+			fakeRuntime := filepath.Join(dir, "runtime")
+			script := fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$*" >> %q
+if [ "$1" = rm ] && [ "$3" = service ]; then
+  if [ ! -f %q ]; then
+    touch %q
+    echo 'cannot remove container service as it could not be stopped: given PID did not die within timeout' >&2
+    exit 125
+  fi
+  case %q in
+    missing) echo 'Error: No such container: service' >&2; exit 1 ;;
+    failure) echo 'removal denied' >&2; exit 1 ;;
+  esac
+fi
+exit 0
+`, trace, filepath.Join(dir, "retried"), filepath.Join(dir, "retried"), mode)
+			if err := os.WriteFile(fakeRuntime, []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			backend := &Backend{}
+			err := backend.cleanup(fakeRuntime, "job", workflow.Command{Image: "client"}, t.TempDir(), true, nil,
+				serviceResources{network: "network", containers: []string{"service", "other-service"}})
+			if mode == "failure" {
+				if !errors.Is(err, engine.ErrWorkspaceBusy) || !strings.Contains(err.Error(), "removal denied") {
+					t.Fatalf("cleanup = %v, want workspace busy with removal error", err)
+				}
+			} else if err != nil {
+				t.Fatalf("cleanup after transient stop timeout = %v", err)
+			}
+			data, err := os.ReadFile(trace)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := "rm --force job\nrm --force other-service\nrm --force service\nrm --force service\nnetwork rm network\n"
+			if string(data) != want {
+				t.Fatalf("cleanup calls = %q, want %q", data, want)
+			}
+		})
+	}
+}
+
+func TestRemoveContainersPreservesFailuresAndCancellation(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake OCI runtime uses a POSIX executable")
+	}
+	for _, mode := range []string{"permanent", "stop-timeout"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			trace := filepath.Join(dir, "trace")
+			fakeRuntime := filepath.Join(dir, "runtime")
+			message := "permission denied"
+			if mode == "stop-timeout" {
+				message = "given PID did not die within timeout"
+			}
+			script := fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$*" >> %q
+if [ "$3" = first ]; then echo %q >&2; exit 125; fi
+exit 0
+`, trace, message)
+			if err := os.WriteFile(fakeRuntime, []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if mode == "stop-timeout" {
+				ctx, cancel = context.WithTimeout(ctx, 600*time.Millisecond)
+				defer cancel()
+			}
+			err := removeContainers(ctx, fakeRuntime, nil, "first", "second")
+			if err == nil || !strings.Contains(err.Error(), message) {
+				t.Fatalf("remove = %v, want original failure", err)
+			}
+			data, readErr := os.ReadFile(trace)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if mode == "stop-timeout" {
+				if !errors.Is(err, context.DeadlineExceeded) || strings.Count(string(data), "rm --force first\n") < 2 {
+					t.Fatalf("stop timeout was not retried until cancellation: %v, calls %q", err, data)
+				}
+			} else if string(data) != "rm --force first\nrm --force second\n" {
+				t.Fatalf("permanent failure was retried or skipped later container: %q", data)
 			}
 		})
 	}

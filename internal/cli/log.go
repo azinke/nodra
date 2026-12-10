@@ -62,12 +62,12 @@ func (app *application) logCommand() *cobra.Command {
 				Copy: func(output io.Writer) (err error) {
 					defer func() { err = errors.Join(err, store.Close()) }()
 					if interactive {
-						return ui.ViewLog(cmd.Context(), app.options.Stdin, app.options.Stdout, func(writer io.Writer) error {
+						return ui.ViewLog(cmd.Context(), app.options.Stdin, app.options.Stdout, !effective.Settings.NoColor, func(writer io.Writer) error {
 							return store.Read(record, writer)
 						})
 					}
 					if page {
-						return ui.Page(cmd.Context(), app.options.Stdin, app.options.Stdout, app.options.Stderr, func(writer io.Writer) error {
+						return ui.Page(cmd.Context(), app.options.Stdin, app.options.Stdout, app.options.Stderr, !effective.Settings.NoColor, func(writer io.Writer) error {
 							return store.Read(record, writer)
 						})
 					}
