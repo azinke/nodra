@@ -57,6 +57,7 @@ func addWorkflowFlags(cmd *cobra.Command, operation string) {
 	flags.String("commit", "", "Load and execute files from this local Git commit or ref")
 	flags.StringArray("submodule-host", nil, "Trust an HTTPS host for pinned snapshot submodules (repeatable)")
 	if operation == "plan" {
+		flags.Bool("names", false, "List planned job names and stages only")
 		flags.String("explain", "", "Explain GitLab rule decisions for this job (or * for all)")
 		flags.Bool("merged", false, "Print merged source configuration")
 	}

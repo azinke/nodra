@@ -729,6 +729,56 @@ func TestCommandResultsUseSelectedFormat(t *testing.T) {
 	}
 }
 
+func TestPlanNamesOnlyShowsSelectedJobsAndStages(t *testing.T) {
+	source := `stages: [compile, verify]
+build:
+  stage: compile
+  script: echo build
+integration:
+  stage: verify
+  script: echo integration
+`
+
+	code, output, stderr := invocation(t, source, "plan", "--frontend", "gitlab", "--file", "nod.workflow.json", "--names")
+	if code != 0 || stderr != "" {
+		t.Fatalf("code=%d output=%s stderr=%s", code, output, stderr)
+	}
+	if !strings.Contains(output, "integration") || !strings.Contains(output, "verify") ||
+		!strings.Contains(output, "build") || !strings.Contains(output, "compile") ||
+		strings.Contains(output, "Backend") {
+		t.Fatalf("unexpected names output: %s", output)
+	}
+
+	jsonSource := fmt.Sprintf(`{"version":1,"jobs":[{"id":"build","command":%s},{"id":"selected","command":%s}]}`,
+		testCommand(t, "success"), testCommand(t, "success"))
+	code, output, stderr = invocation(t, jsonSource, "plan", "selected", "--names")
+	if code != 0 || stderr != "" || !strings.Contains(output, "selected") ||
+		strings.Contains(output, "build") || strings.Contains(output, "Backend") {
+		t.Fatalf("unexpected selected names output: code=%d output=%s stderr=%s", code, output, stderr)
+	}
+
+	code, output, stderr = invocation(t, source, "plan", "--frontend", "gitlab", "--file", "nod.workflow.json", "--names", "--format", "json")
+	if code != 0 || stderr != "" {
+		t.Fatalf("JSON code=%d output=%s stderr=%s", code, output, stderr)
+	}
+	data := document(t, output, code)["data"].(map[string]any)
+	jobs := data["jobs"].([]any)
+	if len(jobs) != 2 || jobs[0].(map[string]any)["name"] != "build" ||
+		jobs[0].(map[string]any)["stage"] != "compile" ||
+		jobs[1].(map[string]any)["name"] != "integration" ||
+		jobs[1].(map[string]any)["stage"] != "verify" {
+		t.Fatalf("unexpected names JSON: %#v", data)
+	}
+
+	for _, incompatible := range [][]string{{"--merged"}, {"--explain", "build"}} {
+		args := append([]string{"plan", "--frontend", "gitlab", "--file", "nod.workflow.json", "--names"}, incompatible...)
+		code, output, stderr := invocation(t, source, args...)
+		if code != 2 || !strings.Contains(stderr, "--names cannot be combined") {
+			t.Errorf("incompatible flags %v: code=%d output=%s stderr=%s", incompatible, code, output, stderr)
+		}
+	}
+}
+
 func TestCLIPropagatesWorkflowMetadataWithoutRuntimeValues(t *testing.T) {
 	source := fmt.Sprintf(`{"version":1,"name":"Release","variables":{
 		"TARGET":{"description":"Deployment destination","options":["staging","production"],"expand":false}

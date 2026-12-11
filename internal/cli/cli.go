@@ -494,6 +494,10 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 	}
 	explain, _ := cmd.Flags().GetString("explain")
 	merged, _ := cmd.Flags().GetBool("merged")
+	namesOnly, _ := cmd.Flags().GetBool("names")
+	if namesOnly && (merged || explain != "") {
+		return app.failure(errors.New("--names cannot be combined with --merged or --explain"), true)
+	}
 	if merged && (len(selected) > 0 || hasJobSelectionFlags(cmd) || explain != "") {
 		return app.failure(errors.New("--merged prints the full workflow and cannot be combined with job selection or --explain"), true)
 	}
@@ -961,6 +965,18 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 		return nil
 	}
 	if operation == "plan" {
+		if namesOnly {
+			jobs := make([]ui.PlannedJobName, 0, len(planned.Plan.Jobs()))
+			for _, job := range planned.Plan.Jobs() {
+				stage := ""
+				if group := job.Job().Group; group != nil {
+					stage = group.Name
+				}
+				jobs = append(jobs, ui.PlannedJobName{Name: job.Job().ID, Stage: stage})
+			}
+			app.outcome.Data = ui.PlanNamesResult{Jobs: jobs}
+			return nil
+		}
 		jobs := make([]plannedJob, 0, len(planned.Plan.Jobs()))
 		for _, job := range planned.Plan.Jobs() {
 			entry := plannedJob{Job: job.Job(), Backend: job.Backend(), Runner: job.Runner()}

@@ -47,6 +47,7 @@ func TestCommandResultsTextAndJSONCompatibility(t *testing.T) {
 		{"validate-empty-sources", ValidationResult{Valid: true, Sources: emptySources}, `{"valid":true,"jobs":0,"sources":[]}`, "Sources: none"},
 		{"plan", PlanResult{Jobs: emptyJobs}, `{"jobs":[],"sources":null}`, "No planned jobs"},
 		{"plan-null-jobs", PlanResult{Sources: emptySources}, `{"jobs":null,"sources":[]}`, "No planned jobs"},
+		{"plan-names", PlanNamesResult{Jobs: []PlannedJobName{{Name: "build", Stage: "compile"}}}, `{"jobs":[{"name":"build","stage":"compile"}]}`, "JOB"},
 		{"config-set", ConfigSet{Key: "concurrency", Value: "4", Updated: "user", Effective: true}, `{"key":"concurrency","value":"4","updated":"user","effective":true}`, "Updated user setting concurrency: 4\nEffective: true\n"},
 		{"config-set-zero", ConfigSet{Key: "concurrency", Value: "4", Updated: "user", EffectiveValue: &zero}, `{"key":"concurrency","value":"4","updated":"user","effective":false,"effective_value":0}`, "Effective value: 0"},
 		{"config-set-false", ConfigSet{Key: "quiet", Value: "true", Updated: "user", EffectiveValue: &falseValue}, `{"key":"quiet","value":"true","updated":"user","effective":false,"effective_value":false}`, "Effective value: false"},
@@ -79,6 +80,21 @@ func TestCommandResultsTextAndJSONCompatibility(t *testing.T) {
 			assertResultJSON(t, test.data, test.json)
 			assertSortedTopLevelKeys(t, test.data)
 		})
+	}
+}
+
+func TestPlanNamesTextShowsStagesAndMissingStage(t *testing.T) {
+	text := renderResult(t, "text", PlanNamesResult{Jobs: []PlannedJobName{
+		{Name: "build", Stage: "compile"},
+		{Name: "manual"},
+	}})
+	for _, want := range []string{"JOB", "STAGE", "build", "compile", "manual", "-"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("names output missing %q: %s", want, text)
+		}
+	}
+	if strings.Contains(text, "Backend") || strings.Contains(text, "Sources") {
+		t.Fatalf("names output contains full plan details: %s", text)
 	}
 }
 

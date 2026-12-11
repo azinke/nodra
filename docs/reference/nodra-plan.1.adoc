@@ -40,6 +40,12 @@ require an execution backend. Job names, selection flags, and
 `--explain` are incompatible with this mode. With `--format json`, read
 `data.content` and `data.media_type`.
 
+`--names`::
+List only the selected job names and their stages. The text output has `JOB`
+and `STAGE` columns; JSON output contains only `data.jobs`, with each entry
+having a `name` and, when available, a `stage`. Job selection options still
+apply. This option cannot be combined with `--merged` or `--explain`.
+
 `--explain` _JOB_::
 Retain and display GitLab eligibility decisions for the named job, including
 jobs omitted from the executable workflow by their rules. Use `*` to show all
@@ -91,6 +97,7 @@ Plan test-stage jobs and their prerequisites:
 [source,sh]
 ----
 nod plan --stage test
+nod plan --names
 nod plan --job-pattern 'test:*' --exclude test:slow
 nod plan --from build --until deploy
 ----

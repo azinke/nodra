@@ -35,7 +35,7 @@ func configureCommandHelp(root *cobra.Command) {
 		case "validate":
 			cmd.Example = "  nod validate\n  nod validate --file ci/pipeline.yml --frontend gitlab"
 		case "plan":
-			cmd.Example = "  nod plan test\n  nod plan --stage build --format json"
+			cmd.Example = "  nod plan test\n  nod plan --names\n  nod plan --stage build --format json"
 		case "run":
 			cmd.Example = "  nod run test\n  nod run --stage test --concurrency 4\n  nod run test --watch"
 		case "graph":
@@ -125,6 +125,7 @@ func workflowUsage(cmd *cobra.Command) string {
 		names []string
 	}{
 		{"Common flags", []string{"file", "frontend", "stage", "concurrency", "verbose", "offline", "help"}},
+		{"Plan output", []string{"names"}},
 		{"Job selection", []string{"job-pattern", "job-regex", "exclude", "from", "until"}},
 		{"GitLab inspection", []string{"explain", "merged"}},
 		{"Run controls", []string{"approve", "detach", "simulate", "notify", "wait"}},

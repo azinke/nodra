@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"text/tabwriter"
 
 	"github.com/azinke/nodra/internal/cli/settings"
 	"github.com/azinke/nodra/internal/runnerpool"
@@ -37,6 +38,15 @@ type PlanResult struct {
 	Name         string                        `json:"name,omitempty"`
 	Sources      []engine.Source               `json:"sources"`
 	Variables    []workflow.VariableDefinition `json:"variables,omitempty"`
+}
+
+type PlanNamesResult struct {
+	Jobs []PlannedJobName `json:"jobs"`
+}
+
+type PlannedJobName struct {
+	Name  string `json:"name"`
+	Stage string `json:"stage,omitempty"`
 }
 
 type ConfigShow struct {
@@ -237,6 +247,27 @@ func (reporter *Reporter) writeResultText(data any) (bool, error) {
 			text.optional("Blocked reason", entry.BlockedReason)
 			text.job(entry.Job)
 			text.indent = ""
+		}
+	case PlanNamesResult:
+		if len(result.Jobs) == 0 {
+			text.WriteString("No planned jobs\n")
+			break
+		}
+		table := tabwriter.NewWriter(&text.Builder, 0, 0, 2, ' ', 0)
+		if _, err := fmt.Fprintln(table, "JOB\tSTAGE"); err != nil {
+			return true, err
+		}
+		for _, job := range result.Jobs {
+			stage := job.Stage
+			if stage == "" {
+				stage = "-"
+			}
+			if _, err := fmt.Fprintf(table, "%s\t%s\n", safeInline(job.Name), safeInline(stage)); err != nil {
+				return true, err
+			}
+		}
+		if err := table.Flush(); err != nil {
+			return true, err
 		}
 	case ConfigShow:
 		text.config(result)
