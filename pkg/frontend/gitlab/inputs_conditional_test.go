@@ -2,6 +2,7 @@ package gitlab
 
 import (
 	"errors"
+	"math"
 	"reflect"
 	"strings"
 	"testing"
@@ -79,6 +80,72 @@ func TestInputInterpolationWithNodePreservesBehavior(t *testing.T) {
 	got, err := interpolateInputsWithNode(value, node, inputs, nil)
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %#v, error %v; want %#v", got, err, want)
+	}
+}
+
+func TestEmbeddedInputCollections(t *testing.T) {
+	inputs := map[string]any{
+		"values": []any{"line\n#{value}", nil, 1.0, []any{}, map[string]any{"key": []any{false, 2}}, 1e20},
+	}
+	for _, tt := range []struct {
+		expression string
+		want       any
+	}{
+		{`value: $[[ inputs.values ]]`, `value: ["line\n\#{value}", nil, 1.0, [], {"key"=>[false, 2]}, 1.0e+20]`},
+		{`hash: $[[ inputs.values[4] ]]`, `hash: {"key"=>[false, 2]}`},
+		{`$[[ inputs.values ]]`, inputs["values"]},
+	} {
+		got, err := interpolateInputString(tt.expression, inputs, nil)
+		if err != nil || !reflect.DeepEqual(got, tt.want) {
+			t.Errorf("%s: got %#v, error %v; want %#v", tt.expression, got, err, tt.want)
+		}
+	}
+	_, err := interpolateInputString(`$[[ inputs.large ]] suffix`, map[string]any{"large": []any{strings.Repeat("x", maxInputValueBytes-2)}}, nil)
+	if err == nil || !strings.Contains(err.Error(), "shorter than") {
+		t.Fatalf("oversized interpolation error = %v", err)
+	}
+	_, err = interpolateInputString(`$[[ inputs.large ]] suffix`, map[string]any{"large": []any{strings.Repeat("x", maxInputValueBytes-10)}}, nil)
+	if err == nil || !strings.Contains(err.Error(), "shorter than") {
+		t.Fatalf("oversized suffix error = %v", err)
+	}
+}
+
+func TestInputFunctionsRequireStrings(t *testing.T) {
+	inputs := map[string]any{"array": []any{"one"}, "number": 2, "text": "$VALUE"}
+	for _, expression := range []string{
+		`$[[ inputs.array | truncate(0, 2) ]]`,
+		`prefix $[[ inputs.array | expand_vars ]]`,
+		`$[[ inputs.number | truncate(0, 1) ]]`,
+	} {
+		if _, err := interpolateInputString(expression, inputs, nil); err == nil || !strings.Contains(err.Error(), "require a string") {
+			t.Errorf("%s: expected string type error, got %v", expression, err)
+		}
+	}
+	got, err := interpolateInputString(`$[[ inputs.text | expand_vars | truncate(0, 3) ]]`, inputs, map[string]string{"VALUE": "hello"})
+	if err != nil || got != "hel" {
+		t.Fatalf("string functions: got %#v, error %v", got, err)
+	}
+}
+
+func TestRubyInputFloatFormatting(t *testing.T) {
+	for _, tt := range []struct {
+		value float64
+		want  string
+	}{
+		{0.0001, "0.0001"},
+		{0.00001, "1.0e-05"},
+		{1000000.0, "1000000.0"},
+		{1e14, "100000000000000.0"},
+		{1e15, "1.0e+15"},
+		{1000000000000000.1, "1000000000000000.1"},
+		{math.Copysign(0, -1), "-0.0"},
+		{math.Inf(1), "Infinity"},
+		{math.NaN(), "NaN"},
+	} {
+		var output strings.Builder
+		if err := writeRubyInput(&output, tt.value); err != nil || output.String() != tt.want {
+			t.Errorf("%v: got %q, error %v; want %q", tt.value, output.String(), err, tt.want)
+		}
 	}
 }
 

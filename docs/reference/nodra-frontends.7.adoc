@@ -469,6 +469,11 @@ evaluation, then included sources are merged, `!reference` tags are resolved,
 and `extends`/defaults are applied. An input may be interpolated as an entire
 YAML value (preserving its type) or embedded in a string. Input expressions are
 limited to 1023 bytes and interpolated input values to less than 1 MB.
+Embedded arrays and maps use a Ruby-style single-line representation with
+compact `pass:[=>]` separators (as in Ruby before 3.4). YAML
+mapping insertion order is preserved, including scalar non-string keys inside
+input arrays. Programmatic Go maps have no insertion order and are rendered in
+a deterministic sorted order instead. Complex YAML mapping keys are unsupported.
 Job inputs must declare valid defaults, cannot use conditional input rules,
 and reject unknown input names and incorrectly typed overrides without string
 coercion. Quote numeric-looking strings in `--job-input` values just as for

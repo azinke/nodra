@@ -137,6 +137,7 @@ func parseSpecHeader(header *yaml.Node) (result *sourceSpec, resultErr error) {
 			if parsed.inputs == nil {
 				return nil, errors.New("spec:inputs must be a mapping")
 			}
+			orderInputDefinitions(parsed.inputs, mappingValue(specNode, key))
 		case "include":
 			var ok bool
 			if parsed.includes, ok = spec[key].([]any); !ok || len(parsed.includes) == 0 {
@@ -181,6 +182,10 @@ func hasRootKey(node *yaml.Node, name string) bool {
 }
 
 func validateYAMLNode(node *yaml.Node, visited map[*yaml.Node]bool) (resultErr error) {
+	return validateYAMLNodeInArray(node, visited, inputArrayMappings(node))
+}
+
+func validateYAMLNodeInArray(node *yaml.Node, visited map[*yaml.Node]bool, allowed map[*yaml.Node]bool) (resultErr error) {
 	if node == nil || visited[node] {
 		return nil
 	}
@@ -201,33 +206,37 @@ func validateYAMLNode(node *yaml.Node, visited map[*yaml.Node]bool) (resultErr e
 		return fmt.Errorf("YAML tag %q is not supported in this milestone", node.Tag)
 	}
 	if node.Kind == yaml.AliasNode {
-		return validateYAMLNode(node.Alias, visited)
+		return validateYAMLNodeInArray(node.Alias, visited, allowed)
 	}
 	if node.Kind == yaml.MappingNode {
-		seen := make(map[string]bool)
+		seen := make(map[any]bool)
 		for i := 0; i+1 < len(node.Content); i += 2 {
 			key, value := node.Content[i], node.Content[i+1]
 			if key.Tag == "!!merge" {
-				if err := validateYAMLNode(value, visited); err != nil {
+				if err := validateYAMLNodeInArray(value, visited, allowed); err != nil {
 					return err
 				}
 				continue
 			}
-			if key.Kind != yaml.ScalarNode || key.Tag != "!!str" {
+			if key.Kind != yaml.ScalarNode || (!allowed[node] && key.Tag != "!!str") {
 				return atYAMLNode(errors.New("mapping keys must be strings"), key)
 			}
-			if seen[key.Value] {
+			var decodedKey any
+			if err := key.Decode(&decodedKey); err != nil {
+				return atYAMLNode(err, key)
+			}
+			if seen[decodedKey] {
 				return atYAMLNode(fmt.Errorf("duplicate YAML key %q", key.Value), key)
 			}
-			seen[key.Value] = true
-			if err := validateYAMLNode(value, visited); err != nil {
+			seen[decodedKey] = true
+			if err := validateYAMLNodeInArray(value, visited, allowed); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
 	for _, child := range node.Content {
-		if err := validateYAMLNode(child, visited); err != nil {
+		if err := validateYAMLNodeInArray(child, visited, allowed); err != nil {
 			return err
 		}
 	}
@@ -318,6 +327,14 @@ func decodeYAMLNodeWithBudget(node *yaml.Node, active map[*yaml.Node]bool, sourc
 		return result, nil
 	case yaml.MappingNode:
 		result := make(map[string]any, len(node.Content)/2)
+		var mixed map[any]any
+		for i := 0; i+1 < len(node.Content); i += 2 {
+			key := node.Content[i]
+			if key.Tag != "!!merge" && (key.Kind != yaml.ScalarNode || key.Tag != "!!str") {
+				mixed = make(map[any]any, len(node.Content)/2)
+				break
+			}
+		}
 		for i := 0; i+1 < len(node.Content); i += 2 {
 			key, value := node.Content[i], node.Content[i+1]
 			if key.Tag == "!!merge" {
@@ -325,12 +342,22 @@ func decodeYAMLNodeWithBudget(node *yaml.Node, active map[*yaml.Node]bool, sourc
 				if err != nil {
 					return nil, err
 				}
-				if err := mergeYAMLDefaults(result, merged); err != nil {
+				if mixed == nil && yamlMergeHasMixedKeys(merged) {
+					mixed = make(map[any]any, len(result))
+					for key, child := range result {
+						mixed[key] = child
+					}
+				}
+				if mixed != nil {
+					if err := mergeYAMLMixedDefaults(mixed, merged); err != nil {
+						return nil, err
+					}
+				} else if err := mergeYAMLDefaults(result, merged); err != nil {
 					return nil, err
 				}
 				continue
 			}
-			if key.Kind != yaml.ScalarNode || key.Tag != "!!str" {
+			if key.Kind != yaml.ScalarNode {
 				return nil, errors.New("mapping keys must be strings")
 			}
 			if aliasExpansion {
@@ -343,15 +370,40 @@ func decodeYAMLNodeWithBudget(node *yaml.Node, active map[*yaml.Node]bool, sourc
 			if err != nil {
 				return nil, err
 			}
-			result[key.Value] = decoded
+			if mixed != nil {
+				var decodedKey any
+				if err := key.Decode(&decodedKey); err != nil {
+					return nil, err
+				}
+				mixed[decodedKey] = decoded
+			} else {
+				result[key.Value] = decoded
+			}
 			if key.Value == "parallel" {
 				annotateMatrixKeyOrder(decoded, value)
 			}
+		}
+		if mixed != nil {
+			return mixed, nil
 		}
 		return result, nil
 	default:
 		return nil, fmt.Errorf("unsupported YAML node kind %d", node.Kind)
 	}
+}
+
+func yamlMergeHasMixedKeys(value any) bool {
+	switch value := value.(type) {
+	case map[any]any:
+		return true
+	case []any:
+		for _, child := range value {
+			if yamlMergeHasMixedKeys(child) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // annotateMatrixKeyOrder records the declared key order of each decoded
@@ -408,6 +460,32 @@ func mergeYAMLDefaults(destination map[string]any, value any) error {
 				return errors.New("YAML merge sequence entries must be mappings")
 			}
 			if err := mergeYAMLDefaults(destination, mapping); err != nil {
+				return err
+			}
+		}
+	default:
+		return errors.New("YAML merge value must be a mapping or sequence of mappings")
+	}
+	return nil
+}
+
+func mergeYAMLMixedDefaults(destination map[any]any, value any) error {
+	switch source := value.(type) {
+	case map[string]any:
+		for key, child := range source {
+			if _, exists := destination[key]; !exists {
+				destination[key] = child
+			}
+		}
+	case map[any]any:
+		for key, child := range source {
+			if _, exists := destination[key]; !exists {
+				destination[key] = child
+			}
+		}
+	case []any:
+		for _, child := range source {
+			if err := mergeYAMLMixedDefaults(destination, child); err != nil {
 				return err
 			}
 		}

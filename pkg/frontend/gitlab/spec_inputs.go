@@ -122,6 +122,7 @@ func (loader *sourceLoader) readInputFile(source string, data []byte, definition
 	if mapping == nil {
 		return withSource(errors.New("spec:include source inputs must be a mapping"), source, inputs)
 	}
+	orderInputDefinitions(mapping, inputs)
 	if err := mergeInputDefinitions(definitions, mapping); err != nil {
 		return withSource(err, source, inputs)
 	}

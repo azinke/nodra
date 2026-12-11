@@ -103,6 +103,44 @@ joined:
 	}
 }
 
+func TestEmbeddedArrayInputsInJobVariables(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, ".gitlab-ci.yml", `spec:
+  inputs:
+    items:
+      type: array
+      default: [api, worker]
+    settings:
+      type: array
+      default:
+        - name: api
+          enabled: true
+          ports: [80, 443]
+---
+echo-inputs:
+  variables:
+    INPUT_ITEMS: {value: 'items: $[[ inputs.items ]]', expand: false}
+    INPUT_SETTINGS: {value: 'settings: $[[ inputs.settings ]]', expand: false}
+  script: printf '%s\n' "$INPUT_ITEMS" "$INPUT_SETTINGS"
+`)
+	result := loadWithRequest(t, root, engine.LoadRequest{})
+	if len(result.Diagnostics) != 0 {
+		t.Fatalf("load diagnostics: %#v", result.Diagnostics)
+	}
+	job, ok := result.Workflow.Job("echo-inputs")
+	if !ok {
+		t.Fatal("echo-inputs job not found")
+	}
+	for name, want := range map[string]string{
+		"INPUT_ITEMS":    `items: ["api", "worker"]`,
+		"INPUT_SETTINGS": `settings: [{"name"=>"api", "enabled"=>true, "ports"=>[80, 443]}]`,
+	} {
+		if got := job.Action.Env[name]; got != want {
+			t.Errorf("%s = %q, want %q", name, got, want)
+		}
+	}
+}
+
 func TestConditionalIncludesAndOccurrenceScopedInputs(t *testing.T) {
 	root := t.TempDir()
 	write(t, root, ".gitlab-ci.yml", `include:

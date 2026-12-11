@@ -23,6 +23,7 @@ import (
 	"github.com/azinke/nodra/pkg/engine"
 	"github.com/azinke/nodra/pkg/storage"
 	"github.com/azinke/nodra/pkg/workflow"
+	"gopkg.in/yaml.v3"
 )
 
 type retryFingerprintInput struct {
@@ -128,6 +129,10 @@ func executionFingerprint(
 	executionPlan = engine.NormalizeRunIDs(executionPlan, ids)
 	grants = sortedGrants(grants)
 	childGrants = cloneSortedGrants(childGrants)
+	fingerprintInputs, err := retryInputValues(inputs)
+	if err != nil {
+		return "", fmt.Errorf("encode retry input values: %w", err)
+	}
 	input := retryFingerprintInput{
 		Frontend: frontend, WorkflowIdentity: workflowIdentity,
 		RuntimeVariables: runtimeVariables,
@@ -135,13 +140,14 @@ func executionFingerprint(
 		SourceDigest:     sourceDigest, WorkspaceDigest: workspaceHash, RunnerDigest: runnerDigest,
 		Sources: sources, Plan: engine.NewPlanSnapshot(plan),
 		ExecutionPlan: executionPlan,
-		Environment:   environment, Predefined: predefined, Inputs: inputs,
+		Environment:   environment, Predefined: predefined, Inputs: fingerprintInputs,
 		JobInputs:       jobInputs,
 		BaseEnvironment: baseEnvironment,
 		Context:         invocation, Runners: runners, Grants: grants, ChildGrants: childGrants,
 		SecretMappings: s.SecretEnv, Shell: shell,
 		SecurityOptions: append([]string(nil), securityOptions...),
 	}
+
 	if projectArtifacts != nil && mayUseProjectArtifacts(input.Plan) {
 		input.ProjectArtifacts = projectArtifacts
 	}
@@ -177,6 +183,52 @@ func executionFingerprint(
 		return "", fmt.Errorf("compute retry fingerprint: %w", err)
 	}
 	return "hmac-sha256:" + hex.EncodeToString(mac.Sum(nil)), nil
+}
+
+func retryInputValues(inputs map[string]any) (map[string]any, error) {
+	var convert func(any) (any, error)
+	convert = func(value any) (any, error) {
+		switch value := value.(type) {
+		case map[any]any:
+			encoded, err := yaml.Marshal(value)
+			if err != nil {
+				return nil, err
+			}
+			return struct {
+				YAML string `json:"yamlMixedKeyMap"`
+			}{YAML: string(encoded)}, nil
+		case map[string]any:
+			result := make(map[string]any, len(value))
+			for key, child := range value {
+				converted, err := convert(child)
+				if err != nil {
+					return nil, err
+				}
+				result[key] = converted
+			}
+			return result, nil
+		case []any:
+			result := make([]any, len(value))
+			for i, child := range value {
+				converted, err := convert(child)
+				if err != nil {
+					return nil, err
+				}
+				result[i] = converted
+			}
+			return result, nil
+		default:
+			return value, nil
+		}
+	}
+	if inputs == nil {
+		return nil, nil
+	}
+	result, err := convert(inputs)
+	if err != nil {
+		return nil, err
+	}
+	return result.(map[string]any), nil
 }
 
 func workspaceDigest(ctx context.Context, root string, excluded ...string) (string, error) {

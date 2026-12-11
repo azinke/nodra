@@ -7,8 +7,10 @@ import (
 	"math/big"
 	"reflect"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"gopkg.in/yaml.v3"
 )
@@ -296,9 +298,12 @@ func validateInputValue(definition inputDefinition, value any) (any, error) {
 				value = parsed
 			}
 		case "array":
-			var parsed any
-			if err := yaml.Unmarshal([]byte(text), &parsed); err == nil {
-				value = parsed
+			var document yaml.Node
+			if err := yaml.Unmarshal([]byte(text), &document); err == nil && len(document.Content) == 1 {
+				var parsed any
+				if err := document.Content[0].Decode(&parsed); err == nil {
+					value = orderedInputValue(parsed, document.Content[0])
+				}
 			}
 		}
 	}
@@ -320,6 +325,9 @@ func validateInputValue(definition inputDefinition, value any) (any, error) {
 			return nil, fmt.Errorf("input %q must be an array", definition.name)
 		}
 	}
+	if size := estimatedValueSize(value, 0); size >= maxInputValueBytes {
+		return nil, fmt.Errorf("input %q must be smaller than %d bytes", definition.name, maxInputValueBytes)
+	}
 	if len(definition.options) > 0 {
 		values := []any{value}
 		if definition.kind == "array" {
@@ -329,7 +337,7 @@ func validateInputValue(definition inputDefinition, value any) (any, error) {
 			valid := false
 			for _, option := range definition.options {
 				if (definition.kind == "number" && numericInputsEqual(selected, option)) ||
-					(definition.kind != "number" && reflect.DeepEqual(selected, option)) {
+					(definition.kind != "number" && reflect.DeepEqual(plainInputValue(selected), plainInputValue(option))) {
 					valid = true
 					break
 				}
@@ -344,9 +352,6 @@ func validateInputValue(definition inputDefinition, value any) (any, error) {
 		if !definition.regex.MatchString(text) {
 			return nil, fmt.Errorf("input %q does not match its declared regex", definition.name)
 		}
-	}
-	if size := estimatedValueSize(value, 0); size >= maxInputValueBytes {
-		return nil, fmt.Errorf("input %q must be smaller than %d bytes", definition.name, maxInputValueBytes)
 	}
 	return value, nil
 }
@@ -440,6 +445,24 @@ func estimatedValueSize(value any, depth int) int {
 			}
 		}
 		return size
+	case map[any]any:
+		size := 0
+		for key, item := range current {
+			size += estimatedValueSize(key, depth+1) + estimatedValueSize(item, depth+1)
+			if size > maxInputValueBytes {
+				return size
+			}
+		}
+		return size
+	case orderedInputMap:
+		size := 0
+		for _, entry := range current {
+			size += estimatedValueSize(entry.key, depth+1) + estimatedValueSize(entry.value, depth+1)
+			if size > maxInputValueBytes {
+				return size
+			}
+		}
+		return size
 	default:
 		return 16
 	}
@@ -527,6 +550,28 @@ func interpolateInputsAtNode(value any, node *yaml.Node, inputs map[string]any, 
 			} else {
 				result = append(result, interpolated)
 			}
+		}
+		return result, nil
+	case orderedInputMap:
+		result := make(orderedInputMap, len(current))
+		seen := make(map[any]bool, len(current))
+		for i, entry := range current {
+			key, err := interpolateInputsAtNode(entry.key, nil, inputs, variables, budget, nodes)
+			if err != nil {
+				return nil, err
+			}
+			if key != nil && !reflect.TypeOf(key).Comparable() {
+				return nil, errors.New("input interpolation in mapping keys must produce scalar values")
+			}
+			if seen[key] {
+				return nil, fmt.Errorf("input interpolation produces duplicate mapping key %v", key)
+			}
+			seen[key] = true
+			child, err := interpolateInputsAtNode(entry.value, nil, inputs, variables, budget, nodes)
+			if err != nil {
+				return nil, err
+			}
+			result[i] = orderedInputEntry{key, child}
 		}
 		return result, nil
 	case map[string]any:
@@ -625,6 +670,27 @@ func interpolateInputString(value string, inputs map[string]any, variables map[s
 		}
 		for _, selector := range selectors {
 			if selector.index == nil {
+				if ordered, ok := input.(orderedInputMap); ok {
+					found := false
+					for _, entry := range ordered {
+						if entry.key == selector.key {
+							input, found = entry.value, true
+							break
+						}
+					}
+					if !found {
+						return nil, fmt.Errorf("input %q has no field %q", name, selector.key)
+					}
+					continue
+				}
+				if mapping, ok := input.(map[any]any); ok {
+					var exists bool
+					input, exists = mapping[selector.key]
+					if !exists {
+						return nil, fmt.Errorf("input %q has no field %q", name, selector.key)
+					}
+					continue
+				}
 				mapping, ok := input.(map[string]any)
 				if !ok {
 					return nil, fmt.Errorf("input %q selector %q requires a mapping", name, selector.key)
@@ -653,11 +719,20 @@ func interpolateInputString(value string, inputs map[string]any, variables map[s
 			continue
 		}
 		text, ok := input.(string)
+		if !ok && len(functions) > 0 {
+			return nil, fmt.Errorf("input %q: interpolation functions require a string input", name)
+		}
 		if !ok {
 			switch typed := input.(type) {
 			case bool, int, int64, float64:
 				text = fmt.Sprint(typed)
 				ok = true
+			case []any, map[string]any, map[any]any, orderedInputMap:
+				var output strings.Builder
+				if err := writeRubyInput(&output, typed); err != nil {
+					return nil, fmt.Errorf("input %q: %w", name, err)
+				}
+				text, ok = output.String(), true
 			}
 		}
 		if !ok {
@@ -678,7 +753,145 @@ func interpolateInputString(value string, inputs map[string]any, variables map[s
 			return nil, errors.New("interpolated configuration exceeds the maximum size")
 		}
 	}
+	if result.Len() >= maxInputValueBytes {
+		return nil, fmt.Errorf("interpolated string must be shorter than %d bytes", maxInputValueBytes)
+	}
 	return result.String(), nil
+}
+
+func writeRubyInput(output *strings.Builder, value any) error {
+	switch value := value.(type) {
+	case nil:
+		output.WriteString("nil")
+	case string:
+		output.WriteByte('"')
+		for i, r := range value {
+			switch r {
+			case '\\', '"':
+				output.WriteByte('\\')
+				output.WriteRune(r)
+			case '#':
+				if i+1 < len(value) && strings.ContainsRune("{$@", rune(value[i+1])) {
+					output.WriteByte('\\')
+				}
+				output.WriteRune(r)
+			case '\a', '\b', '\t', '\n', '\v', '\f', '\r', '\x1b':
+				output.WriteByte('\\')
+				output.WriteByte(map[rune]byte{'\a': 'a', '\b': 'b', '\t': 't', '\n': 'n', '\v': 'v', '\f': 'f', '\r': 'r', '\x1b': 'e'}[r])
+			default:
+				if !unicode.IsPrint(r) {
+					if r <= 0xffff {
+						fmt.Fprintf(output, "\\u%04X", r)
+					} else {
+						fmt.Fprintf(output, "\\u{%X}", r)
+					}
+				} else {
+					output.WriteRune(r)
+				}
+			}
+		}
+		output.WriteByte('"')
+	case []any:
+		output.WriteByte('[')
+		for i, item := range value {
+			if i > 0 {
+				output.WriteString(", ")
+			}
+			if err := writeRubyInput(output, item); err != nil {
+				return err
+			}
+		}
+		output.WriteByte(']')
+	case map[string]any:
+		keys := make([]string, 0, len(value))
+		for key := range value {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		output.WriteByte('{')
+		for i, key := range keys {
+			if i > 0 {
+				output.WriteString(", ")
+			}
+			if err := writeRubyInput(output, key); err != nil {
+				return err
+			}
+			output.WriteString("=>")
+			if err := writeRubyInput(output, value[key]); err != nil {
+				return err
+			}
+		}
+		output.WriteByte('}')
+	case orderedInputMap:
+		output.WriteByte('{')
+		for i, entry := range value {
+			if i > 0 {
+				output.WriteString(", ")
+			}
+			if err := writeRubyInput(output, entry.key); err != nil {
+				return err
+			}
+			output.WriteString("=>")
+			if err := writeRubyInput(output, entry.value); err != nil {
+				return err
+			}
+		}
+		output.WriteByte('}')
+	case map[any]any:
+		output.WriteByte('{')
+		for i, key := range sortedMixedInputKeys(value) {
+			if i > 0 {
+				output.WriteString(", ")
+			}
+			if err := writeRubyInput(output, key); err != nil {
+				return err
+			}
+			output.WriteString("=>")
+			if err := writeRubyInput(output, value[key]); err != nil {
+				return err
+			}
+		}
+		output.WriteByte('}')
+	case bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
+		fmt.Fprint(output, value)
+	case float64:
+		var text string
+		switch {
+		case math.IsInf(value, 1):
+			text = "Infinity"
+		case math.IsInf(value, -1):
+			text = "-Infinity"
+		case math.IsNaN(value):
+			text = "NaN"
+		default:
+			scientific := strconv.FormatFloat(value, 'e', -1, 64)
+			mantissa, exponent, _ := strings.Cut(scientific, "e")
+			exp, err := strconv.Atoi(exponent)
+			if err != nil {
+				return fmt.Errorf("format input number: %w", err)
+			}
+			digits := len(strings.TrimPrefix(strings.ReplaceAll(mantissa, ".", ""), "-"))
+			decpt := exp + 1
+			if value == 0 || (decpt > 0 && (decpt < digits || decpt <= 15)) || (decpt > -4 && decpt <= 0) {
+				text = strconv.FormatFloat(value, 'f', -1, 64)
+				if !strings.Contains(text, ".") {
+					text += ".0"
+				}
+			} else {
+				if !strings.Contains(mantissa, ".") {
+					mantissa += ".0"
+				}
+				text = mantissa + "e" + exponent
+			}
+		}
+		output.WriteString(text)
+	default:
+		return fmt.Errorf("cannot stringify input value of type %T", value)
+	}
+	if output.Len() >= maxInputValueBytes {
+		return fmt.Errorf("interpolated string must be shorter than %d bytes", maxInputValueBytes)
+	}
+	return nil
 }
 
 type inputSelector struct {

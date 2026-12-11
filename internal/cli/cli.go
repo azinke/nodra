@@ -683,6 +683,10 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 	if err != nil {
 		return app.failure(err, true)
 	}
+	inputSource, err := inputYAML(cmd)
+	if err != nil {
+		return app.failure(err, true)
+	}
 	jobInputs, err := parseJobInputs(cmd)
 	if err != nil {
 		return app.failure(err, true)
@@ -770,7 +774,7 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 	}
 	loaded, err := frontend.Load(cmd.Context(), engine.LoadRequest{
 		File: s.File, Workspace: s.Workspace, Offline: s.Offline, Variables: environment,
-		Predefined: predefined, Inputs: inputs, JobInputs: jobInputs, Context: invocationContext, RunID: runID, Explain: explain != "", Merged: merged,
+		Predefined: predefined, Inputs: inputs, InputYAML: inputSource, JobInputs: jobInputs, Context: invocationContext, RunID: runID, Explain: explain != "", Merged: merged,
 	})
 	if err != nil {
 		return app.failure(err, false)
@@ -1336,6 +1340,21 @@ func parseInputs(cmd *cobra.Command) (map[string]any, error) {
 			return nil, fmt.Errorf("parse input %q: %w", name, err)
 		}
 		result[name] = decoded
+	}
+	return result, nil
+}
+
+func inputYAML(cmd *cobra.Command) (map[string]string, error) {
+	values, err := cmd.Flags().GetStringArray("input")
+	if err != nil {
+		return nil, fmt.Errorf("read input flags: %w", err)
+	}
+	result := make(map[string]string, len(values))
+	for _, entry := range values {
+		name, value, ok := strings.Cut(entry, "=")
+		if ok {
+			result[name] = value
+		}
 	}
 	return result, nil
 }

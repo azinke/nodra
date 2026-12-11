@@ -28,6 +28,9 @@ type LoadRequest struct {
 	Predefined map[string]string
 	// Inputs supplies typed source inputs to frontends.
 	Inputs map[string]any
+	// InputYAML optionally supplies the original YAML spelling of Inputs for
+	// frontends that need to retain mapping insertion order.
+	InputYAML map[string]string `json:"-"`
 	// JobInputs supplies explicitly typed per-job input overrides.
 	JobInputs map[string]map[string]any
 	// Context contains explicit repository and event data required by source

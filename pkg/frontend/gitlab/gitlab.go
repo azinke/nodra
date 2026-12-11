@@ -132,7 +132,7 @@ func (frontend Frontend) load(ctx context.Context, request engine.LoadRequest, c
 				return engine.LoadResult{}, err
 			}
 		}
-		config, err = loader.loadData(resolved, data, request.Inputs, nil, false)
+		config, err = loader.loadData(resolved, data, orderedProvidedInputs(request.Inputs, request.InputYAML), nil, false)
 	}
 	if err != nil {
 		code := "gitlab.config.invalid"

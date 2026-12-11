@@ -220,6 +220,7 @@ func (loader *sourceLoader) loadSource(path string, data []byte, providedInputs 
 	if !ok {
 		return nil, invalidConfig(fmt.Errorf("GitLab CI source %q must contain a mapping", path))
 	}
+	orderIncludeInputs(mapping["include"], mappingValue(bodyNode, "include"))
 	value, err = interpolateInputsWithNode(mapping, bodyNode, inputs, loader.variables)
 	if err != nil {
 		return nil, invalidConfig(withSource(fmt.Errorf("interpolate GitLab CI source %q: %w", path, err), path, nil))
@@ -231,6 +232,7 @@ func (loader *sourceLoader) loadSource(path string, data []byte, providedInputs 
 		return nil, sourceIncludeError(withSource(fmt.Errorf("GitLab include in %q: %w", path, err), path, mappingValue(bodyNode, "include")))
 	}
 	delete(mapping, "include")
+	mapping = plainInputValue(mapping).(map[string]any)
 	bodyMarks := sourceMarkTree(bodyNode, inputs, loader.variables, path)
 	delete(bodyMarks.children, "include")
 	deepMergeWithMarks(merged, mapping, marks, bodyMarks)

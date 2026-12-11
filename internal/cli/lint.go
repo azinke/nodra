@@ -117,6 +117,10 @@ func (app *application) lintCommand() *cobra.Command {
 		if err != nil {
 			return app.failure(err, true)
 		}
+		inputSource, err := inputYAML(cmd)
+		if err != nil {
+			return app.failure(err, true)
+		}
 		jobInputs, err := parseJobInputs(cmd)
 		if err != nil {
 			return app.failure(err, true)
@@ -129,7 +133,7 @@ func (app *application) lintCommand() *cobra.Command {
 		}
 		comparison, err := resolver.CompareLint(cmd.Context(), project, gitlabfrontend.Frontend{GitHistory: localGitFileCommits}, engine.LoadRequest{
 			File: s.File, Workspace: s.Workspace, Variables: variables, Predefined: predefined,
-			Inputs: inputs, JobInputs: jobInputs, Context: invocation,
+			Inputs: inputs, InputYAML: inputSource, JobInputs: jobInputs, Context: invocation,
 		})
 		if err != nil {
 			return app.failure(err, true)
