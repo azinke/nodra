@@ -320,7 +320,7 @@ user needs the usual read or write permissions for the mounted workspace files.
 
 Service containers::
 `services` accepts up to 100 image strings or mappings with `name`, optional
-`alias`, `variables`, `command`, `entrypoint`, `pull++_++policy`, and `docker`,
+`alias`, `variables`, `command`, `entrypoint`, `pull++_++policy`, `ports`, and `docker`,
 at the job, `default`, or deprecated root
 scope. A job's list replaces its inherited list; `services: ++[]++` disables it.
 `inherit:default` selects whether defaults apply. A null service list removes an

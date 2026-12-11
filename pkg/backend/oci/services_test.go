@@ -236,13 +236,17 @@ func TestServiceReadinessPortSelection(t *testing.T) {
 		inspection.Config.ExposedPorts[fmt.Sprintf("%d/tcp", port)] = nil
 	}
 	inspection.Config.ExposedPorts["26/udp"] = nil
-	ports, err := serviceTCPPorts(inspection, nil)
+	ports, err := serviceTCPPorts(inspection, nil, nil)
 	if err != nil || len(ports) != 20 || ports[0] != 1 || ports[19] != 20 {
 		t.Fatalf("TCP ports = %v, %v", ports, err)
 	}
-	ports, err = serviceTCPPorts(inspection, map[string]string{"HEALTHCHECK_TCP_PORT": "25"})
+	ports, err = serviceTCPPorts(inspection, map[string]string{"HEALTHCHECK_TCP_PORT": "25"}, nil)
 	if err != nil || !reflect.DeepEqual(ports, []int{25}) {
 		t.Fatalf("override ports = %v, %v", ports, err)
+	}
+	ports, err = serviceTCPPorts(inspection, nil, []int{5432, 5433})
+	if err != nil || !reflect.DeepEqual(ports, []int{5432, 5433}) {
+		t.Fatalf("explicit ports = %v, %v", ports, err)
 	}
 }
 

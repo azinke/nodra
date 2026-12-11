@@ -120,6 +120,9 @@ func (backend *Backend) startServices(ctx context.Context, runtimePath string, j
 		}
 		args = append(args, backend.workspaceMount(workspace)...)
 		args = backend.appendSecurity(args)
+		for _, port := range service.Ports {
+			args = append(args, "--expose", fmt.Sprintf("%d/tcp", port))
+		}
 		if backend.privilegedServices[service.Image] {
 			args = append(args, "--privileged")
 		}
@@ -210,6 +213,11 @@ func serviceOptionDiagnostics(job workflow.Job) []workflow.Diagnostic {
 				add("pull policy must be always, if-not-present or never")
 			}
 		}
+		for _, port := range service.Ports {
+			if port < 1 || port > 65535 {
+				add("ports must contain TCP ports from 1 to 65535")
+			}
+		}
 		if service.Platform != "" {
 			parts := strings.Split(service.Platform, "/")
 			valid := len(parts) == 2 || len(parts) == 3
@@ -237,7 +245,7 @@ func serviceOptionDiagnostics(job workflow.Job) []workflow.Diagnostic {
 		for name, value := range service.Variables {
 			variables[name] = value
 		}
-		if _, err := serviceTCPPorts(serviceInspection{}, variables); err != nil {
+		if _, err := serviceTCPPorts(serviceInspection{}, variables, service.Ports); err != nil {
 			add(err.Error())
 		}
 	}
@@ -318,7 +326,7 @@ func (backend *Backend) waitServicesUsing(ctx context.Context, runtimePath strin
 		for name, value := range services[index].Variables {
 			variables[name] = value
 		}
-		ports, err := serviceTCPPorts(inspection, variables)
+		ports, err := serviceTCPPorts(inspection, variables, services[index].Ports)
 		if err != nil {
 			return err
 		}
@@ -358,7 +366,10 @@ func serviceWarning(stderr io.Writer, message string) {
 	}
 }
 
-func serviceTCPPorts(inspection serviceInspection, variables map[string]string) ([]int, error) {
+func serviceTCPPorts(inspection serviceInspection, variables map[string]string, explicit []int) ([]int, error) {
+	if len(explicit) > 0 {
+		return append([]int(nil), explicit...), nil
+	}
 	if value := variables["HEALTHCHECK_TCP_PORT"]; value != "" {
 		port, err := strconv.Atoi(value)
 		if err != nil || port < 1 || port > 65535 {

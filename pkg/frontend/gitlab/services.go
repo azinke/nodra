@@ -6,6 +6,7 @@ import (
 	"os"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/azinke/nodra/pkg/workflow"
@@ -26,6 +27,7 @@ type serviceDefinition struct {
 	alias                           string
 	variables                       map[string]string
 	command, entrypoint, pullPolicy []string
+	ports                           []int
 	platform, user                  string
 }
 
@@ -67,7 +69,7 @@ func parseServices(value any) ([]serviceDefinition, error) {
 				if key == "kubernetes" {
 					return nil, errors.New("services:kubernetes requires the unavailable Kubernetes executor; OCI cannot apply Kubernetes options")
 				}
-				if key != "name" && key != "alias" && key != "variables" && key != "command" && key != "entrypoint" && key != "pull_policy" && key != "docker" {
+				if key != "name" && key != "alias" && key != "variables" && key != "command" && key != "entrypoint" && key != "pull_policy" && key != "ports" && key != "docker" {
 					return nil, fmt.Errorf("services:%s is not supported", key)
 				}
 			}
@@ -102,6 +104,10 @@ func parseServices(value any) ([]serviceDefinition, error) {
 				if policy != "always" && policy != "if-not-present" && policy != "never" {
 					return nil, errors.New("services:pull_policy must be always, if-not-present or never")
 				}
+			}
+			service.ports, err = servicePorts(entry["ports"])
+			if err != nil {
+				return nil, err
 			}
 			if raw := entry["docker"]; raw != nil {
 				options, ok := raw.(map[string]any)
@@ -166,6 +172,79 @@ func serviceStringList(value any, key string, scalar bool) ([]string, error) {
 			return nil, fmt.Errorf("services:%s requires NUL-free strings", key)
 		}
 		result = append(result, text)
+	}
+	return result, nil
+}
+
+func servicePorts(value any) ([]int, error) {
+	if value == nil {
+		return nil, nil
+	}
+	var entries []any
+	switch ports := value.(type) {
+	case []any:
+		entries = ports
+	case []int:
+		entries = make([]any, len(ports))
+		for i, port := range ports {
+			entries[i] = port
+		}
+	case []string:
+		entries = make([]any, len(ports))
+		for i, port := range ports {
+			entries[i] = port
+		}
+	default:
+		return nil, errors.New("services:ports must be a list")
+	}
+	if len(entries) == 0 || len(entries) > maxKeywordItems {
+		return nil, fmt.Errorf("services:ports requires from 1 to %d entries", maxKeywordItems)
+	}
+	result := make([]int, 0, len(entries))
+	seen := make(map[int]bool)
+	for _, raw := range entries {
+		port := 0
+		switch value := raw.(type) {
+		case int:
+			port = value
+		case int64:
+			port = int(value)
+		case float64:
+			if value != float64(int(value)) {
+				return nil, errors.New("services:ports entries must be TCP port integers")
+			}
+			port = int(value)
+		case string:
+			text := strings.TrimSpace(value)
+			if colon := strings.LastIndexByte(text, ':'); colon >= 0 {
+				host := text[:colon]
+				text = text[colon+1:]
+				if host != "" {
+					hostPort, err := strconv.Atoi(host)
+					if err != nil || hostPort < 1 || hostPort > 65535 {
+						return nil, errors.New("services:ports entries must use a TCP host port and container port")
+					}
+				}
+			}
+			text = strings.TrimSuffix(text, "/tcp")
+			if text == "" || strings.Contains(text, "/") {
+				return nil, errors.New("services:ports entries must be TCP port integers")
+			}
+			parsed, err := strconv.Atoi(text)
+			if err != nil {
+				return nil, errors.New("services:ports entries must be TCP port integers")
+			}
+			port = parsed
+		default:
+			return nil, errors.New("services:ports entries must be TCP port integers")
+		}
+		if port < 1 || port > 65535 {
+			return nil, errors.New("services:ports entries must be TCP ports from 1 to 65535")
+		}
+		if !seen[port] {
+			seen[port] = true
+			result = append(result, port)
+		}
 	}
 	return result, nil
 }
@@ -243,6 +322,7 @@ func serviceValues(value any, env map[string]string, jobDefinitions map[string]v
 		service := workflow.Service{
 			Image: image, Command: definition.command, Entrypoint: definition.entrypoint,
 			PullPolicy: definition.pullPolicy,
+			Ports:      definition.ports,
 		}
 		service.Platform, err = expandServiceValue(definition.platform, env, jobDefinitions, nil, secretNames)
 		if err != nil {

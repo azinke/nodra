@@ -112,6 +112,7 @@ type Service struct {
 	Command    []string          `json:"command,omitempty"`
 	Entrypoint []string          `json:"entrypoint,omitempty"`
 	PullPolicy []string          `json:"pull_policy,omitempty"`
+	Ports      []int             `json:"ports,omitempty"`
 	Platform   string            `json:"platform,omitempty"`
 	User       string            `json:"user,omitempty"`
 }
@@ -972,6 +973,7 @@ func cloneJobGraph(job Job, seen map[*Workflow]*Workflow) Job {
 			service.Command = append([]string(nil), service.Command...)
 			service.Entrypoint = append([]string(nil), service.Entrypoint...)
 			service.PullPolicy = append([]string(nil), service.PullPolicy...)
+			service.Ports = append([]int(nil), service.Ports...)
 			if service.Variables != nil {
 				variables := make(map[string]string, len(service.Variables))
 				for name, value := range service.Variables {
