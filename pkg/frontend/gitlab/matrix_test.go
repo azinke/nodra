@@ -49,6 +49,12 @@ func TestMatrixParseAndExpand(t *testing.T) {
 			wantLen: 0,
 		},
 		{
+			name:    "numeric parallel fractional (invalid)",
+			config:  1.5,
+			wantErr: true,
+			wantLen: 0,
+		},
+		{
 			name:    "matrix entries expand independently",
 			config:  map[string]any{"matrix": []any{map[string]any{"ruby": "2.7", "os": "linux"}, map[string]any{"ruby": "3.0", "os": "ubuntu"}}},
 			wantErr: false,
@@ -59,6 +65,23 @@ func TestMatrixParseAndExpand(t *testing.T) {
 			config:  map[string]any{"matrix": []any{map[string]any{"ruby": []any{"2.7", "3.0"}, "os": "linux"}, map[string]any{"ruby": "2.7", "os": "macos"}, map[string]any{"ruby": "3.0", "os": "linux"}}},
 			wantErr: false,
 			wantLen: 4, // 2 + 1 + 1
+		},
+		{
+			name:    "matrix entries with typed string slice",
+			config:  map[string]any{"matrix": []any{map[string]any{"ruby": []string{"2.7", "3.0"}, "os": "linux"}}},
+			wantErr: false,
+			wantLen: 2,
+		},
+		{
+			name:    "typed matrix entry slice",
+			config:  map[string]any{"matrix": []map[string]any{{"ruby": "2.7", "os": "linux"}, {"ruby": "3.0", "os": "macos"}}},
+			wantErr: false,
+			wantLen: 2,
+		},
+		{
+			name:    "matrix entry with empty list",
+			config:  map[string]any{"matrix": []any{map[string]any{"ruby": []any{}, "os": "linux"}}},
+			wantErr: true,
 		},
 		{
 			name:    "matrix expansion exceeds max",

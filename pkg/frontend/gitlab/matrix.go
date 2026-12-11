@@ -2,7 +2,9 @@ package gitlab
 
 import (
 	"fmt"
+	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -62,6 +64,9 @@ func parseParallel(value any) (*MatrixConfig, error) {
 	switch v := value.(type) {
 	case float64:
 		count = int(v)
+		if v != float64(count) {
+			return nil, fmt.Errorf("parallel must be a positive integer")
+		}
 	case int:
 		count = v
 	case int64:
@@ -82,8 +87,8 @@ func parseParallel(value any) (*MatrixConfig, error) {
 			return nil, fmt.Errorf("parallel:matrix must be a list of mappings")
 		}
 
-		matrixList, ok := matrix.([]any)
-		if !ok {
+		matrixList, ok := matrixSliceValues(matrix)
+		if !ok || len(matrixList) == 0 {
 			return nil, fmt.Errorf("parallel:matrix must be a list of mappings")
 		}
 
@@ -120,11 +125,10 @@ func parseParallel(value any) (*MatrixConfig, error) {
 				}
 
 				values := make([]any, 0)
-				switch v := axisValue.(type) {
-				case []any:
-					values = v
-				default:
-					values = []any{v}
+				if list, ok := matrixSliceValues(axisValue); ok {
+					values = list
+				} else {
+					values = []any{axisValue}
 				}
 
 				axis := &MatrixAxis{Name: axisName}
@@ -148,7 +152,7 @@ func parseParallel(value any) (*MatrixConfig, error) {
 					}
 				}
 				if len(axis.Values) == 0 {
-					continue
+					return nil, fmt.Errorf("parallel:matrix %s value list must contain at least one value", axisName)
 				}
 				group = append(group, axis)
 				combinations *= len(axis.Values)
@@ -253,6 +257,21 @@ func matrixEntryKeys(entry map[string]any) []string {
 	return append(keys, rest...)
 }
 
+func matrixSliceValues(value any) ([]any, bool) {
+	if list, ok := value.([]any); ok {
+		return list, true
+	}
+	reflected := reflect.ValueOf(value)
+	if !reflected.IsValid() || reflected.Kind() != reflect.Array && reflected.Kind() != reflect.Slice {
+		return nil, false
+	}
+	result := make([]any, reflected.Len())
+	for i := 0; i < reflected.Len(); i++ {
+		result[i] = reflected.Index(i).Interface()
+	}
+	return result, true
+}
+
 // valueToString converts a value to its string representation for matrix naming.
 // Numeric types are converted to decimal strings without scientific notation.
 func valueToString(val any) string {
@@ -263,22 +282,32 @@ func valueToString(val any) string {
 		return fmt.Sprint(v)
 	case uint, uint8, uint16, uint32, uint64:
 		return fmt.Sprint(v)
+	case float32:
+		return strconv.FormatFloat(float64(v), 'f', -1, 32)
 	case float64:
-		// GitLab CI converts numeric values to strings without decimals when possible
-		if v == float64(int(v)) {
-			return fmt.Sprintf("%d", int(v))
-		}
-		// For decimals, use fixed-point format without scientific notation
-		s := fmt.Sprintf("%.10f", v)
-		s = strings.TrimRight(s, "0")
-		s = strings.TrimRight(s, ".")
-		return s
+		return strconv.FormatFloat(v, 'f', -1, 64)
 	case bool:
 		return fmt.Sprintf("%v", v)
 	case nil:
 		return ""
 	default:
-		// Lists and maps are not supported as matrix values
+		reflected := reflect.ValueOf(val)
+		if reflected.IsValid() {
+			switch reflected.Kind() {
+			case reflect.String:
+				return reflected.String()
+			case reflect.Bool:
+				return strconv.FormatBool(reflected.Bool())
+			case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+				return strconv.FormatInt(reflected.Int(), 10)
+			case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+				return strconv.FormatUint(reflected.Uint(), 10)
+			case reflect.Float32:
+				return strconv.FormatFloat(reflected.Float(), 'f', -1, 32)
+			case reflect.Float64:
+				return strconv.FormatFloat(reflected.Float(), 'f', -1, 64)
+			}
+		}
 		return ""
 	}
 }

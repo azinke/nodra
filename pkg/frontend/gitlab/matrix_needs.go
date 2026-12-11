@@ -145,7 +145,7 @@ func needsParallelMatrix(value any) ([][]needMatrixAxis, error) {
 			return nil, fmt.Errorf("needs:parallel keyword %q is not supported", key)
 		}
 	}
-	entries, ok := parallel["matrix"].([]any)
+	entries, ok := matrixSliceValues(parallel["matrix"])
 	if !ok || len(entries) == 0 {
 		return nil, errors.New("needs:parallel:matrix must be a non-empty list of mappings")
 	}
@@ -163,7 +163,7 @@ func needsParallelMatrix(value any) ([][]needMatrixAxis, error) {
 		axes := make([]needMatrixAxis, 0, len(keys))
 		product := 1
 		for _, name := range keys {
-			values, ok := entry[name].([]any)
+			values, ok := matrixSliceValues(entry[name])
 			if !ok {
 				values = []any{entry[name]}
 			}
@@ -171,12 +171,16 @@ func needsParallelMatrix(value any) ([][]needMatrixAxis, error) {
 				return nil, fmt.Errorf("needs:parallel:matrix %s must have at least one value", name)
 			}
 			axis := needMatrixAxis{name: name, values: make([]string, 0, len(values))}
+			seen := make(map[string]bool)
 			for _, value := range values {
 				text := valueToString(value)
 				if text == "" {
 					return nil, fmt.Errorf("needs:parallel:matrix %s value must be a non-empty string or convertible to string", name)
 				}
-				axis.values = append(axis.values, text)
+				if !seen[text] {
+					seen[text] = true
+					axis.values = append(axis.values, text)
+				}
 			}
 			axes = append(axes, axis)
 			product *= len(axis.values)
