@@ -71,6 +71,8 @@ pre-source hooks run before a `SourcePreparer` materializes the run's source sna
 by cache/artifact restoration and job execution. The local adapter materializes a local
 snapshot; it does not pretend to fetch or check out a remote Git revision. Hook-created paths
 must not conflict with source paths. Shared workspaces cannot supply this lifecycle.
+GitLab `hooks` also execute `post++_++get++_++sources++_++script`,
+`pre++_++build++_++script`, and `post++_++build++_++script` at their corresponding local lifecycle stages.
 
 Remote GitLab configuration uses an explicitly injected source resolver, independently of
 local job execution. Project and component sources retain repository/revision context for
@@ -84,6 +86,9 @@ configuration require real service adapters; Pages jobs run without `--pages`
 but deploy locally only with it. Producing local files does not satisfy the
 service-gated capabilities. See xref:nodra-cli.1.adoc[NODRA-CLI(1)] for invocation
 options and examples.
+Local deployments with `environment:on++_++stop` can run their linked stop job
+through `nod env stop NAME RUN-ID`; stop jobs are authorized explicitly and reuse
+completed deployment prerequisites from the retained run.
 
 === Workflow input
 
@@ -121,7 +126,7 @@ Inputs::
 A separated `spec:inputs` header supports `string`, `number`, `boolean`, and `array` types, required/default values, options, regex, and descriptions (up to 20 inputs per file). `include:inputs` is scoped to that include occurrence. `$++[[++ inputs.name ++]]++` preserves a whole value's type and splices array inputs in lists; embedded interpolation produces strings. The supported functions are `expand++_++vars` and `truncate(offset, length)`. Conditional input `rules` select the first matching condition's options/default, with an optional final fallback; conditions reference other inputs. Job-level `inputs` support typed, validated defaults and explicit `--job-input JOB/NAME=YAML++_++VALUE` overrides using `${{ job.inputs.NAME }}` in scripts, artifacts, cache, image, and services. `spec:include` shares input definitions, and `spec:component` exposes selected component metadata. `run`-step inputs remain unsupported.
 
 Defaults and variables::
-`default` keys `image`, `services`, `before++_++script`, `after++_++script`, `retry`, `timeout`, `interruptible`, `cache`, and `artifacts` (root `cache` and `services` are accepted as legacy global defaults); `inherit:default` and `inherit:variables` independently accept booleans or lists to select inherited defaults and top-level variables. Explicit job keywords and supplied pipeline variables are preserved. Root variables support `value`, `description`, `options`, and `expand`; job variables support `value` and `expand`. Scalar YAML values are converted to strings. `--env NAME=VALUE` supplies higher-precedence pipeline variables. `default:variables`, scalar `inherit` selectors, and rule variable `+{value: ...}+` mappings are Nodra extensions.
+`default` keys `image`, `services`, `before++_++script`, `after++_++script`, `hooks`, `retry`, `timeout`, `interruptible`, `cache`, and `artifacts` (root `cache` and `services` are accepted as legacy global defaults); `inherit:default` and `inherit:variables` independently accept booleans or lists to select inherited defaults and top-level variables. Explicit job keywords and supplied pipeline variables are preserved. Root variables support `value`, `description`, `options`, and `expand`; job variables support `value` and `expand`. Scalar YAML values are converted to strings. `--env NAME=VALUE` supplies higher-precedence pipeline variables. `default:variables`, scalar `inherit` selectors, and rule variable `+{value: ...}+` mappings are Nodra extensions.
 
 Private runtime variables::
 `nod run --vars FILE` loads a list of environment-scoped values from a
