@@ -40,7 +40,9 @@ Override the script shell executable for GitLab workflows. The default is
 `bash` if available, then `sh`.
 
 `--backend` _BACKEND_::
-Select the execution backend; `local` is supported.
+Select the execution backend; `local` is supported. Explicitly selecting
+`local` skips the implicit user-default runner profiles. An explicit
+`--runners FILE` still loads that profile file.
 
 `--runners` _FILE_::
 Replace the optional user-default runner file with this explicitly trusted

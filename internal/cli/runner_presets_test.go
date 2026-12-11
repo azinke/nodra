@@ -72,10 +72,20 @@ container-job:
 		!bytes.Contains(output, []byte(`"code":"plan.runner.fallback"`)) {
 		t.Fatalf("explicit empty runner selection should use automatic backend: code=%d output=%s", code, output)
 	}
+	code, output, _ = execute("plan", "--backend", "local")
+	if code != 0 || bytes.Contains(output, []byte(`"runner":"shell"`)) ||
+		bytes.Contains(output, []byte(`"runner":"container"`)) ||
+		!bytes.Contains(output, []byte(`"code":"plan.runner.fallback"`)) {
+		t.Fatalf("local backend should skip implicit runner profiles: code=%d output=%s", code, output)
+	}
 	code, output, _ = execute("run", "--runners", "", "--format", "json")
 	if code != 0 || bytes.Contains(output, []byte(`"status":"blocked"`)) ||
 		!bytes.Contains(output, []byte(`"code":"plan.runner.fallback"`)) {
 		t.Fatalf("run without configured runners did not use automatic backend: code=%d output=%s", code, output)
+	}
+	code, output, stderr = execute("plan", "--backend", "local", "--runners", file)
+	if code != 0 || !bytes.Contains(output, []byte(`"runner":"shell"`)) {
+		t.Fatalf("explicit runner file should override local's implicit profile opt-out: code=%d output=%s stderr=%s", code, output, stderr)
 	}
 	if err := os.Chmod(file, 0o644); err != nil {
 		t.Fatal(err)

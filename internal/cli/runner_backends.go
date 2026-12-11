@@ -26,6 +26,9 @@ func (app *application) runnerFile(cmd *cobra.Command) (string, error) {
 	if cmd.Flags().Changed("runners") {
 		return file, nil
 	}
+	if backend := cmd.Flags().Lookup("backend"); backend != nil && backend.Changed && backend.Value.String() == "local" {
+		return "", nil
+	}
 	if app.options.UserConfig != "" {
 		user := app.options.UserConfig
 		if !filepath.IsAbs(user) {
