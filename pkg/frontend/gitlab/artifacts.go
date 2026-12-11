@@ -46,7 +46,8 @@ func artifactOutput(value any, environment map[string]string) (*workflow.Artifac
 			return nil, nil, fmt.Errorf("artifacts keyword %q is not supported", key)
 		}
 	}
-	if err := rejectUntracked(config["untracked"], "artifacts"); err != nil {
+	untracked, err := untrackedValue(config["untracked"], "artifacts")
+	if err != nil {
 		return nil, nil, err
 	}
 	spec, err := artifactMetadata(config, environment)
@@ -65,7 +66,8 @@ func artifactOutput(value any, environment map[string]string) (*workflow.Artifac
 	if err != nil {
 		return nil, nil, err
 	}
-	if len(paths) == 0 && len(spec.DotenvReports) == 0 && len(spec.Reports) == 0 {
+	spec.Untracked = untracked
+	if len(paths) == 0 && len(spec.DotenvReports) == 0 && len(spec.Reports) == 0 && !spec.Untracked {
 		return nil, nil, nil
 	}
 	spec.Paths, spec.Exclude, spec.When = paths, exclude, when
@@ -125,7 +127,7 @@ func linkArtifacts(
 	stageOrder := make(map[string]int, len(included))
 	for _, candidate := range included {
 		if candidate.Artifacts != nil &&
-			(len(candidate.Artifacts.Paths) > 0 || len(candidate.Artifacts.DotenvReports) > 0) &&
+			(len(candidate.Artifacts.Paths) > 0 || candidate.Artifacts.Untracked || len(candidate.Artifacts.DotenvReports) > 0) &&
 			candidate.Group != nil {
 			stageOrder[candidate.ID] = candidate.Group.Order
 		}
@@ -191,7 +193,7 @@ func cacheSpecs(value any, environment map[string]string, files fs.FS) ([]workfl
 		if err != nil {
 			return nil, err
 		}
-		if len(spec.Paths) > 0 {
+		if len(spec.Paths) > 0 || spec.Untracked {
 			specs = append(specs, spec)
 		}
 	}
@@ -204,7 +206,8 @@ func cacheSpec(config map[string]any, environment map[string]string, files fs.FS
 			return workflow.CacheSpec{}, fmt.Errorf("cache keyword %q is not supported", key)
 		}
 	}
-	if err := rejectUntracked(config["untracked"], "cache"); err != nil {
+	untracked, err := untrackedValue(config["untracked"], "cache")
+	if err != nil {
 		return workflow.CacheSpec{}, err
 	}
 	if raw, exists := config["unprotect"]; exists {
@@ -258,7 +261,7 @@ func cacheSpec(config map[string]any, environment map[string]string, files fs.FS
 	if when == "" {
 		when = artifact.OnSuccess
 	}
-	return workflow.CacheSpec{Key: key, FallbackKeys: fallbackKeys, Paths: paths, Policy: policy, When: when}, nil
+	return workflow.CacheSpec{Key: key, FallbackKeys: fallbackKeys, Paths: paths, Policy: policy, When: when, Untracked: untracked}, nil
 }
 
 // cacheKey resolves content-based files keys and source-history files_commits
@@ -457,16 +460,13 @@ func uploadCondition(value any, field string) (artifact.When, error) {
 	}
 }
 
-func rejectUntracked(value any, field string) error {
+func untrackedValue(value any, field string) (bool, error) {
 	if value == nil {
-		return nil
+		return false, nil
 	}
 	untracked, ok := value.(bool)
 	if !ok {
-		return fmt.Errorf("%s:untracked must be a boolean", field)
+		return false, fmt.Errorf("%s:untracked must be a boolean", field)
 	}
-	if untracked {
-		return fmt.Errorf("%s:untracked is not supported; list paths explicitly", field)
-	}
-	return nil
+	return untracked, nil
 }

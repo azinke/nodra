@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -236,5 +237,44 @@ func TestPublishArtifactsEnforcesConfiguredLimits(t *testing.T) {
 	}
 	if _, err := New(store, "scope", artifact.Limits{Files: artifact.MaxFiles + 1, FileBytes: 1, TotalBytes: 1}); err == nil {
 		t.Error("accepted limits above the ceiling")
+	}
+}
+
+func TestUntrackedFilesAndArtifactExcludes(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, ".gitignore"), []byte("ignored/\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "out"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "out", "keep.txt"), []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "out", "skip.log"), []byte("skip"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "ignored"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "ignored", "hidden.txt"), []byte("hidden"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	command := exec.Command("git", "-C", root, "init", "-q")
+	if err := command.Run(); err != nil {
+		t.Skipf("git unavailable: %v", err)
+	}
+
+	untracked, err := untrackedFiles(context.Background(), root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := mergeArtifactFiles(context.Background(), nil, untracked, []string{"**/*.log"}, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{".gitignore", "out/keep.txt"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("untracked selection = %v, want %v (all = %v)", got, want, untracked)
 	}
 }

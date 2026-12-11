@@ -21,7 +21,7 @@ func loadJobs(t *testing.T, content string, files map[string]string) (engine.Loa
 	result := load(t, root, ".gitlab-ci.yml")
 	for _, item := range result.Diagnostics {
 		if item.Severity == workflow.SeverityError {
-			t.Fatalf("load diagnostics: %#v", result.Diagnostics)
+			t.Fatalf("load diagnostics: %s: %s", item.Code, item.Message)
 		}
 	}
 	jobs := make(map[string]workflow.Job)
@@ -74,7 +74,7 @@ func TestArtifactsLowerPathsExcludeAndWhen(t *testing.T) {
     expire_in: 1 week
     expose_as: Bundle
     access: developer
-    untracked: false
+    untracked: true
     paths: ["$OUT/", ./bin/app, $CI_PROJECT_DIR/report.txt]
     exclude: ["$OUT/**/*.tmp"]
     when: always
@@ -82,7 +82,7 @@ func TestArtifactsLowerPathsExcludeAndWhen(t *testing.T) {
       junit: report.xml
 `, nil)
 	want := &workflow.ArtifactSpec{
-		Paths: []string{"dist/", "bin/app", "report.txt"}, Exclude: []string{"dist/**/*.tmp"}, When: artifact.Always,
+		Paths: []string{"dist/", "bin/app", "report.txt"}, Exclude: []string{"dist/**/*.tmp"}, When: artifact.Always, Untracked: true,
 		Reports: []artifact.Report{{Type: "junit", Paths: []string{"report.xml"}}},
 		Name:    "bundle", ExposeAs: "Bundle", Access: "developer",
 	}
@@ -161,6 +161,23 @@ func TestRejectsMalformedArtifactReportsAndMetadata(t *testing.T) {
 			}
 			t.Fatalf("malformed artifacts accepted: %s", config)
 		})
+	}
+}
+
+func TestUntrackedOnlyArtifactsAndCaches(t *testing.T) {
+	_, jobs := loadJobs(t, `job:
+  script: echo
+  artifacts:
+    untracked: true
+  cache:
+    untracked: true
+`, nil)
+	job := jobs["job"]
+	if job.Artifacts == nil || !job.Artifacts.Untracked {
+		t.Fatalf("untracked-only artifact = %#v", job.Artifacts)
+	}
+	if len(job.Caches) != 1 || !job.Caches[0].Untracked {
+		t.Fatalf("untracked cache = %#v", job.Caches)
 	}
 }
 
@@ -337,10 +354,8 @@ branch:
 
 func TestRejectsUnsupportedArtifactAndCacheForms(t *testing.T) {
 	for name, content := range map[string]string{
-		"artifacts untracked":     "job:\n  script: echo\n  artifacts: {untracked: true}\n",
 		"artifacts unknown when":  "job:\n  script: echo\n  artifacts: {paths: [a], when: never}\n",
 		"artifacts escaping path": "job:\n  script: echo\n  artifacts: {paths: [../a]}\n",
-		"cache untracked":         "job:\n  script: echo\n  cache: {untracked: true, paths: [a]}\n",
 		"cache slash key":         "job:\n  script: echo\n  cache: {key: a/b, paths: [a]}\n",
 		"cache dot key":           "job:\n  script: echo\n  cache: {key: .., paths: [a]}\n",
 		"cache policy":            "job:\n  script: echo\n  cache: {policy: sometimes, paths: [a]}\n",

@@ -218,7 +218,7 @@ selected by `artifacts:paths` (after exclusions and `when`). Report path strings
 requires `coverage++_++format` (`cobertura` or `jacoco`) and a path string.
 Malformed report mappings are rejected. Reports upload independently of
 `paths`, `exclude`, and `when`, on both successful and failed scripts; ordinary
-artifact paths still obey `when`. `untracked: true` is rejected. Jobs download artifacts from
+artifact paths still obey `when`. `untracked: true` adds untracked, non-ignored Git files. Jobs download artifacts from
 all earlier-stage jobs, or from `needs` entries unless `artifacts: false`,
 narrowed by `dependencies` (`++[]++` downloads none). Every such dependency that
 declares artifact paths or dotenv reports is a producer, including optional
@@ -290,7 +290,7 @@ Go callers can supply another source through `engine.Options.ProjectArtifacts`.
 `cache` accepts a mapping or up to 4 mappings with `key`
 (default `default`), `key:files` (up to 2 files) with optional `key:prefix`,
 `paths`, `policy`, `when`, and `fallback++_++keys`; `unprotect` is ignored and
-`untracked: true` is rejected. `key:files` hashes file contents (GitLab uses
+`untracked: true` adds untracked, non-ignored Git files. `key:files` hashes file contents (GitLab uses
 the files' latest commit), and falls back to `default` when no file exists.
 
 Runtime policies::

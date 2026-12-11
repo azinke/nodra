@@ -130,8 +130,9 @@ const WorkspacePlaceholder = "{{nod.workspace}}"
 // Paths and Exclude are workspace-relative pathglob patterns; a matching
 // directory selects every regular file beneath it.
 type ArtifactSpec struct {
-	Paths   []string `json:"paths,omitempty"`
-	Exclude []string `json:"exclude,omitempty"`
+	Paths     []string `json:"paths,omitempty"`
+	Exclude   []string `json:"exclude,omitempty"`
+	Untracked bool     `json:"untracked,omitempty"`
 	// DotenvReports are uploaded independently of Paths and Exclude.
 	DotenvReports []string `json:"dotenv_reports,omitempty"`
 	// Reports preserve opaque report types and workspace-relative patterns.
@@ -181,6 +182,7 @@ type CacheSpec struct {
 	Key          string        `json:"key"`
 	FallbackKeys []string      `json:"fallback_keys,omitempty"`
 	Paths        []string      `json:"paths"`
+	Untracked    bool          `json:"untracked,omitempty"`
 	Policy       CachePolicy   `json:"policy,omitempty"`
 	When         artifact.When `json:"when,omitempty"`
 }
@@ -776,10 +778,12 @@ func validateCaches(job Job) []Diagnostic {
 				invalid(fmt.Sprintf("invalid cache fallback key %q", key))
 			}
 		}
-		if len(spec.Paths) == 0 {
-			invalid("cache requires at least one path")
-		} else if err := validatePatterns(spec.Paths, nil); err != nil {
-			invalid(err.Error())
+		if len(spec.Paths) == 0 && !spec.Untracked {
+			invalid("cache requires at least one path or untracked: true")
+		} else if len(spec.Paths) > 0 {
+			if err := validatePatterns(spec.Paths, nil); err != nil {
+				invalid(err.Error())
+			}
 		}
 		switch spec.Policy {
 		case "", CachePull, CachePush, CachePullPush:

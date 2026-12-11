@@ -448,7 +448,7 @@ func (transfer *fileTransfer) publish(ctx context.Context, identity JobIdentity,
 	if spec == nil {
 		return false, nil
 	}
-	includePaths := len(spec.Paths) > 0 && conditionMatches(spec.When, condition)
+	includePaths := (len(spec.Paths) > 0 || spec.Untracked) && conditionMatches(spec.When, condition)
 	if !includePaths && len(spec.DotenvReports) == 0 && len(spec.Reports) == 0 {
 		return false, nil
 	}

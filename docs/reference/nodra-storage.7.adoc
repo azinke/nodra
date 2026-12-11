@@ -73,7 +73,8 @@ Legacy manifest entries without this distinction remain downloadable.
 `Stored.Downloadable(name)` also lets artifact-backed configuration readers
 reject report-only files. Dotenv files remain downloadable for variable
 consumption. Dotenv reports inject variables into downloading jobs without overriding
-supplied pipeline variables. `untracked` and archives remain unsupported.
+supplied pipeline variables. Local `untracked` artifact/cache selection is supported;
+remote artifact archives remain unsupported here.
 
 === JUnit summaries
 

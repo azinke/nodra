@@ -6,6 +6,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"sort"
 	"strings"
 
@@ -76,6 +80,16 @@ func (files *Files) PublishArtifacts(ctx context.Context, job engine.JobIdentity
 	}
 	if err != nil {
 		return false, fmt.Errorf("select: %w", err)
+	}
+	if spec.Untracked {
+		untracked, err := untrackedFiles(ctx, root)
+		if err != nil {
+			return false, fmt.Errorf("select untracked files: %w", err)
+		}
+		selected, err = mergeArtifactFiles(ctx, selected, untracked, spec.Exclude, files.limits.Files)
+		if err != nil {
+			return false, err
+		}
 	}
 	downloadable := make(map[string]bool, len(selected))
 	for _, name := range selected {
@@ -167,7 +181,128 @@ func (files *Files) SaveCache(ctx context.Context, spec workflow.CacheSpec, root
 	if err != nil {
 		return fmt.Errorf("select: %w", err)
 	}
+	if spec.Untracked {
+		untracked, err := untrackedFiles(ctx, root)
+		if err != nil {
+			return fmt.Errorf("select untracked files: %w", err)
+		}
+		selected = mergeExactFiles(selected, untracked)
+		if len(selected) > cache.MaxFiles {
+			return fmt.Errorf("more than %d cache files match", cache.MaxFiles)
+		}
+	}
 	return cache.Save(ctx, files.caches, files.scope, spec.Key, root, selected, cache.DefaultRetention)
+}
+
+func untrackedFiles(ctx context.Context, root string) ([]string, error) {
+	repository := exec.CommandContext(ctx, "git", "-C", root, "rev-parse", "--is-inside-work-tree")
+	if output, err := repository.Output(); err != nil || !strings.Contains(string(output), "true") {
+		return walkRegularFiles(ctx, root)
+	}
+	command := exec.CommandContext(ctx, "git", "-C", root, "ls-files", "--others", "--exclude-standard", "-z", "--")
+	output, err := command.Output()
+	if err == nil {
+		values := make([]string, 0)
+		for _, name := range strings.Split(string(output), "\x00") {
+			if name != "" {
+				info, statErr := os.Lstat(filepath.Join(root, filepath.FromSlash(name)))
+				if statErr == nil && info.Mode().IsRegular() {
+					values = append(values, filepath.ToSlash(name))
+				}
+			}
+		}
+		sort.Strings(values)
+		return values, nil
+	}
+	return nil, fmt.Errorf("git ls-files --others: %w", err)
+}
+
+func walkRegularFiles(ctx context.Context, root string) ([]string, error) {
+	var files []string
+	err := filepath.WalkDir(root, func(file string, entry fs.DirEntry, walkErr error) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if walkErr != nil {
+			return walkErr
+		}
+		if entry.IsDir() {
+			if file == root {
+				return nil
+			}
+			name, err := filepath.Rel(root, file)
+			if err != nil {
+				return err
+			}
+			if name == ".git" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if entry.Type().IsRegular() {
+			name, err := filepath.Rel(root, file)
+			if err != nil {
+				return err
+			}
+			if name == ".git" {
+				return nil
+			}
+			files = append(files, filepath.ToSlash(name))
+		}
+		return nil
+	})
+	sort.Strings(files)
+	return files, err
+}
+
+func mergeExactFiles(selected, extra []string) []string {
+	seen := make(map[string]bool, len(selected)+len(extra))
+	result := make([]string, 0, len(selected)+len(extra))
+	for _, name := range append(append([]string(nil), selected...), extra...) {
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		result = append(result, name)
+	}
+	sort.Strings(result)
+	return result
+}
+
+func mergeArtifactFiles(ctx context.Context, selected, untracked, excludes []string, limit int) ([]string, error) {
+	compiled := make([]pathglob.Pattern, 0, len(excludes))
+	for _, exclude := range excludes {
+		pattern, err := pathglob.Compile(exclude)
+		if err != nil {
+			return nil, fmt.Errorf("exclude untracked files: %w", err)
+		}
+		compiled = append(compiled, pattern)
+	}
+	filtered := append([]string(nil), selected...)
+	var budget pathglob.Budget
+	budget.ScaleForEntries(len(untracked))
+	for _, name := range untracked {
+		excluded := false
+		for _, pattern := range compiled {
+			matched, err := pattern.Match(name, &budget)
+			if err != nil {
+				return nil, fmt.Errorf("exclude untracked file %q: %w", name, err)
+			}
+			if matched {
+				excluded = true
+				break
+			}
+		}
+		if !excluded {
+			filtered = append(filtered, name)
+		}
+	}
+	filtered = mergeExactFiles(filtered, nil)
+	if len(filtered) > limit {
+		return nil, &artifact.LimitError{Kind: artifact.LimitFiles, Limit: int64(limit),
+			Detail: fmt.Sprintf("more than %d files match", limit)}
+	}
+	return filtered, nil
 }
 
 // limitHint names the setting that raises an exceeded artifact limit, or

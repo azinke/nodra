@@ -502,12 +502,12 @@ func knownMember(kind, key string) bool {
 	case "pages":
 		return key == "publish" || key == "path_prefix" || key == "expire_in"
 	case "artifacts":
-		return key == "paths" || key == "exclude" || key == "when" || key == "producers" || key == "projects"
+		return key == "paths" || key == "exclude" || key == "untracked" || key == "when" || key == "producers" || key == "projects"
 	case "artifact_project":
 		return key == "project" || key == "ref" || key == "job"
 	case "cache":
 		switch key {
-		case "key", "fallback_keys", "paths", "policy", "when":
+		case "key", "fallback_keys", "paths", "policy", "when", "untracked":
 			return true
 		}
 	case "policies":
