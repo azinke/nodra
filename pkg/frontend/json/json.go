@@ -85,7 +85,10 @@ type environment struct {
 }
 
 type hooks struct {
-	PreGetSources []command `json:"pre_get_sources"`
+	PreGetSources  []command `json:"pre_get_sources"`
+	PostGetSources []command `json:"post_get_sources"`
+	PreBuild       []command `json:"pre_build"`
+	PostBuild      []command `json:"post_build"`
 }
 
 type variableDefinition struct {
@@ -284,14 +287,29 @@ func compileDocument(ctx context.Context, doc document, depth int) (workflow.Wor
 			lowered.Pages = &spec
 		}
 		if item.Hooks != nil {
-			lowered.Hooks = &workflow.Hooks{}
-			for _, rawHook := range item.Hooks.PreGetSources {
-				command, err := compileCommand(rawHook)
-				if err != nil {
-					return fail("frontend.hook.invalid", err.Error(), item.ID)
-				}
-				lowered.Hooks.PreGetSources = append(lowered.Hooks.PreGetSources, command)
+			hooks := &workflow.Hooks{}
+			compileHooks := []struct {
+				raw []command
+				out *[]workflow.Command
+			}{
+				{item.Hooks.PreGetSources, &hooks.PreGetSources},
+				{item.Hooks.PostGetSources, &hooks.PostGetSources},
+				{item.Hooks.PreBuild, &hooks.PreBuild},
+				{item.Hooks.PostBuild, &hooks.PostBuild},
 			}
+			for _, hook := range compileHooks {
+				for _, rawHook := range hook.raw {
+					command, err := compileCommand(rawHook)
+					if err != nil {
+						return fail("frontend.hook.invalid", err.Error(), item.ID)
+					}
+					*hook.out = append(*hook.out, command)
+				}
+			}
+			if len(hooks.PreGetSources)+len(hooks.PostGetSources)+len(hooks.PreBuild)+len(hooks.PostBuild) == 0 {
+				return fail("frontend.hook.invalid", "hooks must contain at least one command", item.ID)
+			}
+			lowered.Hooks = hooks
 		}
 		jobs = append(jobs, lowered)
 	}
@@ -406,7 +424,7 @@ func validateMembers(data []byte) error {
 					child = "environment"
 				case "hooks":
 					child = "hooks"
-				case "pre_get_sources":
+				case "pre_get_sources", "post_get_sources", "pre_build", "post_build":
 					child = "command"
 				case "dependencies":
 					child = "dependency"
@@ -480,7 +498,7 @@ func knownMember(kind, key string) bool {
 	case "environment":
 		return key == "name" || key == "url" || key == "action" || key == "on_stop" || key == "auto_stop_in" || key == "deployment_tier"
 	case "hooks":
-		return key == "pre_get_sources"
+		return key == "pre_get_sources" || key == "post_get_sources" || key == "pre_build" || key == "post_build"
 	case "pages":
 		return key == "publish" || key == "path_prefix" || key == "expire_in"
 	case "artifacts":

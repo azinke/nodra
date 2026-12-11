@@ -368,25 +368,47 @@ func environmentValue(value any, env map[string]string) (*workflow.Environment, 
 
 func hooksValue(value any, env map[string]string, shell string) (*workflow.Hooks, error) {
 	mapping := configMap(value)
-	if mapping == nil || len(mapping) != 1 {
-		return nil, errors.New("hooks supports only pre_get_sources_script")
+	if mapping == nil {
+		return nil, errors.New("hooks must be a mapping")
 	}
-	value, exists := mapping["pre_get_sources_script"]
-	if !exists {
-		return nil, errors.New("hooks supports only pre_get_sources_script")
+	allowed := set("pre_get_sources_script", "post_get_sources_script", "pre_build_script", "post_build_script")
+	for key := range mapping {
+		if !allowed[key] {
+			return nil, errors.New("hooks supports only pre_get_sources_script, post_get_sources_script, pre_build_script and post_build_script")
+		}
 	}
-	commands, err := flattenNestedStringList(value, "hooks:pre_get_sources_script", maxNestedScriptDepth)
-	if err != nil || len(commands) == 0 {
-		return nil, errors.New("hooks:pre_get_sources_script requires a non-empty script")
+	if len(mapping) == 0 {
+		return nil, errors.New("hooks must contain at least one supported script")
 	}
-	previews := scriptPreviewLines(commands, false)
-	body, lineStarts, lineEnds := scriptWithPreviews(commands, previews)
-	command := scriptCommand(workflow.Command{}, shell, []string{"-e", "-c", body}, env)
-	command.Preview = strings.Join(previews, "\n")
-	command.PreviewAtRuntime = true
-	command.PreviewLineStarts = lineStarts
-	command.PreviewLineEnds = lineEnds
-	return &workflow.Hooks{PreGetSources: []workflow.Command{command}}, nil
+	hooks := &workflow.Hooks{}
+	fields := []struct {
+		key string
+		out *[]workflow.Command
+	}{
+		{"pre_get_sources_script", &hooks.PreGetSources},
+		{"post_get_sources_script", &hooks.PostGetSources},
+		{"pre_build_script", &hooks.PreBuild},
+		{"post_build_script", &hooks.PostBuild},
+	}
+	for _, field := range fields {
+		value, exists := mapping[field.key]
+		if !exists {
+			continue
+		}
+		commands, err := flattenNestedStringList(value, "hooks:"+field.key, maxNestedScriptDepth)
+		if err != nil || len(commands) == 0 {
+			return nil, fmt.Errorf("hooks:%s requires a non-empty script", field.key)
+		}
+		previews := scriptPreviewLines(commands, false)
+		body, lineStarts, lineEnds := scriptWithPreviews(commands, previews)
+		command := scriptCommand(workflow.Command{}, shell, []string{"-e", "-c", body}, env)
+		command.Preview = strings.Join(previews, "\n")
+		command.PreviewAtRuntime = true
+		command.PreviewLineStarts = lineStarts
+		command.PreviewLineEnds = lineEnds
+		*field.out = append(*field.out, command)
+	}
+	return hooks, nil
 }
 
 func runSteps(value any, env map[string]string, image any, shell string) ([]workflow.Step, bool, error) {

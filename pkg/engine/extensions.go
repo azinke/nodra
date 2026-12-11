@@ -313,10 +313,12 @@ func (e *engine) checkJob(ctx context.Context, backend Backend, job workflow.Job
 	if item, ok := e.files.checkPages(job); ok {
 		diagnostics = append(diagnostics, item)
 	}
-	if job.Hooks != nil && len(job.Hooks.PreGetSources) > 0 && (e.sources == nil || e.files.workspaces == nil) {
+	hooksRequireSources := job.Hooks != nil && (len(job.Hooks.PreGetSources) > 0 || len(job.Hooks.PostGetSources) > 0)
+	if hooksRequireSources && (e.sources == nil || e.files.workspaces == nil) {
 		diagnostics = append(diagnostics, errorDiagnostic("plan.sources.required", "pre-source hooks require an isolated workspace and SourcePreparer", job.ID))
 	}
-	if len(job.Services) > 0 && (len(job.Steps) > 0 || job.Hooks != nil && len(job.Hooks.PreGetSources) > 0) {
+	hooksBlockServices := job.Hooks != nil && (len(job.Hooks.PreGetSources) > 0 || len(job.Hooks.PostGetSources) > 0)
+	if len(job.Services) > 0 && (len(job.Steps) > 0 || hooksBlockServices) {
 		diagnostics = append(diagnostics, errorDiagnostic("plan.services.unsupported", "service containers cannot be combined with steps or pre-source hooks", job.ID))
 	}
 	if env := job.Environment; env != nil {
@@ -328,7 +330,8 @@ func (e *engine) checkJob(ctx context.Context, backend Backend, job workflow.Job
 		}
 	}
 	if job.Trigger != nil {
-		if job.Environment != nil || job.Pages != nil || (job.Hooks != nil && len(job.Hooks.PreGetSources) > 0) || len(job.Services) > 0 || transfersFiles(job) {
+		triggerHasHooks := job.Hooks != nil && (len(job.Hooks.PreGetSources) > 0 || len(job.Hooks.PostGetSources) > 0 || len(job.Hooks.PreBuild) > 0 || len(job.Hooks.PostBuild) > 0)
+		if job.Environment != nil || job.Pages != nil || triggerHasHooks || len(job.Services) > 0 || transfersFiles(job) {
 			diagnostics = append(diagnostics, errorDiagnostic("plan.trigger.operation", "trigger jobs cannot own environments, Pages, source hooks, services, caches or artifacts; declare these on child jobs", job.ID))
 		}
 		return diagnostics, nil
@@ -336,6 +339,15 @@ func (e *engine) checkJob(ctx context.Context, backend Backend, job workflow.Job
 	list := commands(job)
 	if job.Hooks != nil {
 		for _, hook := range job.Hooks.PreGetSources {
+			list = append(list, inheritedCommand(job.Action, hook))
+		}
+		for _, hook := range job.Hooks.PostGetSources {
+			list = append(list, inheritedCommand(job.Action, hook))
+		}
+		for _, hook := range job.Hooks.PreBuild {
+			list = append(list, inheritedCommand(job.Action, hook))
+		}
+		for _, hook := range job.Hooks.PostBuild {
 			list = append(list, inheritedCommand(job.Action, hook))
 		}
 	}

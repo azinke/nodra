@@ -153,9 +153,45 @@ func (run *attemptRun) warn(format string, args ...any) {
 // as runner system failures. Cache and cleanup errors are warnings.
 func (transfer *fileTransfer) run(ctx context.Context, backend Backend, invocation JobInvocation, output JobOutput, producers []JobIdentity, registry *redactions) attemptRun {
 	if transfer.workspaces == nil {
+		var run attemptRun
+		job := invocation.Job
+		if job.Hooks != nil {
+			for _, command := range job.Hooks.PreBuild {
+				hook := invocation
+				hook.Job = workflow.CloneJob(job)
+				hook.Job.Action = inheritedCommand(job.Action, command)
+				hook.Job.Steps, hook.Job.Hooks = nil, nil
+				previouslyInvoked := run.backendInvoked
+				run.result, run.err = backend.Execute(ctx, hook, output)
+				if errors.Is(run.err, ErrExecutionNotStarted) {
+					run.backendInvoked = previouslyInvoked
+				} else {
+					run.backendInvoked = true
+				}
+				if run.err != nil || run.result.ExitCode != 0 || run.result.FailureKind != "" {
+					return run
+				}
+			}
+		}
 		result, err := backend.Execute(ctx, invocation, output)
+		run.result, run.err = result, err
+		run.backendInvoked = run.backendInvoked || !errors.Is(err, ErrExecutionNotStarted)
+		if run.err == nil && run.result.ExitCode == 0 && run.result.FailureKind == "" && job.Hooks != nil {
+			mainResult := run.result
+			for _, command := range job.Hooks.PostBuild {
+				hook := invocation
+				hook.Job = workflow.CloneJob(job)
+				hook.Job.Action = inheritedCommand(job.Action, command)
+				hook.Job.Steps, hook.Job.Hooks = nil, nil
+				run.result, run.err = backend.Execute(ctx, hook, output)
+				if run.err != nil || run.result.ExitCode != 0 || run.result.FailureKind != "" {
+					break
+				}
+			}
+			run.result.Tests = mainResult.Tests
+		}
 		registry.testSummary(result.Tests)
-		return attemptRun{result: result, err: err, backendInvoked: !errors.Is(err, ErrExecutionNotStarted)}
+		return run
 	}
 	var run attemptRun
 	workspace, err := transfer.workspaces.Prepare(ctx, invocation.Identity)
@@ -176,10 +212,12 @@ func (transfer *fileTransfer) run(ctx context.Context, backend Backend, invocati
 			hook.Job = workflow.CloneJob(job)
 			hook.Job.Action = inheritedCommand(job.Action, command)
 			hook.Job.Steps, hook.Job.Hooks = nil, nil
-			run.backendInvoked = true
+			previouslyInvoked := run.backendInvoked
 			run.result, run.err = backend.Execute(ctx, hook, output)
 			if errors.Is(run.err, ErrExecutionNotStarted) {
-				run.backendInvoked = false
+				run.backendInvoked = previouslyInvoked
+			} else {
+				run.backendInvoked = true
 			}
 			if run.err != nil || run.result.ExitCode != 0 || run.result.FailureKind != "" {
 				break
@@ -191,6 +229,24 @@ func (transfer *fileTransfer) run(ctx context.Context, backend Backend, invocati
 			run.err = fmt.Errorf("prepare sources: %w", err)
 		}
 	}
+	if run.err == nil && run.result.ExitCode == 0 && run.result.FailureKind == "" && job.Hooks != nil {
+		for _, command := range job.Hooks.PostGetSources {
+			hook := invocation
+			hook.Job = workflow.CloneJob(job)
+			hook.Job.Action = inheritedCommand(job.Action, command)
+			hook.Job.Steps, hook.Job.Hooks = nil, nil
+			previouslyInvoked := run.backendInvoked
+			run.result, run.err = backend.Execute(ctx, hook, output)
+			if errors.Is(run.err, ErrExecutionNotStarted) {
+				run.backendInvoked = previouslyInvoked
+			} else {
+				run.backendInvoked = true
+			}
+			if run.err != nil || run.result.ExitCode != 0 || run.result.FailureKind != "" {
+				break
+			}
+		}
+	}
 	if run.err != nil || run.result.ExitCode != 0 || run.result.FailureKind != "" {
 		// Failed hooks/source preparation must not restore or execute sources.
 	} else if err := transfer.prepareInputs(ctx, &invocation, producers, root, &run); err != nil {
@@ -198,11 +254,54 @@ func (transfer *fileTransfer) run(ctx context.Context, backend Backend, invocati
 		run.result = JobResult{FailureKind: workflow.FailureRunnerSystem}
 	} else {
 		job = invocation.Job
-		run.backendInvoked = true
+		if job.Hooks != nil {
+			for _, command := range job.Hooks.PreBuild {
+				hook := invocation
+				hook.Job = workflow.CloneJob(job)
+				hook.Job.Action = inheritedCommand(job.Action, command)
+				hook.Job.Steps, hook.Job.Hooks = nil, nil
+				previouslyInvoked := run.backendInvoked
+				run.result, run.err = backend.Execute(ctx, hook, output)
+				if errors.Is(run.err, ErrExecutionNotStarted) {
+					run.backendInvoked = previouslyInvoked
+				} else {
+					run.backendInvoked = true
+				}
+				if run.err != nil || run.result.ExitCode != 0 || run.result.FailureKind != "" {
+					break
+				}
+			}
+		}
+	}
+	if run.err == nil && run.result.ExitCode == 0 && run.result.FailureKind == "" {
+		job = invocation.Job
+		previouslyInvoked := run.backendInvoked
 		run.result, run.err = backend.Execute(ctx, invocation, output)
 		if errors.Is(run.err, ErrExecutionNotStarted) {
-			run.backendInvoked = false
+			run.backendInvoked = previouslyInvoked
+		} else {
+			run.backendInvoked = true
 		}
+	}
+	if run.err == nil && run.result.ExitCode == 0 && run.result.FailureKind == "" && job.Hooks != nil {
+		mainResult := run.result
+		for _, command := range job.Hooks.PostBuild {
+			hook := invocation
+			hook.Job = workflow.CloneJob(job)
+			hook.Job.Action = inheritedCommand(job.Action, command)
+			hook.Job.Steps, hook.Job.Hooks = nil, nil
+			previouslyInvoked := run.backendInvoked
+			run.result, run.err = backend.Execute(ctx, hook, output)
+			if errors.Is(run.err, ErrExecutionNotStarted) {
+				run.backendInvoked = previouslyInvoked
+			} else {
+				run.backendInvoked = true
+			}
+			if run.err != nil || run.result.ExitCode != 0 || run.result.FailureKind != "" {
+				break
+			}
+		}
+		run.result.Tests = mainResult.Tests
 	}
 
 	registry.testSummary(run.result.Tests)

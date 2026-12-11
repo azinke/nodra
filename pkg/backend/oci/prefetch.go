@@ -75,6 +75,15 @@ func (backend *Backend) Prefetch(ctx context.Context, job workflow.Job, seen map
 		for _, command := range job.Hooks.PreGetSources {
 			add(command)
 		}
+		for _, command := range job.Hooks.PostGetSources {
+			add(command)
+		}
+		for _, command := range job.Hooks.PreBuild {
+			add(command)
+		}
+		for _, command := range job.Hooks.PostBuild {
+			add(command)
+		}
 	}
 	if len(images) == 0 {
 		return nil, nil

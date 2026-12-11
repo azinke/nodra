@@ -78,6 +78,13 @@ func workflowUsesContainers(loaded workflow.Workflow) bool {
 						return true
 					}
 				}
+				for _, commands := range [][]workflow.Command{job.Hooks.PostGetSources, job.Hooks.PreBuild, job.Hooks.PostBuild} {
+					for _, command := range commands {
+						if command.Image != "" {
+							return true
+						}
+					}
+				}
 			}
 			if job.Trigger != nil && job.Trigger.Workflow != nil && !visited[job.Trigger.Workflow] {
 				visited[job.Trigger.Workflow] = true

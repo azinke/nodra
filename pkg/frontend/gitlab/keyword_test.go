@@ -336,7 +336,11 @@ func TestKeywordEnvironmentCoverageAndHooks(t *testing.T) {
 	shell, shellAvailable := findKeywordTestShell()
 	jobs, _, diagnostics := lowerKeywordFixtureWithShell(t, `
 default:
-  hooks: {pre_get_sources_script: ["export PREPARED=yes", 'test "$PREPARED" = yes']}
+  hooks:
+    pre_get_sources_script: ["export PREPARED=yes", 'test "$PREPARED" = yes']
+    post_get_sources_script: "echo sources"
+    pre_build_script: "echo build"
+    post_build_script: "echo post"
 job:
   script: echo ok
   variables: {TARGET: staging, STOP_JOB: cleanup}
@@ -372,6 +376,9 @@ job:
 	hook := job.Hooks.PreGetSources[0]
 	if output, err := exec.CommandContext(context.Background(), hook.Path, hook.Args...).CombinedOutput(); err != nil {
 		t.Fatalf("hook scripts did not share shell: %v %s", err, output)
+	}
+	if len(job.Hooks.PostGetSources) != 1 || len(job.Hooks.PreBuild) != 1 || len(job.Hooks.PostBuild) != 1 {
+		t.Fatalf("missing inherited hook stages: %#v", job.Hooks)
 	}
 }
 

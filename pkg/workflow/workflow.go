@@ -300,7 +300,10 @@ type Environment struct {
 }
 
 type Hooks struct {
-	PreGetSources []Command `json:"pre_get_sources,omitempty"`
+	PreGetSources  []Command `json:"pre_get_sources,omitempty"`
+	PostGetSources []Command `json:"post_get_sources,omitempty"`
+	PreBuild       []Command `json:"pre_build,omitempty"`
+	PostBuild      []Command `json:"post_build,omitempty"`
 }
 
 // MaxPagesPathPrefix bounds Pages path prefixes, as GitLab does.
@@ -879,8 +882,20 @@ func cloneJobGraph(job Job, seen map[*Workflow]*Workflow) Job {
 	if job.Hooks != nil {
 		hooks := *job.Hooks
 		hooks.PreGetSources = append([]Command(nil), hooks.PreGetSources...)
+		hooks.PostGetSources = append([]Command(nil), hooks.PostGetSources...)
+		hooks.PreBuild = append([]Command(nil), hooks.PreBuild...)
+		hooks.PostBuild = append([]Command(nil), hooks.PostBuild...)
 		for i := range hooks.PreGetSources {
 			hooks.PreGetSources[i] = BindWorkspace(hooks.PreGetSources[i], WorkspacePlaceholder)
+		}
+		for i := range hooks.PostGetSources {
+			hooks.PostGetSources[i] = BindWorkspace(hooks.PostGetSources[i], WorkspacePlaceholder)
+		}
+		for i := range hooks.PreBuild {
+			hooks.PreBuild[i] = BindWorkspace(hooks.PreBuild[i], WorkspacePlaceholder)
+		}
+		for i := range hooks.PostBuild {
+			hooks.PostBuild[i] = BindWorkspace(hooks.PostBuild[i], WorkspacePlaceholder)
 		}
 		job.Hooks = &hooks
 	}
@@ -1045,6 +1060,15 @@ func validateExtensions(job Job) []Diagnostic {
 	}
 	if job.Hooks != nil {
 		for _, command := range job.Hooks.PreGetSources {
+			checkCommand(command)
+		}
+		for _, command := range job.Hooks.PostGetSources {
+			checkCommand(command)
+		}
+		for _, command := range job.Hooks.PreBuild {
+			checkCommand(command)
+		}
+		for _, command := range job.Hooks.PostBuild {
 			checkCommand(command)
 		}
 	}

@@ -138,11 +138,22 @@ func (text *textFields) job(job workflow.Job) {
 		text.field("Pages expire in", job.Pages.ExpireIn)
 	}
 	if job.Hooks != nil {
-		for index, command := range job.Hooks.PreGetSources {
-			text.field("Pre-get-sources hook", index+1)
-			text.indent = indent + "  "
-			text.command("Command", command)
-			text.indent = indent
+		stages := []struct {
+			label string
+			hooks []workflow.Command
+		}{
+			{"Pre-get-sources hook", job.Hooks.PreGetSources},
+			{"Post-get-sources hook", job.Hooks.PostGetSources},
+			{"Pre-build hook", job.Hooks.PreBuild},
+			{"Post-build hook", job.Hooks.PostBuild},
+		}
+		for _, stage := range stages {
+			for index, command := range stage.hooks {
+				text.field(stage.label, index+1)
+				text.indent = indent + "  "
+				text.command("Command", command)
+				text.indent = indent
+			}
 		}
 	}
 	if spec := job.Artifacts; spec != nil {
