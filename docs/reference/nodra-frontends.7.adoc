@@ -21,7 +21,7 @@ Implement loading as ordered, independently testable passes:
 [arabic]
 . Resolve the root source through an injected source resolver.
 . Parse each document, retaining tags, anchors, merge keys, and source marks.
-. Resolve includes/components and inputs using only variables available in that phase.
+. Resolve includes/components and run-step sources using only variables available in that phase.
 Evaluate supported include rules here, detect cycles, and record resolved identities.
 . Apply YAML constructs separately from GitLab merging, inheritance, and `!reference`.
 Capture the exact precedence and expansion order in compatibility fixtures.
@@ -123,7 +123,7 @@ Loading and merge::
 Local includes and opt-in remote sources; see source resolution below.
 
 Inputs::
-A separated `spec:inputs` header supports `string`, `number`, `boolean`, and `array` types, required/default values, options, regex, and descriptions (up to 20 inputs per file). `include:inputs` is scoped to that include occurrence. `$++[[++ inputs.name ++]]++` preserves a whole value's type and splices array inputs in lists; embedded interpolation produces strings. The supported functions are `expand++_++vars` and `truncate(offset, length)`. Conditional input `rules` select the first matching condition's options/default, with an optional final fallback; conditions reference other inputs. Job-level `inputs` support typed, validated defaults and explicit `--job-input JOB/NAME=YAML++_++VALUE` overrides using `${{ job.inputs.NAME }}` in scripts, artifacts, cache, image, and services. `spec:include` shares input definitions, and `spec:component` exposes selected component metadata. `run`-step inputs remain unsupported.
+A separated `spec:inputs` header supports `string`, `number`, `boolean`, and `array` types, required/default values, options, regex, and descriptions (up to 20 inputs per file). `include:inputs` is scoped to that include occurrence. `$++[[++ inputs.name ++]]++` preserves a whole value's type and splices array inputs in lists; embedded interpolation produces strings. The supported functions are `expand++_++vars` and `truncate(offset, length)`. Conditional input `rules` select the first matching condition's options/default, with an optional final fallback; conditions reference other inputs. Job-level `inputs` support typed, validated defaults and explicit `--job-input JOB/NAME=YAML++_++VALUE` overrides using `${{ job.inputs.NAME }}` in scripts, artifacts, cache, image, and services. `spec:include` shares input definitions, and `spec:component` exposes selected component metadata.
 
 Defaults and variables::
 `default` keys `image`, `services`, `before++_++script`, `after++_++script`, `hooks`, `retry`, `timeout`, `interruptible`, `cache`, and `artifacts` (root `cache` and `services` are accepted as legacy global defaults); `inherit:default` and `inherit:variables` independently accept booleans or lists to select inherited defaults and top-level variables. Explicit job keywords and supplied pipeline variables are preserved. Root variables support `value`, `description`, `options`, and `expand`; job variables support `value` and `expand`. Scalar YAML values are converted to strings. `--env NAME=VALUE` supplies higher-precedence pipeline variables. `default:variables`, scalar `inherit` selectors, and rule variable `+{value: ...}+` mappings are Nodra extensions.
@@ -159,7 +159,22 @@ job's local API URL, project ID, and token. Records persist in private
 workspace-scoped storage. A second publication at the same key fails.
 
 Pipeline and jobs::
-`stages`, `workflow:name`, `workflow:rules`, `workflow:auto++_++cancel`, job `description`, `stage`, `script`, `before++_++script`, `after++_++script`, `image`, `extends`, `variables`, `parallel`/`parallel:matrix`, `resource++_++group`, and `interruptible`. Script and stage arrays can be nested up to 10 levels (including the outer array), with at most 100,000 values. `extends` supports up to 11 inheritance links. The default stages are `.pre`, `build`, `test`, `deploy`, `.post`.
+`stages`, `workflow:name`, `workflow:rules`, `workflow:auto++_++cancel`, job `description`, `stage`, `script`, `run`, `before++_++script`, `after++_++script`, `image`, `extends`, `variables`, `parallel`/`parallel:matrix`, `resource++_++group`, and `interruptible`. Script and stage arrays can be nested up to 10 levels (including the outer array), with at most 100,000 values. `extends` supports up to 11 inheritance links. The default stages are `.pre`, `build`, `test`, `deploy`, `.post`.
+
+`run` accepts ordered named steps with either an inline `script` or a reusable
+`func` reference. GitLab project references use `host/group/project@ref`;
+omitting the host uses the containing remote project's host, or the configured
+GitLab endpoint for local configurations. Each referenced project provides a
+`steps/func.yml` file with typed `spec:inputs` and an `exec.command` or nested
+`run` definition. Direct scalar `${{ inputs.name }}` expressions are
+supported in function definitions. The deprecated `step` key and root
+`step.yml` file remain accepted for compatibility. File-system and OCI
+function references, function outputs, and other runtime expressions are
+unsupported. Input values are validated against the declaration; references
+can nest up to 10 levels and cycles are rejected.
+Function files use the configured source resolver, including its trusted-host,
+revision pinning, digest, size-limit, and offline-cache behavior. Expanded
+commands execute in order with the job's selected runner backend and image.
 
 Parallel jobs use GitLab-style names: `job 1/3` for numbered jobs and
 `+job: [value1, value2]+` for matrix jobs, with values separated by comma-space.
@@ -434,7 +449,7 @@ as jobs; executable jobs must still use supported keywords after inheritance.
 |Local capabilities |Routing, selection, inline steps, child runs, hooks, secrets and coverage below.
 |Local capabilities (opt-in) |Pages deployment with `--pages`, served by `nod pages serve`.
 |Service-gated |Release publication, identity issuance/federation, DAST and external secrets.
-|Unsupported |`run`-step inputs and other custom YAML tags.
+|Unsupported |Other custom YAML tags.
 |===
 
 The root `retry` and `timeout` keywords, `default:variables`, and rule

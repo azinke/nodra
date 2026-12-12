@@ -13,7 +13,7 @@ import (
 
 const maxKeywordItems = 100
 
-var stepNamePattern = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
+var stepNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 // GitLab evaluates these patterns in order when an environment omits its tier.
 var deploymentTierPatterns = []struct {
@@ -160,7 +160,7 @@ func lowerKeywords(name string, raw map[string]any, env map[string]string, defin
 			}
 		}
 		var references bool
-		job.Steps, references, err = runSteps(value, env, raw["image"], shell)
+		job.Steps, references, err = runSteps(value, env, raw["image"], shell, metadata.stepResolver(name))
 		if err != nil {
 			return job, warnings, atKeyword("run", err)
 		}
@@ -409,83 +409,6 @@ func hooksValue(value any, env map[string]string, shell string) (*workflow.Hooks
 		*field.out = append(*field.out, command)
 	}
 	return hooks, nil
-}
-
-func runSteps(value any, env map[string]string, image any, shell string) ([]workflow.Step, bool, error) {
-	list, ok := value.([]any)
-	if !ok || len(list) == 0 || len(list) > maxKeywordItems {
-		return nil, false, errors.New("run requires from 1 to 100 step mappings")
-	}
-	steps := make([]workflow.Step, 0, len(list))
-	seen := make(map[string]bool)
-	references := false
-	for _, item := range list {
-		mapping := configMap(item)
-		if mapping == nil {
-			return nil, false, errors.New("run entries must be mappings")
-		}
-		for key := range mapping {
-			if !set("name", "script", "env", "step", "inputs")[key] {
-				return nil, false, fmt.Errorf("run keyword %q is not supported", key)
-			}
-		}
-		name, ok := mapping["name"].(string)
-		if !ok || !stepNamePattern.MatchString(name) || len(name) > 255 || seen[name] {
-			return nil, false, errors.New("run step names must be unique identifiers of at most 255 bytes")
-		}
-		seen[name] = true
-		stepEnv := make(map[string]string, len(env))
-		for key, value := range env {
-			stepEnv[key] = value
-		}
-		if rawEnv, exists := mapping["env"]; exists {
-			values := configMap(rawEnv)
-			if values == nil || len(values) > maxKeywordItems {
-				return nil, false, errors.New("run:env must be a mapping of at most 100 string values")
-			}
-			for key, value := range values {
-				text, ok := value.(string)
-				if !ok || !variableNamePattern.MatchString(key) {
-					return nil, false, errors.New("run:env requires valid environment names and string values")
-				}
-				expanded, err := expandStringBounded(text, env)
-				if err != nil {
-					return nil, false, err
-				}
-				stepEnv[key] = expanded
-			}
-		}
-		_, hasScript := mapping["script"]
-		rawReference, hasReference := mapping["step"]
-		if hasScript == hasReference {
-			return nil, false, errors.New("run steps require exactly one of script or step")
-		}
-		if hasReference {
-			reference, ok := rawReference.(string)
-			if !ok || strings.TrimSpace(reference) == "" || len(reference) > 4096 {
-				return nil, false, errors.New("run:step must be a non-empty reference of at most 4096 bytes")
-			}
-			if inputs, exists := mapping["inputs"]; exists && configMap(inputs) == nil {
-				return nil, false, errors.New("run:inputs must be a mapping")
-			}
-			references = true
-			command := scriptCommand(workflow.Command{}, shell, []string{"-c", "exit 1"}, stepEnv)
-			steps = append(steps, workflow.Step{Name: name, Command: command})
-			continue
-		}
-		if _, exists := mapping["inputs"]; exists {
-			return nil, false, errors.New("run:inputs requires a predefined step reference")
-		}
-		command, err := lowerCommand(map[string]any{"script": mapping["script"], "image": image}, stepEnv, shell)
-		if err != nil {
-			return nil, false, fmt.Errorf("run step %q: %w", name, err)
-		}
-		if command.Image != "" {
-			command.Env["CI_JOB_IMAGE"] = command.Image
-		}
-		steps = append(steps, workflow.Step{Name: name, Command: command})
-	}
-	return steps, references, nil
 }
 
 func secretsValue(value any) (map[string]string, []string, []string, error) {

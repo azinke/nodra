@@ -146,7 +146,9 @@ func TestKeywordRunRejectsMixedAndInvalidSteps(t *testing.T) {
 		"job: {script: echo bad, run: [{name: one, script: echo ok}]}",
 		"default: {before_script: [echo default]}\njob: {run: [{name: one, script: echo ok}]}",
 		"job: {run: [{name: one, script: echo ok}, {name: one, script: echo duplicate}]}",
+		"job: {run: [{name: 1one, script: echo ok}]}",
 		"job: {run: [{name: one, script: echo ok, step: external}]}",
+		"job: {run: [{name: one, script: echo ok, func: external}]}",
 		"job: {run: [{name: one, script: echo ok, env: {BAD: 123}}]}",
 		"job: {run: [{name: one, script: echo ok, inputs: {x: 1}}]}",
 	} {

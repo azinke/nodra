@@ -300,6 +300,8 @@ type lowerMetadata struct {
 	warnings        []workflow.Diagnostic
 	predefined      map[string]string
 	jobInputs       map[string]map[string]any
+	stepLoader      *sourceLoader
+	stepRepository  *RepositoryContext
 	remoteRuleIndex func(RepositoryContext) (*repositoryIndex, error)
 	localPublish    string
 	trigger         func(name string, value any, environment, yamlVariables, pipelineVariables map[string]string) (*workflow.Trigger, error)

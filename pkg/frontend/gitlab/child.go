@@ -63,6 +63,8 @@ func (compiler *pipelineCompiler) compile(config map[string]any, variables map[s
 	}
 	metadata.origins = origins
 	metadata.sourceTree = compiler.loader.sourceTree
+	metadata.stepLoader = compiler.loader
+	metadata.stepRepository = compiler.loader.contexts[origin].repository
 	locate := func(jobID string) sourceMark {
 		mark := origins[jobID]
 		if mark.file == "" {
