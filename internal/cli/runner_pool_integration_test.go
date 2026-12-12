@@ -246,7 +246,6 @@ runners:
 	if err := os.WriteFile(crashed.release, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	waitFile(crashed.finished)
 	pid, err := os.ReadFile(crashed.pid)
 	if err != nil {
 		t.Fatal(err)

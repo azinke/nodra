@@ -150,7 +150,7 @@ func startWindowsAttachment(ctx context.Context, job windows.Handle, size window
 	var pid uint32
 	if err = windows.CreatePseudoConsole(size, guestInput, guestOutput, 0, &console); err == nil {
 		if err = ctx.Err(); err == nil {
-			process, pid, err = startWindowsConsoleProcess(job, console, path, args, dir, environment)
+			process, pid, err = startWindowsConsoleProcess(job, console, guestInput, guestOutput, path, args, dir, environment)
 		}
 	}
 	// The console has its own copies after process creation. Release both
@@ -207,7 +207,7 @@ func consolePipe(direction, access uint32, attributes *windows.SecurityAttribute
 	return file, guest, nil
 }
 
-func startWindowsConsoleProcess(job, console windows.Handle, path string, args []string, dir string, environment []string) (windows.Handle, uint32, error) {
+func startWindowsConsoleProcess(job, console, guestInput, guestOutput windows.Handle, path string, args []string, dir string, environment []string) (windows.Handle, uint32, error) {
 	attrs, err := windows.NewProcThreadAttributeList(2)
 	if err != nil {
 		return 0, 0, err
@@ -222,7 +222,12 @@ func startWindowsConsoleProcess(job, console windows.Handle, path string, args [
 	if result == 0 {
 		return 0, 0, callErr
 	}
-	return createWindowsProcess(path, args, dir, environment, attrs, windows.StartupInfoEx{}, false, 0)
+	startup := windows.StartupInfoEx{}
+	startup.Flags = windows.STARTF_USESTDHANDLES
+	startup.StdInput = guestInput
+	startup.StdOutput = guestOutput
+	startup.StdErr = guestOutput
+	return createWindowsProcess(path, args, dir, environment, attrs, startup, true, 0)
 }
 
 // Older ConPTY versions can block in ClosePseudoConsole until the output
