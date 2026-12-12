@@ -391,7 +391,24 @@ options.
 falls back to the host. It works with both GitLab and JSON workflows. Set
 `oci.runtime` to an executable name or absolute path; if omitted, nod selects
 the first available Podman or Docker. `oci.platform` is passed to the runtime
-as `--platform`. The runtime and kernel must already support that platform.
+as `--platform` to select the image architecture. For example, an ARM64 OCI
+runner can advertise an `arm64` tag:
+
+[source,yaml]
+----
+runners:
+  arm64:
+    executor: oci
+    tags: [arm64]
+    concurrency: 1
+    oci:
+      platform: linux/arm64
+----
+
+A GitLab job tagged `arm64` can then be routed to this profile. Tags are
+routing labels; they do not change the host architecture. For 32-bit ARM, use
+a platform such as `linux/arm/v7`. The runtime and kernel must already support
+the selected platform.
 For ARM64 emulation, an administrator must first install and enable QEMU/binfmt
 on the runtime host; a platform tag does not install or verify emulation.
 Native ARM64 means running nod on an ARM64 host, not merely adding a tag.
