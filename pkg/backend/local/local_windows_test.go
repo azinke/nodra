@@ -121,6 +121,19 @@ func windowsHelperCommand(t *testing.T, mode string, args ...string) workflow.Co
 }
 
 func TestWindowsConPTYConnectsTerminalAndTransfersInput(t *testing.T) {
+	if os.Getenv("NODRA_CONPTY_REDIRECTED_PARENT") != "1" {
+		t.Run("redirected parent", func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestWindowsConPTYConnectsTerminalAndTransfersInput$")
+			cmd.Env = append(os.Environ(), "NODRA_CONPTY_REDIRECTED_PARENT=1")
+			cmd.Stdin = strings.NewReader("")
+			output, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("redirected parent: %v (context %v)\n%s", err, ctx.Err(), output)
+			}
+		})
+	}
 	workspace := t.TempDir()
 	probe := windowsHelperCommand(t, "attach-read", workspace)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
