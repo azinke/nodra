@@ -8,7 +8,40 @@ import (
 	"testing"
 
 	"github.com/azinke/nodra/pkg/engine"
+	"gopkg.in/yaml.v3"
 )
+
+func TestInterpolateFunctionInputExpressionsAcceptsNumberTypes(t *testing.T) {
+	tests := []struct {
+		name  string
+		value any
+		want  string
+	}{
+		{name: "int", value: int(1), want: "1"},
+		{name: "int8", value: int8(2), want: "2"},
+		{name: "int16", value: int16(3), want: "3"},
+		{name: "int32", value: int32(4), want: "4"},
+		{name: "int64", value: int64(5), want: "5"},
+		{name: "uint", value: uint(6), want: "6"},
+		{name: "uint8", value: uint8(7), want: "7"},
+		{name: "uint16", value: uint16(8), want: "8"},
+		{name: "uint32", value: uint32(9), want: "9"},
+		{name: "uint64", value: uint64(10), want: "10"},
+		{name: "float32", value: float32(1.25), want: "1.25"},
+		{name: "float64", value: float64(2.5), want: "2.5"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			node := &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "${{ inputs.number }}"}
+			if err := interpolateFunctionInputExpressions(node, map[string]any{"number": test.value}); err != nil {
+				t.Fatal(err)
+			}
+			if node.Value != test.want {
+				t.Fatalf("interpolated value = %q, want %q", node.Value, test.want)
+			}
+		})
+	}
+}
 
 func TestLoadRunStepReferencesAndNestedInputs(t *testing.T) {
 	var requests []SourceRequest

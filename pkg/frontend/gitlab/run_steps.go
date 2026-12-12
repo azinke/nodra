@@ -312,12 +312,14 @@ func interpolateFunctionInputExpressions(node *yaml.Node, values map[string]any)
 				return expression
 			}
 			switch value.(type) {
-			case string, bool, int, int64, float64:
+			case string, bool:
 				return fmt.Sprint(value)
-			default:
-				interpolationErr = fmt.Errorf("input %q must be scalar in a runtime expression", match[1])
-				return expression
 			}
+			if _, ok := inputNumber(value); ok {
+				return fmt.Sprint(value)
+			}
+			interpolationErr = fmt.Errorf("input %q must be scalar in a runtime expression", match[1])
+			return expression
 		})
 		if interpolationErr != nil {
 			return interpolationErr
