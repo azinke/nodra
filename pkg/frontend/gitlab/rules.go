@@ -30,6 +30,35 @@ type jobPolicyResult struct {
 	interruptible         bool
 }
 
+func flattenRules(rules []any) ([]any, error) {
+	result := make([]any, 0, len(rules))
+	visited := 0
+	var visit func([]any, int) error
+	visit = func(list []any, depth int) error {
+		if depth > maxNestedScriptDepth {
+			return fmt.Errorf("rules arrays must be nested no more than %d levels", maxNestedScriptDepth)
+		}
+		for _, item := range list {
+			visited++
+			if visited > maxNestedScriptItems {
+				return fmt.Errorf("rules exceeds the maximum of %d nested values", maxNestedScriptItems)
+			}
+			if nested, ok := item.([]any); ok {
+				if err := visit(nested, depth+1); err != nil {
+					return err
+				}
+			} else {
+				result = append(result, item)
+			}
+		}
+		return nil
+	}
+	if err := visit(rules, 1); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
 func validateRuleDefinitions(rules []any, workflowRule bool) error {
 	allowed := jobRuleKeys
 	if workflowRule {
@@ -184,6 +213,10 @@ func jobPolicy(
 	if !ok {
 		return result, atKeyword("rules", errors.New("rules must be a list"))
 	}
+	rules, err = flattenRules(rules)
+	if err != nil {
+		return result, atKeyword("rules", err)
+	}
 	if err := validateRuleDefinitions(rules, false); err != nil {
 		return result, atKeyword("rules", err)
 	}
@@ -245,6 +278,10 @@ func evaluateRules(
 	globChecks *pathglob.Budget,
 	explanation *explanationTrace,
 ) (bool, map[string]variable, *workflow.AutoCancelPolicy, error) {
+	rules, err := flattenRules(rules)
+	if err != nil {
+		return false, nil, nil, err
+	}
 	if err := validateRuleDefinitions(rules, true); err != nil {
 		return false, nil, nil, err
 	}

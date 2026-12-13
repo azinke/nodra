@@ -815,6 +815,13 @@ func parseTrigger(value any) (triggerDefinition, error) {
 			if !ok || len(list) > maxKeywordItems {
 				return result, errors.New("trigger:include:rules must be an array of at most 100 rules")
 			}
+			flattened, err := flattenRules(list)
+			if err != nil {
+				return result, fmt.Errorf("trigger:include:rules: %w", err)
+			}
+			if len(flattened) > maxKeywordItems {
+				return result, errors.New("trigger:include:rules must be an array of at most 100 rules")
+			}
 		}
 		if integrity, exists := include["integrity"]; exists {
 			if text, ok := integrity.(string); source != "remote" || !ok || text == "" || len(text) > 1024 {

@@ -205,6 +205,12 @@ job's matrix does not define.
 Eligibility and graph::
 Ordered first-match job `rules` with `if`, `exists`, `changes`, `needs`, `when`, boolean `allow++_++failure`, `variables`, `start++_++in`, and `interruptible`; `rules:needs` replaces job-level needs (including with `++[]++`). Workflow rules also support targeted `auto++_++cancel` overrides. `needs` lists, `optional`, `needs: ++[]++`, and `needs:artifacts` remain supported, along with implicit prior-stage barriers. `rules:if` supports variables, parentheses, `!`, `&&`, `++||++`, `==`, `!=`, `=~`, and `!~`.
 +
+Job and workflow rules can reuse mappings or lists with `!reference` or YAML aliases.
+Nested rule lists are evaluated in order and may be nested up to 10 levels
+(including the outer list), with at most 100,000 values. Include rules also
+support YAML aliases; `!reference` is resolved only after includes are evaluated.
+Each `trigger:include:rules` list is limited to 100 rules after flattening.
++
 `rules:exists` accepts `paths` with an optional full GitLab `project` and
 `ref` (branch, tag, or commit). An omitted ref selects the project's
 `HEAD`. A path ending in `/` matches a directory. Include rules default

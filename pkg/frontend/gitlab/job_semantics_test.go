@@ -68,6 +68,25 @@ func TestFlattenNestedStringListBoundsTraversal(t *testing.T) {
 	}
 }
 
+func TestFlattenRulesBounds(t *testing.T) {
+	rule := map[string]any{"when": "always"}
+	atLimit := nestedArray(rule, maxNestedScriptDepth).([]any)
+	if got, err := flattenRules(atLimit); err != nil || len(got) != 1 {
+		t.Fatalf("rules at depth limit = %#v, error %v", got, err)
+	}
+	tooDeep := nestedArray(rule, maxNestedScriptDepth+1).([]any)
+	if _, err := flattenRules(tooDeep); err == nil {
+		t.Fatal("accepted rules exceeding nesting limit")
+	}
+	atCount := make([]any, maxNestedScriptItems)
+	if _, err := flattenRules(atCount); err != nil {
+		t.Fatalf("rules at value limit: %v", err)
+	}
+	if _, err := flattenRules(append(atCount, rule)); err == nil {
+		t.Fatal("accepted rules exceeding value limit")
+	}
+}
+
 func TestLowerCommandFlattensAllScriptSections(t *testing.T) {
 	command, err := lowerCommand(
 		map[string]any{

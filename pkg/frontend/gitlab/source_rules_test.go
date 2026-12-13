@@ -330,6 +330,109 @@ job:
 	}
 }
 
+func TestReusableRuleLists(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, ".gitlab-ci.yml", `.include_rules: &include_rules
+  - if: '$FLAG == "yes"'
+  - when: never
+include:
+  - local: shared.yml
+    rules:
+      - *include_rules
+.local_rules: &local_rules
+  - if: '$FLAG == "no"'
+    when: never
+  - !reference [.shared, rules]
+workflow:
+  rules:
+    - *local_rules
+    - when: never
+job:
+  script: echo ok
+  rules:
+    - *local_rules
+    - when: never
+reference_list:
+  script: echo ok
+  rules:
+    - !reference [.shared, nested_rules]
+    - when: never
+alias_list:
+  script: echo ok
+  rules: *local_rules
+excluded:
+  script: echo no
+  rules:
+    - !reference [.shared, never]
+    - when: always
+`)
+	write(t, root, "shared.yml", `.shared:
+  rules:
+    - if: '$FLAG == "yes"'
+      variables: {SELECTED: referenced}
+  nested_rules:
+    - [{if: '$FLAG == "yes"'}]
+  never: {when: never}
+`)
+	result := loadWithVariables(t, root, ".gitlab-ci.yml", map[string]string{"FLAG": "yes"})
+	if len(result.Diagnostics) != 0 {
+		t.Fatalf("load diagnostics: %#v", result.Diagnostics)
+	}
+	job, ok := result.Workflow.Job("job")
+	if !ok {
+		t.Fatal("job missing")
+	}
+	if got := job.Action.Env["SELECTED"]; got != "referenced" {
+		t.Fatalf("selected rule variable = %q", got)
+	}
+	for _, name := range []string{"reference_list", "alias_list"} {
+		if _, ok := result.Workflow.Job(name); !ok {
+			t.Fatalf("%s job missing", name)
+		}
+	}
+	if _, ok := result.Workflow.Job("excluded"); ok {
+		t.Fatal("referenced never rule did not exclude job")
+	}
+}
+
+func TestNestedRulesStillValidateAllEntries(t *testing.T) {
+	for _, scope := range []string{"job", "workflow", "include"} {
+		t.Run(scope, func(t *testing.T) {
+			root := t.TempDir()
+			prefix := ".rules: &rules\n  - when: always\n  - unsupported: true\n"
+			var body string
+			switch scope {
+			case "job":
+				body = "job:\n  script: echo ok\n  rules: [*rules]\n"
+			case "workflow":
+				body = "workflow:\n  rules: [*rules]\njob:\n  script: echo ok\n"
+			case "include":
+				body = "include:\n  - local: shared.yml\n    rules: [*rules]\njob:\n  script: echo ok\n"
+			}
+			write(t, root, ".gitlab-ci.yml", prefix+body)
+			result := load(t, root, ".gitlab-ci.yml")
+			if len(result.Diagnostics) != 1 || !strings.Contains(result.Diagnostics[0].Message, `keyword "unsupported"`) {
+				t.Fatalf("diagnostics: %#v", result.Diagnostics)
+			}
+		})
+	}
+}
+
+func TestNestedRulesRejectNonMappings(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, ".gitlab-ci.yml", `.rules: &rules
+  - when: always
+  - not-a-rule
+job:
+  script: echo ok
+  rules: [*rules]
+`)
+	result := load(t, root, ".gitlab-ci.yml")
+	if len(result.Diagnostics) != 1 || !strings.Contains(result.Diagnostics[0].Message, "each rule must be a mapping") {
+		t.Fatalf("diagnostics: %#v", result.Diagnostics)
+	}
+}
+
 func TestHiddenTemplatesAreValidatedWhenExtended(t *testing.T) {
 	for _, test := range []struct {
 		name    string

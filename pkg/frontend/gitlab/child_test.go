@@ -31,6 +31,43 @@ func TestStaticChildSharesConfiguredSourceLimit(t *testing.T) {
 	}
 }
 
+func TestTriggerIncludeAliasedRuleLimit(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		nestedRules int
+		extraRule   bool
+		wantError   bool
+	}{
+		{name: "at limit", nestedRules: 100},
+		{name: "nested and direct at limit", nestedRules: 99, extraRule: true},
+		{name: "over limit", nestedRules: 101, wantError: true},
+		{name: "nested and direct rules", nestedRules: 100, extraRule: true, wantError: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			root := t.TempDir()
+			var config strings.Builder
+			config.WriteString(".shared_rules: &shared_rules\n")
+			for range test.nestedRules {
+				config.WriteString("  - when: always\n")
+			}
+			config.WriteString("parent:\n  trigger:\n    include:\n      - local: child.yml\n        rules:\n          - *shared_rules\n")
+			if test.extraRule {
+				config.WriteString("          - when: never\n")
+			}
+			write(t, root, ".gitlab-ci.yml", config.String())
+			write(t, root, "child.yml", "child: {script: echo ok}\n")
+			result := load(t, root, ".gitlab-ci.yml")
+			if test.wantError {
+				if len(result.Diagnostics) != 1 || !strings.Contains(result.Diagnostics[0].Message, "trigger:include:rules must be an array of at most 100 rules") {
+					t.Fatalf("diagnostics: %#v", result.Diagnostics)
+				}
+			} else if len(result.Diagnostics) != 0 {
+				t.Fatalf("unexpected diagnostics: %#v", result.Diagnostics)
+			}
+		})
+	}
+}
+
 func TestStaticChildInheritsExtendsLimit(t *testing.T) {
 	root := t.TempDir()
 	write(t, root, ".gitlab-ci.yml", "parent:\n  trigger:\n    include: child.yml\n")

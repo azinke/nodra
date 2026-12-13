@@ -99,6 +99,13 @@ func (loader *sourceLoader) evaluateIncludeRules(value any) (bool, error) {
 	if !ok || len(rules) == 0 {
 		return false, errors.New("include:rules must be a non-empty list")
 	}
+	rules, err := flattenRules(rules)
+	if err != nil {
+		return false, err
+	}
+	if len(rules) == 0 {
+		return false, errors.New("include:rules must be a non-empty list")
+	}
 	for _, raw := range rules {
 		if err := validateIncludeRule(raw); err != nil {
 			return false, err
