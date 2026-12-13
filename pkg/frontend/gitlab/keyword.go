@@ -406,7 +406,7 @@ func hooksValue(value any, env map[string]string, shell string) (*workflow.Hooks
 			return nil, fmt.Errorf("hooks:%s requires a non-empty script", field.key)
 		}
 		previews := scriptPreviewLines(commands, false)
-		body, lineStarts, lineEnds := scriptWithPreviews(commands, previews)
+		body, lineStarts, lineEnds := scriptWithPreviews(commands)
 		command := scriptCommand(workflow.Command{}, shell, []string{"-e", "-c", body}, env)
 		command.Preview = strings.Join(previews, "\n")
 		command.PreviewAtRuntime = true

@@ -357,22 +357,39 @@ func TestLowerCommandKeepsBashPreviewsOutOfCapturedOutput(t *testing.T) {
 	}
 }
 
-func TestLowerCommandFallsBackForBashWithoutDescriptorAllocation(t *testing.T) {
-	command, err := lowerCommand(map[string]any{
-		"script": []any{`value=$(printf payload)`, `printf '<%s>\n' "$value"`},
-	}, nil, "bash")
-	if err != nil {
-		t.Fatal(err)
+func TestLowerCommandOmitsPreviewsWithoutDescriptorAllocation(t *testing.T) {
+	tests := []struct {
+		name       string
+		script     []any
+		wantOutput string
+		wantError  bool
+	}{
+		{
+			name:       "successful command substitution",
+			script:     []any{`value=$(printf payload)`, `printf '<%s>\n' "$value"`},
+			wantOutput: "<payload>\n",
+		},
+		{
+			name:       "failure stops later commands",
+			script:     []any{`printf 'before failure\n'`, "false", "echo must-not-run"},
+			wantOutput: "before failure\n",
+			wantError:  true,
+		},
 	}
-	body := command.Args[len(command.Args)-1]
 	for _, version := range []string{"3.2.57(1)-release", "4.0.44(1)-release"} {
-		t.Run(version, func(t *testing.T) {
-			output, err := exec.Command(command.Path, "-e", "-c", "BASH_VERSION="+shellQuote(version)+"; "+body).CombinedOutput()
-			want := "\x1eNODRA_TRACE\x1ei0\n\x1eNODRA_TRACE\x1ei1\n<payload>\n"
-			if err != nil || string(output) != want {
-				t.Fatalf("fallback output = %q, %v; want %q", output, err, want)
-			}
-		})
+		for _, test := range tests {
+			t.Run(version+"/"+test.name, func(t *testing.T) {
+				command, err := lowerCommand(map[string]any{"script": test.script}, nil, "bash")
+				if err != nil {
+					t.Fatal(err)
+				}
+				body := command.Args[len(command.Args)-1]
+				output, err := exec.Command(command.Path, "-e", "-c", "BASH_VERSION="+shellQuote(version)+"; "+body).CombinedOutput()
+				if (err != nil) != test.wantError || string(output) != test.wantOutput {
+					t.Fatalf("fallback output = %q, %v; want %q (error=%t)", output, err, test.wantOutput, test.wantError)
+				}
+			})
+		}
 	}
 }
 
