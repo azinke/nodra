@@ -74,6 +74,59 @@ func listTree(t *testing.T, root string) []string {
 	return names
 }
 
+func TestAttemptWorkspacePermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix permission bits are not supported")
+	}
+	for _, test := range []struct {
+		name     string
+		seed     Seed
+		deferred bool
+	}{
+		{name: "copy", seed: SeedCopy},
+		{name: "deferred", seed: SeedCopy, deferred: true},
+		{name: "empty", seed: SeedEmpty},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			source := t.TempDir()
+			writeFile(t, filepath.Join(source, "file"), "source")
+			if err := os.Chmod(filepath.Join(source, "file"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			root := filepath.Join(t.TempDir(), "workspaces")
+			manager := newManager(t, Options{Root: root, Source: source, Seed: test.seed, DeferredSources: test.deferred})
+			ctx := context.Background()
+			identity := engine.JobIdentity{RunID: "permissions", JobID: "job", Attempt: 1}
+			ws := prepare(t, manager, identity.RunID, identity.JobID, identity.Attempt)
+			defer manager.Finish(ctx, identity.RunID)
+			defer ws.Release(ctx, false)
+
+			checkMode := func(path string, want os.FileMode) {
+				t.Helper()
+				info, err := os.Stat(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := info.Mode().Perm(); got != want {
+					t.Fatalf("%s mode = %04o, want %04o", path, got, want)
+				}
+			}
+			checkMode(root, 0700)
+			checkMode(filepath.Dir(ws.Path()), 0700)
+			checkMode(ws.Path(), 0777)
+			if test.deferred {
+				if err := manager.PrepareSources(ctx, engine.JobInvocation{Identity: identity, Workspace: ws.Path()}, engine.JobOutput{}); err != nil {
+					t.Fatal(err)
+				}
+				checkMode(ws.Path(), 0777)
+			}
+			if test.seed != SeedEmpty {
+				checkMode(filepath.Join(ws.Path(), "file"), 0644)
+			}
+		})
+	}
+}
+
 func TestConcurrentAttemptsAreIsolated(t *testing.T) {
 	source := t.TempDir()
 	writeFile(t, filepath.Join(source, "dir", "file.txt"), "original")

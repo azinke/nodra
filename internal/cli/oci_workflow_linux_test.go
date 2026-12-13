@@ -89,7 +89,19 @@ fast_failure:
 cancel:
   services: *web
   script: 'touch cancel-ready; exec sleep 90'
-`, ociTestJobImage, ociTestServiceImage, ociTestServiceImage)
+
+nonroot_workspace:
+  image:
+    name: %s
+    docker:
+      user: "12345:12345"
+  script:
+    - 'test "$CI_PROJECT_DIR" = /workspace'
+    - 'test -d "$CI_PROJECT_DIR"'
+    - 'mkdir -p "$CI_PROJECT_DIR/output"'
+    - 'echo writable > "$CI_PROJECT_DIR/output/result"'
+    - 'test "$(cat "$CI_PROJECT_DIR/output/result")" = writable'
+`, ociTestJobImage, ociTestServiceImage, ociTestServiceImage, ociTestJobImage)
 	if err := os.WriteFile(filepath.Join(project, ".gitlab-ci.yml"), []byte(workflow), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -133,6 +145,12 @@ cancel:
 		report, err := os.ReadFile(filepath.Join(destination, "report.txt"))
 		if code != 0 || err != nil || string(report) != "healthy\n" {
 			t.Fatalf("extract returned %d: %v %q\n%s\n%s", code, err, report, out, stderr)
+		}
+	})
+	t.Run("non-root workspace", func(t *testing.T) {
+		result := run(t, "nonroot_workspace", 0)
+		if result.Outcome != engine.OutcomeSuccess {
+			t.Fatalf("non-root workspace result: %#v", result)
 		}
 	})
 	t.Run("fast service failure", func(t *testing.T) {

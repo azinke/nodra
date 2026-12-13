@@ -1017,7 +1017,11 @@ writes. Files move between jobs only through declared artifacts and caches:
 ----
 
 `scratch++_++root` defaults to `++<++storage_root++>++/workspaces` and may only be set in user
-configuration. `workspace++_++seed` (`--workspace-seed`) selects the snapshot:
+configuration. On Unix, the scratch root and run directory are private to the host
+user; each attempt directory has mode `0777` so container users can create files
+in the workspace root. Copied files and subdirectories retain their original
+permissions, which can still restrict container users.
+`workspace++_++seed` (`--workspace-seed`) selects the snapshot:
 
 [cols=",",options="header",]
 |===

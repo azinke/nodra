@@ -289,6 +289,9 @@ func (m *Manager) Prepare(ctx context.Context, identity engine.JobIdentity) (eng
 	if err != nil {
 		return nil, fmt.Errorf("create workspace: %w", err)
 	}
+	if err := os.Chmod(path, 0777); err != nil {
+		return nil, errors.Join(fmt.Errorf("set workspace permissions: %w", err), removeAll(path))
+	}
 	if m.options.Seed != SeedEmpty && !m.options.DeferredSources {
 		if err := copyTree(ctx, filepath.Join(r.dir, seedName), path, nil, nil); err != nil {
 			return nil, errors.Join(fmt.Errorf("populate workspace: %w", err), removeAll(path))
