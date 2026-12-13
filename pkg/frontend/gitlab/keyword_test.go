@@ -176,13 +176,73 @@ remote:
 	if len(diagnostics) != 0 || len(jobs) != 2 {
 		t.Fatalf("jobs=%v diagnostics=%v", jobs, diagnostics)
 	}
-	if len(jobs[0].Requirements) != 5 || len(jobs[1].Requirements) != 1 || len(metadata.warnings) != 6 {
+	if len(jobs[0].Requirements) != 3 || len(jobs[1].Requirements) != 1 || len(metadata.warnings) != 6 {
 		t.Fatalf("requirements/warnings lost: %#v %#v", jobs, metadata.warnings)
 	}
 	for _, warning := range metadata.warnings {
-		if !strings.Contains(warning.Message, "job ") || !strings.Contains(warning.Message, "keyword ") || !strings.Contains(warning.Message, "cannot run") {
+		if warning.Code == "gitlab.keyword.unavailable" && (!strings.Contains(warning.Message, "job ") || !strings.Contains(warning.Message, "keyword ") || !strings.Contains(warning.Message, "cannot run")) {
 			t.Errorf("warning lacks keyword/consequence: %#v", warning)
 		}
+	}
+}
+
+func TestExternalSecretsUseLocalBindingsAndIgnoreIDTokens(t *testing.T) {
+	jobs, metadata, diagnostics := lowerKeywordFixture(t, `
+default:
+  id_tokens: {AUTH: {aud: "https://vault.example"}}
+job:
+  script: echo ok
+  secrets:
+    ENV_SECRET: {vault: path/field, token: "$AUTH", file: false}
+    FILE_SECRET: {gcp_secret_manager: {name: secret, version: 1}}
+    LOCAL_SECRET: {nodra: local-binding, file: false}
+`, nil, engine.InvocationContext{})
+	if len(diagnostics) != 0 || len(jobs) != 1 {
+		t.Fatalf("jobs=%v diagnostics=%v", jobs, diagnostics)
+	}
+	job := jobs[0]
+	want := map[string]string{"ENV_SECRET": "ENV_SECRET", "FILE_SECRET": "FILE_SECRET", "local-binding": "LOCAL_SECRET"}
+	if !reflect.DeepEqual(job.Secrets, want) || !reflect.DeepEqual(job.SecretFiles, []string{"FILE_SECRET"}) || len(job.Requirements) != 0 {
+		t.Fatalf("local secret bindings: %#v", job)
+	}
+	if len(metadata.warnings) != 3 {
+		t.Fatalf("expected ignored identity and local provider warnings: %#v", metadata.warnings)
+	}
+	for _, diagnostic := range metadata.warnings {
+		if diagnostic.Code != "gitlab.id_tokens.ignored" && diagnostic.Code != "gitlab.secrets.local" {
+			t.Errorf("unexpected warning: %#v", diagnostic)
+		}
+	}
+}
+
+func TestExternalSecretBindingCannotCollideWithNodraBinding(t *testing.T) {
+	value := map[string]any{
+		"TOKEN": map[string]any{"vault": "path/field"},
+		"OTHER": map[string]any{"nodra": "TOKEN"},
+	}
+	if _, _, _, err := secretsValue(value); err == nil {
+		t.Fatal("accepted ambiguous external and nodra secret bindings")
+	}
+}
+
+func TestExternalSecretProvidersUseDestinationBindings(t *testing.T) {
+	for provider, value := range map[string]any{
+		"vault":              "path/field",
+		"gcp_secret_manager": map[string]any{"name": "secret"},
+		"azure_key_vault":    map[string]any{"name": "secret"},
+		"aws_secrets_manager": map[string]any{
+			"secret_id": "secret",
+		},
+	} {
+		t.Run(provider, func(t *testing.T) {
+			bindings, files, providers, err := secretsValue(map[string]any{
+				"TOKEN": map[string]any{provider: value},
+			})
+			if err != nil || !reflect.DeepEqual(bindings, map[string]string{"TOKEN": "TOKEN"}) ||
+				!reflect.DeepEqual(files, []string{"TOKEN"}) || !reflect.DeepEqual(providers, []string{provider}) {
+				t.Fatalf("bindings=%v files=%v providers=%v err=%v", bindings, files, providers, err)
+			}
+		})
 	}
 }
 

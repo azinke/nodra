@@ -126,7 +126,7 @@ Inputs::
 A separated `spec:inputs` header supports `string`, `number`, `boolean`, and `array` types, required/default values, options, regex, and descriptions (up to `gitlab.max_inputs` inputs per file; default 512). The same setting limits entries in job-level `inputs` and `run:inputs`. `include:inputs` is scoped to that include occurrence. `$++[[++ inputs.name ++]]++` preserves a whole value's type and splices array inputs in lists; embedded interpolation produces strings. The supported functions are `expand++_++vars` and `truncate(offset, length)`. Conditional input `rules` select the first matching condition's options/default, with an optional final fallback; conditions reference other inputs. Job-level `inputs` support typed, validated defaults and explicit `--job-input JOB/NAME=YAML++_++VALUE` overrides using `${{ job.inputs.NAME }}` in scripts, artifacts, cache, image, and services. `spec:include` shares input definitions, and `spec:component` exposes selected component metadata.
 
 Defaults and variables::
-`default` keys `image`, `services`, `before++_++script`, `after++_++script`, `hooks`, `retry`, `timeout`, `interruptible`, `cache`, and `artifacts` (root `cache` and `services` are accepted as legacy global defaults); `inherit:default` and `inherit:variables` independently accept booleans or lists to select inherited defaults and top-level variables. Explicit job keywords and supplied pipeline variables are preserved. Root variables support `value`, `description`, `options`, and `expand`; job variables support `value` and `expand`. Scalar YAML values are converted to strings. `--env NAME=VALUE` supplies higher-precedence pipeline variables. `default:variables`, scalar `inherit` selectors, and rule variable `+{value: ...}+` mappings are Nodra extensions.
+`default` keys `image`, `services`, `before++_++script`, `after++_++script`, `hooks`, `retry`, `timeout`, `interruptible`, `cache`, `artifacts`, and `id++_++tokens` (root `cache` and `services` are accepted as legacy global defaults); `inherit:default` and `inherit:variables` independently accept booleans or lists to select inherited defaults and top-level variables. Explicit job keywords and supplied pipeline variables are preserved. Root variables support `value`, `description`, `options`, and `expand`; job variables support `value` and `expand`. Scalar YAML values are converted to strings. `--env NAME=VALUE` supplies higher-precedence pipeline variables. `default:variables`, scalar `inherit` selectors, and rule variable `+{value: ...}+` mappings are Nodra extensions.
 
 Private runtime variables::
 `nod run --vars FILE` loads a list of environment-scoped values from a
@@ -452,9 +452,9 @@ as jobs; executable jobs must still use supported keywords after inheritance.
 |Compatibility status |Forms
 |Supported |`$schema` string metadata (ignored during execution).
 |Partial |The forms in the feature table above; the frontend deliberately supports only a strict subset of each schema keyword's GitLab behavior.
-|Local capabilities |Routing, selection, inline steps, child runs, hooks, secrets and coverage below.
+|Local capabilities |Routing, selection, inline steps, child runs, hooks, explicitly granted local substitutes for external secrets, and coverage below. ID tokens are ignored with a warning.
 |Local capabilities (opt-in) |Pages deployment with `--pages`, served by `nod pages serve`.
-|Service-gated |Release publication, identity issuance/federation, DAST and external secrets.
+|Service-gated |Release publication, identity issuance/federation, DAST and actual external secret retrieval.
 |Unsupported |Other custom YAML tags.
 |===
 

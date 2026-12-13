@@ -19,12 +19,33 @@ func cloneGrants(source map[string]secret.Ref) map[string]secret.Ref {
 
 func (e *engine) checkSecretGrants(request PlanRequest, jobs, selected []workflow.Job) (map[string]map[string]secret.Ref, []workflow.Diagnostic) {
 	grants := make(map[string]map[string]secret.Ref)
+	allJobs := make(map[string]secret.Ref)
 	byID := make(map[string]workflow.Job, len(jobs))
 	for _, job := range jobs {
 		byID[job.ID] = job
 	}
 	var diagnostics []workflow.Diagnostic
 	for _, grant := range request.SecretGrants {
+		if grant.JobID == AllJobsSecretGrant {
+			if _, ambiguous := byID[AllJobsSecretGrant]; ambiguous {
+				diagnostics = append(diagnostics, errorDiagnostic("plan.secret.ambiguous", "all-job secret grants cannot be used with a job named *", grant.JobID))
+				continue
+			}
+			if err := (secret.Ref{Scope: AllJobsSecretGrant, Name: grant.Binding}).Validate(); err != nil {
+				diagnostics = append(diagnostics, errorDiagnostic("plan.secret.binding", "invalid all-job secret binding", grant.JobID))
+				continue
+			}
+			if err := grant.Ref.Validate(); err != nil {
+				diagnostics = append(diagnostics, errorDiagnostic("plan.secret.reference", "invalid secret grant reference", grant.JobID))
+				continue
+			}
+			if _, duplicate := allJobs[grant.Binding]; duplicate {
+				diagnostics = append(diagnostics, errorDiagnostic("plan.secret.duplicate", "duplicate all-job secret grant", grant.JobID))
+				continue
+			}
+			allJobs[grant.Binding] = grant.Ref
+			continue
+		}
 		job, exists := byID[grant.JobID]
 		_, bindingExists := job.Secrets[grant.Binding]
 		if !exists || !bindingExists {
@@ -42,6 +63,20 @@ func (e *engine) checkSecretGrants(request PlanRequest, jobs, selected []workflo
 			diagnostics = append(diagnostics, errorDiagnostic("plan.secret.duplicate", "duplicate secret grant", grant.JobID))
 		}
 		grants[grant.JobID][grant.Binding] = grant.Ref
+	}
+	for _, job := range jobs {
+		for binding := range job.Secrets {
+			ref, exists := allJobs[binding]
+			if !exists {
+				continue
+			}
+			if grants[job.ID] == nil {
+				grants[job.ID] = make(map[string]secret.Ref)
+			}
+			if _, specific := grants[job.ID][binding]; !specific {
+				grants[job.ID][binding] = ref
+			}
+		}
 	}
 	for _, job := range selected {
 		bindings := sortedBindings(job.Secrets)

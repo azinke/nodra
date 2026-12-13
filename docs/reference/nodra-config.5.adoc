@@ -376,6 +376,17 @@ field's origin remains the highest-priority layer supplying the whole map.
 Each environment entry also reports its own origin, including user entries
 retained by a project merge. The same entry-update syntax supports
 `secret++_++env.SCOPE/NAME` and `secret++_++grants.JOB/BINDING`.
+For secret grants, `*` in place of `JOB` applies to every job declaring that
+binding; an exact job grant overrides it. Quote keys containing `*` in shell
+commands. Grants remain user-only and do not flow to child workflows.
+For example, persist a grant for one job or for every job declaring a binding:
+
+[source,sh]
+----
+nod config set secret_grants.deploy/TLS_CERT default/tls-cert
+nod config set 'secret_grants.*/DB_PASSWORD' default/db-password
+----
+
 To replace a whole map, pass a JSON object, for example
 `nod config set environment '++{++"MODE":"development"}'`; `++{++}` clears the user map.
 `config remove KEY` (alias `config rm KEY`) removes a setting only from the

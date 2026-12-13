@@ -65,7 +65,9 @@ xref:nodra-frontends.7.adoc[NODRA-FRONTENDS(7)].
 
 Local inline steps and child pipelines are supported, but referenced GitLab
 steps and step inputs are not. GitLab release publication, identity issuance,
-DAST configuration and external secret providers require service adapters.
+DAST configuration and actual external secret retrieval require service adapters.
+External secret declarations can instead use explicitly granted local values;
+ID tokens are ignored with a warning.
 Local Pages and environment state are not GitLab-hosted deployments. Reports
 other than dotenv are stored as files and metadata. Local JUnit summaries
 report test counts and failed cases; other report formats remain opaque; cache keys based on files hash content rather than GitLab's latest

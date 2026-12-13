@@ -123,7 +123,7 @@ func lowerKeywords(name string, raw map[string]any, env map[string]string, defin
 			return job, warnings, atKeyword("secrets", err)
 		}
 		for _, provider := range providers {
-			unavailable("secrets:"+provider, "a configured "+provider+" secret provider")
+			warnings = append(warnings, warning("gitlab.secrets.local", fmt.Sprintf("job %q secrets from %q use explicitly granted local values; the external provider is not contacted", name, provider), name))
 		}
 	}
 	if _, trigger := raw["trigger"]; !trigger {
@@ -135,7 +135,13 @@ func lowerKeywords(name string, raw map[string]any, env map[string]string, defin
 		warnings = append(warnings, pagesWarnings...)
 	}
 	var release string
-	for _, keyword := range []string{"release", "id_tokens", "identity", "dast_configuration"} {
+	if value, exists := raw["id_tokens"]; exists {
+		if err := validateUnavailableKeyword("id_tokens", value); err != nil {
+			return job, warnings, atKeyword("id_tokens", err)
+		}
+		warnings = append(warnings, warning("gitlab.id_tokens.ignored", fmt.Sprintf("job %q id_tokens are ignored locally; no identity tokens are generated", name), name))
+	}
+	for _, keyword := range []string{"release", "identity", "dast_configuration"} {
 		if value, exists := raw[keyword]; exists {
 			if err := validateUnavailableKeyword(keyword, value); err != nil {
 				return job, warnings, atKeyword(keyword, err)
@@ -453,19 +459,21 @@ func secretsValue(value any) (map[string]string, []string, []string, error) {
 		if provider == "" {
 			return nil, nil, nil, errors.New("each secret must declare a provider")
 		}
+		binding := destination
 		if provider != "nodra" {
 			if err := validateSecretProvider(provider, definition[provider]); err != nil {
 				return nil, nil, nil, err
 			}
 			providers[provider] = true
-			continue
-		}
-		binding, ok := definition["nodra"].(string)
-		if !ok || strings.TrimSpace(binding) == "" || len(binding) > 255 || strings.ContainsRune(binding, 0) {
-			return nil, nil, nil, errors.New("secrets:nodra requires a non-empty logical binding of at most 255 bytes")
-		}
-		if _, exists := definition["token"]; exists {
-			return nil, nil, nil, errors.New("secrets:nodra does not support token")
+		} else {
+			var ok bool
+			binding, ok = definition["nodra"].(string)
+			if !ok || strings.TrimSpace(binding) == "" || len(binding) > 255 || strings.ContainsRune(binding, 0) {
+				return nil, nil, nil, errors.New("secrets:nodra requires a non-empty logical binding of at most 255 bytes")
+			}
+			if _, exists := definition["token"]; exists {
+				return nil, nil, nil, errors.New("secrets:nodra does not support token")
+			}
 		}
 		if _, exists := bindings[binding]; exists {
 			return nil, nil, nil, fmt.Errorf("secret binding %q is mapped more than once", binding)

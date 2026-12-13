@@ -130,6 +130,147 @@ func TestSecretsRequireGrantsAndResolveOnlyOnAttempts(t *testing.T) {
 	}
 }
 
+func TestAllJobSecretGrantsAndSpecificPrecedence(t *testing.T) {
+	provider := &testSecrets{}
+	runner, err := New(Options{Backends: map[string]Backend{"fake": &fakeBackend{}}, Secrets: provider})
+	if err != nil {
+		t.Fatal(err)
+	}
+	graph := newWorkflow(t,
+		workflow.Job{ID: "one", Action: workflow.Command{Path: "test"}, Secrets: map[string]string{"token": "TOKEN"}},
+		workflow.Job{ID: "two", Action: workflow.Command{Path: "test"}, Secrets: map[string]string{"token": "TOKEN"}},
+		workflow.Job{ID: "public", Action: workflow.Command{Path: "test"}},
+	)
+	shared := SecretGrant{JobID: AllJobsSecretGrant, Binding: "token", Ref: secret.Ref{Scope: "default", Name: "shared"}}
+	specific := SecretGrant{JobID: "two", Binding: "token", Ref: secret.Ref{Scope: "default", Name: "specific"}}
+	unused := SecretGrant{JobID: AllJobsSecretGrant, Binding: "unused", Ref: secret.Ref{Scope: "default", Name: "unused"}}
+	var plan *Plan
+	for _, grants := range [][]SecretGrant{{shared, specific, unused}, {specific, unused, shared}} {
+		result, err := runner.Plan(context.Background(), PlanRequest{Workflow: graph, Backend: "fake", SecretGrants: grants})
+		if err != nil || result.Plan == nil {
+			t.Fatalf("plan=%+v err=%v", result, err)
+		}
+		plan = result.Plan
+		for _, job := range result.Plan.Jobs() {
+			switch job.Job().ID {
+			case "one":
+				if job.grants["token"] != shared.Ref {
+					t.Fatalf("all-job grant missing: %#v", job.grants)
+				}
+			case "two":
+				if job.grants["token"] != specific.Ref {
+					t.Fatalf("specific grant did not override: %#v", job.grants)
+				}
+			case "public":
+				if len(job.grants) != 0 {
+					t.Fatalf("undeclared secret was granted: %#v", job.grants)
+				}
+			}
+		}
+	}
+	if len(provider.calls) != 0 {
+		t.Fatal("planning resolved secrets")
+	}
+	result, err := runner.Run(context.Background(), plan, RunOptions{Concurrency: 1})
+	if err != nil || result.Outcome != OutcomeSuccess {
+		t.Fatalf("run=%+v err=%v", result, err)
+	}
+	resolved := make(map[secret.Ref]int)
+	for _, ref := range provider.calls {
+		resolved[ref]++
+	}
+	if len(provider.calls) != 2 || resolved[shared.Ref] != 1 || resolved[specific.Ref] != 1 {
+		t.Fatalf("wrong secrets resolved: %#v", provider.calls)
+	}
+}
+
+func TestAllJobGrantsRequireSeparateChildAuthorization(t *testing.T) {
+	child := newWorkflow(t,
+		workflow.Job{ID: "one", Action: workflow.Command{Path: "test"}, Secrets: map[string]string{"token": "TOKEN"}},
+		workflow.Job{ID: "two", Action: workflow.Command{Path: "test"}, Secrets: map[string]string{"token": "TOKEN"}},
+	)
+	parent := newWorkflow(t,
+		workflow.Job{ID: "root", Action: workflow.Command{Path: "test"}, Secrets: map[string]string{"token": "TOKEN"}},
+		workflow.Job{ID: "bridge", Trigger: &workflow.Trigger{Workflow: &child, Strategy: "mirror"}},
+	)
+	runner, err := New(Options{Backends: map[string]Backend{"fake": &fakeBackend{}}, Secrets: &testSecrets{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootRef := secret.Ref{Scope: "default", Name: "root"}
+	childRef := secret.Ref{Scope: "default", Name: "child"}
+	specificRef := secret.Ref{Scope: "default", Name: "specific"}
+	request := PlanRequest{Workflow: parent, Backend: "fake",
+		SecretGrants: []SecretGrant{{JobID: "*", Binding: "token", Ref: rootRef}}}
+	result, err := runner.Plan(context.Background(), request)
+	if err != nil || result.Plan != nil {
+		t.Fatalf("root wildcard authorized child: %+v %v", result, err)
+	}
+	request.ChildSecretGrants = map[string][]SecretGrant{"bridge": {
+		{JobID: "*", Binding: "token", Ref: childRef},
+		{JobID: "two", Binding: "token", Ref: specificRef},
+	}}
+	result, err = runner.Plan(context.Background(), request)
+	if err != nil || result.Plan == nil {
+		t.Fatalf("child wildcard plan: %+v %v", result, err)
+	}
+	for _, job := range result.Plan.Jobs() {
+		if job.Job().ID != "bridge" {
+			continue
+		}
+		if job.Child() == nil {
+			t.Fatal("missing child plan")
+		}
+		for _, childJob := range job.Child().Jobs() {
+			want := childRef
+			if childJob.Job().ID == "two" {
+				want = specificRef
+			}
+			if childJob.grants["token"] != want {
+				t.Fatalf("child grant = %#v, want %#v", childJob.grants, want)
+			}
+		}
+		return
+	}
+	t.Fatal("missing bridge job")
+}
+
+func TestAllJobSecretGrantsRejectAmbiguityAndInvalidInput(t *testing.T) {
+	runner, err := New(Options{Backends: map[string]Backend{"fake": &fakeBackend{}}, Secrets: &testSecrets{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := secret.Ref{Scope: "default", Name: "token"}
+	normal := newWorkflow(t, workflow.Job{ID: "one", Action: workflow.Command{Path: "test"}, Secrets: map[string]string{"token": "TOKEN"}})
+	star := newWorkflow(t, workflow.Job{ID: "*", Action: workflow.Command{Path: "test"}, Secrets: map[string]string{"token": "TOKEN"}})
+	tests := []struct {
+		name   string
+		graph  workflow.Workflow
+		grants []SecretGrant
+		code   string
+	}{
+		{"duplicate", normal, []SecretGrant{{JobID: "*", Binding: "token", Ref: ref}, {JobID: "*", Binding: "token", Ref: ref}}, "plan.secret.duplicate"},
+		{"invalid binding", normal, []SecretGrant{{JobID: "*", Binding: "", Ref: ref}}, "plan.secret.binding"},
+		{"invalid reference", normal, []SecretGrant{{JobID: "*", Binding: "unused"}}, "plan.secret.reference"},
+		{"literal star job", star, []SecretGrant{{JobID: "*", Binding: "token", Ref: ref}}, "plan.secret.ambiguous"},
+		{"unknown exact job", normal, []SecretGrant{{JobID: "missing", Binding: "token", Ref: ref}}, "plan.secret.unknown"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			result, err := runner.Plan(context.Background(), PlanRequest{Workflow: test.graph, Backend: "fake", SecretGrants: test.grants})
+			if err != nil || result.Plan != nil {
+				t.Fatalf("plan=%+v err=%v", result, err)
+			}
+			for _, diagnostic := range result.Diagnostics {
+				if diagnostic.Code == test.code {
+					return
+				}
+			}
+			t.Fatalf("missing %s: %#v", test.code, result.Diagnostics)
+		})
+	}
+}
+
 type fileSecretBackend struct {
 	path string
 }

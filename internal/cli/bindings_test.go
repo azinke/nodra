@@ -6,11 +6,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/azinke/nodra/pkg/engine"
+	"github.com/azinke/nodra/pkg/secret"
 )
 
 func TestRuntimeProcessHelper(t *testing.T) {
@@ -115,8 +118,94 @@ func TestRuntimeSecretMissingAndUnapproved(t *testing.T) {
 		if code != test.code {
 			t.Fatalf("%v: %d %s %s", test.args, code, out, stderr)
 		}
-
 		document(t, out, code)
+	}
+}
+
+func TestGitLabExternalSecretsUseGrantedLocalValues(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("file-backed secrets require private directory permissions")
+	}
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("requires a POSIX shell")
+	}
+	dir := t.TempDir()
+	source := "deploy:\n" +
+		"  id_tokens: {VAULT_ID_TOKEN: {aud: 'https://vault.example'}}\n" +
+		"  secrets:\n" +
+		"    DB_PASSWORD: {vault: production/db/password, token: '$VAULT_ID_TOKEN', file: false}\n" +
+		"    TLS_CERT: {vault: production/tls/cert}\n" +
+		"  script:\n" +
+		"    - 'test \"${VAULT_ID_TOKEN+x}\" != x'\n" +
+		"    - 'test -r \"$TLS_CERT\"'\n" +
+		"    - 'printf \"env=%s file=\" \"$DB_PASSWORD\"; cat \"$TLS_CERT\"'\n" +
+		"other:\n  script: echo should-not-run\n  secrets:\n    OTHER: {vault: other/secret}\n"
+	if err := os.WriteFile(filepath.Join(dir, ".gitlab-ci.yml"), []byte(source), 0600); err != nil {
+		t.Fatal(err)
+	}
+	store := newFakeSecretStore()
+	for name, raw := range map[string]string{"password": "private-password", "certificate": "private-certificate"} {
+		value, err := secret.NewValue([]byte(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		store.values[secret.Ref{Scope: "default", Name: name}] = value
+	}
+	user := filepath.Join(dir, "user.yaml")
+	invoke := func(args ...string) (int, string, string) {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		code := Execute(context.Background(), args, Options{
+			Dir: dir, UserConfig: user, SecretStore: store, Stdout: &stdout, Stderr: &stderr,
+			LookupEnv: func(name string) (string, bool) {
+				if name == "PATH" {
+					return os.LookupEnv(name)
+				}
+				return "", false
+			},
+		})
+		return code, stdout.String(), stderr.String()
+	}
+	base := []string{"--frontend", "gitlab", "--file", ".gitlab-ci.yml", "--no-git-context",
+		"--storage-root", filepath.Join(dir, "state"), "--format", "json"}
+	code, stdout, stderr := invoke(append([]string{"plan", "deploy"}, base...)...)
+	if code == 0 || !strings.Contains(stdout, "plan.secret.unapproved") || store.resolveN != 0 {
+		t.Fatalf("ungranted plan: %d %s %s reads=%d", code, stdout, stderr, store.resolveN)
+	}
+	args := append([]string{"plan", "deploy"}, base...)
+	args = append(args, "--secret-grant", "deploy/DB_PASSWORD=default/password", "--secret-grant", "deploy/TLS_CERT=default/certificate")
+	code, stdout, stderr = invoke(args...)
+	if code != 0 || store.resolveN != 0 {
+		t.Fatalf("flagged plan: %d %s %s reads=%d", code, stdout, stderr, store.resolveN)
+	}
+	for _, mapping := range [][2]string{
+		{"secret_grants.*/DB_PASSWORD", "default/password"},
+		{"secret_grants.deploy/TLS_CERT", "default/certificate"},
+	} {
+		code, stdout, stderr = invoke("config", "set", mapping[0], mapping[1], "--format", "json")
+		if code != 0 {
+			t.Fatalf("configure mapping: %d %s %s", code, stdout, stderr)
+		}
+	}
+	code, stdout, stderr = invoke(append([]string{"plan", "deploy"}, base...)...)
+	if code != 0 || store.resolveN != 0 || !strings.Contains(stdout, "gitlab.id_tokens.ignored") ||
+		!strings.Contains(stdout, "gitlab.secrets.local") {
+		t.Fatalf("plan: %d %s %s reads=%d", code, stdout, stderr, store.resolveN)
+	}
+	code, stdout, stderr = invoke(append([]string{"run", "deploy"}, base...)...)
+	if code != 0 || store.resolveN != 2 || !strings.Contains(stderr, "env=[REDACTED] file=[REDACTED]") ||
+		strings.Contains(stdout+stderr, "private-password") || strings.Contains(stdout+stderr, "private-certificate") {
+		t.Fatalf("run: %d %s %s reads=%d", code, stdout, stderr, store.resolveN)
+	}
+}
+
+func TestGitLabIgnoredIDTokenDoesNotBlockJob(t *testing.T) {
+	_, execute := capabilityFixture(t, map[string]string{
+		".gitlab-ci.yml": "job:\n  id_tokens: {AUTH: {aud: 'https://example.test'}}\n  script: 'test \"${AUTH+x}\" != x && echo token-absent'\n",
+	})
+	code, stdout, stderr := execute("run", "--no-git-context")
+	if code != 0 || !strings.Contains(string(stdout), "gitlab.id_tokens.ignored") || !strings.Contains(stderr, "token-absent") {
+		t.Fatalf("run: %d %s %s", code, stdout, stderr)
 	}
 }
 

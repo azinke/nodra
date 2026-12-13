@@ -79,7 +79,8 @@ job; `Run` resolves names against the same engine and rechecks constraints befor
 depend on these contracts, but the engine never imports a frontend implementation.
 
 `PlanRequest.SecretGrants` explicitly maps each job's logical secret binding to an authorized
-`secret.Ref`. References requested by workflows cannot authorize themselves: ungranted
+`secret.Ref`. A grant with job ID `*` maps that binding for all jobs in the same
+workflow; an exact job grant takes precedence. References requested by workflows cannot authorize themselves: ungranted
 bindings are plan errors. Only trusted flags/user settings or embedding code create grants.
 The plan records these references, never their values. The configured secret provider resolves
 approved references at execution. Child pipelines do not inherit their parent's grants.
@@ -733,8 +734,11 @@ does not grant secret access. File contents are excluded from the backend's
 environment bindings and output is redacted as for ordinary secrets. The file
 is removed after the attempt; this is cleanup, not guaranteed secure erasure.
 For OCI jobs each file is mounted read-only into the job container only, not
-service containers. External-provider secrets still require service adapters.
-Logs are redacted; arbitrary artifacts and files are not automatically scrubbed.
+service containers. GitLab external-provider secret declarations use their
+destination names as logical bindings and require explicit local grants; no
+external provider is contacted. See xref:nodra-secrets.7.adoc[NODRA-SECRETS(7)]
+for examples. Logs are redacted; arbitrary artifacts and files are not
+automatically scrubbed.
 
 `hooks:pre++_++get++_++sources++_++script` runs in an empty isolated attempt before source
 materialization, then cache/artifact restoration and job execution. The local
@@ -906,9 +910,10 @@ deployment-provider input. The resolved tier also supplies
 When the tier is omitted, the GitLab frontend infers it from the environment
 name using GitLab's precedence and falls back to `other`.
 
-`release`, `id++_++tokens`, `identity`, `dast++_++configuration`, and external
-secret providers are recognized but require real service adapters. Locally
-generated tokens are not GitLab identity.
+`id++_++tokens` are validated but ignored with a warning; no local identity
+tokens are issued. External secret declarations use explicitly granted local
+values, not their remote provider. `release`, `identity` and
+`dast++_++configuration` require service adapters.
 
 GitLab Pages jobs (`pages: true`, a `pages` mapping, or the legacy job named
 `pages` without `pages: false`) can deploy a local Pages site. The publish

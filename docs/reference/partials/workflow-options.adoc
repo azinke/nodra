@@ -133,11 +133,13 @@ Map an approved secret reference to an environment variable as
 `SCOPE/NAME=ENV++_++VAR`; may be repeated.
 
 `--secret-grant` _GRANT_::
-Approve a job secret binding as `JOB/BINDING=SCOPE/NAME`; may be repeated.
+Approve a secret binding as `JOB/BINDING=SCOPE/NAME`; may be repeated. Use
+`*` as the entire job component for every job in this workflow; quote it in
+the shell. An exact job grant takes precedence.
 
 `--child-secret-grant` _GRANT_::
 Approve a direct child-workflow binding as `TRIGGER/JOB/BINDING=SCOPE/NAME`;
-may be repeated.
+the job component can be `*`. May be repeated.
 
 `--env` _ASSIGNMENT_::
 Set a non-secret runtime variable as `NAME=VALUE`; may be repeated.

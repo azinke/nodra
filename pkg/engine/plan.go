@@ -5,7 +5,11 @@ import (
 	"github.com/azinke/nodra/pkg/workflow"
 )
 
+// AllJobsSecretGrant authorizes a binding in all jobs of one workflow.
+const AllJobsSecretGrant = "*"
+
 type SecretGrant struct {
+	// JobID may be AllJobsSecretGrant. An exact job grant takes precedence.
 	JobID   string
 	Binding string
 	Ref     secret.Ref

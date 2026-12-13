@@ -13,6 +13,15 @@ import (
 )
 
 func TestDirectChildSecretGrantsAndRedactedLogs(t *testing.T) {
+	for _, job := range []string{"private", "*"} {
+		t.Run(job, func(t *testing.T) {
+			testDirectChildSecretGrantsAndRedactedLogs(t, job)
+		})
+	}
+}
+
+func testDirectChildSecretGrantsAndRedactedLogs(t *testing.T, job string) {
+	t.Helper()
 	dir := t.TempDir()
 	executable, err := os.Executable()
 	if err != nil {
@@ -45,9 +54,9 @@ func TestDirectChildSecretGrantsAndRedactedLogs(t *testing.T) {
 		t.Helper()
 		var stdout, stderr bytes.Buffer
 		args := []string{operation, "--format", "json", "--storage-root", filepath.Join(dir, "state"),
-			"--secret-provider", "env", "--secret-env", "default/token=CI_TOKEN", "--secret-grant", "private/token=default/token"}
+			"--secret-provider", "env", "--secret-env", "default/token=CI_TOKEN", "--secret-grant", job + "/token=default/token"}
 		if child {
-			args = append(args, "--child-secret-grant", "bridge/private/token=default/token")
+			args = append(args, "--child-secret-grant", "bridge/"+job+"/token=default/token")
 		}
 		code := Execute(context.Background(), args, Options{
 			Dir: dir, UserConfig: filepath.Join(dir, "user.yaml"), Stdout: &stdout, Stderr: &stderr,
