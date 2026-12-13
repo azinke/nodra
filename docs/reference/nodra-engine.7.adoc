@@ -1018,9 +1018,12 @@ writes. Files move between jobs only through declared artifacts and caches:
 
 `scratch++_++root` defaults to `++<++storage_root++>++/workspaces` and may only be set in user
 configuration. On Unix, the scratch root and run directory are private to the host
-user; each attempt directory has mode `0777` so container users can create files
-in the workspace root. Copied files and subdirectories retain their original
-permissions, which can still restrict container users.
+user. For OCI commands in an isolated attempt, Nodra grants read and write access
+recursively to the attempt's files and directories and search access to directories,
+preserving whether regular files are executable. This is done before OCI source
+hooks and after restoring inputs for OCI job commands; local-only jobs retain
+their original permissions. Symbolic links are not followed, and hard-linked
+files requiring permission changes are rejected. The source workspace is not changed.
 `workspace++_++seed` (`--workspace-seed`) selects the snapshot:
 
 [cols=",",options="header",]

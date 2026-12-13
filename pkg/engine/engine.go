@@ -19,6 +19,12 @@ type Backend interface {
 	Execute(ctx context.Context, invocation JobInvocation, output JobOutput) (JobResult, error)
 }
 
+// WritableWorkspaceBackend reports whether a single-command job requires
+// workspace permissions suitable for an independently chosen execution user.
+type WritableWorkspaceBackend interface {
+	NeedsWritableWorkspace(job workflow.Job) bool
+}
+
 // SecretFileBackend reports whether a backend can inject file-backed secrets.
 // The engine owns the paths for one attempt and keeps them valid across all
 // Execute calls in that attempt, removing them after backend cleanup completes.

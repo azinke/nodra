@@ -148,6 +148,29 @@ func (run *attemptRun) warn(format string, args ...any) {
 	run.warnings = append(run.warnings, fmt.Sprintf(format, args...))
 }
 
+func needsWritableWorkspace(backend Backend, job workflow.Job, list []workflow.Command) bool {
+	checker, ok := backend.(WritableWorkspaceBackend)
+	if !ok {
+		return false
+	}
+	for _, command := range list {
+		check := workflow.CloneJob(job)
+		check.Action, check.Steps, check.Hooks = command, nil, nil
+		if checker.NeedsWritableWorkspace(check) {
+			return true
+		}
+	}
+	return false
+}
+
+func hookCommands(job workflow.Job, hooks []workflow.Command) []workflow.Command {
+	result := make([]workflow.Command, 0, len(hooks))
+	for _, hook := range hooks {
+		result = append(result, inheritedCommand(job.Action, hook))
+	}
+	return result
+}
+
 // run executes an attempt in its own workspace. Workspace preparation errors
 // are infrastructure errors. Artifact transfer errors fail only the attempt,
 // as runner system failures. Cache and cleanup errors are warnings.
@@ -206,7 +229,14 @@ func (transfer *fileTransfer) run(ctx context.Context, backend Backend, invocati
 	}
 	job := invocation.Job
 
-	if job.Hooks != nil {
+	if job.Hooks != nil && needsWritableWorkspace(backend, job, hookCommands(job, job.Hooks.PreGetSources)) {
+		if preparer, ok := workspace.(WorkspaceExecutionPreparer); ok {
+			if err := preparer.PrepareExecution(ctx); err != nil {
+				run.err = fmt.Errorf("prepare workspace for pre-source hooks: %w", err)
+			}
+		}
+	}
+	if run.err == nil && job.Hooks != nil {
 		for _, command := range job.Hooks.PreGetSources {
 			hook := invocation
 			hook.Job = workflow.CloneJob(job)
@@ -227,6 +257,14 @@ func (transfer *fileTransfer) run(ctx context.Context, backend Backend, invocati
 	if run.err == nil && run.result.ExitCode == 0 && run.result.FailureKind == "" && transfer.sources != nil {
 		if err := transfer.sources.PrepareSources(ctx, invocation, output); err != nil {
 			run.err = fmt.Errorf("prepare sources: %w", err)
+		}
+	}
+	if run.err == nil && run.result.ExitCode == 0 && run.result.FailureKind == "" &&
+		job.Hooks != nil && needsWritableWorkspace(backend, job, hookCommands(job, job.Hooks.PostGetSources)) {
+		if preparer, ok := workspace.(WorkspaceExecutionPreparer); ok {
+			if err := preparer.PrepareExecution(ctx); err != nil {
+				run.err = fmt.Errorf("prepare workspace for post-source hooks: %w", err)
+			}
 		}
 	}
 	if run.err == nil && run.result.ExitCode == 0 && run.result.FailureKind == "" && job.Hooks != nil {
@@ -254,7 +292,19 @@ func (transfer *fileTransfer) run(ctx context.Context, backend Backend, invocati
 		run.result = JobResult{FailureKind: workflow.FailureRunnerSystem}
 	} else {
 		job = invocation.Job
+		list := commands(job)
 		if job.Hooks != nil {
+			list = append(list, hookCommands(job, job.Hooks.PreBuild)...)
+			list = append(list, hookCommands(job, job.Hooks.PostBuild)...)
+		}
+		if needsWritableWorkspace(backend, job, list) {
+			if preparer, ok := workspace.(WorkspaceExecutionPreparer); ok {
+				if err := preparer.PrepareExecution(ctx); err != nil {
+					run.err = fmt.Errorf("prepare workspace for execution: %w", err)
+				}
+			}
+		}
+		if run.err == nil && job.Hooks != nil {
 			for _, command := range job.Hooks.PreBuild {
 				hook := invocation
 				hook.Job = workflow.CloneJob(job)

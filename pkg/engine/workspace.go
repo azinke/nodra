@@ -31,6 +31,12 @@ type Workspace interface {
 	Release(ctx context.Context, failed bool) (kept bool, err error)
 }
 
+// WorkspaceExecutionPreparer prepares an isolated workspace for job commands
+// after sources or other inputs have been materialized.
+type WorkspaceExecutionPreparer interface {
+	PrepareExecution(ctx context.Context) error
+}
+
 // ContainerRuntimeRecorder is an optional Workspace capability for safely
 // pruning containers after an interrupted run.
 type ContainerRuntimeRecorder interface {

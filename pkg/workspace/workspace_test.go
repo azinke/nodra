@@ -113,16 +113,20 @@ func TestAttemptWorkspacePermissions(t *testing.T) {
 			}
 			checkMode(root, 0700)
 			checkMode(filepath.Dir(ws.Path()), 0700)
-			checkMode(ws.Path(), 0777)
+			checkMode(ws.Path(), 0700)
 			if test.deferred {
 				if err := manager.PrepareSources(ctx, engine.JobInvocation{Identity: identity, Workspace: ws.Path()}, engine.JobOutput{}); err != nil {
 					t.Fatal(err)
 				}
-				checkMode(ws.Path(), 0777)
+				checkMode(ws.Path(), 0700)
 			}
 			if test.seed != SeedEmpty {
 				checkMode(filepath.Join(ws.Path(), "file"), 0644)
 			}
+			if err := ws.(engine.WorkspaceExecutionPreparer).PrepareExecution(ctx); err != nil {
+				t.Fatal(err)
+			}
+			checkMode(ws.Path(), 0777)
 		})
 	}
 }

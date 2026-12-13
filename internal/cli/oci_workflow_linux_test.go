@@ -60,6 +60,13 @@ func TestOCIWorkflowRuntime(t *testing.T) {
 	if err := os.Mkdir(project, 0700); err != nil {
 		t.Fatal(err)
 	}
+	gitInfo := filepath.Join(project, ".git", "info")
+	if err := os.MkdirAll(gitInfo, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(gitInfo, "exclude"), []byte("original\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	writeOCITestRunners(t, project, runtimePath)
 	workflow := fmt.Sprintf(`default:
   image: %s
@@ -101,6 +108,8 @@ nonroot_workspace:
     - 'mkdir -p "$CI_PROJECT_DIR/output"'
     - 'echo writable > "$CI_PROJECT_DIR/output/result"'
     - 'test "$(cat "$CI_PROJECT_DIR/output/result")" = writable'
+    - 'echo ignored >> "$CI_PROJECT_DIR/.git/info/exclude"'
+    - 'grep -qx ignored "$CI_PROJECT_DIR/.git/info/exclude"'
 `, ociTestJobImage, ociTestServiceImage, ociTestServiceImage, ociTestJobImage)
 	if err := os.WriteFile(filepath.Join(project, ".gitlab-ci.yml"), []byte(workflow), 0600); err != nil {
 		t.Fatal(err)
@@ -151,6 +160,10 @@ nonroot_workspace:
 		result := run(t, "nonroot_workspace", 0)
 		if result.Outcome != engine.OutcomeSuccess {
 			t.Fatalf("non-root workspace result: %#v", result)
+		}
+		data, err := os.ReadFile(filepath.Join(gitInfo, "exclude"))
+		if err != nil || string(data) != "original\n" {
+			t.Fatalf("source Git exclude changed: %q, %v", data, err)
 		}
 	})
 	t.Run("fast service failure", func(t *testing.T) {

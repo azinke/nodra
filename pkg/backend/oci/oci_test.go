@@ -200,6 +200,21 @@ func TestNoImageJobsDelegateToLocalBackend(t *testing.T) {
 	if local.checked != 1 || local.executed != 1 {
 		t.Fatalf("local backend calls = check:%d execute:%d", local.checked, local.executed)
 	}
+	if backend.NeedsWritableWorkspace(job) {
+		t.Fatal("local fallback requires container workspace permissions")
+	}
+	job.Action.Image = "alpine"
+	if !backend.NeedsWritableWorkspace(job) {
+		t.Fatal("image job did not request container workspace permissions")
+	}
+	defaultImage, err := New(local, Options{Workspace: t.TempDir(), RequireImage: true, DefaultImage: "alpine"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	job.Action.Image = ""
+	if !defaultImage.NeedsWritableWorkspace(job) {
+		t.Fatal("default image did not request container workspace permissions")
+	}
 }
 
 func TestImageCheckRequiresRuntimeAndWorkspaceBoundedWorkdir(t *testing.T) {

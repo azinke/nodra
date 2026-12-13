@@ -331,6 +331,10 @@ func (backend *Backend) imageJob(job workflow.Job) workflow.Job {
 	return job
 }
 
+func (backend *Backend) NeedsWritableWorkspace(job workflow.Job) bool {
+	return backend.imageJob(job).Action.Image != ""
+}
+
 // Check validates a job against the configured workspace.
 func (backend *Backend) Check(ctx context.Context, job workflow.Job) ([]workflow.Diagnostic, error) {
 	job = backend.imageJob(job)

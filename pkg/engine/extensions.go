@@ -365,6 +365,11 @@ func (e *engine) checkJob(ctx context.Context, backend Backend, job workflow.Job
 
 type stepsBackend struct{ Backend }
 
+func (backend stepsBackend) NeedsWritableWorkspace(job workflow.Job) bool {
+	checker, ok := backend.Backend.(WritableWorkspaceBackend)
+	return ok && checker.NeedsWritableWorkspace(job)
+}
+
 func (backend stepsBackend) Execute(ctx context.Context, invocation JobInvocation, output JobOutput) (JobResult, error) {
 	for index, command := range commands(invocation.Job) {
 		if err := ctx.Err(); err != nil {

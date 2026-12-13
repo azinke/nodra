@@ -196,6 +196,11 @@ type pooledOCIBackend struct {
 	name    string
 }
 
+func (backend pooledOCIBackend) NeedsWritableWorkspace(job workflow.Job) bool {
+	checker, ok := backend.Backend.(engine.WritableWorkspaceBackend)
+	return ok && checker.NeedsWritableWorkspace(job)
+}
+
 func (backend pooledOCIBackend) Check(ctx context.Context, job workflow.Job) ([]workflow.Diagnostic, error) {
 	diagnostics, err := backend.Backend.Check(ctx, job)
 	if err != nil {

@@ -54,6 +54,129 @@ type fakeWorkspace struct {
 	path     string
 }
 
+type executionWorkspaceProvider struct {
+	*fakeWorkspaces
+	order  *[]string
+	failAt int
+}
+
+func (provider executionWorkspaceProvider) Prepare(ctx context.Context, identity JobIdentity) (Workspace, error) {
+	workspace, err := provider.fakeWorkspaces.Prepare(ctx, identity)
+	if err != nil {
+		return nil, err
+	}
+	return &executionWorkspace{Workspace: workspace, order: provider.order, failAt: provider.failAt}, nil
+}
+
+type executionWorkspace struct {
+	Workspace
+	order  *[]string
+	failAt int
+	count  int
+}
+
+func (workspace *executionWorkspace) PrepareExecution(context.Context) error {
+	*workspace.order = append(*workspace.order, "permissions")
+	workspace.count++
+	if workspace.count == workspace.failAt {
+		return errors.New("permission failure")
+	}
+	return nil
+}
+
+type recordingCache struct {
+	*memoryFiles
+	order *[]string
+}
+
+func (files recordingCache) RestoreCache(context.Context, string, string) (bool, error) {
+	*files.order = append(*files.order, "cache")
+	return false, nil
+}
+
+type permissionBackend struct {
+	extensionBackend
+	defaultImage bool
+}
+
+func (backend permissionBackend) NeedsWritableWorkspace(job workflow.Job) bool {
+	return backend.defaultImage || job.Action.Image != ""
+}
+
+func TestWorkspaceExecutionPreparationOrder(t *testing.T) {
+	for _, failAt := range []int{0, 1, 2} {
+		t.Run(fmt.Sprintf("failAt=%d", failAt), func(t *testing.T) {
+			var order []string
+			provider := executionWorkspaceProvider{fakeWorkspaces: newFakeWorkspaces(t), order: &order, failAt: failAt}
+			transfer := fileTransfer{
+				workspaces: provider,
+				sources: sourcePreparerFunc(func(context.Context, JobInvocation, JobOutput) error {
+					order = append(order, "sources")
+					return nil
+				}),
+				files: recordingCache{memoryFiles: newMemoryFiles(), order: &order},
+			}
+			job := workflow.Job{
+				ID: "job", Action: workflow.Command{Path: "execute", Image: "image"},
+				Hooks:  &workflow.Hooks{PostGetSources: []workflow.Command{{Path: "post-sources"}}},
+				Caches: []workflow.CacheSpec{{Key: "cache", Paths: []string{"cache"}, Policy: workflow.CachePull}},
+			}
+			backend := permissionBackend{extensionBackend: extensionBackend{execute: func(_ context.Context, invocation JobInvocation, _ JobOutput) (JobResult, error) {
+				order = append(order, invocation.Job.Action.Path)
+				return JobResult{}, nil
+			}}}
+			run := transfer.run(context.Background(), stepsBackend{backend}, JobInvocation{Job: job, Identity: JobIdentity{JobID: "job", Attempt: 1}}, JobOutput{}, nil, &redactions{})
+			if failAt != 0 {
+				want := []string{"sources", "permissions"}
+				if failAt == 2 {
+					want = append(want, "post-sources", "cache", "permissions")
+				}
+				if run.err == nil || !strings.Contains(run.err.Error(), "permission failure") || !slices.Equal(order, want) {
+					t.Fatalf("failed preparation: order=%v, error=%v", order, run.err)
+				}
+			} else if run.err != nil || !slices.Equal(order, []string{"sources", "permissions", "post-sources", "cache", "permissions", "execute"}) {
+				t.Fatalf("execution order=%v, error=%v", order, run.err)
+			}
+		})
+	}
+}
+
+func TestWorkspacePreparationSelectsContainerCommands(t *testing.T) {
+	for _, test := range []struct {
+		name         string
+		defaultImage bool
+		job          workflow.Job
+		want         []string
+	}{
+		{name: "local", job: workflow.Job{Action: workflow.Command{Path: "local"}}, want: []string{"sources", "local"}},
+		{name: "default image", defaultImage: true, job: workflow.Job{Action: workflow.Command{Path: "container"}}, want: []string{"sources", "permissions", "container"}},
+		{name: "container step", job: workflow.Job{Steps: []workflow.Step{{Command: workflow.Command{Path: "container", Image: "image"}}}}, want: []string{"sources", "permissions", "container"}},
+		{name: "pre-source container", job: workflow.Job{Action: workflow.Command{Path: "local"}, Hooks: &workflow.Hooks{PreGetSources: []workflow.Command{{Path: "pre", Image: "image"}}}}, want: []string{"permissions", "pre", "sources", "local"}},
+		{name: "post-source container", job: workflow.Job{Action: workflow.Command{Path: "local"}, Hooks: &workflow.Hooks{PostGetSources: []workflow.Command{{Path: "post", Image: "image"}}}}, want: []string{"sources", "permissions", "post", "local"}},
+		{name: "build hook container", job: workflow.Job{Action: workflow.Command{Path: "local"}, Hooks: &workflow.Hooks{PreBuild: []workflow.Command{{Path: "build", Image: "image"}}}}, want: []string{"sources", "permissions", "build", "local"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var order []string
+			transfer := fileTransfer{
+				workspaces: executionWorkspaceProvider{fakeWorkspaces: newFakeWorkspaces(t), order: &order},
+				sources: sourcePreparerFunc(func(context.Context, JobInvocation, JobOutput) error {
+					order = append(order, "sources")
+					return nil
+				}),
+			}
+			backend := permissionBackend{defaultImage: test.defaultImage, extensionBackend: extensionBackend{execute: func(_ context.Context, invocation JobInvocation, _ JobOutput) (JobResult, error) {
+				order = append(order, invocation.Job.Action.Path)
+				return JobResult{}, nil
+			}}}
+			test.job.ID = "job"
+			run := transfer.run(context.Background(), stepsBackend{backend}, JobInvocation{Job: test.job, Identity: JobIdentity{JobID: "job", Attempt: 1}}, JobOutput{}, nil, &redactions{})
+			if run.err != nil || !slices.Equal(order, test.want) {
+				t.Fatalf("order = %v, want %v; error: %v", order, test.want, run.err)
+			}
+		})
+	}
+}
+
 func (workspace fakeWorkspace) Path() string { return workspace.path }
 
 func (workspace fakeWorkspace) Release(_ context.Context, failed bool) (bool, error) {

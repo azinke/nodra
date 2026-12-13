@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/azinke/nodra/pkg/backend/oci"
 	"github.com/azinke/nodra/pkg/engine"
 	"github.com/azinke/nodra/pkg/workflow"
 )
@@ -135,6 +136,17 @@ func (runnerTestBackend) Check(context.Context, workflow.Job) ([]workflow.Diagno
 
 func (runnerTestBackend) Execute(context.Context, engine.JobInvocation, engine.JobOutput) (engine.JobResult, error) {
 	return engine.JobResult{}, nil
+}
+
+func TestPooledOCIBackendForwardsWorkspaceRequirements(t *testing.T) {
+	backend, err := oci.New(runnerTestBackend{}, oci.Options{Workspace: t.TempDir(), RequireImage: true, DefaultImage: "alpine"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pooled := pooledOCIBackend{Backend: backend}
+	if !pooled.NeedsWritableWorkspace(workflow.Job{}) {
+		t.Fatal("pooled runner lost its default image workspace requirement")
+	}
 }
 
 func TestHardwareDeviceReservations(t *testing.T) {
