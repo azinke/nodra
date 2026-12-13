@@ -16,6 +16,9 @@ import (
 
 func TestRunnerConfigCommands(t *testing.T) {
 	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
 	user := filepath.Join(dir, "config.yaml")
 	path := filepath.Join(dir, "runners.yaml")
 	invoke := func(success bool, args ...string) string {
@@ -196,6 +199,9 @@ runners:
 
 func TestRunnerConfigDefaultSelectionAndAliases(t *testing.T) {
 	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
 	user := filepath.Join(dir, "config.yaml")
 	path := filepath.Join(dir, "runners.yml")
 	content := "runners:\n  local: {executor: auto, concurrency: 1}\n"
@@ -315,6 +321,9 @@ func TestRunnerConfigErrorExitCodes(t *testing.T) {
 
 func TestRunnerConfigCommandsAffectPlacement(t *testing.T) {
 	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
 	user := filepath.Join(dir, "config.yaml")
 	if err := os.WriteFile(filepath.Join(dir, ".gitlab-ci.yml"),
 		[]byte("job:\n  tags: [unmatched]\n  script: echo test\n"), 0600); err != nil {

@@ -114,8 +114,8 @@ func (expansion *runStepExpansion) expand(value any, env map[string]string, pare
 			}
 			rawInputs, hasInputs := mapping["inputs"]
 			inputLimit := defaultMaxInputs
-			if resolver != nil && resolver.loader != nil {
-				inputLimit = resolver.loader.inputLimit()
+			if expansion.resolver != nil && expansion.resolver.loader != nil {
+				inputLimit = expansion.resolver.loader.inputLimit()
 			}
 			inputs, err := runStepInputs(rawInputs, stepEnv, hasInputs, inputLimit)
 			if err != nil {
