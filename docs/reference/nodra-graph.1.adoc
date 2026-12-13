@@ -91,11 +91,6 @@ colors and summaries, and job output behavior.
 `--verbose, -v`::
 Show all warnings. Applies to current and stored graphs.
 
-`--warnings` _MODE_::
-Select warning output: `summary` (the default) groups counts by job and
-diagnostic code; `all` shows full warning details. An explicit value takes
-precedence over `--verbose`. JSON output always retains all diagnostics.
-
 === Workflow options
 
 include::partials/workflow-options.adoc[]

@@ -97,7 +97,8 @@ func addWorkflowFlags(cmd *cobra.Command, operation string) {
 		flags.Duration("failure-shell-wait", 5*time.Minute, "Maximum pause for --shell-on-failure")
 		flags.String("notify", "", "Notify on completion: bell or desktop")
 	}
-	if operation == "run" || operation == "stop" || operation == "graph" {
+	if operation == "validate" || operation == "plan" || operation == "run" ||
+		operation == "pull" || operation == "stop" || operation == "graph" {
 		flags.String("warnings", "summary", "Warning output: summary or all")
 	}
 	if operation == "run" {

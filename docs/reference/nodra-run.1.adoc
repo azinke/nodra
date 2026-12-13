@@ -167,12 +167,13 @@ command and secret-handling considerations.
 
 `nod run --verbose` (`-v`) disables animation and streams *all* sanitized job
 output live, with job/attempt labels, without clearing or truncating it. By
-default, text run and graph output groups warnings by job and diagnostic code,
-showing counts and a hint to use `--warnings=all` for details. `--warnings=all`
-shows every warning without enabling live job output; `--verbose` also shows all
-warnings. An explicit `--warnings` value takes precedence over `--verbose`.
+default, text output from `validate`, `plan`, `run`, `pull`, `stop`, and `graph`
+groups warnings by job and diagnostic code, showing counts and a hint to use
+`--warnings=all` for details. `--warnings=all` shows every warning without
+enabling live job output; `--verbose` also shows all warnings where supported.
+An explicit `--warnings` value takes precedence over `--verbose`.
 Blocked-job reasons remain in the job summary, and errors are always shown.
-JSON/JSON Lines output and `nod validate` retain all diagnostics.
+JSON/JSON Lines output retains all diagnostics.
 Retries retain their own output. Interleaved partial lines are separated and
 relabeled so concurrent jobs remain identifiable. Default tails indicate
 truncated lines as well as omitted lines. The live window is clamped to terminal
@@ -476,12 +477,6 @@ system directories and the home directory, so a shared workspace there fails
 before starting; use isolation, a subdirectory, or `label=disable`.
 
 === Workflow options
-
-`--warnings` _MODE_::
-Select warning output for `run` and `stop`: `summary` (the default) groups
-counts by job and diagnostic code; `all` shows full warning details. An explicit
-value takes precedence over `--verbose`. JSON output always retains all
-diagnostics.
 
 include::partials/workflow-options.adoc[]
 

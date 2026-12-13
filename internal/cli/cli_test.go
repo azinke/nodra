@@ -301,13 +301,16 @@ func TestGitLabIgnoredRetryDiagnosticVisibility(t *testing.T) {
 		flags   []string
 		visible bool
 	}{
-		{name: "validate text", command: "validate", format: "text", visible: true},
+		{name: "validate text", command: "validate", format: "text"},
+		{name: "validate all warnings", command: "validate", format: "text", flags: []string{"--warnings=all"}, visible: true},
 		{name: "validate json", command: "validate", format: "json", visible: true},
 		{name: "run text", command: "run", format: "text", flags: []string{"--simulate"}},
 		{name: "run verbose", command: "run", format: "text", flags: []string{"--simulate", "--verbose"}, visible: true},
 		{name: "run short verbose", command: "run", format: "text", flags: []string{"--simulate", "-v"}, visible: true},
 		{name: "run all warnings", command: "run", format: "text", flags: []string{"--simulate", "--warnings=all"}, visible: true},
 		{name: "explicit summary overrides verbose", command: "run", format: "text", flags: []string{"--simulate", "--verbose", "--warnings=summary"}},
+		{name: "plan text", command: "plan", format: "text"},
+		{name: "plan all warnings", command: "plan", format: "text", flags: []string{"--warnings=all"}, visible: true},
 		{name: "run json", command: "run", format: "json", flags: []string{"--simulate"}, visible: true},
 	}
 	for _, test := range tests {
@@ -328,7 +331,7 @@ func TestGitLabIgnoredRetryDiagnosticVisibility(t *testing.T) {
 					if !strings.Contains(stderr.String(), "1 warning in 1 group") ||
 						!strings.Contains(stderr.String(), "gitlab.retry.ignored") ||
 						strings.Contains(stderr.String(), "scheduler_failure") {
-						t.Fatalf("non-verbose run displayed ignored retry notice: %q", stderr.String())
+						t.Fatalf("summary output did not group the warning: %q", stderr.String())
 					}
 					return
 				}

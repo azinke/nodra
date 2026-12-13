@@ -124,6 +124,12 @@ Pin bundled GitLab CI templates to a commit SHA.
 `--offline`::
 Forbid fetching remote configuration and artifacts.
 
+`--warnings` _MODE_::
+For `validate`, `plan`, `run`, `pull`, `stop`, and `graph`, select warning
+output: `summary` (the default) groups counts by job and diagnostic code; `all`
+shows full warning details. An explicit value takes precedence over `--verbose`.
+JSON output always retains all diagnostics.
+
 `--secret-provider` _PROVIDER_::
 Select `keyring` or `env` for workflow secrets; providers do not fall back to
 one another.
