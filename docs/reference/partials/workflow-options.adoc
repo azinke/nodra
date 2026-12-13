@@ -52,7 +52,10 @@ value disables runner profiles.
 `--gitlab-url` _URL_::
 Set the home GitLab HTTPS instance for this invocation, overriding the
 `gitlab++_++url` setting (default `https://gitlab.com`). Its host is trusted
-for configuration sources and is the default artifact provider origin.
+for configuration sources and is the default artifact provider origin. It
+also supplies GitLab `CI++_++SERVER++_++HOST`, `CI++_++SERVER++_++FQDN`,
+`CI++_++SERVER++_++PORT`, `CI++_++SERVER++_++PROTOCOL`, and
+`CI++_++SERVER++_++URL` defaults; `--env` can override individual variables.
 
 `--source-host` _HOST_::
 Trust an additional HTTPS host for GitLab configuration sources, such as a

@@ -3,7 +3,11 @@ package settings
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/azinke/nodra/pkg/secret"
@@ -23,6 +27,140 @@ type RegistryCredential struct {
 type HostCredentials struct {
 	GitLab   *CredentialSource   `json:"gitlab,omitempty" yaml:"gitlab,omitempty"`
 	Registry *RegistryCredential `json:"registry,omitempty" yaml:"registry,omitempty"`
+}
+
+// UpdateGitLabCredential atomically sets or removes a user GitLab credential
+// binding. The returned settings reflect all effective overrides; removed is
+// true only when a binding was actually removed.
+func UpdateGitLabCredential(opts Options, host string, source *CredentialSource) (removed bool, effective Effective, err error) {
+	host, err = normalizeCredentialHost(host)
+	if err != nil {
+		return false, effective, err
+	}
+	if source != nil {
+		if err := source.Validate(); err != nil {
+			return false, effective, err
+		}
+	}
+	if err := validateScope(opts); err != nil {
+		return false, effective, err
+	}
+	dir, err := invocationDir(opts.Dir)
+	if err != nil {
+		return false, effective, err
+	}
+	path, err := userConfigPath(opts.UserConfig, dir)
+	if err != nil {
+		return false, effective, err
+	}
+	opts.SkipCommandDefaults = false
+	if source == nil {
+		if _, err := os.Stat(path); os.IsNotExist(err) {
+			effective, err = load(opts, nil)
+			return false, effective, err
+		} else if err != nil {
+			return false, effective, fmt.Errorf("inspect user configuration %s: %w", path, err)
+		}
+	}
+	unlock, err := lockUserConfig(path)
+	if err != nil {
+		return false, effective, err
+	}
+	defer func() { err = errors.Join(err, unlock()) }()
+	path, err = userConfigPath(opts.UserConfig, dir)
+	if err != nil {
+		return false, effective, err
+	}
+	document, err := readConfigDocument(path, false)
+	if err != nil {
+		return false, effective, err
+	}
+	if document == nil && source == nil {
+		effective, err = load(opts, nil)
+		return false, effective, err
+	}
+	if document == nil {
+		document = &yaml.Node{Kind: yaml.DocumentNode, Content: []*yaml.Node{{Kind: yaml.MappingNode, Tag: "!!map"}}}
+		put(document.Content[0], "version", scalar("version", "1"))
+	}
+	if _, err := configValues(document, false); err != nil {
+		return false, effective, fmt.Errorf("configuration %s: %w", path, err)
+	}
+	mapping := document.Content[0]
+	credentials := lookupNode(mapping, "credentials")
+	var existingHost string
+	var hostNode *yaml.Node
+	var binding *yaml.Node
+	if credentials != nil {
+		for i := 0; i < len(credentials.Content); i += 2 {
+			if strings.ToLower(credentials.Content[i].Value) == host {
+				hostNode = credentials.Content[i]
+				existingHost = credentials.Content[i].Value
+				binding = credentials.Content[i+1]
+				break
+			}
+		}
+	}
+	changed := false
+	if source != nil {
+		if credentials == nil {
+			credentials = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+			put(mapping, "credentials", credentials)
+		}
+		if binding == nil {
+			binding = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+		} else {
+			hostNode.Value = host
+		}
+		var node yaml.Node
+		if err := node.Encode(source); err != nil {
+			return false, effective, fmt.Errorf("encode GitLab credential: %w", err)
+		}
+		put(binding, "gitlab", &node)
+		put(credentials, host, binding)
+		changed = true
+	} else if binding != nil && removeNode(binding, "gitlab") {
+		removed, changed = true, true
+		if len(binding.Content) == 0 {
+			removeNode(credentials, existingHost)
+			if len(credentials.Content) == 0 {
+				removeNode(mapping, "credentials")
+			}
+		} else {
+			hostNode.Value = host
+		}
+	}
+	values, err := configValues(document, false)
+	if err != nil {
+		return false, effective, fmt.Errorf("configuration %s: %w", path, err)
+	}
+	if err := validateUserValues(values, filepath.Dir(path)); err != nil {
+		return false, effective, fmt.Errorf("configuration %s: %w", path, err)
+	}
+	effective, err = load(opts, &candidateUserConfig{
+		values: values,
+		project: func() (map[string]string, error) {
+			return configValues(document, true)
+		},
+	})
+	if err != nil {
+		return false, effective, err
+	}
+	if changed {
+		if err := writeConfigDocument(path, document); err != nil {
+			return false, effective, err
+		}
+	}
+	return removed, effective, nil
+}
+
+func normalizeCredentialHost(host string) (string, error) {
+	origin, err := url.Parse("https://" + host)
+	if err != nil || origin.Hostname() == "" || origin.Host != host || strings.TrimSpace(host) != host ||
+		strings.ContainsAny(host, "/@?#* \t\r\n") || strings.HasSuffix(host, ":") {
+		return "", invalidf("credential hosts must be exact host names, optionally with a port")
+	}
+	return strings.ToLower(host), nil
 }
 
 func (source CredentialSource) Validate() error {
@@ -62,12 +200,10 @@ func assignCredentials(s *Settings, value string) error {
 	}
 	normalized := make(map[string]HostCredentials, len(hosts))
 	for host, credentials := range hosts {
-		origin, err := url.Parse("https://" + host)
-		if err != nil || origin.Hostname() == "" || origin.Host != host || strings.TrimSpace(host) != host ||
-			strings.ContainsAny(host, "/@?#* \t\r\n") || strings.HasSuffix(host, ":") {
-			return invalidf("credential hosts must be exact host names, optionally with a port")
+		host, err := normalizeCredentialHost(host)
+		if err != nil {
+			return err
 		}
-		host = strings.ToLower(host)
 		if _, exists := normalized[host]; exists {
 			return invalidf("duplicate credential host after normalization")
 		}

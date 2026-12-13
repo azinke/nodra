@@ -17,6 +17,8 @@ nod config show [OPTIONS]
 nod config set KEY VALUE [OPTIONS]
 nod config remove KEY [OPTIONS]
 nod config rm KEY [OPTIONS]
+nod config credential set HOST (--gitlab-ref SCOPE/NAME | --gitlab-env NAME) [OPTIONS]
+nod config credential remove HOST [OPTIONS]
 ----
 
 == DESCRIPTION
@@ -68,6 +70,16 @@ it succeeds when the setting was not present. The `rm` alias is equivalent to
 Use `nod config remove commands.COMMAND.OPTION` to remove a saved option
 or `nod config remove commands` to clear all command defaults in one update.
 
+=== credential set HOST, credential remove HOST
+
+Set or remove a GitLab API credential reference for one exact host (including
+port, if present). `--gitlab-ref` names a keyring entry created with
+`nod secret set`; `--gitlab-env` names an environment variable. Supply exactly
+one. Other hosts and registry credentials on the same host are preserved.
+Removing a reference does not remove its secret from the keyring.
+The host mapping grants trust for GitLab configuration sources. Higher-priority
+`NOD++_++CREDENTIALS` still replaces the whole effective mapping.
+
 == OPTIONS
 
 `--show-origin`::
@@ -77,7 +89,7 @@ With `list`, include the origin of each effective setting.
 Use built-in defaults, the user settings file, and explicit flags. Use this
 option to inspect or repair user settings when project settings or
 `NOD++_*++` overrides are invalid. Effective values are relative to this scope.
-This option is available to `list`, `set`, and `remove`. JSON results mark
+This option is available to `list`, `set`, `remove`, and `credential` commands. JSON results mark
 this scope with `user_only: true`.
 
 === Global options (all subcommands)
@@ -126,6 +138,15 @@ Remove a user default, or one entry in a user map:
 ----
 nod config remove concurrency
 nod config rm environment.MODE
+----
+
+Store a GitLab token in the keyring and bind it to one host:
+
+[source,sh]
+----
+nod secret set gitlab-api
+nod config credential set gitlab.example.com --gitlab-ref default/gitlab-api
+nod config credential remove gitlab.example.com
 ----
 
 == SEE ALSO

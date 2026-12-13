@@ -124,8 +124,11 @@ func (resolver *HTTPSourceResolver) catalogComponentVersion(ctx context.Context,
 				} `json:"ciCatalogResource"`
 			}
 		}
-		if json.Unmarshal(data, &response) != nil || len(response.Errors) > 0 {
+		if json.Unmarshal(data, &response) != nil {
 			return componentRevision{}, errors.New("GitLab API returned invalid CI/CD Catalog versions")
+		}
+		if len(response.Errors) > 0 {
+			return componentRevision{}, errors.New("GitLab API rejected the CI/CD Catalog query; check the instance, credentials, and Catalog API compatibility")
 		}
 		if response.Data.Resource == nil {
 			return revision, nil

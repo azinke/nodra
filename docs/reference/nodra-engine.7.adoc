@@ -831,14 +831,33 @@ instance (`gitlab++_++url` from user or project configuration, or
 [source,sh]
 ----
 nod config set gitlab_url https://gitlab.example.com
+nod config credential set gitlab.example.com --gitlab-env GITLAB_TOKEN
 nod validate --frontend gitlab --file .gitlab-ci.yml
 ----
+
+Set `GITLAB_TOKEN` in the operator environment to a token with API read access.
+Alternatively, store the token in the OS keyring and bind it without changing
+other credentials:
+
+[source,sh]
+----
+nod secret set gitlab-api
+nod config credential set gitlab.example.com --gitlab-ref default/gitlab-api
+----
+
+Use `--gitlab-token-env GITLAB_TOKEN` for one invocation instead of saving a
+mapping. Mappings are user-only and bind credentials to an exact host and port.
 
 Supported remote source kinds are `include:remote`, `project`, `template` and
 `component`. Components support `templates/NAME.yml` and
 `templates/NAME/template.yml`, with existing typed inputs. Project/component
 refs resolve to immutable commits; templates use a pinned GitLab revision.
 For templates, supply `--gitlab-template-ref` with a 40-character commit SHA.
+Templates are read from `gitlab-org/gitlab` on the selected instance, so a
+self-managed instance must make that project and commit available; otherwise
+use an explicit project include or a local copy. `include:remote` fetches are
+anonymous, even when the host has a credential mapping; use an
+`include:project` or `include:component` for private GitLab sources.
 Each online load refreshes mutable refs; files and children within that load
 share the resolved revision, even when the frontend is reused.
 Nested local includes retain the remote repository/revision context. A generic

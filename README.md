@@ -75,6 +75,25 @@ Inspect GitLab rules with `nod plan --explain JOB`, run a single stage with
 Use `nod pull` to warm OCI images, `nod run --shell-on-failure` to inspect a
 failing attempt, and `nod runs diff FROM TO` to compare retained runs.
 
+## GitLab setup
+
+Nodra defaults to `https://gitlab.com`. For a self-managed instance and private
+project or component includes, configure its URL and an API-read token:
+
+```sh
+nod config set gitlab_url https://gitlab.example.com
+nod secret set gitlab-api
+nod config credential set gitlab.example.com --gitlab-ref default/gitlab-api
+```
+
+`nod secret set` prompts for the token and stores it in the OS keyring. The
+credential host must match exactly, including any port; other credential
+mappings are preserved. Alternatively, use `--gitlab-env GITLAB_TOKEN` instead
+of `--gitlab-ref` to read a token from your environment.
+
+See [remote source resolution](docs/reference/nodra-engine.7.adoc#remote-source-resolution)
+for template and source trust details.
+
 ## Next steps
 
 - [CLI overview and command reference](docs/reference/nodra-cli.1.adoc)

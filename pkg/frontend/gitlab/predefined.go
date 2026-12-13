@@ -2,7 +2,9 @@ package gitlab
 
 import (
 	"crypto/sha256"
+	"maps"
 	"math/big"
+	"net/url"
 	"regexp"
 	"strings"
 	"unicode"
@@ -11,6 +13,31 @@ import (
 // parallelVariantPattern mirrors GitLab's Gitlab::Utils::Job::PARALLEL_VARIANT_REGEX.
 // Ruby's \s has no vertical tab equivalent in RE2, so the class is spelled out.
 var parallelVariantPattern = regexp.MustCompile(`([\x08\t\n\v\f\r :]+((\[.*\])|(\d+[\t\n\v\f\r :/\\]+\d+))){1,3}[\t\n\v\f\r ]*\z`)
+
+var serverVariableNames = []string{"CI_SERVER_HOST", "CI_SERVER_FQDN", "CI_SERVER_PORT", "CI_SERVER_PROTOCOL", "CI_SERVER_URL"}
+
+func serverDefaults(endpoint *url.URL, predefined map[string]string) map[string]string {
+	defaults := make(map[string]string, len(predefined)+len(serverVariableNames))
+	maps.Copy(defaults, predefined)
+	port := endpoint.Port()
+	if port == "" {
+		port = "443"
+		if endpoint.Scheme == "http" {
+			port = "80"
+		}
+	}
+	values := map[string]string{
+		"CI_SERVER_HOST": endpoint.Hostname(), "CI_SERVER_FQDN": endpoint.Host,
+		"CI_SERVER_PORT": port, "CI_SERVER_PROTOCOL": endpoint.Scheme,
+		"CI_SERVER_URL": endpoint.Scheme + "://" + endpoint.Host,
+	}
+	for name, value := range values {
+		if _, exists := defaults[name]; !exists {
+			defaults[name] = value
+		}
+	}
+	return defaults
+}
 
 // pipelineDefaults returns pipeline-level predefined variables: caller-derived
 // predefined values plus those Nodra derives itself. They have the lowest

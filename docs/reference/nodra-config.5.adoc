@@ -192,6 +192,19 @@ Use exactly one of `env: ENV_NAME` or `ref: SCOPE/NAME` per credential.
 `ref` reads the OS keyring managed by `nod secret`, independently of the
 workflow secret provider.
 
+To update one GitLab host without replacing other mappings:
+
+[source,sh]
+----
+nod secret set gitlab-api
+nod config credential set gitlab.example.com --gitlab-ref default/gitlab-api
+----
+
+Use `--gitlab-env GITLAB_TOKEN` instead to reference an environment variable.
+Remove just this host's GitLab binding with
+`nod config credential remove gitlab.example.com`; registry bindings and the
+keyring entry remain intact.
+
 [source,yaml]
 ----
 version: 1

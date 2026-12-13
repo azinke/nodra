@@ -578,6 +578,15 @@ them, and they are not forwarded as pipeline variables; each child pipeline deri
 them again. `before++_++script` and `script` share a shell;
 `after++_++script` runs in a fresh shell with `CI++_++JOB++_++STATUS` set to `success` or
 `failed`, and does not change the job exit status.
+The configured home GitLab instance supplies `CI++_++SERVER++_++HOST` (without
+port), `CI++_++SERVER++_++FQDN` (host and optional port),
+`CI++_++SERVER++_++PORT` (default `443`), `CI++_++SERVER++_++PROTOCOL`, and
+`CI++_++SERVER++_++URL` for includes, rules, and jobs, including child pipelines.
+Use `--gitlab-url` to select the instance or `--env` to override individual
+variables. Overriding a variable does not change source trust or credentials.
+For example, overriding `CI++_++SERVER++_++HOST` does not change
+`CI++_++SERVER++_++FQDN`; override the variable used by the include. A `--env`
+override reaches a child only when the trigger forwards pipeline variables.
 GitLab jobs also receive local `CI++_++PAGES++_++URL` and
 `CI++_++PAGES++_++HOSTNAME` defaults (`http://localhost:8080/` and `localhost`).
 `--pages-url` changes the base URL to match a custom `nod pages serve` listener;

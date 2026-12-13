@@ -288,6 +288,7 @@ func (app *application) commands() *cobra.Command {
 			return nil
 		},
 	})
+	config.AddCommand(app.configCredentialCommand())
 	root.AddCommand(app.secretCommand())
 	root.AddCommand(app.logCommand())
 	root.AddCommand(app.artifactCommand())
@@ -391,7 +392,9 @@ func (app *application) settingsOptions(cmd *cobra.Command) settings.Options {
 	configPath, _ := cmd.Flags().GetString("config")
 	userOnly, _ := cmd.Flags().GetBool("user")
 	var frontends map[string]bool
-	if cmd.Name() == "doctor" || cmd.Name() == "init" || (cmd.Parent() != nil && cmd.Parent().Name() == "config") {
+	if cmd.Name() == "doctor" || cmd.Name() == "init" ||
+		(cmd.Parent() != nil && (cmd.Parent().Name() == "config" ||
+			cmd.Parent().Parent() != nil && cmd.Parent().Parent().Name() == "config")) {
 		frontends = map[string]bool{"gitlab": true, "json": true}
 		if app.options.Frontends != nil {
 			frontends = make(map[string]bool, len(app.options.Frontends))

@@ -112,12 +112,11 @@ func (frontend Frontend) load(ctx context.Context, request engine.LoadRequest, c
 	if sessions, ok := resolver.(SessionSourceResolver); ok {
 		resolver = sessions.NewSession()
 	}
-	includeVariables := withPipelineDefaults(variables, request.Predefined)
+	predefined := request.Predefined
 	if http, ok := resolver.(*HTTPSourceResolver); ok {
-		if _, defined := includeVariables["CI_SERVER_FQDN"]; !defined {
-			includeVariables["CI_SERVER_FQDN"] = http.endpoint.Host
-		}
+		predefined = serverDefaults(http.endpoint, predefined)
 	}
+	includeVariables := withPipelineDefaults(variables, predefined)
 	loader := sourceLoader{
 		ctx: ctx, root: root, rootFS: rootFS, variables: includeVariables, invocation: request.Context,
 		stack: make(map[string]bool), sources: make(map[string]engine.Source), origins: make(map[string]sourceMark),
@@ -176,7 +175,7 @@ func (frontend Frontend) load(ctx context.Context, request engine.LoadRequest, c
 		explain: request.Explain,
 		loader:  &loader, files: files, shell: shell, root: root,
 		active: make(map[string]bool), pipelineIDs: request.RunID != "", generatedIDs: generatedIDs,
-		predefined:   request.Predefined,
+		predefined:   predefined,
 		localPublish: frontend.LocalPublish,
 		projects:     frontend.Projects, history: frontend.GitHistory, checkoutProject: frontend.CheckoutProject,
 		deferred: newChildLoader(), jobInputs: request.JobInputs,

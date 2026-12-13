@@ -69,8 +69,15 @@ func (compiler *pipelineCompiler) useProject(name, branch string) (string, Proje
 	wasRemote := compiler.remoteWorkspace
 	oldLoaderRoot, oldRootFS, oldIndex := compiler.loader.root, compiler.loader.rootFS, compiler.loader.index
 	compiler.root, compiler.files, compiler.predefined = project.Directory, root.FS(), project.Predefined
+	compiler.predefined = cloneStringMap(project.Predefined)
+	for _, name := range serverVariableNames {
+		if _, exists := compiler.predefined[name]; !exists {
+			if value, defined := oldPredefined[name]; defined {
+				compiler.predefined[name] = value
+			}
+		}
+	}
 	if compiler.localPublish != "" {
-		compiler.predefined = cloneStringMap(project.Predefined)
 		projectID := sha256.Sum256([]byte(name))
 		compiler.predefined["CI_PROJECT_ID"] = fmt.Sprintf("local-%x", projectID[:8])
 		compiler.predefined["CI_API_V4_URL"] = compiler.localPublish

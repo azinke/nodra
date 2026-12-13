@@ -6,10 +6,104 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/azinke/nodra/pkg/engine"
 )
+
+func TestServerDefaultsForRootAndChildPipelines(t *testing.T) {
+	root, project := t.TempDir(), t.TempDir()
+	files := map[string]string{
+		filepath.Join(root, ".gitlab-ci.yml"): `root:
+  script: echo ok
+local:
+  trigger:
+    include: child.yml
+    strategy: mirror
+project:
+  trigger:
+    project: group/project
+    strategy: mirror
+`,
+		filepath.Join(root, "child.yml"):         "include:\n  component: $CI_SERVER_FQDN/group/project/build@" + strings.Repeat("a", 40) + "\nchild:\n  script: echo ok\n",
+		filepath.Join(project, ".gitlab-ci.yml"): "include:\n  component: $CI_SERVER_FQDN/group/project/build@" + strings.Repeat("a", 40) + "\nchild:\n  script: echo ok\n",
+	}
+	for path, content := range files {
+		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	resolver, err := NewHTTPSourceResolver(RemoteOptions{Endpoint: "https://gitlab.example:8443", TrustedHosts: []string{"gitlab.example:8443"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolver.client.Transport = lintRoundTripper(func(request *http.Request) (*http.Response, error) {
+		if request.URL.Host != "gitlab.example:8443" {
+			t.Fatalf("unexpected component host: %s", request.URL.Host)
+		}
+		response := httptest.NewRecorder()
+		fmt.Fprint(response, "included:\n  script: echo ok\n")
+		return response.Result(), nil
+	})
+	frontend := Frontend{Resolver: resolver, Projects: map[string]ProjectWorkspace{
+		"group/project": {Directory: project, Predefined: map[string]string{"CI_PROJECT_PATH": "group/project"}},
+	}}
+	request := engine.LoadRequest{File: ".gitlab-ci.yml", Workspace: root, Variables: map[string]string{"CI_SERVER_PROTOCOL": "override"}}
+	result, err := frontend.Load(t.Context(), request)
+	if err != nil || len(result.Diagnostics) != 0 {
+		t.Fatalf("load: %v, %#v", err, result.Diagnostics)
+	}
+	check := func(label, protocol string, env map[string]string) {
+		t.Helper()
+		for key, want := range map[string]string{
+			"CI_SERVER_HOST": "gitlab.example", "CI_SERVER_FQDN": "gitlab.example:8443",
+			"CI_SERVER_PORT": "8443", "CI_SERVER_PROTOCOL": protocol, "CI_SERVER_URL": "https://gitlab.example:8443",
+		} {
+			if env[key] != want {
+				t.Errorf("%s %s = %q, want %q", label, key, env[key], want)
+			}
+		}
+	}
+	rootJob, ok := result.Workflow.Job("root")
+	if !ok {
+		t.Fatal("missing root job")
+	}
+	check("root", "override", rootJob.Action.Env)
+	for _, name := range []string{"local", "project"} {
+		trigger, ok := result.Workflow.Job(name)
+		if !ok || trigger.Trigger == nil || trigger.Trigger.Workflow == nil {
+			t.Fatalf("missing %s child", name)
+		}
+		child, ok := trigger.Trigger.Workflow.Job("child")
+		if !ok {
+			t.Fatalf("missing %s child job", name)
+		}
+		if _, ok := trigger.Trigger.Workflow.Job("included"); !ok {
+			t.Fatalf("missing %s child component", name)
+		}
+		// Pipeline variables are not automatically forwarded to children.
+		check(name, "https", child.Action.Env)
+	}
+}
+
+func TestCatalogGraphQLErrorDoesNotExposeResponse(t *testing.T) {
+	resolver, err := NewHTTPSourceResolver(RemoteOptions{Endpoint: "https://catalog.test", TrustedHosts: []string{"catalog.test"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolver.client.Transport = lintRoundTripper(func(request *http.Request) (*http.Response, error) {
+		response := httptest.NewRecorder()
+		fmt.Fprint(response, `{"errors":[{"message":"sensitive server detail"}]}`)
+		return response.Result(), nil
+	})
+	_, err = resolver.catalogComponentVersion(t.Context(), "https://catalog.test", "group/project", "~latest", "", nil)
+	if err == nil || !strings.Contains(err.Error(), "rejected") || strings.Contains(err.Error(), "sensitive server detail") {
+		t.Fatalf("unexpected GraphQL error: %v", err)
+	}
+}
 
 func TestHTTPComponentResolverSelectsAndCachesPublishedCatalogVersion(t *testing.T) {
 	newer := strings.Repeat("a", 40)

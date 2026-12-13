@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -12,6 +13,46 @@ import (
 	"strings"
 	"testing"
 )
+
+func TestCLIComponentServerVariablesAndCredentials(t *testing.T) {
+	for _, test := range []struct {
+		name, component, host string
+		flags                 []string
+	}{
+		{"host", "$CI_SERVER_HOST", "gitlab.example", nil},
+		{"fqdn with port", "$CI_SERVER_FQDN", "gitlab.example:8443", []string{"--gitlab-url", "https://gitlab.example:8443"}},
+		{"explicit variable", "$CI_SERVER_HOST", "other.example", []string{"--env", "CI_SERVER_HOST=other.example"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dir, _ := capabilityFixture(t, map[string]string{
+				".gitlab-ci.yml": "include:\n  component: " + test.component + "/group/project/build@" + strings.Repeat("a", 40) + "\n",
+			})
+			user := filepath.Join(dir, "user.yaml")
+			config := fmt.Sprintf("version: 1\ngitlab_url: https://gitlab.example\ncredentials:\n  %s:\n    gitlab: {env: SOURCE_TOKEN}\n", test.host)
+			if err := os.WriteFile(user, []byte(config), 0600); err != nil {
+				t.Fatal(err)
+			}
+			previous := http.DefaultTransport
+			t.Cleanup(func() { http.DefaultTransport = previous })
+			requests := 0
+			http.DefaultTransport = utilityRoundTripper(func(request *http.Request) (*http.Response, error) {
+				requests++
+				if request.URL.Host != test.host || request.Header.Get("PRIVATE-TOKEN") != "token-value" {
+					t.Fatalf("unexpected component request to %s or token", request.URL.Host)
+				}
+				return &http.Response{StatusCode: 200, Header: make(http.Header), Request: request,
+					Body: io.NopCloser(strings.NewReader("job: {script: echo ok}\n"))}, nil
+			})
+			var output bytes.Buffer
+			args := append([]string{"validate", "--frontend", "gitlab", "--no-git-context", "--storage-root", filepath.Join(dir, "state"), "--format", "json"}, test.flags...)
+			code := Execute(t.Context(), args, Options{Dir: dir, UserConfig: user, Stdout: &output,
+				LookupEnv: func(name string) (string, bool) { return "token-value", name == "SOURCE_TOKEN" }})
+			if code != 0 || requests == 0 || strings.Contains(output.String(), "token-value") {
+				t.Fatalf("code=%d requests=%d output=%s", code, requests, &output)
+			}
+		})
+	}
+}
 
 func TestCLISourceTrustAndCredentialFlags(t *testing.T) {
 	dir := t.TempDir()

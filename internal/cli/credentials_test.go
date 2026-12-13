@@ -110,6 +110,46 @@ func TestUnifiedGitLabCredentialMapping(t *testing.T) {
 	}
 }
 
+func TestGitLabSourceUsesKeyringCredential(t *testing.T) {
+	dir := t.TempDir()
+	user := filepath.Join(dir, "config.yaml")
+	workflow := "include:\n  project: group/config\n  ref: " + strings.Repeat("a", 40) + "\n  file: ci.yml\n"
+	if err := os.WriteFile(filepath.Join(dir, ".gitlab-ci.yml"), []byte(workflow), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if code, output, stderr := configInvocation(t, dir, user, nil, "config", "credential", "set", "gitlab.example", "--gitlab-ref", "default/gitlab-api"); code != 0 {
+		t.Fatalf("set credential: code=%d %s %s", code, output, stderr)
+	}
+	store := newFakeSecretStore()
+	token, err := secret.NewValue([]byte("keyring-api-token"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Set(t.Context(), secret.Ref{Scope: "default", Name: "gitlab-api"}, token); err != nil {
+		t.Fatal(err)
+	}
+	previous := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = previous })
+	requests := 0
+	http.DefaultTransport = utilityRoundTripper(func(request *http.Request) (*http.Response, error) {
+		requests++
+		if request.URL.Host != "gitlab.example" || request.Header.Get("PRIVATE-TOKEN") != "keyring-api-token" {
+			t.Fatal("incorrect source credential or host")
+		}
+		return &http.Response{StatusCode: 200, Header: make(http.Header), Request: request,
+			Body: io.NopCloser(strings.NewReader("job: {script: echo ok}\n"))}, nil
+	})
+	var output bytes.Buffer
+	code := Execute(t.Context(), []string{"validate", "--frontend", "gitlab", "--gitlab-url", "https://gitlab.example",
+		"--storage-root", filepath.Join(dir, "state"), "--format", "json"}, Options{
+		Dir: dir, UserConfig: user, Stdout: &output, SecretStore: store,
+		LookupEnv: func(string) (string, bool) { return "", false },
+	})
+	if code != 0 || requests != 1 || store.resolveN == 0 || strings.Contains(output.String(), "keyring-api-token") {
+		t.Fatalf("keyring source: code=%d requests=%d lookups=%d %s", code, requests, store.resolveN, &output)
+	}
+}
+
 func TestRegistryMappingUsesExplicitPurposeAndKeyring(t *testing.T) {
 	store := newFakeSecretStore()
 	token, err := secret.NewValue([]byte("keyring-password"))

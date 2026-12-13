@@ -54,6 +54,49 @@ func TestConfigCredentialMappingCommands(t *testing.T) {
 	}
 }
 
+func TestConfigCredentialCommandsPreserveMappings(t *testing.T) {
+	dir := t.TempDir()
+	user := filepath.Join(dir, "config.yaml")
+	mapping := `{"gitlab.example":{"registry":{"username":{"env":"REGISTRY_USER"},"password":{"ref":"default/registry"}}},"other.example":{"gitlab":{"env":"OTHER_TOKEN"}}}`
+	if code, output, stderr := configInvocation(t, dir, user, nil, "config", "set", "credentials", mapping); code != 0 {
+		t.Fatalf("seed credentials: code=%d %s %s", code, output, stderr)
+	}
+	override := map[string]string{"NOD_CREDENTIALS": `{"override.example":{"gitlab":{"env":"OVERRIDE"}}}`}
+	code, output, stderr := configInvocation(t, dir, user, override, "config", "credential", "set", "GitLab.Example", "--gitlab-ref", "default/gitlab-api", "--format", "json")
+	if code != 0 || document(t, output, code)["data"].(map[string]any)["effective"] != false {
+		t.Fatalf("set credential: code=%d %s %s", code, output, stderr)
+	}
+	code, output, stderr = configInvocation(t, dir, user, nil, "config", "list", "--format", "json")
+	if code != 0 || !strings.Contains(output, "default/gitlab-api") || !strings.Contains(output, "default/registry") || !strings.Contains(output, "OTHER_TOKEN") {
+		t.Fatalf("other mappings were lost: code=%d %s %s", code, output, stderr)
+	}
+	for _, args := range [][]string{
+		{"config", "credential", "set", "gitlab.example"},
+		{"config", "credential", "set", "gitlab.example", "--gitlab-ref", "invalid"},
+		{"config", "credential", "set", "gitlab.example", "--gitlab-ref", "default/token", "--gitlab-env", "TOKEN"},
+	} {
+		if code, output, stderr := configInvocation(t, dir, user, nil, args...); code != 2 {
+			t.Fatalf("invalid input accepted: %v code=%d %s %s", args, code, output, stderr)
+		}
+	}
+	code, output, stderr = configInvocation(t, dir, user, nil, "config", "credential", "set", "gitlab.example", "--gitlab-env", "SECRET_TOKEN")
+	if code != 0 {
+		t.Fatalf("replace keyring reference with environment reference: code=%d %s %s", code, output, stderr)
+	}
+	code, output, stderr = configInvocation(t, dir, user, nil, "config", "list", "--format", "json")
+	if code != 0 || !strings.Contains(output, "SECRET_TOKEN") || strings.Contains(output, "default/gitlab-api") {
+		t.Fatalf("credential reference was not replaced: code=%d %s %s", code, output, stderr)
+	}
+	code, output, stderr = configInvocation(t, dir, user, nil, "config", "credential", "remove", "GITLAB.EXAMPLE", "--format", "json")
+	if code != 0 || document(t, output, code)["data"].(map[string]any)["removed"] != true {
+		t.Fatalf("remove credential: code=%d %s %s", code, output, stderr)
+	}
+	code, output, stderr = configInvocation(t, dir, user, nil, "config", "list", "--format", "json")
+	if code != 0 || strings.Contains(output, "SECRET_TOKEN") || !strings.Contains(output, "default/registry") || !strings.Contains(output, "OTHER_TOKEN") {
+		t.Fatalf("remove affected other mappings: code=%d %s %s", code, output, stderr)
+	}
+}
+
 func TestConfigShowOriginsOptIn(t *testing.T) {
 	dir := t.TempDir()
 	user := filepath.Join(dir, "user.yaml")

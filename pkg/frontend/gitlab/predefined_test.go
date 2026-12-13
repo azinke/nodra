@@ -1,6 +1,26 @@
 package gitlab
 
-import "testing"
+import (
+	"net/url"
+	"testing"
+)
+
+func TestServerDefaultsDefaultPortAndPredefinedOverride(t *testing.T) {
+	endpoint, err := url.Parse("https://gitlab.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	provided := map[string]string{"CI_SERVER_HOST": "custom.example"}
+	values := serverDefaults(endpoint, provided)
+	if values["CI_SERVER_HOST"] != "custom.example" || values["CI_SERVER_FQDN"] != "gitlab.com" ||
+		values["CI_SERVER_PORT"] != "443" || values["CI_SERVER_PROTOCOL"] != "https" ||
+		values["CI_SERVER_URL"] != "https://gitlab.com" {
+		t.Fatalf("unexpected server defaults: %v", values)
+	}
+	if len(provided) != 1 {
+		t.Fatalf("caller predefined variables mutated: %v", provided)
+	}
+}
 
 func TestPredefinedSlugsMatchGitLab(t *testing.T) {
 	// Expected values come from GitLab's Ruby implementations.
