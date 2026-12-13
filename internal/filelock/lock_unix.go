@@ -11,6 +11,15 @@ import (
 )
 
 func Acquire(dir, name string) (func() error, error) {
+	return acquire(dir, name, true)
+}
+
+// AcquireInDirectory locks a private file without changing its trusted parent.
+func AcquireInDirectory(dir, name string) (func() error, error) {
+	return acquire(dir, name, false)
+}
+
+func acquire(dir, name string, privateDirectory bool) (func() error, error) {
 	directory, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, err
@@ -20,11 +29,13 @@ func Acquire(dir, name string) (func() error, error) {
 	if err := unix.Fstat(directory, &info); err != nil {
 		return nil, err
 	}
-	if info.Uid != uint32(os.Geteuid()) {
-		return nil, fmt.Errorf("configuration directory must be owned by the current user")
-	}
-	if err := unix.Fchmod(directory, 0700); err != nil {
-		return nil, fmt.Errorf("secure configuration directory: %w", err)
+	if privateDirectory {
+		if info.Uid != uint32(os.Geteuid()) {
+			return nil, fmt.Errorf("configuration directory must be owned by the current user")
+		}
+		if err := unix.Fchmod(directory, 0700); err != nil {
+			return nil, fmt.Errorf("secure configuration directory: %w", err)
+		}
 	}
 	fd, err := unix.Openat(directory, name, unix.O_RDWR|unix.O_CREAT|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0600)
 	if err != nil {

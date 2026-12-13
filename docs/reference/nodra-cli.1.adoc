@@ -93,7 +93,8 @@ Create project settings for a detected workflow.
 xref:nodra-doctor.1.adoc[`doctor`]::
 Check local settings, storage, and tool availability.
 xref:nodra-runners.1.adoc[`runners`]::
-`list` (alias `ls`) lists configured profiles; `leases` lists allocations;
+`add`, `set`, `show`, and `remove` manage trusted profiles; `list` (alias `ls`)
+lists profiles; `leases` lists allocations;
 `recover LEASE-ID --confirm-stopped` releases an inactive allocation after
 confirming execution has stopped.
 xref:nodra-config.1.adoc[`config`]::

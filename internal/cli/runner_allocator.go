@@ -100,7 +100,7 @@ func (app *application) resourceAllocator(config *runnerConfig) (engine.RunnerAl
 }
 
 func (app *application) runnersCommand() *cobra.Command {
-	command := &cobra.Command{Use: "runners", Short: "List runner profiles or inspect and recover shared allocations"}
+	command := &cobra.Command{Use: "runners", Short: "Manage runner profiles and shared allocations"}
 	listCommand := &cobra.Command{
 		Use: "list", Aliases: []string{"ls"}, Short: "List configured runner profiles", Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -133,6 +133,7 @@ func (app *application) runnersCommand() *cobra.Command {
 	}
 	listCommand.Flags().String("runners", "", "Explicit trusted runner profile YAML file")
 	command.AddCommand(listCommand)
+	app.addRunnerConfigCommands(command)
 	command.AddCommand(&cobra.Command{
 		Use: "leases", Short: "List active and retained runner allocations", Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {

@@ -5,7 +5,7 @@
 
 == NAME
 
-nodra-runners - list runner profiles and manage shared runner pool allocations.
+nodra-runners - manage runner profiles and shared runner pool allocations.
 
 == SYNOPSIS
 
@@ -13,14 +13,20 @@ nodra-runners - list runner profiles and manage shared runner pool allocations.
 ----
 nod runners list [OPTIONS]
 nod runners ls [OPTIONS]
+nod runners show NAME [OPTIONS]
+nod runners add NAME [OPTIONS]
+nod runners add [NAME] --interactive [OPTIONS]
+nod runners set NAME [OPTIONS]
+nod runners remove NAME [--yes] [OPTIONS]
+nod runners fallback --auto=true|false [OPTIONS]
 nod runners leases [OPTIONS]
 nod runners recover LEASE-ID --confirm-stopped [OPTIONS]
 ----
 
 == DESCRIPTION
 
-List configured runner profiles, or inspect and recover shared runner
-allocations.
+Configure and inspect runner profiles, or inspect and recover shared runner
+allocations. Profiles are trusted operator configuration, not project settings.
 See xref:nodra-engine.7.adoc[NODRA-ENGINE(7)] for runner pool behavior.
 
 == COMMANDS
@@ -36,6 +42,55 @@ executor. With `--format json`, output contains an array in `data.runners`.
 The runner file is validated before listing, without probing any configured
 runtime. Use xref:nodra-doctor.1.adoc[`nod doctor`] for executable availability
 and optional runtime daemon checks.
+
+=== show NAME
+
+Shows a profile's configured fields, including advanced YAML settings, and the
+selected file. JSON returns `name`, `path`, and `profile` in `data`.
+
+=== add NAME, add [NAME] --interactive
+
+Adds a profile. Defaults are executor `auto`, concurrency `1`, no tags, and
+accepting untagged jobs. `--interactive` explicitly starts guided setup in a
+terminal, with a summary and confirmation before saving. It requires text
+format and cannot be combined with profile options or `--non-interactive`.
+Without it, the command never prompts.
+
+The first profile changes routing: unmatched tagged jobs are blocked by default.
+Use `nod plan` to check placement and `nod runners fallback --auto=true` only
+if automatic fallback is intended. Tags are routing labels, not security
+boundaries; host execution and OCI containers are not sandboxes.
+
+=== set NAME
+
+Updates only the specified profile options. At least one option is required.
+`--tags` replaces the tag list; `--tags=` clears it. Use
+`--run-untagged=false` to stop accepting untagged jobs. OCI runtime, image,
+and platform options can be cleared with an empty value. Switching from OCI
+to another executor removes those common OCI options, but preserves advanced
+options by refusing the change until they are removed manually.
+
+=== remove NAME, rm NAME
+
+Removes a profile after confirmation. Use `--yes` for non-interactive use.
+The final profile cannot be removed by this command: remove the configuration
+file manually if returning to automatic execution is intended.
+
+=== fallback
+
+Set `--auto=true` or `--auto=false` to control automatic execution of jobs
+without a matching profile. Fallback does not bypass restrictions or capacity
+of a matching runner. See xref:nodra-engine.7.adoc[NODRA-ENGINE(7)].
+
+Edits validate the complete result and atomically replace the selected file.
+Other profiles, pools, advanced settings and comments are preserved. Files
+containing YAML anchors or aliases must be edited manually. The default file
+and its directory must be private; newly created files use private permissions.
+An explicitly selected file must already exist and must not be a symlink.
+Edits replace it with a private file. The CLI does not create project files
+implicitly. Edits use a private `.nod-runners.lock` in the selected file's
+directory, which must be writable. Keep the lock file in place so concurrent
+edits remain coordinated. JSON edit results include the selected `path`.
 
 === leases
 
@@ -56,9 +111,37 @@ Text output confirms the recovered lease ID; JSON returns it in
 == OPTIONS
 
 `--runners` _FILE_::
-With `list` (or `ls`), select an explicitly trusted runner configuration instead
+With profile commands, select an explicitly trusted runner configuration instead
 of the default. A relative path is resolved from the workspace. An empty value
-disables the default configuration.
+disables the default configuration for `list` and `show` and is not accepted
+for edits.
+
+`--executor` _auto|shell|oci_::
+With `add` or `set`, choose automatic, host shell, or OCI execution.
+
+`--concurrency` _N_::
+Maximum concurrent jobs for the profile; must be positive.
+
+`--tags` _TAG,TAG_::
+Replace the runner's routing tags. Repeat or use comma-separated values.
+
+`--run-untagged`[=true|false]::
+Whether the runner accepts untagged jobs.
+
+`--runtime` _EXECUTABLE_, `--default-image` _IMAGE_, `--platform` _PLATFORM_::
+With `add` or `set`, configure OCI runtime selection, default job image, or
+platform. These options require `--executor oci` or an existing OCI profile.
+If no runtime is configured, nod selects Podman or Docker; OCI jobs need an
+image in the job or the profile. See xref:nodra-engine.7.adoc[NODRA-ENGINE(7)].
+
+`--interactive`::
+With `add`, prompt for the common profile options and confirm before saving.
+
+`--yes`::
+With `remove`, confirm removal without prompting.
+
+`--auto`=true|false::
+With `fallback`, explicitly enable or disable automatic fallback.
 
 `--confirm-stopped`::
 With `recover`, required confirmation that the allocation's jobs, containers,
@@ -69,6 +152,27 @@ and processes have stopped. This flag does not stop them.
 include::partials/global-options.adoc[]
 
 == EXAMPLES
+
+Start guided setup, or create a runner directly:
+
+[source,sh]
+----
+nod runners add --interactive
+nod runners add another --executor auto --concurrency 2 --run-untagged
+nod runners show another
+nod runners set another --tags linux,build
+nod plan
+----
+
+Create an OCI profile with a default image, then opt into fallback if desired:
+
+[source,sh]
+----
+nod runners add containers --executor oci --concurrency 2 \
+  --tags container --run-untagged=false --runtime podman --default-image alpine:3.21
+nod runners fallback --auto=true
+nod runners remove containers --yes
+----
 
 List configured profiles, or select an explicit runner configuration as JSON:
 

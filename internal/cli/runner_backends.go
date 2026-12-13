@@ -29,30 +29,9 @@ func (app *application) runnerFile(cmd *cobra.Command) (string, error) {
 	if backend := cmd.Flags().Lookup("backend"); backend != nil && backend.Changed && backend.Value.String() == "local" {
 		return "", nil
 	}
-	if app.options.UserConfig != "" {
-		user := app.options.UserConfig
-		if !filepath.IsAbs(user) {
-			dir := app.options.Dir
-			if dir == "" {
-				dir = "."
-			}
-			dir, err = filepath.Abs(dir)
-			if err != nil {
-				return "", fmt.Errorf("resolve user configuration directory: %w", err)
-			}
-			user = filepath.Join(dir, user)
-		}
-		file = filepath.Join(filepath.Dir(user), "runners.yaml")
-	} else {
-		root, err := os.UserConfigDir()
-		if err != nil {
-			return "", fmt.Errorf("find user runner configuration: %w", err)
-		}
-		file = filepath.Join(root, "nod", "runners.yaml")
-	}
-	file, err = configpath.DefaultYAML(file)
+	file, err = app.defaultRunnerPath()
 	if err != nil {
-		return "", fmt.Errorf("inspect user runner configuration: %w", err)
+		return "", err
 	}
 	info, err := os.Lstat(file)
 	if errors.Is(err, os.ErrNotExist) {
@@ -83,6 +62,37 @@ func (app *application) runnerFile(cmd *cobra.Command) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("user runner configuration must be private: %w", err)
 		}
+	}
+	return file, nil
+}
+
+func (app *application) defaultRunnerPath() (string, error) {
+	var file string
+	var err error
+	if app.options.UserConfig != "" {
+		user := app.options.UserConfig
+		if !filepath.IsAbs(user) {
+			dir := app.options.Dir
+			if dir == "" {
+				dir = "."
+			}
+			dir, err = filepath.Abs(dir)
+			if err != nil {
+				return "", fmt.Errorf("resolve user configuration directory: %w", err)
+			}
+			user = filepath.Join(dir, user)
+		}
+		file = filepath.Join(filepath.Dir(user), "runners.yaml")
+	} else {
+		root, err := os.UserConfigDir()
+		if err != nil {
+			return "", fmt.Errorf("find user runner configuration: %w", err)
+		}
+		file = filepath.Join(root, "nod", "runners.yaml")
+	}
+	file, err = configpath.DefaultYAML(file)
+	if err != nil {
+		return "", fmt.Errorf("inspect user runner configuration: %w", err)
 	}
 	return file, nil
 }

@@ -150,6 +150,13 @@ func loadRunners(workspace, file string) (*runnerConfig, error) {
 	if len(data) > maxRunnerConfigBytes {
 		return nil, errors.New("runner configuration exceeds 1 MiB")
 	}
+	return decodeRunnerConfig(data)
+}
+
+func decodeRunnerConfig(data []byte) (*runnerConfig, error) {
+	if len(data) > maxRunnerConfigBytes {
+		return nil, errors.New("runner configuration exceeds 1 MiB")
+	}
 	decoder := yaml.NewDecoder(bytes.NewReader(data))
 	decoder.KnownFields(true)
 	var config runnerConfig
@@ -180,6 +187,7 @@ func loadRunners(workspace, file string) (*runnerConfig, error) {
 	}
 	slices.Sort(names)
 	for _, name := range names {
+		var err error
 		profile := config.Runners[name]
 		if err := validRunnerName(name); err != nil {
 			return nil, fmt.Errorf("runner %q: %w", name, err)

@@ -9,6 +9,15 @@ import (
 )
 
 func Acquire(dir, name string) (func() error, error) {
+	return acquire(dir, name, true)
+}
+
+// AcquireInDirectory locks a private file without changing its trusted parent.
+func AcquireInDirectory(dir, name string) (func() error, error) {
+	return acquire(dir, name, false)
+}
+
+func acquire(dir, name string, privateDirectory bool) (func() error, error) {
 	token := windows.GetCurrentProcessToken()
 	user, err := token.GetTokenUser()
 	if err != nil {
@@ -70,7 +79,29 @@ func Acquire(dir, name string) (func() error, error) {
 		success = true
 		return handle, nil
 	}
-	directory, err := openPrivate(dir, windows.FILE_FLAG_BACKUP_SEMANTICS, windows.OPEN_EXISTING)
+	var directory windows.Handle
+	if privateDirectory {
+		directory, err = openPrivate(dir, windows.FILE_FLAG_BACKUP_SEMANTICS, windows.OPEN_EXISTING)
+	} else {
+		var name *uint16
+		name, err = windows.UTF16PtrFromString(dir)
+		if err == nil {
+			directory, err = windows.CreateFile(name, windows.GENERIC_READ,
+				windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+				nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+		}
+		if err == nil {
+			var info windows.ByHandleFileInformation
+			err = windows.GetFileInformationByHandle(directory, &info)
+			if err == nil && (info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 ||
+				info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0) {
+				err = fmt.Errorf("configuration directory must not be a reparse point")
+			}
+			if err != nil {
+				windows.CloseHandle(directory)
+			}
+		}
+	}
 	if err != nil {
 		return nil, err
 	}

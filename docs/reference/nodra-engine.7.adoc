@@ -248,7 +248,10 @@ loads runner profiles from the project directory.
 relative path is resolved from the workspace. `--runners=""` disables runner
 profiles for that invocation. An explicitly named file must exist.
 Use `nod runners list` (alias `ls`) to inspect the selected profiles; it accepts
-the same `--runners` option.
+the same `--runners` option. Use `nod runners add --interactive` for guided
+setup, or `nod runners add`, `set`, and `remove` for common profile changes.
+Advanced options remain editable in YAML. See
+xref:nodra-runners.1.adoc[NODRA-RUNNERS(1)].
 
 With no loaded profiles (including when the default file is absent or
 `--runners=""` is used), tagged jobs use the automatic executor on a
