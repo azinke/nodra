@@ -477,8 +477,9 @@ the GitLab Catalog API. Catalog resolutions can be reused from the offline
 source cache.
 
 Conditional `spec:inputs:rules` cannot be combined with top-level
-`default` or `options`. Rules with options require a default in that list, and a
-final unconditional fallback must define options. A matching `default: null`
+`default` or `options`. Rules with options require a default in that list. A
+final unconditional fallback may provide a default without options, leaving
+the input unrestricted by an options list. A matching `default: null`
 requires an explicit input value. Inputs are evaluated in the file
 that defines them. Values supplied with `--input NAME=YAML++_++VALUE` apply only
 to the root file; each `include:inputs` mapping applies only to that particular

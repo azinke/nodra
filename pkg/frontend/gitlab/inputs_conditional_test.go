@@ -250,12 +250,63 @@ config:
 	}
 }
 
+func TestConditionalInputFallbackDefaultWithoutOptions(t *testing.T) {
+	definitions := inputDefinitionsForTest(t, `
+test: {default: "yes"}
+example:
+  rules:
+    - if: '$[[ inputs.test ]] == "no"'
+      default: alright
+    - default: happy
+dependent:
+  rules:
+    - if: '$[[ inputs.example ]] == "happy"'
+      default: matched
+    - default: other
+`)
+	for _, tt := range []struct {
+		name      string
+		provided  map[string]any
+		example   string
+		dependent string
+	}{
+		{"fallback", nil, "happy", "matched"},
+		{"condition", map[string]any{"test": "no"}, "alright", "other"},
+		{"unrestricted override", map[string]any{"example": "custom"}, "custom", "other"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			values, err := resolveInputs(definitions, tt.provided)
+			if err != nil || values["example"] != tt.example || values["dependent"] != tt.dependent {
+				t.Fatalf("values=%v error=%v; want example=%q dependent=%q", values, err, tt.example, tt.dependent)
+			}
+		})
+	}
+}
+
+func TestConditionalInputFallbackNullDefault(t *testing.T) {
+	definitions := inputDefinitionsForTest(t, `
+config:
+  rules:
+    - default: null
+`)
+	if _, err := resolveInputs(definitions, nil); err == nil || !strings.Contains(err.Error(), "required input") {
+		t.Fatalf("missing required input error: %v", err)
+	}
+	values, err := resolveInputs(definitions, map[string]any{"config": "custom"})
+	if err != nil || values["config"] != "custom" {
+		t.Fatalf("values=%v error=%v", values, err)
+	}
+}
+
 func TestConditionalInputDefinitionFailures(t *testing.T) {
 	for _, text := range []string{
 		`x: {default: x, rules: [{options: [x], default: x}]}`,
 		`x: {rules: [{options: [x]}]}`,
 		`x: {rules: [{options: [x], default: y}]}`,
-		`x: {rules: [{default: x}]}`,
+		`x: {rules: [{}]}`,
+		`x: {type: number, rules: [{default: invalid}]}`,
+		`x: {regex: '^valid$', rules: [{default: invalid}]}`,
+		`x: {rules: [{default: x}, {default: y}]}`,
 		`x: {rules: [{if: "$[[ inputs.missing ]] == 'x'", default: x}]}`,
 		`x: {rules: [{options: [x], default: x}, {options: [y], default: y}]}`,
 	} {

@@ -199,8 +199,8 @@ func parseInputRule(name string, definition inputDefinition, value any, last boo
 		}
 	}
 	rule.defaultVal, rule.hasDefault = entry["default"]
-	if rule.condition == "" && len(rule.options) == 0 {
-		return rule, fmt.Errorf("input %q fallback rule must define options", name)
+	if rule.condition == "" && len(rule.options) == 0 && !rule.hasDefault {
+		return rule, fmt.Errorf("input %q fallback rule must define a default or options", name)
 	}
 	if len(rule.options) > 0 && (!rule.hasDefault || rule.defaultVal == nil) {
 		return rule, fmt.Errorf("input %q rule options require a default listed in the options", name)

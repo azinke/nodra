@@ -114,6 +114,45 @@ func TestComponentInterpolationIsScopedToInvokedTemplate(t *testing.T) {
 	}
 }
 
+func TestComponentConditionalInputDefaultFallback(t *testing.T) {
+	for _, tt := range []struct {
+		name, inputs, want string
+	}{
+		{"fallback", "", "happy"},
+		{"condition", "\n    inputs: {test: \"no\"}", "alright"},
+		{"override", "\n    inputs: {example: custom}", "custom"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			loader := newTestSourceLoader(t, resolverFunc(func(_ context.Context, request SourceRequest) (ResolvedSource, error) {
+				return ResolvedSource{
+					Identity: "component", Repository: &RepositoryContext{Ref: testCommit},
+					Data: []byte(`spec:
+  inputs:
+    test: {type: string, default: "yes"}
+    example:
+      type: string
+      rules:
+        - if: '$[[ inputs.test ]] == "no"'
+          default: alright
+        - default: happy
+---
+job:
+  script: 'echo $[[ inputs.example ]]'
+`),
+				}, nil
+			}))
+			root := "include:\n  - component: example.test/group/templates/build@main" + tt.inputs + "\n"
+			config, err := loader.loadData("root", []byte(root), nil, nil, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if script := configMap(config["job"])["script"]; script != "echo "+tt.want {
+				t.Fatalf("script = %v, want echo %s", script, tt.want)
+			}
+		})
+	}
+}
+
 func TestMergedGitLabSourceInterpolatesIncludesAndPreservesMatrixOrder(t *testing.T) {
 	root := t.TempDir()
 	files := map[string]string{
