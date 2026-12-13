@@ -47,18 +47,19 @@ type Settings struct {
 	// Pages deploys the sites of succeeded GitLab Pages jobs locally.
 	Pages bool `json:"pages"`
 	// NoGitContext disables deriving GitLab commit variables from local Git.
-	NoGitContext bool `json:"no_git_context"`
+	NoGitContext bool `json:"-"`
 	// ScratchRoot holds isolated workspaces; empty means StorageRoot/workspaces.
 	ScratchRoot string `json:"scratch_root,omitempty"`
 	// Artifact limits bound what one job attempt publishes; sizes are bytes.
-	ArtifactMaxFiles     int   `json:"artifact_max_files"`
-	ArtifactMaxFileSize  int64 `json:"artifact_max_file_size"`
-	ArtifactMaxTotalSize int64 `json:"artifact_max_total_size"`
-	GitLabMaxInputs      int   `json:"gitlab_max_inputs"`
+	ArtifactMaxFiles         int   `json:"artifact_max_files"`
+	ArtifactMaxFileSize      int64 `json:"artifact_max_file_size"`
+	ArtifactMaxTotalSize     int64 `json:"artifact_max_total_size"`
+	GitLabMaxInputs          int   `json:"-"`
+	GitLabAllowDuplicateKeys bool  `json:"-"`
 	// GitLabURL is the home GitLab instance; its host is a trusted source.
-	GitLabURL string `json:"gitlab_url"`
+	GitLabURL string `json:"-"`
 	// SourceHosts trusts additional GitLab configuration source hosts.
-	SourceHosts      []string          `json:"source_hosts,omitempty"`
+	SourceHosts      []string          `json:"-"`
 	ArtifactSource   string            `json:"artifact_source,omitempty"`
 	ArtifactURL      string            `json:"artifact_url,omitempty"`
 	ArtifactTokenEnv string            `json:"artifact_token_env,omitempty"`
@@ -79,10 +80,21 @@ type Settings struct {
 // MarshalJSON renders durations using the same human-readable syntax as YAML.
 func (s Settings) MarshalJSON() ([]byte, error) {
 	type plain Settings
+	type gitLabSettings struct {
+		AllowDuplicateKeys bool     `json:"allow_duplicate_keys"`
+		MaxInputs          int      `json:"max_inputs"`
+		NoGitContext       bool     `json:"no_git_context"`
+		SourceHosts        []string `json:"source_hosts,omitempty"`
+		URL                string   `json:"url"`
+	}
 	return json.Marshal(struct {
 		plain
-		GracePeriod string `json:"grace_period"`
-	}{plain: plain(s), GracePeriod: s.GracePeriod.String()})
+		GracePeriod string         `json:"grace_period"`
+		GitLab      gitLabSettings `json:"gitlab"`
+	}{plain: plain(s), GracePeriod: s.GracePeriod.String(), GitLab: gitLabSettings{
+		AllowDuplicateKeys: s.GitLabAllowDuplicateKeys, MaxInputs: s.GitLabMaxInputs,
+		NoGitContext: s.NoGitContext, SourceHosts: s.SourceHosts, URL: s.GitLabURL,
+	}})
 }
 
 // Effective includes the origin of each effective field.
@@ -91,7 +103,7 @@ type Effective struct {
 	Sources            map[string]string `json:"sources"`
 	Files              map[string]string `json:"files,omitempty"`
 	ConfiguredFrontend string            `json:"-"` // Explicit selection from user or project settings, before overrides.
-	// UserGitLabURL is gitlab_url from user configuration, before project overrides.
+	// UserGitLabURL is gitlab.url from user configuration, before project overrides.
 	UserGitLabURL              string `json:"-"`
 	mergedUserEnvironment      map[string]bool
 	mergedUserEnvironmentWhole bool
@@ -165,7 +177,7 @@ func (e Effective) UserSettingResult(key string) (bool, any, bool) {
 		value = s.KeepFailedWorkspaces
 	case "pages":
 		value = s.Pages
-	case "no_git_context":
+	case "gitlab.no_git_context":
 		value = s.NoGitContext
 	case "scratch_root":
 		value = s.ScratchRoot
@@ -175,11 +187,13 @@ func (e Effective) UserSettingResult(key string) (bool, any, bool) {
 		value = s.ArtifactMaxFileSize
 	case "artifact_max_total_size":
 		value = s.ArtifactMaxTotalSize
-	case "gitlab_max_inputs":
+	case "gitlab.max_inputs":
 		value = s.GitLabMaxInputs
-	case "gitlab_url":
+	case "gitlab.allow_duplicate_keys":
+		value = s.GitLabAllowDuplicateKeys
+	case "gitlab.url":
 		value = s.GitLabURL
-	case "source_hosts":
+	case "gitlab.source_hosts":
 		value = s.SourceHosts
 	case "artifact_source":
 		value = s.ArtifactSource
@@ -257,14 +271,15 @@ var fields = []struct{ key, env string }{
 	{"workspace_seed", "NOD_WORKSPACE_SEED"},
 	{"keep_failed_workspaces", "NOD_KEEP_FAILED_WORKSPACES"},
 	{"pages", "NOD_PAGES"},
-	{"no_git_context", "NOD_NO_GIT_CONTEXT"},
+	{"gitlab.no_git_context", "NOD_NO_GIT_CONTEXT"},
 	{"scratch_root", "NOD_SCRATCH_ROOT"},
 	{"artifact_max_files", "NOD_ARTIFACT_MAX_FILES"},
 	{"artifact_max_file_size", "NOD_ARTIFACT_MAX_FILE_SIZE"},
 	{"artifact_max_total_size", "NOD_ARTIFACT_MAX_TOTAL_SIZE"},
-	{"gitlab_max_inputs", "NOD_GITLAB_MAX_INPUTS"},
-	{"gitlab_url", "NOD_GITLAB_URL"},
-	{"source_hosts", "NOD_SOURCE_HOSTS"},
+	{"gitlab.max_inputs", "NOD_GITLAB_MAX_INPUTS"},
+	{"gitlab.allow_duplicate_keys", "NOD_GITLAB_ALLOW_DUPLICATE_KEYS"},
+	{"gitlab.url", "NOD_GITLAB_URL"},
+	{"gitlab.source_hosts", "NOD_SOURCE_HOSTS"},
 	{"artifact_source", "NOD_ARTIFACT_SOURCE"},
 	{"artifact_url", "NOD_ARTIFACT_URL"},
 	{"artifact_token_env", "NOD_ARTIFACT_TOKEN_ENV"},
@@ -289,7 +304,7 @@ func SupportedKeys() []string {
 // SettingChoices returns the named values for an enumerated shared setting.
 func SettingChoices(key string) []string {
 	switch canonicalKey(key) {
-	case "keep_failed_workspaces", "no_color", "no_git_context", "non_interactive", "offline", "pages", "quiet":
+	case "keep_failed_workspaces", "no_color", "gitlab.no_git_context", "gitlab.allow_duplicate_keys", "non_interactive", "offline", "pages", "quiet":
 		return []string{"true", "false"}
 	case "artifact_source":
 		return []string{"gitlab", "none"}
@@ -528,7 +543,7 @@ func load(opts Options, candidate *candidateUserConfig) (Effective, error) {
 	if err := apply(&effective, user, filepath.Dir(userPath), "user"); err != nil {
 		return fail(err)
 	}
-	if effective.Sources["gitlab_url"] == "user" {
+	if effective.Sources["gitlab.url"] == "user" {
 		effective.UserGitLabURL = effective.Settings.GitLabURL
 	}
 	env := make(map[string]string)
@@ -912,10 +927,10 @@ func assign(s *Settings, key, value, dir string) error {
 			return invalidf("artifact_max_files must be an integer between 1 and %d", artifact.MaxFiles)
 		}
 		s.ArtifactMaxFiles = n
-	case "gitlab_max_inputs":
+	case "gitlab.max_inputs":
 		n, err := strconv.Atoi(value)
 		if err != nil || n < 1 {
-			return invalidf("gitlab_max_inputs must be a positive integer")
+			return invalidf("gitlab.max_inputs must be a positive integer")
 		}
 		s.GitLabMaxInputs = n
 	case "artifact_max_file_size", "artifact_max_total_size":
@@ -932,7 +947,7 @@ func assign(s *Settings, key, value, dir string) error {
 		} else {
 			s.ArtifactMaxTotalSize = size
 		}
-	case "gitlab_url", "source_hosts", "artifact_source", "artifact_url", "artifact_token_env", "artifact_token_ref", "artifact_hosts":
+	case "gitlab.url", "gitlab.source_hosts", "artifact_source", "artifact_url", "artifact_token_env", "artifact_token_ref", "artifact_hosts":
 		return assignArtifactSource(s, key, value)
 	case "credentials":
 		return assignCredentials(s, value)
@@ -980,7 +995,7 @@ func assign(s *Settings, key, value, dir string) error {
 			return err
 		}
 		s.SecretGrants = values
-	case "offline", "quiet", "no_color", "non_interactive", "keep_failed_workspaces", "no_git_context", "pages":
+	case "offline", "quiet", "no_color", "non_interactive", "keep_failed_workspaces", "gitlab.no_git_context", "gitlab.allow_duplicate_keys", "pages":
 		b, err := strconv.ParseBool(value)
 		if err != nil {
 			return invalidf("%s must be a boolean", key)
@@ -998,8 +1013,10 @@ func assign(s *Settings, key, value, dir string) error {
 			s.KeepFailedWorkspaces = b
 		case "pages":
 			s.Pages = b
-		case "no_git_context":
+		case "gitlab.no_git_context":
 			s.NoGitContext = b
+		case "gitlab.allow_duplicate_keys":
+			s.GitLabAllowDuplicateKeys = b
 		}
 	default:
 		return invalidf("unknown setting %q", key)

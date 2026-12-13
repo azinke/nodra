@@ -162,7 +162,7 @@ func TestMappedArtifactCredentialIsResolvedOnlyForRestoration(t *testing.T) {
 
 func TestProjectGitLabInstanceNeedsUserConfirmationForArtifactToken(t *testing.T) {
 	dir, _ := capabilityFixture(t, map[string]string{
-		".nod.yaml":     "version: 1\ngitlab_url: https://project.example\n",
+		".nod.yaml":     "version: 1\ngitlab:\n  url: https://project.example\n",
 		"workflow.json": `{"version":1,"jobs":[{"id":"job","command":{"path":"echo"}}]}`,
 	})
 	user := filepath.Join(t.TempDir(), "config.yaml")
@@ -171,7 +171,7 @@ func TestProjectGitLabInstanceNeedsUserConfirmationForArtifactToken(t *testing.T
 		code   int
 	}{
 		{"", 2},
-		{"source_hosts: [project.example]\n", 0},
+		{"gitlab:\n  source_hosts: [project.example]\n", 0},
 	} {
 		if err := os.WriteFile(user, []byte("version: 1\nartifact_source: gitlab\nartifact_token_env: ARTIFACT_TOKEN\n"+test.config), 0600); err != nil {
 			t.Fatal(err)

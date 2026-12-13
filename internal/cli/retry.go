@@ -51,22 +51,23 @@ type retryFingerprintInput struct {
 	SecurityOptions  []string
 	Shell            string
 	Settings         struct {
-		Backend              string
-		Isolation            string
-		WorkspaceSeed        string
-		Concurrency          int
-		GracePeriod          string
-		Pages                bool
-		Offline              bool
-		NoGitContext         bool
-		SecretProvider       string
-		StorageRoot          string
-		ScratchRoot          string
-		ArtifactMaxFiles     int
-		ArtifactMaxFileSize  int64
-		ArtifactMaxTotalSize int64
-		GitLabMaxInputs      int
-		PagesMaxSiteSize     int64
+		Backend                  string
+		Isolation                string
+		WorkspaceSeed            string
+		Concurrency              int
+		GracePeriod              string
+		Pages                    bool
+		Offline                  bool
+		NoGitContext             bool
+		SecretProvider           string
+		StorageRoot              string
+		ScratchRoot              string
+		ArtifactMaxFiles         int
+		ArtifactMaxFileSize      int64
+		ArtifactMaxTotalSize     int64
+		GitLabMaxInputs          int
+		GitLabAllowDuplicateKeys bool
+		PagesMaxSiteSize         int64
 	}
 }
 
@@ -168,6 +169,7 @@ func executionFingerprint(
 	input.Settings.ArtifactMaxFileSize = s.ArtifactMaxFileSize
 	input.Settings.ArtifactMaxTotalSize = s.ArtifactMaxTotalSize
 	input.Settings.GitLabMaxInputs = s.GitLabMaxInputs
+	input.Settings.GitLabAllowDuplicateKeys = s.GitLabAllowDuplicateKeys
 	input.Settings.PagesMaxSiteSize = s.PagesMaxSiteSize
 	encoded, err := json.Marshal(input)
 	if err != nil {

@@ -14,12 +14,16 @@ import (
 func sharedFlagSetting(name string) string {
 	switch name {
 	case "workspace", "file", "frontend", "backend", "concurrency", "offline", "format", "quiet", "no-color", "non-interactive", "grace-period", "secret-provider",
-		"isolation", "workspace-seed", "keep-failed-workspaces", "no-git-context", "pages", "storage-root", "artifact-source", "artifact-url", "artifact-token-env", "artifact-token-ref", "gitlab-url":
+		"isolation", "workspace-seed", "keep-failed-workspaces", "pages", "storage-root", "artifact-source", "artifact-url", "artifact-token-env", "artifact-token-ref":
 		return strings.ReplaceAll(name, "-", "_")
+	case "gitlab-url":
+		return "gitlab.url"
+	case "no-git-context":
+		return "gitlab.no_git_context"
 	case "artifact-host":
 		return "artifact_hosts"
 	case "source-host":
-		return "source_hosts"
+		return "gitlab.source_hosts"
 	default:
 		return ""
 	}

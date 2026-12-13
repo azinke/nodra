@@ -33,28 +33,29 @@ func invalidConfig(err error) error {
 }
 
 type sourceLoader struct {
-	ctx             context.Context
-	root            string
-	rootFS          *os.Root
-	variables       map[string]string
-	invocation      engine.InvocationContext
-	bytesRead       int64
-	filesRead       int
-	stack           map[string]bool
-	sources         map[string]engine.Source
-	origins         map[string]sourceMark
-	sourceTree      *sourceTree
-	capture         *[]markedSource
-	index           *repositoryIndex
-	ruleTrees       map[RepositoryContext]*repositoryIndex
-	ruleTreeLookups int
-	globChecks      pathglob.Budget
-	resolver        SourceResolver
-	repository      *RepositoryContext
-	remote          bool
-	contexts        map[string]sourceContext
-	offline         bool
-	maxInputs       int
+	ctx                context.Context
+	root               string
+	rootFS             *os.Root
+	variables          map[string]string
+	invocation         engine.InvocationContext
+	bytesRead          int64
+	filesRead          int
+	stack              map[string]bool
+	sources            map[string]engine.Source
+	origins            map[string]sourceMark
+	sourceTree         *sourceTree
+	capture            *[]markedSource
+	index              *repositoryIndex
+	ruleTrees          map[RepositoryContext]*repositoryIndex
+	ruleTreeLookups    int
+	globChecks         pathglob.Budget
+	resolver           SourceResolver
+	repository         *RepositoryContext
+	remote             bool
+	contexts           map[string]sourceContext
+	offline            bool
+	maxInputs          int
+	allowDuplicateKeys bool
 }
 
 func (loader *sourceLoader) inputLimit() int {
@@ -196,7 +197,7 @@ func (loader *sourceLoader) loadSource(path string, data []byte, providedInputs 
 	}
 	loader.contexts[path] = origin
 
-	bodyNode, spec, err := parseSourceDocuments(data)
+	bodyNode, spec, err := parseSourceDocuments(data, loader.allowDuplicateKeys)
 	if err != nil {
 		return nil, invalidConfig(withSource(fmt.Errorf("parse GitLab CI source %q: %w", path, err), path, nil))
 	}

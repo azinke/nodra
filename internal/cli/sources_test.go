@@ -28,7 +28,7 @@ func TestCLIComponentServerVariablesAndCredentials(t *testing.T) {
 				".gitlab-ci.yml": "include:\n  component: " + test.component + "/group/project/build@" + strings.Repeat("a", 40) + "\n",
 			})
 			user := filepath.Join(dir, "user.yaml")
-			config := fmt.Sprintf("version: 1\ngitlab_url: https://gitlab.example\ncredentials:\n  %s:\n    gitlab: {env: SOURCE_TOKEN}\n", test.host)
+			config := fmt.Sprintf("version: 1\ngitlab:\n  url: https://gitlab.example\ncredentials:\n  %s:\n    gitlab: {env: SOURCE_TOKEN}\n", test.host)
 			if err := os.WriteFile(user, []byte(config), 0600); err != nil {
 				t.Fatal(err)
 			}
@@ -102,7 +102,7 @@ func TestCLIHomeGitLabInstanceIsTrustedAndOtherHostsAreNot(t *testing.T) {
 			Body: io.NopCloser(strings.NewReader("job: {script: echo remote}\n"))}, nil
 	})
 	user := filepath.Join(dir, "user.yaml")
-	if err := os.WriteFile(user, []byte("version: 1\ngitlab_url: https://gitlab.example\n"), 0600); err != nil {
+	if err := os.WriteFile(user, []byte("version: 1\ngitlab:\n  url: https://gitlab.example\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	validate := func(args ...string) (int, string) {
@@ -129,7 +129,7 @@ func TestCLIHomeGitLabInstanceIsTrustedAndOtherHostsAreNot(t *testing.T) {
 
 func TestCLIProjectGitLabInstanceIsTrustedButUnmappedTokensNeedUserConfirmation(t *testing.T) {
 	dir, _ := capabilityFixture(t, map[string]string{
-		".nod.yaml":      "version: 1\ngitlab_url: https://project.example\n",
+		".nod.yaml":      "version: 1\ngitlab:\n  url: https://project.example\n",
 		".gitlab-ci.yml": "include:\n  project: group/project\n  file: ci.yml\n  ref: " + strings.Repeat("a", 40) + "\n",
 	})
 	var tokens []string
@@ -165,11 +165,11 @@ func TestCLIProjectGitLabInstanceIsTrustedButUnmappedTokensNeedUserConfirmation(
 	if code, output := validate("", "--gitlab-token-env", "USER_TOKEN"); code != 2 || len(tokens) != 0 || !strings.Contains(output, "comes from project configuration") {
 		t.Fatalf("unconfirmed token: code=%d tokens=%v output=%s", code, tokens, output)
 	}
-	if code, output := validate("source_hosts: [project.example]\n", "--gitlab-token-env", "USER_TOKEN"); code != 0 || !slices.Equal(tokens, []string{"user-token"}) {
+	if code, output := validate("gitlab:\n  source_hosts: [project.example]\n", "--gitlab-token-env", "USER_TOKEN"); code != 0 || !slices.Equal(tokens, []string{"user-token"}) {
 		t.Fatalf("confirmed token: code=%d tokens=%v output=%s", code, tokens, output)
 	}
 	tokens = nil
-	if code, output := validate("gitlab_url: https://project.example\n", "--gitlab-token-env", "USER_TOKEN"); code != 0 || !slices.Equal(tokens, []string{"user-token"}) {
+	if code, output := validate("gitlab:\n  url: https://project.example\n", "--gitlab-token-env", "USER_TOKEN"); code != 0 || !slices.Equal(tokens, []string{"user-token"}) {
 		t.Fatalf("unchanged user instance: code=%d tokens=%v output=%s", code, tokens, output)
 	}
 	tokens = nil

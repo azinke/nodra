@@ -13,25 +13,26 @@ import (
 )
 
 type deferredChild struct {
-	spec            triggerDefinition
-	trigger         string
-	origin          string
-	root            string
-	shell           string
-	depth           int
-	variables       map[string]string
-	predefined      map[string]string
-	invocation      engine.InvocationContext
-	frames          []*pipelineFrame
-	contexts        map[string]sourceContext
-	projects        map[string]ProjectWorkspace
-	history         GitHistory
-	remoteWorkspace bool
-	resolver        SourceResolver
-	offline         bool
-	maxInputs       int
-	jobInputs       map[string]map[string]any
-	localPublish    string
+	spec               triggerDefinition
+	trigger            string
+	origin             string
+	root               string
+	shell              string
+	depth              int
+	variables          map[string]string
+	predefined         map[string]string
+	invocation         engine.InvocationContext
+	frames             []*pipelineFrame
+	contexts           map[string]sourceContext
+	projects           map[string]ProjectWorkspace
+	history            GitHistory
+	remoteWorkspace    bool
+	resolver           SourceResolver
+	offline            bool
+	maxInputs          int
+	allowDuplicateKeys bool
+	jobInputs          map[string]map[string]any
+	localPublish       string
 }
 
 type childLoader struct {
@@ -73,7 +74,7 @@ func (loader *childLoader) register(compiler *pipelineCompiler, trigger string, 
 		invocation: invocation, frames: append([]*pipelineFrame(nil), compiler.frames...),
 		contexts: contexts, projects: compiler.projects, history: compiler.history, remoteWorkspace: compiler.remoteWorkspace,
 		resolver: compiler.loader.resolver, offline: compiler.loader.offline, jobInputs: compiler.jobInputs,
-		maxInputs: compiler.loader.inputLimit(), localPublish: compiler.localPublish,
+		maxInputs: compiler.loader.inputLimit(), allowDuplicateKeys: compiler.loader.allowDuplicateKeys, localPublish: compiler.localPublish,
 	}
 	return workflow.ChildSource{Identity: identity, Artifacts: files}
 }
@@ -117,7 +118,7 @@ func (loader *childLoader) LoadChild(ctx context.Context, source workflow.ChildS
 		filesRead: loader.filesRead, bytesRead: loader.bytesRead, stack: make(map[string]bool),
 		sources: make(map[string]engine.Source), origins: make(map[string]sourceMark),
 		contexts: entry.contexts, resolver: entry.resolver, offline: entry.offline,
-		maxInputs: entry.maxInputs, globChecks: pathglob.Budget{},
+		maxInputs: entry.maxInputs, allowDuplicateKeys: entry.allowDuplicateKeys, globChecks: pathglob.Budget{},
 	}
 	defer func() {
 		loader.filesRead, loader.bytesRead = sources.filesRead, sources.bytesRead

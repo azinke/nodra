@@ -7,8 +7,43 @@ import (
 	"testing"
 
 	"github.com/azinke/nodra/pkg/engine"
+	frontend "github.com/azinke/nodra/pkg/frontend/gitlab"
 	"github.com/azinke/nodra/pkg/workflow"
 )
+
+func TestDynamicChildInheritsDuplicateKeyPolicy(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, ".gitlab-ci.yml", `generate:
+  script: echo generate
+  artifacts:
+    paths: [child.yml]
+bridge:
+  needs: [generate]
+  trigger:
+    include:
+      - artifact: child.yml
+        job: generate
+`)
+	request := engine.LoadRequest{Workspace: root, File: ".gitlab-ci.yml", RunID: strings.Repeat("a", 32)}
+	result, err := (frontend.Frontend{AllowDuplicateKeys: true}).Load(context.Background(), request)
+	if err != nil || result.ChildLoader == nil {
+		t.Fatalf("parent diagnostics=%+v err=%v", result.Diagnostics, err)
+	}
+	bridge, ok := result.Workflow.Job("bridge")
+	if !ok || bridge.Trigger == nil || bridge.Trigger.Source == nil {
+		t.Fatal("missing dynamic child")
+	}
+	child, err := result.ChildLoader.LoadChild(context.Background(), *bridge.Trigger.Source, bridge.Trigger.RunID, []engine.ChildSourceFile{
+		{Source: bridge.Trigger.Source.Artifacts[0], Data: []byte("job:\n  script: echo old\n  script: echo new\n")},
+	})
+	if err != nil || len(child.Diagnostics) != 0 || child.Workflow.Len() != 1 {
+		t.Fatalf("child diagnostics=%+v err=%v", child.Diagnostics, err)
+	}
+	job, _ := child.Workflow.Job("job")
+	if !strings.Contains(strings.Join(job.Action.Args, " "), "echo new") {
+		t.Fatalf("child did not use last script: %#v", job.Action)
+	}
+}
 
 func TestDynamicChildMergedKeywordLocation(t *testing.T) {
 	root := t.TempDir()
@@ -29,6 +64,7 @@ bridge:
 	if result.ChildLoader == nil {
 		t.Fatalf("missing child loader: %#v", result.Diagnostics)
 	}
+
 	bridge, ok := result.Workflow.Job("bridge")
 	if !ok || bridge.Trigger == nil || bridge.Trigger.Source == nil {
 		t.Fatalf("missing deferred trigger: %#v", result.Diagnostics)

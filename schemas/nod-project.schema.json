@@ -86,13 +86,6 @@
         false
       ]
     },
-    "no_git_context": {
-      "type": "boolean",
-      "description": "Do not derive local GitLab Git context.",
-      "examples": [
-        false
-      ]
-    },
     "pages": {
       "type": "boolean",
       "description": "Publish successful Pages jobs to local storage.",
@@ -142,20 +135,36 @@
         "copy"
       ]
     },
-    "gitlab_url": {
-      "type": "string",
-      "pattern": "^[Hh][Tt][Tt][Pp][Ss]://[^/?#@]+/?$",
-      "description": "Home GitLab HTTPS origin for includes, templates, lint and artifacts; its host is a trusted source. Unmapped tokens are sent to a project-selected host only when user configuration trusts it.",
+    "gitlab": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "GitLab frontend settings.",
+      "properties": {
+        "url": {
+          "type": "string",
+          "pattern": "^[Hh][Tt][Tt][Pp][Ss]://[^/?#@]+/?$",
+          "description": "Home GitLab HTTPS origin; its host is trusted for sources.",
+          "examples": ["https://gitlab.example.com"]
+        },
+        "max_inputs": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Maximum entries in GitLab input mappings; defaults to 512.",
+          "examples": [512]
+        },
+        "no_git_context": {
+          "type": "boolean",
+          "description": "Do not derive local GitLab Git context.",
+          "examples": [false]
+        },
+        "allow_duplicate_keys": {
+          "type": "boolean",
+          "description": "Allow duplicate GitLab YAML keys, using the last value.",
+          "examples": [true]
+        }
+      },
       "examples": [
-        "https://gitlab.example.com"
-      ]
-    },
-    "gitlab_max_inputs": {
-      "type": "integer",
-      "minimum": 1,
-      "description": "Maximum entries in GitLab input mappings; defaults to 512.",
-      "examples": [
-        512
+        {"url": "https://gitlab.example.com", "max_inputs": 512, "no_git_context": false, "allow_duplicate_keys": true}
       ]
     },
     "artifact_max_files": {

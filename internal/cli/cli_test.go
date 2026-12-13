@@ -54,6 +54,35 @@ func onlyCommandPreviews(output string) bool {
 	return true
 }
 
+func TestGitLabDuplicateKeysConfiguredByCLI(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, ".gitlab-ci.yml"), []byte("job:\n  script: echo old\n  script: echo new\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	opts := Options{Dir: dir, UserConfig: filepath.Join(dir, "user.yaml"), Stdout: &stdout, Stderr: &stderr,
+		LookupEnv: func(name string) (string, bool) {
+			if name == "XDG_STATE_HOME" {
+				return filepath.Join(dir, "state"), true
+			}
+			return "", false
+		}}
+	execute := func(args ...string) int {
+		stdout.Reset()
+		stderr.Reset()
+		return Execute(context.Background(), args, opts)
+	}
+	if code := execute("validate", "--format", "json"); code != 2 || !strings.Contains(stdout.String(), "duplicate YAML key") {
+		t.Fatalf("strict validation: code=%d stdout=%s stderr=%s", code, &stdout, &stderr)
+	}
+	if code := execute("config", "set", "gitlab.allow_duplicate_keys", "true"); code != 0 {
+		t.Fatalf("set policy: code=%d stdout=%s stderr=%s", code, &stdout, &stderr)
+	}
+	if code := execute("validate", "--format", "json"); code != 0 {
+		t.Fatalf("permissive validation: code=%d stdout=%s stderr=%s", code, &stdout, &stderr)
+	}
+}
+
 func TestGitLabFrontendValidationUsesSharedWorkflowAPI(t *testing.T) {
 	dir := t.TempDir()
 	config := `stages: [build, test]
@@ -75,6 +104,7 @@ test:
 	if err := os.WriteFile(filepath.Join(dir, ".gitlab-ci.yml"), []byte(config), 0600); err != nil {
 		t.Fatal(err)
 	}
+
 	var stdout, stderr bytes.Buffer
 	code := Execute(context.Background(), []string{
 		"validate", "--frontend", "gitlab", "--file", ".gitlab-ci.yml", "--format", "json",

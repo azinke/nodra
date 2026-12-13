@@ -767,14 +767,14 @@ func TestGitLabMaxInputsSetting(t *testing.T) {
 		t.Fatalf("default gitlab_max_inputs = %d, want 512", effective.Settings.GitLabMaxInputs)
 	}
 
-	writeConfig(t, filepath.Join(opts.Dir, ".nod.yaml"), "version: 1\ngitlab_max_inputs: 600\n")
+	writeConfig(t, filepath.Join(opts.Dir, ".nod.yaml"), "version: 1\ngitlab:\n  max_inputs: 600\n")
 	opts.LookupEnv = environment(map[string]string{"NOD_GITLAB_MAX_INPUTS": "700"})
 	effective, err = Load(opts)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if effective.Settings.GitLabMaxInputs != 700 || effective.Sources["gitlab_max_inputs"] != "env" {
-		t.Fatalf("gitlab_max_inputs = %d from %q, want 700 from env", effective.Settings.GitLabMaxInputs, effective.Sources["gitlab_max_inputs"])
+	if effective.Settings.GitLabMaxInputs != 700 || effective.Sources["gitlab.max_inputs"] != "env" {
+		t.Fatalf("gitlab_max_inputs = %d from %q, want 700 from env", effective.Settings.GitLabMaxInputs, effective.Sources["gitlab.max_inputs"])
 	}
 
 	opts.LookupEnv = environment(nil)
@@ -782,12 +782,12 @@ func TestGitLabMaxInputsSetting(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if effective.Settings.GitLabMaxInputs != 600 || effective.Sources["gitlab_max_inputs"] != "project" {
-		t.Fatalf("gitlab_max_inputs = %d from %q, want 600 from project", effective.Settings.GitLabMaxInputs, effective.Sources["gitlab_max_inputs"])
+	if effective.Settings.GitLabMaxInputs != 600 || effective.Sources["gitlab.max_inputs"] != "project" {
+		t.Fatalf("gitlab_max_inputs = %d from %q, want 600 from project", effective.Settings.GitLabMaxInputs, effective.Sources["gitlab.max_inputs"])
 	}
 	for _, text := range []string{
-		"version: 1\ngitlab_max_inputs: 0\n",
-		"version: 1\ngitlab_max_inputs: \"512\"\n",
+		"version: 1\ngitlab:\n  max_inputs: 0\n",
+		"version: 1\ngitlab:\n  max_inputs: \"512\"\n",
 	} {
 		writeConfig(t, filepath.Join(opts.Dir, ".nod.yaml"), text)
 		if _, err := Load(opts); !IsInvalid(err) {

@@ -28,7 +28,7 @@ func addWorkflowFlags(cmd *cobra.Command, operation string) {
 	flags.String("shell", "", "GitLab script shell override (default: bash on host, auto-detected in OCI images)")
 	flags.String("backend", "", "Execution backend (local)")
 	flags.String("runners", "", "Explicit trusted runner profile YAML file")
-	flags.String("gitlab-url", "", "Home GitLab HTTPS instance URL, trusted for sources (default from gitlab_url, else https://gitlab.com)")
+	flags.String("gitlab-url", "", "Home GitLab HTTPS instance URL, trusted for sources (default from gitlab.url, else https://gitlab.com)")
 	flags.StringArray("source-host", nil, "Trust an additional GitLab configuration host (repeatable)")
 	flags.StringArray("project-workspace", nil, "Trust a local checkout for project triggers: PROJECT=PATH (repeatable)")
 	addArtifactSourceFlags(cmd)

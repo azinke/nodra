@@ -16,12 +16,12 @@ func TestRemoteVariablesDefaultToGitLabInstance(t *testing.T) {
 	}
 	app := &application{}
 	s := settings.Settings{GitLabURL: "https://gitlab.example.com"}
-	effective := settings.Effective{Settings: s, Sources: map[string]string{"gitlab_url": "user"}}
+	effective := settings.Effective{Settings: s, Sources: map[string]string{"gitlab.url": "user"}}
 	_, identity, err := app.runtimeVariables(cmd, s, effective)
 	if err != nil || identity.URL != "https://gitlab.example.com" {
 		t.Fatalf("remote variables endpoint: identity=%+v err=%v", identity, err)
 	}
-	effective.Sources["gitlab_url"] = "project"
+	effective.Sources["gitlab.url"] = "project"
 	if _, _, err := app.runtimeVariables(cmd, s, effective); err == nil || !strings.Contains(err.Error(), "--vars-token-env") {
 		t.Fatalf("project gitlab_url must not receive an unconfirmed token: %v", err)
 	}

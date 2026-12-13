@@ -61,9 +61,11 @@ grace_period: 2s
 isolation: isolated
 workspace_seed: copy
 keep_failed_workspaces: false
-no_git_context: false
 pages: false
-gitlab_max_inputs: 512
+gitlab:
+  no_git_context: false
+  max_inputs: 512
+  allow_duplicate_keys: false
 artifact_max_files: 10000
 artifact_max_file_size: 1GiB
 artifact_max_total_size: 1GiB
@@ -83,7 +85,7 @@ The GitLab frontend uses them during variable expansion and job selection;
 other frontends forward them to child processes. This map does not express
 GitLab CI/CD variables of type `file`. Project configuration cannot select
 storage roots or grant credentials, and it can trust only the host of its own
-`gitlab++_++url`.
+`gitlab.url`.
 
 User-only settings may additionally include `storage++_++root: /private/nod`,
 `scratch++_++root`, `secret++_++provider`, `secret++_++env`, and `secret++_++grants` (see
@@ -99,7 +101,7 @@ Environment variables are `NOD++_++WORKSPACE`, `NOD++_++FRONTEND`, `NOD++_++FILE
 `NOD++_++NO++_++COLOR`, `NOD++_++NON++_++INTERACTIVE`, `NOD++_++STORAGE++_++ROOT`, `NOD++_++GRACE++_++PERIOD`,
 `NOD++_++ISOLATION`, `NOD++_++WORKSPACE++_++SEED`, `NOD++_++KEEP++_++FAILED++_++WORKSPACES`,
 `NOD++_++NO++_++GIT++_++CONTEXT`, `NOD++_++PAGES`, `NOD++_++SCRATCH++_++ROOT`, `NOD++_++SECRET++_++PROVIDER`,
-`NOD++_++GITLAB++_++URL`, `NOD++_++GITLAB++_++MAX++_++INPUTS`, `NOD++_++SOURCE++_++HOSTS`,
+`NOD++_++GITLAB++_++URL`, `NOD++_++GITLAB++_++MAX++_++INPUTS`, `NOD++_++GITLAB++_++ALLOW++_++DUPLICATE++_++KEYS`, `NOD++_++SOURCE++_++HOSTS`,
 `NOD++_++ARTIFACT++_++MAX++_++FILES`, `NOD++_++ARTIFACT++_++MAX++_++FILE++_++SIZE`, and
 `NOD++_++ARTIFACT++_++MAX++_++TOTAL++_++SIZE`, and `NOD++_++PAGES++_++MAX++_++SITE++_++SIZE`.
 
@@ -112,15 +114,28 @@ hard ceilings of 50000 files, 1 GiB per file, and 4 GiB in total. Limits apply
 when artifacts are published; stored artifacts stay readable after a limit is
 lowered. Project configuration may set them.
 
-`gitlab++_++max++_++inputs` limits the number of entries in a GitLab `spec:inputs`,
+`gitlab.max++_++inputs` limits the number of entries in a GitLab `spec:inputs`,
 job `inputs`, or `run:inputs` mapping (default: 512). It must be a positive
 integer and can be set in user or project configuration. For example,
-`nod config set gitlab++_++max++_++inputs 1024`. `NOD++_++GITLAB++_++MAX++_++INPUTS`
+`nod config set gitlab.max++_++inputs 1024`. `NOD++_++GITLAB++_++MAX++_++INPUTS`
 overrides the configured value.
+
+`gitlab.allow++_++duplicate++_++keys` defaults to `false`: duplicate YAML
+mapping keys in GitLab sources are errors. Set it to `true` with
+`nod config set gitlab.allow++_++duplicate++_++keys true` or
+`NOD++_++GITLAB++_++ALLOW++_++DUPLICATE++_++KEYS=true` to use the last
+explicit value, replacing rather than merging earlier values. This applies to
+GitLab source documents, including headers, includes, steps and child pipelines;
+Nodra's own settings remain strict. YAML merge keys and GitLab include merging
+retain their normal precedence.
+GitLab settings are nested under `gitlab` in YAML and addressed by dotted
+paths in `nod config set` and `nod config remove`. The previous flat keys
+`gitlab_url`, `gitlab_max_inputs`, `no_git_context`, and `source_hosts`
+are rejected.
 
 ==== GitLab instance and source trust
 
-`gitlab++_++url` selects the home GitLab instance (default
+`gitlab.url` selects the home GitLab instance (default
 `https://gitlab.com`). Nodra trusts its host for GitLab configuration sources
 and lint. It is also the default origin for `include:project` and
 `include:template` and for the artifact provider. Set it once for a
@@ -128,26 +143,26 @@ self-managed instance:
 
 [source,sh]
 ----
-nod config set gitlab_url https://gitlab.example.com
+nod config set gitlab.url https://gitlab.example.com
 ----
 
 Nodra trusts other hosts used by a pipeline, such as a component on another
 instance or an `include:remote` host, when they have a `credentials` GitLab
-binding or are listed in `source++_++hosts`. Use `source++_++hosts` for hosts
+binding or are listed in `gitlab.source++_++hosts`. Use `gitlab.source++_++hosts` for hosts
 that need no credential, for example
-`nod config set source_hosts '++[++"gitlab.other.example"]'`. In user YAML
+`nod config set gitlab.source_hosts '++[++"gitlab.other.example"]'`. In user YAML
 this setting is a sequence. `--gitlab-url` and repeatable `--source-host`
 override these settings for one invocation. The environment overrides are
 `NOD++_++GITLAB++_++URL` and `NOD++_++SOURCE++_++HOSTS` (a JSON array).
 
 A project can select its instance in `.nod.yaml`, for example
-`gitlab++_++url: https://gitlab.example.com`; flags and environment overrides
+`gitlab: ++{++url: https://gitlab.example.com++}++`; flags and environment overrides
 still win. Its host is trusted for configuration sources like any home
-instance. `source++_++hosts` stays user-only, so a project cannot widen trust
+instance. `gitlab.source++_++hosts` stays user-only, so a project cannot widen trust
 beyond its own instance. Credentials not bound to a host (`--gitlab-token-env`,
 `--vars-token-env` without `--vars-url`, and artifact token settings without
 `artifact++_++url`) are sent to a project-selected instance only when your user
-`gitlab++_++url` already selects the same host, or your user `source++_++hosts`
+`gitlab.url` already selects the same host, or your user `gitlab.source++_++hosts`
 or `credentials` mapping names it. Otherwise an online command fails before
 any request; `--offline` needs no confirmation. Host `credentials` mappings
 always apply to their own host. Fetched configuration is executable input, so
@@ -254,14 +269,14 @@ artifacts still need the provider to be enabled. For example:
 
 [source,sh]
 ----
-nod config set gitlab_url https://gitlab.example.com
+nod config set gitlab.url https://gitlab.example.com
 nod run --frontend gitlab --artifact-source gitlab
 ----
 
 `--artifact-url` or the saved `artifact++_++url` overrides the artifact origin;
 otherwise it is the home GitLab instance. Artifact-specific token settings
-are sent to that origin, so changing `gitlab++_++url` also changes the host
-that receives them. When `gitlab++_++url` comes from project configuration,
+are sent to that origin, so changing `gitlab.url` also changes the host
+that receives them. When `gitlab.url` comes from project configuration,
 they are sent only if your user configuration names that host (see
 "GitLab instance and source trust" above).
 `--gitlab-token-env` overrides the source credential for the home instance. Artifact-specific credential settings override its host mapping.
@@ -298,7 +313,7 @@ For example, set it with `nod config set pages++_++max++_++site++_++size 512MiB`
 or `NOD++_++PAGES++_++MAX++_++SITE++_++SIZE=512MiB`. Project configuration may
 also set this value.
 
-`no++_++git++_++context: true` (or `--no-git-context`) stops the GitLab frontend from
+`gitlab.no++_++git++_++context` set to `true` (or `--no-git-context`) stops the GitLab frontend from
 defaulting the pipeline source to `push` and deriving commit variables from local
 Git metadata, for reproducible rule evaluation independent of the checkout.
 
@@ -389,7 +404,7 @@ overwrites via `--force`, approvals and confirmations, and secret input via
 GitLab-only options such as `--input` on the command line
 so they can share saved preferences across JSON and GitLab workflows.
 Save the GitLab instance and extra trusted hosts with the shared
-`gitlab++_++url` and `source++_++hosts` settings; they are not saved as
+`gitlab.url` and `gitlab.source++_++hosts` settings; they are not saved as
 command defaults.
 Installed Git hooks and automatic environment timer workers use shared settings
 and their invocation flags.
@@ -457,7 +472,7 @@ also accept `--file`, `--frontend`, `--shell`, `--backend`, `--runners`,
 `--offline`, `--gitlab-url`, `--source-host`, `--gitlab-token-env`,
 `--gitlab-template-ref`, `--secret-provider`, `--ref`, `--event`, and
 `--no-git-context`. `--gitlab-url` and `--source-host` override the
-`gitlab++_++url` and `source++_++hosts` settings. These
+`gitlab.url` and `gitlab.source++_++hosts` settings. These
 workflow flags are repeatable: `--source-host`, `--env`, `--secret-env`,
 `--secret-grant`, `--child-secret-grant`, `--input`, `--changed-path`, and
 `--compare-to-changes`. Flag overrides take precedence over matching user

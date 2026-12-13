@@ -101,7 +101,7 @@ func TestGitLabLintSelectsOnlyGitLabWorkflowBeforeUpload(t *testing.T) {
 		},
 		{
 			name:       "saved lint project and GitLab instance are applied",
-			userConfig: "gitlab_url: https://gitlab.example\ncommands:\n  lint:\n    project: group/project\n",
+			userConfig: "gitlab:\n  url: https://gitlab.example\ncommands:\n  lint:\n    project: group/project\n",
 			files:      map[string]string{".gitlab-ci.yml": gitLabYML},
 			wantUpload: gitLabYML,
 		},

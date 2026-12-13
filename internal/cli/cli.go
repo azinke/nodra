@@ -381,7 +381,7 @@ func (app *application) settingsOptions(cmd *cobra.Command) settings.Options {
 		key := sharedFlagSetting(flag.Name)
 		switch key {
 		case "":
-		case "artifact_hosts", "source_hosts":
+		case "artifact_hosts", "gitlab.source_hosts":
 			hosts, _ := cmd.Flags().GetStringArray(flag.Name)
 			encoded, _ := json.Marshal(hosts)
 			overrides[key] = string(encoded)
@@ -675,7 +675,7 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 			return app.failure(fmt.Errorf("read shell option: %w", err), true)
 		}
 		frontends = map[string]engine.Frontend{
-			"json": jsonfrontend.Frontend{}, "gitlab": gitlabfrontend.Frontend{Shell: shell, MaxInputs: s.GitLabMaxInputs, Resolver: resolver, GitHistory: localGitFileCommits, Projects: projects, CheckoutProject: checkoutProject, LocalPublish: publicationEndpoint},
+			"json": jsonfrontend.Frontend{}, "gitlab": gitlabfrontend.Frontend{Shell: shell, MaxInputs: s.GitLabMaxInputs, AllowDuplicateKeys: s.GitLabAllowDuplicateKeys, Resolver: resolver, GitHistory: localGitFileCommits, Projects: projects, CheckoutProject: checkoutProject, LocalPublish: publicationEndpoint},
 		}
 	}
 	frontend, exists := frontends[s.Frontend]

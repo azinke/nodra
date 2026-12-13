@@ -26,6 +26,35 @@ func loadWithRequest(t *testing.T, root string, request engine.LoadRequest) engi
 	return result
 }
 
+func TestDuplicateKeysOptInAcrossSources(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, ".gitlab-ci.yml", `include:
+  - local: included.yml
+job:
+  script: echo old
+  script: echo new
+`)
+	write(t, root, "included.yml", `included:
+  variables: {OLD: one}
+  variables: {NEW: two}
+  script: echo included
+`)
+	request := engine.LoadRequest{Workspace: root, File: ".gitlab-ci.yml", Merged: true}
+	strict, err := (frontend.Frontend{}).Load(context.Background(), request)
+	if err != nil || len(strict.Diagnostics) != 1 || !strings.Contains(strict.Diagnostics[0].Message, "duplicate YAML key") {
+		t.Fatalf("strict diagnostics=%+v err=%v", strict.Diagnostics, err)
+	}
+	result, err := (frontend.Frontend{AllowDuplicateKeys: true}).Load(context.Background(), request)
+	if err != nil || len(result.Diagnostics) != 0 || result.Merged == nil {
+		t.Fatalf("permissive diagnostics=%+v err=%v", result.Diagnostics, err)
+	}
+	content := result.Merged.Content
+	if !strings.Contains(content, "echo new") || strings.Contains(content, "echo old") ||
+		!strings.Contains(content, "NEW: two") || strings.Contains(content, "OLD: one") {
+		t.Fatalf("last value did not replace previous mapping:\n%s", content)
+	}
+}
+
 func TestSpecInputsPreserveTypesAndValidateValues(t *testing.T) {
 	root := t.TempDir()
 	write(t, root, ".gitlab-ci.yml", `spec:

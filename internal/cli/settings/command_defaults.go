@@ -208,8 +208,8 @@ func removeCommandValue(mapping *yaml.Node, path []string) bool {
 // movedCommandOptions maps command options that were promoted to shared
 // user settings, so stale saved defaults get an actionable error.
 var movedCommandOptions = map[string]string{
-	"gitlab-url":  "gitlab_url",
-	"source-host": "source_hosts",
+	"gitlab-url":  "gitlab.url",
+	"source-host": "gitlab.source_hosts",
 }
 
 func movedCommandOption(key string) bool {

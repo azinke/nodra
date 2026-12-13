@@ -60,7 +60,7 @@ func (app *application) lintCommand() *cobra.Command {
 	f.String("file", "", "Upload workflow from `FILE` (defaults to configured GitLab CI or .gitlab-ci.yml/.yaml)")
 	f.String("frontend", "", "Select the workflow `FRONTEND` (gitlab only, default when unconfigured)")
 	f.String("project", "", "GitLab project ID or namespace/project (required)")
-	f.String("gitlab-url", "", "GitLab HTTPS instance URL (default from gitlab_url, else https://gitlab.com)")
+	f.String("gitlab-url", "", "GitLab HTTPS instance URL (default from gitlab.url, else https://gitlab.com)")
 	f.StringArray("source-host", nil, "Trust an additional configuration source `HOST` (repeatable)")
 	f.String("gitlab-token-env", "", "Environment variable holding the GitLab source credential")
 	f.String("gitlab-template-ref", "", "Pinned GitLab commit SHA for bundled CI templates")
@@ -131,7 +131,7 @@ func (app *application) lintCommand() *cobra.Command {
 				predefined[key] = value
 			}
 		}
-		comparison, err := resolver.CompareLint(cmd.Context(), project, gitlabfrontend.Frontend{MaxInputs: s.GitLabMaxInputs, GitHistory: localGitFileCommits}, engine.LoadRequest{
+		comparison, err := resolver.CompareLint(cmd.Context(), project, gitlabfrontend.Frontend{MaxInputs: s.GitLabMaxInputs, AllowDuplicateKeys: s.GitLabAllowDuplicateKeys, GitHistory: localGitFileCommits}, engine.LoadRequest{
 			File: s.File, Workspace: s.Workspace, Variables: variables, Predefined: predefined,
 			Inputs: inputs, InputYAML: inputSource, JobInputs: jobInputs, Context: invocation,
 		})

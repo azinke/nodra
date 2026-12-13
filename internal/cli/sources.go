@@ -89,11 +89,11 @@ func sourceHosts(s settings.Settings) []string {
 }
 
 // confirmHomeCredential refuses to send a credential that is not bound to a
-// host to a gitlab_url chosen by project configuration, unless the user's own
-// gitlab_url, source_hosts or credentials mapping already names that host.
+// host to a gitlab.url chosen by project configuration, unless the user's own
+// gitlab.url, gitlab.source_hosts or credentials mapping already names that host.
 func confirmHomeCredential(effective settings.Effective, host, credential string) error {
 	s := effective.Settings
-	if effective.Sources["gitlab_url"] != "project" {
+	if effective.Sources["gitlab.url"] != "project" {
 		return nil
 	}
 	host = strings.ToLower(host)
@@ -103,7 +103,7 @@ func confirmHomeCredential(effective settings.Effective, host, credential string
 	if _, mapped := s.Credentials[host]; mapped || slices.Contains(s.SourceHosts, host) {
 		return nil
 	}
-	return fmt.Errorf("gitlab_url %s comes from project configuration; before %s is sent to it, set the same user gitlab_url or add %s to your user source_hosts or credentials", gitLabOrigin(s), credential, host)
+	return fmt.Errorf("gitlab.url %s comes from project configuration; before %s is sent to it, set the same user gitlab.url or add %s to your user gitlab.source_hosts or credentials", gitLabOrigin(s), credential, host)
 }
 
 func gitLabOrigin(s settings.Settings) string {

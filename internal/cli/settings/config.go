@@ -78,9 +78,32 @@ func configLayerValues(document *yaml.Node, project, skipCommandDefaults bool) (
 	}
 	values := make(map[string]string)
 	root := document.Content[0]
-	seen := make(map[string]bool)
+	flattened := &yaml.Node{Kind: yaml.MappingNode}
 	for i := 0; i < len(root.Content); i += 2 {
-		keyNode, valueNode := root.Content[i], root.Content[i+1]
+		key, value := root.Content[i], root.Content[i+1]
+		if strings.HasPrefix(key.Value, "gitlab.") {
+			return nil, invalidf("GitLab settings must be nested under gitlab")
+		}
+		if key.Value != "gitlab" || key.Kind != yaml.ScalarNode || key.Tag != "!!str" {
+			flattened.Content = append(flattened.Content, key, value)
+			continue
+		}
+		if value.Kind != yaml.MappingNode {
+			return nil, invalidf("gitlab must be a mapping")
+		}
+		// Retain the namespace marker to detect duplicate gitlab mappings.
+		flattened.Content = append(flattened.Content, key, &yaml.Node{Kind: yaml.MappingNode})
+		for j := 0; j < len(value.Content); j += 2 {
+			child := value.Content[j]
+			if child.Kind != yaml.ScalarNode || child.Tag != "!!str" || strings.Contains(child.Value, ".") {
+				return nil, invalidf("gitlab setting names must be strings without dots")
+			}
+			flattened.Content = append(flattened.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "gitlab." + child.Value}, value.Content[j+1])
+		}
+	}
+	seen := make(map[string]bool)
+	for i := 0; i < len(flattened.Content); i += 2 {
+		keyNode, valueNode := flattened.Content[i], flattened.Content[i+1]
 		if keyNode.Kind != yaml.ScalarNode || keyNode.Tag != "!!str" {
 			return nil, invalidf("setting names must be strings")
 		}
@@ -89,6 +112,9 @@ func configLayerValues(document *yaml.Node, project, skipCommandDefaults bool) (
 			return nil, invalidf("duplicate setting %q", key)
 		}
 		seen[key] = true
+		if key == "gitlab" {
+			continue
+		}
 		if key == "commands" {
 			if project {
 				return nil, invalidf("project configuration cannot set commands")
@@ -141,7 +167,7 @@ func configLayerValues(document *yaml.Node, project, skipCommandDefaults bool) (
 			}
 			values[key] = value
 			continue
-		case "artifact_hosts", "source_hosts":
+		case "artifact_hosts", "gitlab.source_hosts":
 			value, err := stringSequenceJSON(key, valueNode)
 			if err != nil {
 				return nil, err
@@ -155,7 +181,7 @@ func configLayerValues(document *yaml.Node, project, skipCommandDefaults bool) (
 		}
 		tag := "!!str"
 		switch key {
-		case "version", "concurrency", "artifact_max_files", "gitlab_max_inputs":
+		case "version", "concurrency", "artifact_max_files", "gitlab.max_inputs":
 			tag = "!!int"
 		case "artifact_max_file_size", "artifact_max_total_size", "pages_max_site_size":
 			// Sizes are plain integers or strings with a unit; both are
@@ -163,10 +189,10 @@ func configLayerValues(document *yaml.Node, project, skipCommandDefaults bool) (
 			if valueNode.Tag == "!!int" {
 				tag = "!!int"
 			}
-		case "offline", "quiet", "no_color", "non_interactive", "keep_failed_workspaces", "no_git_context", "pages":
+		case "offline", "quiet", "no_color", "non_interactive", "keep_failed_workspaces", "gitlab.no_git_context", "gitlab.allow_duplicate_keys", "pages":
 			tag = "!!bool"
 		case "workspace", "frontend", "file", "backend", "format", "storage_root", "grace_period", "secret_provider",
-			"isolation", "workspace_seed", "scratch_root", "gitlab_url", "artifact_source", "artifact_url", "artifact_token_env", "artifact_token_ref":
+			"isolation", "workspace_seed", "scratch_root", "gitlab.url", "artifact_source", "artifact_url", "artifact_token_env", "artifact_token_ref":
 		default:
 			return nil, invalidf("unknown setting %q", key)
 		}
@@ -196,7 +222,7 @@ func configLayerValues(document *yaml.Node, project, skipCommandDefaults bool) (
 func userOnlySetting(key string) bool {
 	switch key {
 	case "storage_root", "scratch_root", "secret_provider", "secret_env", "secret_grants",
-		"source_hosts", "artifact_source", "artifact_url", "artifact_token_env", "artifact_token_ref", "artifact_hosts", "credentials":
+		"gitlab.source_hosts", "artifact_source", "artifact_url", "artifact_token_env", "artifact_token_ref", "artifact_hosts", "credentials":
 		return true
 	default:
 		return false
@@ -292,6 +318,8 @@ func RemoveWithSettings(opts Options, key string) (wasRemoved bool, snapshot *Ef
 	switch {
 	case commandKey:
 		removed = removeCommandValue(mapping, strings.Split(key, "."))
+	case strings.HasPrefix(key, "gitlab."):
+		removed = removeCommandValue(mapping, strings.Split(key, "."))
 	case entry:
 		fieldNode := lookupNode(mapping, field)
 		if fieldNode != nil && fieldNode.Kind == yaml.MappingNode {
@@ -386,7 +414,7 @@ func set(opts Options, key, value string, validate func(*yaml.Node, map[string]s
 		value = setting.ScratchRoot
 	case "artifact_url":
 		value = setting.ArtifactURL
-	case "gitlab_url":
+	case "gitlab.url":
 		value = setting.GitLabURL
 	}
 	path, err := userConfigPath(opts.UserConfig, dir)
@@ -423,6 +451,19 @@ func set(opts Options, key, value string, validate func(*yaml.Node, map[string]s
 		if err := putCommandValue(mapping, strings.Split(key, "."), commandNode); err != nil {
 			return err
 		}
+	} else if strings.HasPrefix(key, "gitlab.") {
+		var fieldNode *yaml.Node
+		if key == "gitlab.source_hosts" {
+			fieldNode = new(yaml.Node)
+			if err := fieldNode.Encode(setting.SourceHosts); err != nil {
+				return fmt.Errorf("encode %s: %w", key, err)
+			}
+		} else {
+			fieldNode = scalar(key, value)
+		}
+		if err := putCommandValue(mapping, strings.Split(key, "."), fieldNode); err != nil {
+			return err
+		}
 	} else if entry {
 		fieldNode := lookupNode(mapping, field)
 		if fieldNode == nil {
@@ -453,11 +494,8 @@ func set(opts Options, key, value string, validate func(*yaml.Node, map[string]s
 			return fmt.Errorf("encode credentials: %w", err)
 		}
 		put(mapping, key, &fieldNode)
-	} else if key == "artifact_hosts" || key == "source_hosts" {
+	} else if key == "artifact_hosts" {
 		hosts := setting.ArtifactHosts
-		if key == "source_hosts" {
-			hosts = setting.SourceHosts
-		}
 		var fieldNode yaml.Node
 		if err := fieldNode.Encode(hosts); err != nil {
 			return fmt.Errorf("encode %s: %w", key, err)
@@ -593,7 +631,7 @@ func mapEntryKey(key string) (field, name string, ok bool) {
 func scalar(key, value string) *yaml.Node {
 	tag := "!!str"
 	switch key {
-	case "version", "concurrency", "artifact_max_files", "gitlab_max_inputs":
+	case "version", "concurrency", "artifact_max_files", "gitlab.max_inputs":
 		tag = "!!int"
 		n, _ := strconv.Atoi(value)
 		value = strconv.Itoa(n)
@@ -602,7 +640,7 @@ func scalar(key, value string) *yaml.Node {
 			tag = "!!int"
 			value = strconv.FormatInt(n, 10)
 		}
-	case "offline", "quiet", "no_color", "non_interactive", "keep_failed_workspaces", "no_git_context", "pages":
+	case "offline", "quiet", "no_color", "non_interactive", "keep_failed_workspaces", "gitlab.no_git_context", "gitlab.allow_duplicate_keys", "pages":
 		tag = "!!bool"
 		b, _ := strconv.ParseBool(value)
 		value = strconv.FormatBool(b)

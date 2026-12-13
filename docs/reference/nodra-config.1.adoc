@@ -56,6 +56,9 @@ include each command name, as in `commands.pages.serve.listen`. Use the
 canonical command name and the long option name without `--`. Options with
 existing shared settings, such as `concurrency`, keep their original keys.
 A repeatable option takes a JSON array of strings.
+GitLab settings use dotted paths, for example
+`nod config set gitlab.allow_duplicate_keys true`; they are written under the
+`gitlab` YAML mapping.
 
 === remove KEY (rm)
 

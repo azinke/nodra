@@ -22,8 +22,8 @@ func TestPersistArtifactSourceSettings(t *testing.T) {
 		{"artifact_url", "https://GitLab.Example:443/"},
 		{"artifact_source", "gitlab"},
 		{"artifact_hosts", `["CDN.Example", "storage.example:8443", "cdn.example"]`},
-		{"gitlab_url", "https://GitLab.Example:8443/"},
-		{"source_hosts", `["Other.Example", "other.example"]`},
+		{"gitlab.url", "https://GitLab.Example:8443/"},
+		{"gitlab.source_hosts", `["Other.Example", "other.example"]`},
 	} {
 		got, err := SetEffective(opts, setting.key, setting.value)
 		if err != nil {
@@ -106,7 +106,7 @@ func TestArtifactSourceSettingsAreUserOnly(t *testing.T) {
 		{"artifact_token_env", "TOKEN"},
 		{"artifact_token_ref", "gitlab/token"},
 		{"artifact_hosts", "[cdn.example]"},
-		{"source_hosts", "[gitlab.example]"},
+		{"gitlab.source_hosts", "[gitlab.example]"},
 	} {
 		t.Run(setting.key, func(t *testing.T) {
 			opts := testOptions(t)
@@ -116,7 +116,11 @@ func TestArtifactSourceSettingsAreUserOnly(t *testing.T) {
 					path = filepath.Join(opts.Dir, "alternate.yaml")
 					opts.ProjectConfig, opts.ExplicitConfig = path, true
 				}
-				writeConfig(t, path, "version: 1\n"+setting.key+": "+setting.value+"\n")
+				key := setting.key
+				if key == "gitlab.source_hosts" {
+					key = "gitlab:\n  source_hosts"
+				}
+				writeConfig(t, path, "version: 1\n"+key+": "+setting.value+"\n")
 				_, err := Load(opts)
 				if !IsInvalid(err) || !strings.Contains(err.Error(), "project configuration cannot set "+setting.key) {
 					t.Fatalf("explicit project %v: %v", explicit, err)
@@ -128,10 +132,10 @@ func TestArtifactSourceSettingsAreUserOnly(t *testing.T) {
 
 func TestProjectConfigurationSelectsGitLabInstance(t *testing.T) {
 	opts := testOptions(t)
-	writeConfig(t, filepath.Join(opts.Dir, ".nod.yaml"), "version: 1\ngitlab_url: https://GitLab.Example/\n")
+	writeConfig(t, filepath.Join(opts.Dir, ".nod.yaml"), "version: 1\ngitlab:\n  url: https://GitLab.Example/\n")
 	effective, err := Load(opts)
-	if err != nil || effective.Settings.GitLabURL != "https://gitlab.example" || effective.Sources["gitlab_url"] != "project" {
-		t.Fatalf("project gitlab_url: %+v sources=%v err=%v", effective.Settings.GitLabURL, effective.Sources["gitlab_url"], err)
+	if err != nil || effective.Settings.GitLabURL != "https://gitlab.example" || effective.Sources["gitlab.url"] != "project" {
+		t.Fatalf("project gitlab.url: %+v sources=%v err=%v", effective.Settings.GitLabURL, effective.Sources["gitlab.url"], err)
 	}
 }
 
@@ -148,9 +152,9 @@ func TestArtifactSourceRejectsInvalidValues(t *testing.T) {
 		{"artifact_hosts", `null`},
 		{"artifact_hosts", `["https://cdn.example"]`},
 		{"artifact_hosts", `[null]`},
-		{"gitlab_url", "http://gitlab.example"},
-		{"gitlab_url", "https://gitlab.example/group"},
-		{"source_hosts", `["https://gitlab.example"]`},
+		{"gitlab.url", "http://gitlab.example"},
+		{"gitlab.url", "https://gitlab.example/group"},
+		{"gitlab.source_hosts", `["https://gitlab.example"]`},
 	} {
 		if _, err := SetEffective(opts, setting.key, setting.value); !IsInvalid(err) || strings.Contains(err.Error(), setting.value) {
 			t.Errorf("set %s=%q returned %v", setting.key, setting.value, err)

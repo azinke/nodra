@@ -81,7 +81,7 @@ Nodra defaults to `https://gitlab.com`. For a self-managed instance and private
 project or component includes, configure its URL and an API-read token:
 
 ```sh
-nod config set gitlab_url https://gitlab.example.com
+nod config set gitlab.url https://gitlab.example.com
 nod secret set gitlab-api
 nod config credential set gitlab.example.com --gitlab-ref default/gitlab-api
 ```

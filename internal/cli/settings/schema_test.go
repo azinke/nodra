@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"gopkg.in/yaml.v3"
@@ -36,8 +37,11 @@ func TestProjectEditorSchemaInventoryAndExamples(t *testing.T) {
 		if userOnlySetting(field.key) {
 			continue
 		}
-		want = append(want, field.key)
+		if !strings.HasPrefix(field.key, "gitlab.") {
+			want = append(want, field.key)
+		}
 	}
+	want = append(want, "gitlab")
 	slices.Sort(want)
 	got := make([]string, 0, len(schema.Properties))
 	for key, property := range schema.Properties {
@@ -68,7 +72,16 @@ func TestProjectEditorSchemaInventoryAndExamples(t *testing.T) {
 			if err != nil {
 				t.Fatalf("schema example %s rejected by config parser: %v", key, err)
 			}
-			if key != "environment_merge" {
+			if key == "gitlab" {
+				var s Settings
+				for name, value := range values {
+					if strings.HasPrefix(name, "gitlab.") {
+						if err := assign(&s, name, value, t.TempDir()); err != nil {
+							t.Fatalf("schema example %s rejected by settings validation: %v", name, err)
+						}
+					}
+				}
+			} else if key != "environment_merge" {
 				var s Settings
 				if err := assign(&s, key, values[key], t.TempDir()); err != nil {
 					t.Fatalf("schema example %s rejected by settings validation: %v", key, err)

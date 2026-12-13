@@ -43,7 +43,7 @@ func addVariableFlags(cmd *cobra.Command) {
 	flags := cmd.Flags()
 	flags.StringArray("vars", nil, "Private scoped variables YAML file (repeatable, highest precedence first)")
 	flags.String("vars-from", "", "Private variable source, e.g. gitlab:GROUP/PROJECT")
-	flags.String("vars-url", "", "HTTPS origin for the selected variable source (default: gitlab_url)")
+	flags.String("vars-url", "", "HTTPS origin for the selected variable source (default: gitlab.url)")
 	flags.String("vars-token-env", "", "Environment variable holding the variable source credential")
 	flags.StringArray("vars-group", nil, "Also fetch private variables for this parent group (repeatable)")
 	flags.Bool("vars-instance", false, "Also fetch instance variables using the administrator credential")

@@ -177,7 +177,7 @@ func (expansion *runStepExpansion) resolveReference(reference, file string, prov
 	loader.stack[source.Identity] = true
 	defer delete(loader.stack, source.Identity)
 
-	bodyNode, spec, err := parseSourceDocuments(source.Data)
+	bodyNode, spec, err := parseSourceDocuments(source.Data, loader.allowDuplicateKeys)
 	if err != nil {
 		return false, nil, fmt.Errorf("parse run step %q: %w", reference, err)
 	}

@@ -41,7 +41,7 @@ func TestInputInterpolationYAMLLocations(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			node, _, err := parseSourceDocuments([]byte(tt.source))
+			node, _, err := parseSourceDocuments([]byte(tt.source), false)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -64,7 +64,7 @@ func TestInputInterpolationYAMLLocations(t *testing.T) {
 
 func TestInputInterpolationWithNodePreservesBehavior(t *testing.T) {
 	const source = "job:\n  '$[[ inputs.key ]]':\n    - '$[[ inputs.list ]]'\n    - !reference [.template, script]\n"
-	node, _, err := parseSourceDocuments([]byte(source))
+	node, _, err := parseSourceDocuments([]byte(source), false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,7 +151,7 @@ func TestRubyInputFloatFormatting(t *testing.T) {
 
 func TestInputInterpolationBudgetLocation(t *testing.T) {
 	const source = "items:\n  - '$[[ inputs.big ]]'\n  - '$[[ inputs.big ]]'\n"
-	node, _, err := parseSourceDocuments([]byte(source))
+	node, _, err := parseSourceDocuments([]byte(source), false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -169,7 +169,7 @@ func TestInputInterpolationBudgetLocation(t *testing.T) {
 
 func TestInputInterpolationDuplicateKeyLocation(t *testing.T) {
 	const source = "job:\n  '$[[ inputs.key ]]': first\n  script: second\n"
-	node, _, err := parseSourceDocuments([]byte(source))
+	node, _, err := parseSourceDocuments([]byte(source), false)
 	if err != nil {
 		t.Fatal(err)
 	}

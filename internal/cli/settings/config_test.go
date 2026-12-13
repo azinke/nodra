@@ -276,7 +276,7 @@ func TestSetEverySettingAndPathResolution(t *testing.T) {
 		"concurrency": "0", "offline": "false", "format": "json", "quiet": "false",
 		"no_color": "false", "non_interactive": "false", "storage_root": "state", "grace_period": "500ms",
 		"artifact_max_files": "20000", "artifact_max_file_size": "512MiB", "artifact_max_total_size": "4294967296",
-		"pages_max_site_size": "512MiB", "gitlab_max_inputs": "513",
+		"pages_max_site_size": "512MiB", "gitlab.max_inputs": "513",
 	}
 	for key, value := range values {
 		t.Run(key, func(t *testing.T) {
@@ -307,6 +307,87 @@ func TestSetEverySettingAndPathResolution(t *testing.T) {
 	}
 }
 
+func TestGitLabNamespaceSettings(t *testing.T) {
+	opts := testOptions(t)
+	for key, value := range map[string]string{
+		"gitlab.url":                  "https://gitlab.example",
+		"gitlab.max_inputs":           "600",
+		"gitlab.no_git_context":       "true",
+		"gitlab.allow_duplicate_keys": "true",
+		"gitlab.source_hosts":         `["other.example"]`,
+	} {
+		if err := Set(opts.UserConfig, key, value, opts.Dir); err != nil {
+			t.Fatalf("set %s: %v", key, err)
+		}
+	}
+	writeConfig(t, filepath.Join(opts.Dir, ".nod.yaml"), "version: 1\ngitlab:\n  max_inputs: 700\n  allow_duplicate_keys: false\n")
+	got, err := Load(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Settings.GitLabURL != "https://gitlab.example" || got.Settings.GitLabMaxInputs != 700 ||
+		got.Settings.GitLabAllowDuplicateKeys || !got.Settings.NoGitContext ||
+		!reflect.DeepEqual(got.Settings.SourceHosts, []string{"other.example"}) ||
+		got.Sources["gitlab.allow_duplicate_keys"] != "project" {
+		t.Fatalf("merged settings: %+v, sources: %v", got.Settings, got.Sources)
+	}
+	encoded, err := json.Marshal(got.Settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var result map[string]any
+	if err := json.Unmarshal(encoded, &result); err != nil {
+		t.Fatal(err)
+	}
+	namespace, ok := result["gitlab"].(map[string]any)
+	if !ok || namespace["url"] != "https://gitlab.example" || namespace["max_inputs"] != float64(700) ||
+		namespace["allow_duplicate_keys"] != false || result["gitlab_url"] != nil {
+		t.Fatalf("JSON settings = %s", encoded)
+	}
+	opts.LookupEnv = environment(map[string]string{"NOD_GITLAB_ALLOW_DUPLICATE_KEYS": "true"})
+	got, err = Load(opts)
+	if err != nil || !got.Settings.GitLabAllowDuplicateKeys || got.Sources["gitlab.allow_duplicate_keys"] != "env" {
+		t.Fatalf("environment override: %+v, %v", got, err)
+	}
+	removed, err := RemoveEffective(opts, "gitlab.url")
+	if err != nil || !removed {
+		t.Fatalf("remove nested setting: removed=%v err=%v", removed, err)
+	}
+	data, err := os.ReadFile(opts.UserConfig)
+	if err != nil || !strings.Contains(string(data), "gitlab:\n") || strings.Contains(string(data), "  url:") ||
+		!strings.Contains(string(data), "  max_inputs: 600") {
+		t.Fatalf("nested update damaged other settings: %q, %v", data, err)
+	}
+}
+
+func TestGitLabNamespaceRejectsOldAndInvalidSettings(t *testing.T) {
+	for _, config := range []string{
+		"gitlab_url: https://gitlab.example",
+		"gitlab_max_inputs: 512",
+		"no_git_context: true",
+		"source_hosts: []",
+		"gitlab.url: https://gitlab.example",
+		"gitlab: true",
+		"gitlab:\n  unknown: true",
+		"gitlab:\n  allow_duplicate_keys: true\n  allow_duplicate_keys: false",
+		"gitlab: {}\ngitlab: {}",
+	} {
+		t.Run(config, func(t *testing.T) {
+			opts := testOptions(t)
+			writeConfig(t, opts.UserConfig, "version: 1\n"+config+"\n")
+			if _, err := Load(opts); !IsInvalid(err) {
+				t.Fatalf("accepted invalid configuration: %v", err)
+			}
+		})
+	}
+	for _, key := range []string{"gitlab_url", "gitlab_max_inputs", "no_git_context", "source_hosts"} {
+		opts := testOptions(t)
+		if err := Set(opts.UserConfig, key, "true", opts.Dir); !IsInvalid(err) {
+			t.Errorf("accepted old key %s: %v", key, err)
+		}
+	}
+}
+
 func TestSetRejectsInvalidWithoutChangingConfiguration(t *testing.T) {
 	opts := testOptions(t)
 	original := "version: 1\nformat: json\n"
@@ -315,7 +396,7 @@ func TestSetRejectsInvalidWithoutChangingConfiguration(t *testing.T) {
 		"version": "1", "unknown": "value", "file": "", "storage_root": "",
 		"concurrency": "-1", "grace_period": "0s", "format": "yaml", "quiet": "invalid",
 		"artifact_max_files": "50001", "artifact_max_file_size": "2GiB", "artifact_max_total_size": "1GB",
-		"pages_max_site_size": "5GiB", "gitlab_max_inputs": "0",
+		"pages_max_site_size": "5GiB", "gitlab.max_inputs": "0",
 	} {
 		if err := Set(opts.UserConfig, key, value, opts.Dir); !IsInvalid(err) {
 			t.Errorf("%s should be invalid: %v", key, err)

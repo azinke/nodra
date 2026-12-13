@@ -11,7 +11,7 @@ import (
 
 func assignArtifactSource(s *Settings, key, value string) error {
 	switch key {
-	case "gitlab_url", "artifact_url":
+	case "gitlab.url", "artifact_url":
 		origin, err := url.Parse(value)
 		if err != nil || origin.Scheme != "https" || origin.Hostname() == "" || origin.User != nil ||
 			strings.ContainsAny(value, "?#") || (origin.Path != "" && origin.Path != "/") {
@@ -19,7 +19,7 @@ func assignArtifactSource(s *Settings, key, value string) error {
 		}
 		origin.Host = strings.ToLower(origin.Host)
 		origin.Path, origin.RawPath = "", ""
-		if key == "gitlab_url" {
+		if key == "gitlab.url" {
 			s.GitLabURL = origin.String()
 		} else {
 			s.ArtifactURL = origin.String()
@@ -40,7 +40,7 @@ func assignArtifactSource(s *Settings, key, value string) error {
 			return invalidf("artifact_token_ref must be an OS keyring reference in SCOPE/NAME form")
 		}
 		s.ArtifactTokenRef = value
-	case "source_hosts", "artifact_hosts":
+	case "gitlab.source_hosts", "artifact_hosts":
 		var hosts []string
 		if err := json.Unmarshal([]byte(value), &hosts); err != nil || hosts == nil {
 			return invalidf("%s must be a JSON array of host strings", key)
@@ -54,7 +54,7 @@ func assignArtifactSource(s *Settings, key, value string) error {
 			hosts[i] = strings.TrimPrefix(origin.String(), "https://")
 		}
 		slices.Sort(hosts)
-		if key == "source_hosts" {
+		if key == "gitlab.source_hosts" {
 			s.SourceHosts = slices.Compact(hosts)
 		} else {
 			s.ArtifactHosts = slices.Compact(hosts)

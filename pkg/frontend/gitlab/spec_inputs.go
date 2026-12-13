@@ -106,7 +106,7 @@ func (loader *sourceLoader) readInputFile(source string, data []byte, definition
 	if err := loader.addSource(source, data); err != nil {
 		return err
 	}
-	node, spec, err := parseSourceDocuments(data)
+	node, spec, err := parseSourceDocuments(data, loader.allowDuplicateKeys)
 	if err != nil {
 		return withSource(err, source, nil)
 	}

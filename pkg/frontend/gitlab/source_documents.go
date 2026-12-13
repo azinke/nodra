@@ -52,7 +52,7 @@ type sourceSpec struct {
 	component   []string
 }
 
-func parseSourceDocuments(data []byte) (*yaml.Node, *sourceSpec, error) {
+func parseSourceDocuments(data []byte, allowDuplicates bool) (*yaml.Node, *sourceSpec, error) {
 	decoder := yaml.NewDecoder(strings.NewReader(string(data)))
 	var documents []*yaml.Node
 	for len(documents) < 3 {
@@ -72,6 +72,11 @@ func parseSourceDocuments(data []byte) (*yaml.Node, *sourceSpec, error) {
 		}
 		if len(document.Content) != 1 || document.Content[0].Kind != yaml.MappingNode {
 			return nil, nil, atYAMLNode(errors.New("document must contain one mapping"), &document)
+		}
+		if allowDuplicates {
+			if err := deduplicateYAMLNode(document.Content[0], make(map[*yaml.Node]bool)); err != nil {
+				return nil, nil, err
+			}
 		}
 		if err := validateYAMLNode(document.Content[0], make(map[*yaml.Node]bool)); err != nil {
 			return nil, nil, err
@@ -240,6 +245,49 @@ func validateYAMLNodeInArray(node *yaml.Node, visited map[*yaml.Node]bool, allow
 			return err
 		}
 	}
+	return nil
+}
+
+func deduplicateYAMLNode(node *yaml.Node, visited map[*yaml.Node]bool) error {
+	if node == nil || visited[node] {
+		return nil
+	}
+	visited[node] = true
+	if node.Kind == yaml.AliasNode {
+		return deduplicateYAMLNode(node.Alias, visited)
+	}
+	for _, child := range node.Content {
+		if err := deduplicateYAMLNode(child, visited); err != nil {
+			return err
+		}
+	}
+	if node.Kind != yaml.MappingNode {
+		return nil
+	}
+	seen := make(map[any]bool)
+	keep := make([]bool, len(node.Content)/2)
+	for i := len(node.Content) - 2; i >= 0; i -= 2 {
+		key := node.Content[i]
+		if key.Tag == "!!merge" || key.Kind != yaml.ScalarNode {
+			keep[i/2] = true
+			continue
+		}
+		var decoded any
+		if err := key.Decode(&decoded); err != nil {
+			return atYAMLNode(err, key)
+		}
+		if !seen[decoded] {
+			seen[decoded] = true
+			keep[i/2] = true
+		}
+	}
+	content := node.Content[:0]
+	for i, retained := range keep {
+		if retained {
+			content = append(content, node.Content[2*i], node.Content[2*i+1])
+		}
+	}
+	node.Content = content
 	return nil
 }
 

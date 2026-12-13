@@ -138,6 +138,52 @@ job:
 	}
 }
 
+func TestDuplicateKeysKeepWinningMarksAndAnchors(t *testing.T) {
+	node, _, err := parseSourceDocuments([]byte(`.base: &original {script: echo anchor}
+.base: {script: echo newer}
+job:
+  <<: *original
+  script: echo first
+  script: echo last
+`), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	value, err := decodeYAMLNode(node, make(map[*yaml.Node]bool))
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := value.(map[string]any)
+	if configMap(config[".base"])["script"] != "echo newer" || configMap(config["job"])["script"] != "echo last" {
+		t.Fatalf("unexpected decoded values: %#v", config)
+	}
+	job := mappingValue(node, "job")
+	if got := mappingValue(job, "script"); got == nil || got.Line != 6 {
+		t.Fatalf("winning script node = %#v", got)
+	}
+	resolved, err := decodeYAMLNode(job.Content[1], make(map[*yaml.Node]bool))
+	if err != nil || configMap(resolved)["script"] != "echo anchor" {
+		t.Fatalf("overwritten anchor = %#v, %v", resolved, err)
+	}
+}
+
+func TestDuplicateKeysInSpecHeader(t *testing.T) {
+	_, spec, err := parseSourceDocuments([]byte(`spec:
+  inputs:
+    target:
+      default: first
+      default: second
+---
+job: {script: echo ok}
+`), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := configMap(spec.inputs["target"])["default"]; got != "second" {
+		t.Fatalf("input default = %#v", got)
+	}
+}
+
 func TestKeywordMarksRawNullsAndUnknownSource(t *testing.T) {
 	node, _, err := parseSourceDocuments([]byte(`.base:
   script: base
@@ -151,10 +197,11 @@ job:
   variables:
     A: null
     C: c
-`))
+`), false)
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	value, err := decodeYAMLNode(node, make(map[*yaml.Node]bool))
 	if err != nil {
 		t.Fatal(err)
