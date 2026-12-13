@@ -131,7 +131,13 @@ func (e *engine) executeExtended(ctx context.Context, planned PlannedJob, invoca
 			return attemptRun{err: fmt.Errorf("start deployment: %w", err)}, nil
 		}
 	}
-	run := e.files.run(attemptCtx, stepsBackend{e.backends[backendName]}, invocation, output, producers, registry)
+	automatic := make(map[string]bool, len(planned.automatic))
+	for binding := range planned.automatic {
+		if _, exists := invocation.Job.Secrets[binding]; exists {
+			automatic[binding] = true
+		}
+	}
+	run := e.files.run(attemptCtx, stepsBackend{Backend: e.backends[backendName], automatic: automatic}, invocation, output, producers, registry)
 	run.runner = runnerName
 	if errors.Is(attemptCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil &&
 		onlyCancellation(run.err) {

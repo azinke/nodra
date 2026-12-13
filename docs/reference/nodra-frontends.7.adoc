@@ -136,8 +136,9 @@ wildcards within each source, and an omitted scope matches every job.
 Set `protected: true` to require the operator's `--protected-ref` opt-in.
 The GitLab variable source reads project, selected parent group and optional
 instance variables with explicit credentials. Private source values override
-dotenv and YAML bindings, while explicit pipeline variables and secret grants
-take precedence. Values resolve at attempt time and are filtered from logs.
+dotenv, YAML bindings and automatically injected secret grants, while explicit
+pipeline variables and declared secret bindings take precedence. Values resolve
+at attempt time and are filtered from logs.
 Source loading, rule evaluation and plan output use the variables available
 before the attempt.
 
@@ -801,7 +802,9 @@ nod run --frontend gitlab --file .gitlab-ci.yml \
 Registry password and username values are resolved during job execution and
 are excluded from plans and service environments. The runtime needs its own
 authentication for private job and service image pulls. To grant a credential
-to an individual job, use the `secrets:nodra` extension and a secret grant.
+to an individual job, use a secret grant. An undeclared binding becomes a
+same-named environment variable; use `secrets:nodra` to select a different
+destination or file-backed delivery.
 Docker login can write credentials to its client configuration or credential
 helper. For keyring and environment-provider configuration, see
 xref:nodra-secrets.7.adoc[NODRA-SECRETS(7)].

@@ -199,7 +199,7 @@ func (e *engine) Plan(ctx context.Context, request PlanRequest) (PlanResult, err
 		return PlanResult{Diagnostics: diagnostics}, nil
 	}
 	ordered := topologicalJobs(jobs, selected)
-	grants, grantDiagnostics := e.checkSecretGrants(request, jobs, ordered)
+	grants, automatic, grantDiagnostics := e.checkSecretGrants(request, jobs, ordered)
 	diagnostics = append(diagnostics, grantDiagnostics...)
 	if hasErrors(diagnostics) {
 		return PlanResult{Diagnostics: diagnostics}, nil
@@ -375,7 +375,7 @@ func (e *engine) Plan(ctx context.Context, request PlanRequest) (PlanResult, err
 		}
 		planned = append(planned, PlannedJob{
 			job: cloneWorkflowJob(job), backend: backendName, runner: runnerName, candidates: candidates,
-			overridden: overridden, fallback: fallback, child: child, childRequest: childRequest, grants: cloneGrants(grants[job.ID]), blockedReason: blockedReason,
+			overridden: overridden, fallback: fallback, child: child, childRequest: childRequest, grants: cloneGrants(grants[job.ID]), automatic: automatic[job.ID], blockedReason: blockedReason,
 		})
 	}
 	if hasErrors(diagnostics) {

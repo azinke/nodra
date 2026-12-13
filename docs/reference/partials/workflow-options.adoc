@@ -141,7 +141,9 @@ Map an approved secret reference to an environment variable as
 `--secret-grant` _GRANT_::
 Approve a secret binding as `JOB/BINDING=SCOPE/NAME`; may be repeated. Use
 `*` as the entire job component for every job in this workflow; quote it in
-the shell. An exact job grant takes precedence.
+the shell. An exact job grant takes precedence. An undeclared binding is
+injected as a same-named environment variable unless the job already defines
+it; wildcard grants therefore expose the secret to all executable jobs.
 
 `--child-secret-grant` _GRANT_::
 Approve a direct child-workflow binding as `TRIGGER/JOB/BINDING=SCOPE/NAME`;

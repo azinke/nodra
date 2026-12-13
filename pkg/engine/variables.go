@@ -29,18 +29,19 @@ type RuntimeVariable struct {
 	Expand bool
 }
 
-func (e *engine) attemptVariables(ctx context.Context, job *workflow.Job, values map[string]secret.Value, registry *redactions) error {
-	if e.variables == nil {
-		return nil
-	}
+func (e *engine) runtimeVariables(ctx context.Context, job workflow.Job) (map[string]RuntimeVariable, error) {
 	request := VariableRequest{JobID: job.ID}
 	if job.Environment != nil {
 		request.Environment = job.Environment.Name
 	}
 	bindings, err := e.variables.Variables(ctx, request)
 	if err != nil {
-		return fmt.Errorf("resolve runtime variables for job %q: %w", job.ID, err)
+		return nil, fmt.Errorf("resolve runtime variables for job %q: %w", job.ID, err)
 	}
+	return bindings, nil
+}
+
+func (e *engine) attemptVariables(job *workflow.Job, values map[string]secret.Value, bindings map[string]RuntimeVariable, registry *redactions) error {
 	if len(bindings) > 10000 {
 		return errors.New("too many runtime variables")
 	}

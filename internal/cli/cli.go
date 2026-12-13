@@ -898,13 +898,13 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 	if runnerConfig == nil || runnerConfig.FallbackToAuto {
 		runnerOptions.FallbackBackend = "local"
 	}
-	if privateVariables != nil {
-		for name := range environment {
-			if publications != nil && (name == gitlabfrontend.LocalPublishToken || name == "CI_JOB_TOKEN") {
-				continue
-			}
-			runnerOptions.VariableOverrides = append(runnerOptions.VariableOverrides, name)
+	for name := range environment {
+		if publications != nil && (name == gitlabfrontend.LocalPublishToken || name == "CI_JOB_TOKEN") {
+			continue
 		}
+		runnerOptions.VariableOverrides = append(runnerOptions.VariableOverrides, name)
+	}
+	if privateVariables != nil {
 		if s.Frontend == "gitlab" {
 			runnerOptions.VariableOverrides = append(runnerOptions.VariableOverrides,
 				"CI_ENVIRONMENT_ID", "CI_ENVIRONMENT_SLUG", "CI_ENVIRONMENT_URL", "CI_PAGES_URL")

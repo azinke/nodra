@@ -199,6 +199,57 @@ func TestGitLabExternalSecretsUseGrantedLocalValues(t *testing.T) {
 	}
 }
 
+func TestGitLabConfiguredGrantsAutomaticallyInjectJobVariables(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires a POSIX shell and file-backed secrets")
+	}
+	dir := t.TempDir()
+	source := `automatic:
+  script: 'test "$CI_JOB_TOKEN" = shared-secret'
+override:
+  script: 'test "$CI_JOB_TOKEN" = specific-secret'
+existing:
+  variables: {CI_JOB_TOKEN: existing-value}
+  script: 'test "$CI_JOB_TOKEN" = existing-value'
+declared:
+  secrets:
+    CUSTOM: {nodra: CI_JOB_TOKEN}
+  script: 'test "$(cat "$CUSTOM")" = shared-secret && test "${CI_JOB_TOKEN+x}" != x'
+`
+	if err := os.WriteFile(filepath.Join(dir, ".gitlab-ci.yml"), []byte(source), 0600); err != nil {
+		t.Fatal(err)
+	}
+	user := filepath.Join(dir, "user.yaml")
+	config := "version: 1\nsecret_grants:\n  '*/CI_JOB_TOKEN': default/shared\n  override/CI_JOB_TOKEN: default/specific\n"
+	if err := os.WriteFile(user, []byte(config), 0600); err != nil {
+		t.Fatal(err)
+	}
+	store := newFakeSecretStore()
+	for name, raw := range map[string]string{"shared": "shared-secret", "specific": "specific-secret"} {
+		value, err := secret.NewValue([]byte(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		store.values[secret.Ref{Scope: "default", Name: name}] = value
+	}
+	var stdout, stderr bytes.Buffer
+	code := Execute(context.Background(), []string{
+		"run", "--frontend", "gitlab", "--file", ".gitlab-ci.yml", "--no-git-context",
+		"--storage-root", filepath.Join(dir, "state"), "--format", "json",
+	}, Options{Dir: dir, UserConfig: user, SecretStore: store, Stdout: &stdout, Stderr: &stderr,
+		LookupEnv: func(name string) (string, bool) {
+			if name == "PATH" {
+				return os.LookupEnv(name)
+			}
+			return "", false
+		},
+	})
+	if code != 0 || store.resolveN != 3 || strings.Contains(stdout.String()+stderr.String(), "shared-secret") ||
+		strings.Contains(stdout.String()+stderr.String(), "specific-secret") {
+		t.Fatalf("run=%d reads=%d stdout=%s stderr=%s", code, store.resolveN, stdout.String(), stderr.String())
+	}
+}
+
 func TestGitLabIgnoredIDTokenDoesNotBlockJob(t *testing.T) {
 	_, execute := capabilityFixture(t, map[string]string{
 		".gitlab-ci.yml": "job:\n  id_tokens: {AUTH: {aud: 'https://example.test'}}\n  script: 'test \"${AUTH+x}\" != x && echo token-absent'\n",

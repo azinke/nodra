@@ -125,7 +125,7 @@ func TestWorkspaceExecutionPreparationOrder(t *testing.T) {
 				order = append(order, invocation.Job.Action.Path)
 				return JobResult{}, nil
 			}}}
-			run := transfer.run(context.Background(), stepsBackend{backend}, JobInvocation{Job: job, Identity: JobIdentity{JobID: "job", Attempt: 1}}, JobOutput{}, nil, &redactions{})
+			run := transfer.run(context.Background(), stepsBackend{Backend: backend}, JobInvocation{Job: job, Identity: JobIdentity{JobID: "job", Attempt: 1}}, JobOutput{}, nil, &redactions{})
 			if failAt != 0 {
 				want := []string{"sources", "permissions"}
 				if failAt == 2 {
@@ -169,7 +169,7 @@ func TestWorkspacePreparationSelectsContainerCommands(t *testing.T) {
 				return JobResult{}, nil
 			}}}
 			test.job.ID = "job"
-			run := transfer.run(context.Background(), stepsBackend{backend}, JobInvocation{Job: test.job, Identity: JobIdentity{JobID: "job", Attempt: 1}}, JobOutput{}, nil, &redactions{})
+			run := transfer.run(context.Background(), stepsBackend{Backend: backend}, JobInvocation{Job: test.job, Identity: JobIdentity{JobID: "job", Attempt: 1}}, JobOutput{}, nil, &redactions{})
 			if run.err != nil || !slices.Equal(order, test.want) {
 				t.Fatalf("order = %v, want %v; error: %v", order, test.want, run.err)
 			}

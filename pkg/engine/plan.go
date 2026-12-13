@@ -1,6 +1,8 @@
 package engine
 
 import (
+	"maps"
+
 	"github.com/azinke/nodra/pkg/secret"
 	"github.com/azinke/nodra/pkg/workflow"
 )
@@ -46,6 +48,7 @@ type PlannedJob struct {
 	job           workflow.Job
 	backend       string
 	grants        map[string]secret.Ref
+	automatic     map[string]bool
 	blockedReason string
 }
 
@@ -127,6 +130,7 @@ func (plan *Plan) Jobs() []PlannedJob {
 			child:         job.child,
 			childRequest:  job.childRequest,
 			grants:        cloneGrants(job.grants),
+			automatic:     maps.Clone(job.automatic),
 			blockedReason: job.blockedReason,
 		}
 	}

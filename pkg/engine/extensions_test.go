@@ -938,7 +938,7 @@ func TestCommandPreviewIsRedactedAndExcludedFromCoverage(t *testing.T) {
 func TestCommandPreviewFailureStopsExecution(t *testing.T) {
 	writeErr := errors.New("preview write failed")
 	executed := false
-	backend := stepsBackend{extensionBackend{execute: func(context.Context, JobInvocation, JobOutput) (JobResult, error) {
+	backend := stepsBackend{Backend: extensionBackend{execute: func(context.Context, JobInvocation, JobOutput) (JobResult, error) {
 		executed = true
 		return JobResult{}, nil
 	}}}
@@ -952,7 +952,7 @@ func TestCommandPreviewFailureStopsExecution(t *testing.T) {
 
 func TestRuntimeCommandPreviewsAreInterleavedWithOutput(t *testing.T) {
 	var stdout, previews bytes.Buffer
-	backend := stepsBackend{extensionBackend{execute: func(_ context.Context, _ JobInvocation, output JobOutput) (JobResult, error) {
+	backend := stepsBackend{Backend: extensionBackend{execute: func(_ context.Context, _ JobInvocation, output JobOutput) (JobResult, error) {
 		for _, chunk := range []string{
 			"prefix", runtimePreviewMarker[:5], runtimePreviewMarker[5:] + "1",
 			"\nfirst output\n", runtimePreviewMarker + "99\n", runtimePreviewMarker + "i1\nsecond output\n",
@@ -980,7 +980,7 @@ func TestRuntimeCommandPreviewsAreInterleavedWithOutput(t *testing.T) {
 
 func TestRuntimeCommandPreviewsRepeatWhenEntryIsRevisited(t *testing.T) {
 	var combined bytes.Buffer
-	backend := stepsBackend{extensionBackend{execute: func(_ context.Context, _ JobInvocation, output JobOutput) (JobResult, error) {
+	backend := stepsBackend{Backend: extensionBackend{execute: func(_ context.Context, _ JobInvocation, output JobOutput) (JobResult, error) {
 		// A multi-line user eval on line 2 reports $LINENO 3 before line 3 runs.
 		for _, line := range []string{"1", "2", "3", "2", "3", "3"} {
 			if _, err := io.WriteString(output.Stdout, runtimePreviewMarker+line+"\nout "+line+"\n"); err != nil {

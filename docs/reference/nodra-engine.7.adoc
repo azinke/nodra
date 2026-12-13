@@ -80,7 +80,9 @@ depend on these contracts, but the engine never imports a frontend implementatio
 
 `PlanRequest.SecretGrants` explicitly maps each job's logical secret binding to an authorized
 `secret.Ref`. A grant with job ID `*` maps that binding for all jobs in the same
-workflow; an exact job grant takes precedence. References requested by workflows cannot authorize themselves: ungranted
+workflow; an exact job grant takes precedence. Undeclared grants become
+same-named environment variables unless a job variable already uses that name.
+References requested by workflows cannot authorize themselves: ungranted
 bindings are plan errors. Only trusted flags/user settings or embedding code create grants.
 The plan records these references, never their values. The configured secret provider resolves
 approved references at execution. Child pipelines do not inherit their parent's grants.

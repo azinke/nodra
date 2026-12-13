@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/azinke/nodra/pkg/secret"
 	"github.com/azinke/nodra/pkg/secretfiles"
 	"github.com/azinke/nodra/pkg/workflow"
 )
@@ -633,7 +634,15 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 			}
 			return cleanupErr
 		}
-		secrets, err := e.resolveSecrets(runCtx, planned, registry)
+		usesVariableProvider := e.variables != nil && planned.job.Trigger == nil && planned.job.PipelineStatus == nil
+		declared := planned
+		if usesVariableProvider && len(planned.automatic) > 0 {
+			declared.job = cloneWorkflowJob(planned.job)
+			for binding := range planned.automatic {
+				delete(declared.job.Secrets, binding)
+			}
+		}
+		secrets, err := e.resolveSecrets(runCtx, declared, registry)
 		if err != nil {
 			recordError(errors.Join(err, releaseBeforeStart()))
 			finish(jobID, StatusFailed, 0, 0, workflow.FailureInfrastructure, false)
@@ -654,7 +663,6 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 		})
 		wrappedOutput, coverage := coverageOutput(planned.job.Coverage, wrappedOutput)
 		wrappedOutput, finalizeOutput := registry.wrap(wrappedOutput)
-		usesVariableProvider := e.variables != nil && planned.job.Trigger == nil && planned.job.PipelineStatus == nil
 		var secretFileSet *secretfiles.Set
 		if !usesVariableProvider {
 			secretFileSet, err = secretfiles.New(secrets, planned.job.SecretFiles)
@@ -716,7 +724,35 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 				run.warn("%v", inputErr)
 			} else {
 				if usesVariableProvider {
-					run.err = e.attemptVariables(jobCtx, &invocation.Job, secrets, registry)
+					var runtimeVariables map[string]RuntimeVariable
+					runtimeVariables, run.err = e.runtimeVariables(jobCtx, invocation.Job)
+					if run.err == nil && len(planned.automatic) > 0 {
+						automatic := planned
+						automatic.job = cloneWorkflowJob(planned.job)
+						automatic.job.Secrets = make(map[string]string, len(planned.automatic))
+						for binding := range planned.automatic {
+							conflict := false
+							for name := range runtimeVariables {
+								if strings.EqualFold(name, binding) && !e.variableOverrides[strings.ToUpper(name)] {
+									conflict = true
+									break
+								}
+							}
+							if conflict {
+								delete(invocation.Job.Secrets, binding)
+							} else {
+								automatic.job.Secrets[binding] = binding
+							}
+						}
+						var resolved map[string]secret.Value
+						resolved, run.err = e.resolveSecrets(jobCtx, automatic, registry)
+						for name, value := range resolved {
+							secrets[name] = value
+						}
+					}
+					if run.err == nil {
+						run.err = e.attemptVariables(&invocation.Job, secrets, runtimeVariables, registry)
+					}
 					if run.err == nil {
 						secretFileSet, run.err = secretfiles.New(secrets, invocation.Job.SecretFiles)
 					}

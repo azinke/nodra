@@ -162,8 +162,8 @@ func TestAllJobSecretGrantsAndSpecificPrecedence(t *testing.T) {
 					t.Fatalf("specific grant did not override: %#v", job.grants)
 				}
 			case "public":
-				if len(job.grants) != 0 {
-					t.Fatalf("undeclared secret was granted: %#v", job.grants)
+				if job.grants["token"] != shared.Ref || job.job.Secrets["token"] != "token" {
+					t.Fatalf("automatic grant missing: %#v", job.grants)
 				}
 			}
 		}
@@ -179,8 +179,127 @@ func TestAllJobSecretGrantsAndSpecificPrecedence(t *testing.T) {
 	for _, ref := range provider.calls {
 		resolved[ref]++
 	}
-	if len(provider.calls) != 2 || resolved[shared.Ref] != 1 || resolved[specific.Ref] != 1 {
+	if len(provider.calls) != 6 || resolved[shared.Ref] != 2 || resolved[specific.Ref] != 1 || resolved[unused.Ref] != 3 {
 		t.Fatalf("wrong secrets resolved: %#v", provider.calls)
+	}
+}
+
+type staticRuntimeVariables map[string]RuntimeVariable
+
+func (variables staticRuntimeVariables) Variables(context.Context, VariableRequest) (map[string]RuntimeVariable, error) {
+	return variables, nil
+}
+
+func TestAutomaticGrantPreservesRuntimeVariableWithoutResolvingSecret(t *testing.T) {
+	value, err := secret.NewValue([]byte("existing"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider := &testSecrets{err: errors.New("must not resolve overridden grant")}
+	backend := extensionBackend{execute: func(_ context.Context, invocation JobInvocation, _ JobOutput) (JobResult, error) {
+		if got := string(invocation.Secrets["TOKEN"].Reveal()); got != "existing" {
+			t.Errorf("runtime variable = %q", got)
+		}
+		return JobResult{}, nil
+	}}
+	runner, err := New(Options{Backends: map[string]Backend{"fake": backend}, Secrets: provider,
+		Variables: staticRuntimeVariables{"TOKEN": {Value: value}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	graph := newWorkflow(t, workflow.Job{ID: "job", Action: workflow.Command{Path: "test"}})
+	plan, err := runner.Plan(context.Background(), PlanRequest{Workflow: graph, Backend: "fake",
+		SecretGrants: []SecretGrant{{JobID: "*", Binding: "TOKEN", Ref: secret.Ref{Scope: "default", Name: "token"}}}})
+	if err != nil || plan.Plan == nil {
+		t.Fatalf("plan=%+v err=%v", plan, err)
+	}
+	result, err := runner.Run(context.Background(), plan.Plan, RunOptions{})
+	if err != nil || result.Outcome != OutcomeSuccess || len(provider.calls) != 0 {
+		t.Fatalf("run=%+v err=%v calls=%v", result, err, provider.calls)
+	}
+}
+
+func TestAutomaticGrantWithUnrelatedRuntimeVariable(t *testing.T) {
+	value, err := secret.NewValue([]byte("other"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider := &testSecrets{}
+	backend := extensionBackend{execute: func(_ context.Context, invocation JobInvocation, _ JobOutput) (JobResult, error) {
+		if string(invocation.Secrets["TOKEN"].Reveal()) != "credential-1" ||
+			string(invocation.Secrets["OTHER"].Reveal()) != "other" {
+			t.Error("automatic grant or unrelated runtime variable missing")
+		}
+		return JobResult{}, nil
+	}}
+	runner, err := New(Options{Backends: map[string]Backend{"fake": backend}, Secrets: provider,
+		Variables: staticRuntimeVariables{"OTHER": {Value: value}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	graph := newWorkflow(t, workflow.Job{ID: "job", Action: workflow.Command{Path: "test"}})
+	plan, err := runner.Plan(context.Background(), PlanRequest{Workflow: graph, Backend: "fake",
+		SecretGrants: []SecretGrant{{JobID: "*", Binding: "TOKEN", Ref: secret.Ref{Scope: "default", Name: "token"}}}})
+	if err != nil || plan.Plan == nil {
+		t.Fatalf("plan=%+v err=%v", plan, err)
+	}
+	result, err := runner.Run(context.Background(), plan.Plan, RunOptions{})
+	if err != nil || result.Outcome != OutcomeSuccess || len(provider.calls) != 1 {
+		t.Fatalf("run=%+v err=%v calls=%v", result, err, provider.calls)
+	}
+}
+
+func TestAutomaticGrantRequiresUnambiguousEnvironmentName(t *testing.T) {
+	runner, err := New(Options{Backends: map[string]Backend{"fake": &fakeBackend{}}, Secrets: &testSecrets{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	graph := newWorkflow(t, workflow.Job{ID: "job", Action: workflow.Command{Path: "test"}})
+	ref := secret.Ref{Scope: "default", Name: "token"}
+	for _, grants := range [][]SecretGrant{
+		{{JobID: "*", Binding: "not-an-env-name", Ref: ref}},
+		{{JobID: "*", Binding: "TOKEN", Ref: ref}, {JobID: "*", Binding: "token", Ref: ref}},
+	} {
+		result, err := runner.Plan(context.Background(), PlanRequest{Workflow: graph, Backend: "fake", SecretGrants: grants})
+		if err != nil || result.Plan != nil {
+			t.Fatalf("plan=%+v err=%v", result, err)
+		}
+		found := false
+		for _, diagnostic := range result.Diagnostics {
+			found = found || diagnostic.Code == "plan.secret.environment"
+		}
+		if !found {
+			t.Fatalf("missing environment diagnostic: %+v", result.Diagnostics)
+		}
+	}
+}
+
+func TestAutomaticGrantPreservesStepEnvironment(t *testing.T) {
+	value, err := secret.NewValue([]byte("secret"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	backend := stepsBackend{automatic: map[string]bool{"TOKEN": true}, Backend: extensionBackend{execute: func(_ context.Context, invocation JobInvocation, _ JobOutput) (JobResult, error) {
+		calls++
+		if calls == 1 {
+			if _, exists := invocation.Secrets["TOKEN"]; exists || invocation.Job.Action.Env["TOKEN"] != "step-value" {
+				t.Error("step variable did not override automatic grant")
+			}
+		} else if string(invocation.Secrets["TOKEN"].Reveal()) != "secret" {
+			t.Error("automatic grant was not restored for the next step")
+		}
+		return JobResult{}, nil
+	}}}
+	invocation := JobInvocation{
+		Job: workflow.Job{Action: workflow.Command{Path: "test"}, Steps: []workflow.Step{
+			{Command: workflow.Command{Path: "first", Env: map[string]string{"TOKEN": "step-value"}}},
+			{Command: workflow.Command{Path: "second"}},
+		}},
+		Secrets: map[string]secret.Value{"TOKEN": value},
+	}
+	if _, err := backend.Execute(context.Background(), invocation, JobOutput{Preview: io.Discard}); err != nil || calls != 2 {
+		t.Fatalf("execute: calls=%d err=%v", calls, err)
 	}
 }
 

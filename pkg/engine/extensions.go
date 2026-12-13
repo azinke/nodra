@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"sort"
 	"strconv"
 	"strings"
@@ -363,7 +364,10 @@ func (e *engine) checkJob(ctx context.Context, backend Backend, job workflow.Job
 	return diagnostics, nil
 }
 
-type stepsBackend struct{ Backend }
+type stepsBackend struct {
+	Backend
+	automatic map[string]bool
+}
 
 func (backend stepsBackend) NeedsWritableWorkspace(job workflow.Job) bool {
 	checker, ok := backend.Backend.(WritableWorkspaceBackend)
@@ -378,6 +382,14 @@ func (backend stepsBackend) Execute(ctx context.Context, invocation JobInvocatio
 		step := invocation
 		step.Job = workflow.CloneJob(invocation.Job)
 		step.Job.Action, step.Job.Steps = command, nil
+		for name := range backend.automatic {
+			if environmentHasName(command.Env, name) {
+				if len(step.Secrets) > 0 {
+					step.Secrets = maps.Clone(step.Secrets)
+				}
+				delete(step.Secrets, name)
+			}
+		}
 		stepOutput := output
 		var runtimePreview *runtimePreviewWriter
 		if command.PreviewAtRuntime {
