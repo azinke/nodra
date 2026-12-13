@@ -256,7 +256,7 @@ func TestGraphResolvesCurrentPlanWithoutRunningAndReplaysStoredRun(t *testing.T)
 	}
 	code, stdout, stderr = logInvocation(t, dir, "graph", result.Data.ID, "--file", "missing.json", "--env", "MODE=other")
 	if code != 0 || !strings.Contains(stdout, "Done") ||
-		!strings.Contains(stderr, "--env, --file do not affect a stored graph") {
+		!strings.Contains(stderr, "run / cli.graph.stored_flags: 1") {
 		t.Fatalf("stored graph flags: code=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}
 	code, stdout, stderr = logInvocation(t, dir, "graph", result.Data.ID, "--file", "missing.json", "--format", "json")

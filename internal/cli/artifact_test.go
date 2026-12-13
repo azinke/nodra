@@ -59,10 +59,9 @@ func TestArtifactLimitWarningAppearsUnderFailedJob(t *testing.T) {
 		}
 	}
 	code, stdout, stderr := logInvocation(t, dir, "run")
-	jobAt := strings.Index(stdout, "build  Failed")
-	warningAt := strings.Index(stdout, "! warning: publish artifacts: artifact limit exceeded")
-	if code != 1 || jobAt < 0 || warningAt <= jobAt ||
-		!strings.Contains(stdout, "exceeds the total limit of 20 bytes") ||
+	if code != 1 || !strings.Contains(stdout, "build  Failed") ||
+		!strings.Contains(stderr, "build / run.warning: 1") ||
+		strings.Contains(stdout, "exceeds the total limit of 20 bytes") ||
 		strings.Contains(stderr, "[run.warning] (build): publish artifacts: artifact limit exceeded") {
 		t.Fatalf("run: code=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}

@@ -214,7 +214,8 @@ func TestGitLabPagesRunWithoutSiteWarnsOnce(t *testing.T) {
 	code, stdout, stderr := logInvocation(t, dir, "run", "--frontend", "gitlab", "--file", ".gitlab-ci.yml",
 		"--no-git-context", "--env", "PATH="+os.Getenv("PATH"))
 	if code != 0 || !strings.Contains(stderr, "pages-script-executed") ||
-		strings.Count(stderr, "[plan.pages.disabled]") != 1 || !strings.Contains(stderr, "--pages") {
+		!strings.Contains(stderr, "pages / plan.pages.disabled: 1") ||
+		strings.Contains(stderr, "[plan.pages.disabled]") {
 		t.Fatalf("run without a site: code=%d stdout=%s stderr=%s", code, stdout, stderr)
 	}
 }
@@ -235,7 +236,8 @@ func TestGitLabPagesDeploymentWarningAppearsOnce(t *testing.T) {
 	code, stdout, stderr := logInvocation(t, dir, "run", "--frontend", "gitlab", "--file", ".gitlab-ci.yml",
 		"--no-git-context", "--pages", "--env", "PATH="+os.Getenv("PATH"))
 	if code != 1 || !strings.Contains(stdout, "deploy-pages") ||
-		strings.Count(stdout, "! warning: deploy Pages:") != 1 ||
+		!strings.Contains(stderr, "deploy-pages / run.warning: 1") ||
+		strings.Contains(stdout, "! warning: deploy Pages:") ||
 		strings.Contains(stderr, "[run.warning] (deploy-pages): deploy Pages:") {
 		t.Fatalf("run: code=%d stdout=%s stderr=%s", code, stdout, stderr)
 	}

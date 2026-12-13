@@ -46,7 +46,7 @@ func localMRRef(ctx context.Context, dir, name string) (localMRBranch, error) {
 		if err != nil {
 			continue
 		}
-		sha, err := localContextGit(ctx, dir, "rev-parse", "--verify", "--quiet", "--end-of-options", strings.TrimSpace(output)+"^{commit}")
+		sha, err := localGitCommit(ctx, dir, strings.TrimSpace(output))
 		if err != nil {
 			continue
 		}
@@ -84,7 +84,7 @@ func localMRContext(ctx context.Context, request gitContextRequest, targetRef st
 		return nil, invocation, fmt.Errorf("--mr target: %w", err)
 	}
 	if request.sha != "" {
-		output, err := localContextGit(ctx, request.dir, "rev-parse", "--verify", "--quiet", "--end-of-options", request.sha+"^{commit}")
+		output, err := localGitCommit(ctx, request.dir, request.sha)
 		if err != nil {
 			return nil, invocation, fmt.Errorf("--mr source commit: %w", err)
 		}

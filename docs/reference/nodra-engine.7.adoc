@@ -671,7 +671,8 @@ dependency on a storage implementation.
 The CLI uses private same-user runner-state transactions for local group leases,
 in independent `resource-group:` pools that do not charge configured runner
 budgets. Names are scoped to the canonical local Git common directory, including
-linked worktrees, or the canonical workspace outside Git. Shared coordination
+linked worktrees, or the canonical workspace outside Git. Git 2.25 and newer
+can be used for local Git project coordination. Shared coordination
 currently requires Linux and the same state root; other platforms retain
 in-process coordination with an explicit CLI warning. Changing that root bypasses
 coordination. A crash or failed release conservatively retains a group lease

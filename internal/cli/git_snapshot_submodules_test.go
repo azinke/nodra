@@ -176,3 +176,59 @@ esac
 		t.Fatalf("isolated fetch invocation: %v", err)
 	}
 }
+
+func TestHTTPSSubmoduleFetchUsesCompatibleGitOptions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires a POSIX Git command test double")
+	}
+	bin := t.TempDir()
+	const script = `#!/bin/sh
+set -eu
+case " $* " in
+  *" config "*)
+    printf 'submodule.test.path\ndeps/module\0submodule.test.url\nhttps://git.example/team/module.git\0'
+    ;;
+  *" init "*)
+    case "$NODRA_TEST_FORMAT" in
+      sha1)
+        test "$GIT_DEFAULT_HASH" = sha1
+        case " $* " in *" --object-format="*) exit 1 ;; esac
+        ;;
+      sha256)
+        case " $* " in *" --object-format=sha256 "*) ;; *) exit 1 ;; esac
+        ;;
+      *) exit 1 ;;
+    esac
+    ;;
+  *" fetch "*)
+    case " $* " in *" --no-write-fetch-head "*) exit 1 ;; esac
+    ;;
+  *) exit 1 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("GIT_DEFAULT_HASH", "sha256")
+	frozen := t.TempDir()
+	if err := os.WriteFile(filepath.Join(frozen, ".gitmodules"), []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	remote, err := newSubmoduleRemote([]string{"git.example"}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		format string
+		length int
+	}{{"sha1", 40}, {"sha256", 64}} {
+		t.Run(test.format, func(t *testing.T) {
+			t.Setenv("NODRA_TEST_FORMAT", test.format)
+			target := filepath.Join(t.TempDir(), "target")
+			if err := remote.fetch(t.Context(), frozen, "deps/module", strings.Repeat("1", test.length), target); err != nil {
+				t.Fatalf("fetch %s submodule: %v", test.format, err)
+			}
+		})
+	}
+}

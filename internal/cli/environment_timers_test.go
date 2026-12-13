@@ -89,7 +89,8 @@ func TestEnvironmentTimerWarnsWhenDeploymentOverridesNeedManualReplay(t *testing
 		t.Fatalf("expected one retained warning for the linked deployment: %+v", snapshot.Result)
 	}
 	code, _, warning := retryInvocation(t, dir, stateRoot, "graph", outcome.Data.ID)
-	if code != 0 || !strings.Contains(warning, snapshot.Result.Diagnostics[0].Message) || strings.Contains(warning, "fixture-value") {
+	if code != 0 || !strings.Contains(warning, "run / cli.environment.timer.manual: 1") ||
+		strings.Contains(warning, "fixture-value") {
 		t.Fatalf("stored graph diagnostic: exit=%d stderr=%q", code, warning)
 	}
 	scope := storeScope(settings.Settings{Workspace: dir})

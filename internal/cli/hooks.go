@@ -45,11 +45,14 @@ func (app *application) hooksCommand() *cobra.Command {
 			if ctx.Err() != nil || !errors.As(configErr, &missing) || missing.ExitCode() != 1 {
 				return app.failure(errors.Join(ctx.Err(), configErr), false)
 			}
-			directory, err := localContextGit(ctx, top, "rev-parse", "--path-format=absolute", "--git-path", "hooks")
+			directory, err := localContextGit(ctx, top, "rev-parse", "--git-path", "hooks")
 			if err != nil {
 				return app.failure(err, true)
 			}
-			directory = strings.TrimSuffix(directory, "\n")
+			directory, err = gitAbsolutePath(top, directory)
+			if err != nil {
+				return app.failure(err, true)
+			}
 			if err := os.MkdirAll(directory, 0755); err != nil {
 				return app.failure(err, false)
 			}

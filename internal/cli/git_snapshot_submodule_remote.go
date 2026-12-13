@@ -60,11 +60,13 @@ func (remote submoduleRemote) fetch(ctx context.Context, frozen, name, oid, targ
 	if err != nil || len(entries) != 0 {
 		return fmt.Errorf("destination for submodule %q is not empty", name)
 	}
-	format := "sha1"
+	args := []string{"init", "--quiet", "--template="}
+	env := []string{"GIT_DEFAULT_HASH=sha1"}
 	if len(oid) == 64 {
-		format = "sha256"
+		args = append(args, "--object-format=sha256")
+		env = nil
 	}
-	if _, err := snapshotGit(ctx, target, nil, "init", "--quiet", "--template=", "--object-format="+format); err != nil {
+	if _, err := snapshotGit(ctx, target, env, args...); err != nil {
 		return err
 	}
 	if err := fetchHTTPSSubmodule(ctx, target, address, oid); err != nil {
@@ -132,7 +134,7 @@ func fetchHTTPSSubmodule(ctx context.Context, target, address, oid string) (resu
 		"-c", "http.followRedirects=false", "-c", "http.sslVerify=true",
 		"-c", "http.lowSpeedLimit=1", "-c", "http.lowSpeedTime=30",
 		"-c", "protocol.allow=never", "-c", "protocol.https.allow=always",
-		"fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "--depth=1", "--", address, oid)
+		"fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--depth=1", "--", address, oid)
 	command.Env = []string{
 		"HOME=" + credentialDir, "USERPROFILE=" + credentialDir, "XDG_CONFIG_HOME=" + credentialDir,
 		"NETRC=" + filepath.Join(credentialDir, ".netrc"), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=" + os.DevNull,

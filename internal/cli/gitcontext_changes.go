@@ -50,7 +50,7 @@ func resolveLocalChanges(ctx context.Context, dir, ref, event string, supplied, 
 		if revision == "" || len(revision) > 1024 || strings.ContainsRune(revision, 0) {
 			return "", errors.New("invalid comparison ref")
 		}
-		value, err := localContextGit(ctx, dir, "rev-parse", "--verify", "--quiet", "--end-of-options", revision+"^{commit}")
+		value, err := localGitCommit(ctx, dir, revision)
 		return strings.TrimSpace(value), err
 	}
 	variable := func(name string) string {

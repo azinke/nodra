@@ -134,7 +134,10 @@ func newGitSnapshot(ctx context.Context, source, ref string, staged bool) (_ git
 	if staged {
 		ref = "HEAD"
 	}
-	commit, err := snapshotGit(ctx, source, nil, "rev-parse", "--verify", "--end-of-options", ref+"^{commit}")
+	if err := validateGitRevision(ref); err != nil {
+		return gitSnapshot{}, fmt.Errorf("resolve Git snapshot commit: %w", err)
+	}
+	commit, err := snapshotGit(ctx, source, nil, "rev-parse", "--verify", ref+"^{commit}")
 	if err != nil && (!staged || ctx.Err() != nil) {
 		return gitSnapshot{}, fmt.Errorf("resolve Git snapshot commit: %w", err)
 	}
@@ -158,7 +161,7 @@ func newGitSnapshot(ctx context.Context, source, ref string, staged bool) (_ git
 		if symbolic, err := snapshotGit(ctx, source, nil, "symbolic-ref", "--quiet", "HEAD"); err == nil && strings.HasPrefix(symbolic, "refs/heads/") {
 			branch = strings.TrimSuffix(symbolic, "\n")
 			if commit != "" {
-				current, err := snapshotGit(ctx, source, nil, "rev-parse", "--verify", "--end-of-options", branch+"^{commit}")
+				current, err := snapshotGit(ctx, source, nil, "rev-parse", "--verify", branch+"^{commit}")
 				if err != nil || strings.TrimSpace(current) != commit {
 					return gitSnapshot{}, errors.New("Git HEAD changed while freezing staged context; retry the run")
 				}
@@ -198,8 +201,10 @@ func newGitSnapshot(ctx context.Context, source, ref string, staged bool) (_ git
 			}
 			originalIndex, err = filepath.Abs(originalIndex)
 		} else {
-			originalIndex, err = snapshotGit(ctx, source, nil, "rev-parse", "--path-format=absolute", "--git-path", "index")
-			originalIndex = strings.TrimSuffix(originalIndex, "\n")
+			originalIndex, err = snapshotGit(ctx, source, nil, "rev-parse", "--git-path", "index")
+			if err == nil {
+				originalIndex, err = gitAbsolutePath(source, originalIndex)
+			}
 		}
 		if err != nil {
 			return gitSnapshot{}, err

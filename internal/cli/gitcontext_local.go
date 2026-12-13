@@ -48,6 +48,32 @@ func localContextGit(ctx context.Context, dir string, args ...string) (string, e
 	return output.buffer.String(), nil
 }
 
+func gitAbsolutePath(dir, output string) (string, error) {
+	path := strings.TrimSuffix(output, "\n")
+	if path == "" {
+		return "", errors.New("Git returned an empty path")
+	}
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(dir, path)
+	}
+	return filepath.Abs(path)
+}
+
+func validateGitRevision(revision string) error {
+	// Older Git versions lack rev-parse --end-of-options.
+	if revision == "" || strings.HasPrefix(revision, "-") || strings.ContainsRune(revision, 0) {
+		return errors.New("invalid Git revision")
+	}
+	return nil
+}
+
+func localGitCommit(ctx context.Context, dir, revision string) (string, error) {
+	if err := validateGitRevision(revision); err != nil {
+		return "", err
+	}
+	return localContextGit(ctx, dir, "rev-parse", "--verify", "--quiet", revision+"^{commit}")
+}
+
 func requireCleanWorkspace(ctx context.Context, dir string) error {
 	ctx, cancel := context.WithTimeout(ctx, gitContextTimeout)
 	defer cancel()
@@ -58,7 +84,7 @@ func requireCleanWorkspace(ctx context.Context, dir string) error {
 	if strings.TrimSpace(inside) != "true" {
 		return fmt.Errorf("--require-clean requires a Git working tree at %q", dir)
 	}
-	if _, err := localContextGit(ctx, dir, "rev-parse", "--verify", "--quiet", "--end-of-options", "HEAD^{commit}"); err != nil {
+	if _, err := localGitCommit(ctx, dir, "HEAD"); err != nil {
 		return fmt.Errorf("--require-clean requires a committed HEAD at %q: %w", dir, errors.Join(err, ctx.Err()))
 	}
 	status, err := localContextGit(ctx, dir, "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none")

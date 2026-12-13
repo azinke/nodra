@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -23,6 +25,84 @@ func localCoordinationDirectory(t *testing.T) string {
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(path) })
 	return path
+}
+
+func TestLocalGitCompatibilityWithoutNewRevParseOptions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires a POSIX Git command shim")
+	}
+	dir, git, write := mrRepository(t)
+	write(".gitlab-ci.yml", "job:\n  script: echo git-compatibility\n")
+	git("add", ".gitlab-ci.yml")
+	git("commit", "--quiet", "-m", "workflow")
+	commit := git("rev-parse", "HEAD")
+	linked := filepath.Join(t.TempDir(), "linked checkout")
+	git("worktree", "add", "--quiet", "-b", "linked", linked, "HEAD")
+
+	gitPath, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	const shim = `#!/bin/sh
+for arg do
+  case "$arg" in
+    --path-format=*|--end-of-options) exit 99 ;;
+  esac
+done
+exec "$NODRA_TEST_GIT" "$@"
+`
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(shim), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("NODRA_TEST_GIT", gitPath)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+
+	scope, supersession, err := localProjectCoordination(t.Context(), dir, engine.SupersessionContext{})
+	if err != nil || supersession.Commit != commit {
+		t.Fatalf("repository coordination: %q %#v %v", scope, supersession, err)
+	}
+	linkedScope, linkedContext, err := localProjectCoordination(t.Context(), linked, engine.SupersessionContext{})
+	if err != nil || linkedScope != scope || linkedContext.Commit != commit {
+		t.Fatalf("linked worktree coordination: %q %#v %v", linkedScope, linkedContext, err)
+	}
+	variables := gitContextVariables(t.Context(), gitContextRequest{dir: dir})
+	if variables["CI_COMMIT_SHA"] != commit {
+		t.Fatalf("Git context commit = %q, want %q", variables["CI_COMMIT_SHA"], commit)
+	}
+	for _, args := range [][]string{nil, {"--commit", "HEAD"}, {"--staged"}} {
+		code, _, output := runChildFixture(t, dir, args...)
+		if code != 0 || !strings.Contains(output, "git-compatibility") {
+			t.Fatalf("run %v: exit %d, %s", args, code, output)
+		}
+	}
+	code, output, stderr := configInvocation(t, linked, filepath.Join(t.TempDir(), "user.yaml"), nil, "hooks", "install", "pre-commit")
+	if code != 0 {
+		t.Fatalf("install hook: %d %s %s", code, output, stderr)
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".git", "hooks", "pre-commit")); err != nil {
+		t.Fatalf("hook not installed in common Git directory: %v", err)
+	}
+}
+
+func TestGitPathAndRevisionCompatibility(t *testing.T) {
+	dir := t.TempDir()
+	for _, path := range []string{"relative path ", filepath.Join(dir, "absolute path ")} {
+		got, err := gitAbsolutePath(dir, path+"\n")
+		want := path
+		if !filepath.IsAbs(want) {
+			want = filepath.Join(dir, want)
+		}
+		if err != nil || got != want {
+			t.Errorf("Git path %q = %q, %v; want %q", path, got, err, want)
+		}
+	}
+	for _, revision := range []string{"", "--all", "-h", "HEAD\x00"} {
+		if err := validateGitRevision(revision); err == nil {
+			t.Errorf("accepted unsafe revision %q", revision)
+		}
+	}
 }
 
 func TestLocalRunCoordinationDerivesGitIdentityAndVerifiesOverrides(t *testing.T) {

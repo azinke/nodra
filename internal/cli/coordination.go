@@ -46,9 +46,12 @@ func localProjectCoordination(ctx context.Context, workspace string, overrides e
 	if err != nil {
 		return "", overrides, fmt.Errorf("resolve local coordination project: %w", err)
 	}
-	common, gitErr := localContextGit(ctx, root, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	common, gitErr := localContextGit(ctx, root, "rev-parse", "--git-common-dir")
 	if gitErr == nil {
-		root, err = filepath.EvalSymlinks(strings.TrimSpace(common))
+		common, err = gitAbsolutePath(root, common)
+		if err == nil {
+			root, err = filepath.EvalSymlinks(common)
+		}
 		if err != nil {
 			return "", overrides, fmt.Errorf("resolve local Git project: %w", err)
 		}
@@ -59,7 +62,7 @@ func localProjectCoordination(ctx context.Context, workspace string, overrides e
 		if revision == "" {
 			revision = "HEAD"
 		}
-		commit, err := localContextGit(ctx, workspace, "rev-parse", "--verify", "--quiet", "--end-of-options", revision+"^{commit}")
+		commit, err := localGitCommit(ctx, workspace, revision)
 		if err != nil {
 			// A repository with an unborn HEAD still has a stable scope
 			// for resource groups, but cannot advertise a newer commit.
@@ -81,8 +84,8 @@ func localProjectCoordination(ctx context.Context, workspace string, overrides e
 					overrides.Ref = strings.TrimSpace(ref)
 				}
 			}
-		} else {
-			ref, err := localContextGit(ctx, workspace, "rev-parse", "--symbolic-full-name", "--verify", "--end-of-options", overrides.Ref)
+		} else if validateGitRevision(overrides.Ref) == nil {
+			ref, err := localContextGit(ctx, workspace, "rev-parse", "--symbolic-full-name", "--verify", overrides.Ref)
 			if err == nil && strings.HasPrefix(strings.TrimSpace(ref), "refs/") {
 				overrides.Ref = strings.TrimSpace(ref)
 			}

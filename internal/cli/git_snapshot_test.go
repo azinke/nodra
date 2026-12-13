@@ -45,9 +45,14 @@ func TestStagedSnapshotPreservesSourceGitState(t *testing.T) {
 			var sharedMtime time.Time
 			if strings.HasSuffix(kind, "split") {
 				git("update-index", "--split-index")
-				sharedIndex = git("rev-parse", "--path-format=absolute", "--shared-index-path")
+				sharedIndex = git("rev-parse", "--shared-index-path")
 				if sharedIndex == "" {
 					t.Fatal("Git did not create a split index base")
+				}
+				var err error
+				sharedIndex, err = gitAbsolutePath(dir, sharedIndex)
+				if err != nil {
+					t.Fatal(err)
 				}
 			}
 			if strings.HasPrefix(kind, "inherited ") {

@@ -112,8 +112,8 @@ func gitContextVariables(ctx context.Context, request gitContextRequest) map[str
 		return stdout.String(), true
 	}
 	peel := func(object string) (string, bool) {
-		output, ok := git("rev-parse", "--verify", "--quiet", "--end-of-options", object+"^{commit}")
-		return strings.TrimSpace(output), ok
+		output, err := localGitCommit(ctx, request.dir, object)
+		return strings.TrimSpace(output), err == nil
 	}
 	// exactRef resolves only an existing ref, so revision expressions such as
 	// "main~1" never masquerade as branch or tag names.
