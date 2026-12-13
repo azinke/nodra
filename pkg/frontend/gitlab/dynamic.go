@@ -29,6 +29,7 @@ type deferredChild struct {
 	remoteWorkspace bool
 	resolver        SourceResolver
 	offline         bool
+	maxInputs       int
 	jobInputs       map[string]map[string]any
 	localPublish    string
 }
@@ -72,7 +73,7 @@ func (loader *childLoader) register(compiler *pipelineCompiler, trigger string, 
 		invocation: invocation, frames: append([]*pipelineFrame(nil), compiler.frames...),
 		contexts: contexts, projects: compiler.projects, history: compiler.history, remoteWorkspace: compiler.remoteWorkspace,
 		resolver: compiler.loader.resolver, offline: compiler.loader.offline, jobInputs: compiler.jobInputs,
-		localPublish: compiler.localPublish,
+		maxInputs: compiler.loader.inputLimit(), localPublish: compiler.localPublish,
 	}
 	return workflow.ChildSource{Identity: identity, Artifacts: files}
 }
@@ -115,7 +116,8 @@ func (loader *childLoader) LoadChild(ctx context.Context, source workflow.ChildS
 		ctx: ctx, root: entry.root, rootFS: root, variables: loadVariables, invocation: entry.invocation,
 		filesRead: loader.filesRead, bytesRead: loader.bytesRead, stack: make(map[string]bool),
 		sources: make(map[string]engine.Source), origins: make(map[string]sourceMark),
-		contexts: entry.contexts, resolver: entry.resolver, offline: entry.offline, globChecks: pathglob.Budget{},
+		contexts: entry.contexts, resolver: entry.resolver, offline: entry.offline,
+		maxInputs: entry.maxInputs, globChecks: pathglob.Budget{},
 	}
 	defer func() {
 		loader.filesRead, loader.bytesRead = sources.filesRead, sources.bytesRead

@@ -276,7 +276,7 @@ func TestSetEverySettingAndPathResolution(t *testing.T) {
 		"concurrency": "0", "offline": "false", "format": "json", "quiet": "false",
 		"no_color": "false", "non_interactive": "false", "storage_root": "state", "grace_period": "500ms",
 		"artifact_max_files": "20000", "artifact_max_file_size": "512MiB", "artifact_max_total_size": "4294967296",
-		"pages_max_site_size": "512MiB",
+		"pages_max_site_size": "512MiB", "gitlab_max_inputs": "513",
 	}
 	for key, value := range values {
 		t.Run(key, func(t *testing.T) {
@@ -315,7 +315,7 @@ func TestSetRejectsInvalidWithoutChangingConfiguration(t *testing.T) {
 		"version": "1", "unknown": "value", "file": "", "storage_root": "",
 		"concurrency": "-1", "grace_period": "0s", "format": "yaml", "quiet": "invalid",
 		"artifact_max_files": "50001", "artifact_max_file_size": "2GiB", "artifact_max_total_size": "1GB",
-		"pages_max_site_size": "5GiB",
+		"pages_max_site_size": "5GiB", "gitlab_max_inputs": "0",
 	} {
 		if err := Set(opts.UserConfig, key, value, opts.Dir); !IsInvalid(err) {
 			t.Errorf("%s should be invalid: %v", key, err)

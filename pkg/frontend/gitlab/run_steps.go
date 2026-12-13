@@ -113,7 +113,11 @@ func (expansion *runStepExpansion) expand(value any, env map[string]string, pare
 				return nil, false, fmt.Errorf("run:%s must be a non-empty reference of at most 4096 bytes", referenceKey)
 			}
 			rawInputs, hasInputs := mapping["inputs"]
-			inputs, err := runStepInputs(rawInputs, stepEnv, hasInputs)
+			inputLimit := defaultMaxInputs
+			if resolver != nil && resolver.loader != nil {
+				inputLimit = resolver.loader.inputLimit()
+			}
+			inputs, err := runStepInputs(rawInputs, stepEnv, hasInputs, inputLimit)
 			if err != nil {
 				return nil, false, err
 			}
@@ -376,7 +380,7 @@ func runStepSourceRequest(reference, file string, env map[string]string, reposit
 	return SourceRequest{Host: host, Project: project, Ref: ref, File: file}, nil
 }
 
-func runStepInputs(value any, env map[string]string, present bool) (map[string]any, error) {
+func runStepInputs(value any, env map[string]string, present bool, maxInputs int) (map[string]any, error) {
 	if !present {
 		return nil, nil
 	}

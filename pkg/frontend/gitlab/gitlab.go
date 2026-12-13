@@ -25,7 +25,10 @@ const (
 
 type Frontend struct {
 	// Shell overrides the default host and image shell selection.
-	Shell           string
+	Shell string
+	// MaxInputs sets the maximum number of entries in GitLab input mappings.
+	// Values below 1 use the default limit.
+	MaxInputs       int
 	Resolver        SourceResolver
 	Projects        map[string]ProjectWorkspace
 	CheckoutProject ProjectCheckout
@@ -121,7 +124,7 @@ func (frontend Frontend) load(ctx context.Context, request engine.LoadRequest, c
 		ctx: ctx, root: root, rootFS: rootFS, variables: includeVariables, invocation: request.Context,
 		stack: make(map[string]bool), sources: make(map[string]engine.Source), origins: make(map[string]sourceMark),
 		globChecks: pathglob.Budget{}, resolver: resolver, offline: request.Offline,
-		contexts: make(map[string]sourceContext),
+		contexts: make(map[string]sourceContext), maxInputs: frontend.inputLimit(),
 	}
 	resolved, data, err := loader.readLocalSource(path)
 	var config map[string]any
@@ -195,6 +198,13 @@ func (frontend Frontend) load(ctx context.Context, request engine.LoadRequest, c
 	compiler.deferred.filesRead, compiler.deferred.bytesRead = loader.filesRead, loader.bytesRead
 	compiler.deferred.children = compiler.children
 	return engine.LoadResult{Workflow: graph, Diagnostics: diagnostics, Sources: loader.sourceManifest(), ChildLoader: compiler.deferred, Explanations: compiler.explanations}, nil
+}
+
+func (frontend Frontend) inputLimit() int {
+	if frontend.MaxInputs < 1 {
+		return defaultMaxInputs
+	}
+	return frontend.MaxInputs
 }
 
 func (loader *sourceLoader) sourceManifest() []engine.Source {

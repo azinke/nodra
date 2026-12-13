@@ -26,11 +26,11 @@ func validateProvidedInputs(value any) (map[string]any, error) {
 	return inputs, nil
 }
 
-func resolveJobInputs(job map[string]any, overrides map[string]any) (map[string]any, error) {
+func resolveJobInputs(job map[string]any, overrides map[string]any, maxInputs int) (map[string]any, error) {
 	if raw, exists := job["inputs"]; exists && configMap(raw) == nil {
 		return nil, atKeyword("inputs", errors.New("job inputs must be a mapping"))
 	}
-	definitions, err := parseInputDefinitions(job["inputs"])
+	definitions, err := parseInputDefinitions(job["inputs"], maxInputs)
 	if err != nil {
 		return nil, atKeyword("inputs", err)
 	}

@@ -482,7 +482,7 @@ func lower(
 			return nil, []workflow.Diagnostic{metadata.jobDiagnostic("gitlab.inherit.invalid", name, "inherit", err)}
 		}
 		metadata.jobMarks[name] = applyDefaultsWithSourceMarks(resolvedJob, defaults, resolvedJob["inherit"], metadata.jobMarks[name], defaultMarks)
-		resolvedJob, err = resolveJobInputs(resolvedJob, metadata.jobInputs[name])
+		resolvedJob, err = resolveJobInputs(resolvedJob, metadata.jobInputs[name], metadata.stepLoader.inputLimit())
 		if err != nil {
 			return nil, []workflow.Diagnostic{metadata.jobDiagnostic("gitlab.inputs.invalid", name, "", err)}
 		}

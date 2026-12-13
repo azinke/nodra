@@ -150,6 +150,14 @@
         "https://gitlab.example.com"
       ]
     },
+    "gitlab_max_inputs": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Maximum entries in GitLab input mappings; defaults to 512.",
+      "examples": [
+        512
+      ]
+    },
     "artifact_max_files": {
       "type": "integer",
       "minimum": 1,

@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	maxInputs           = 20
+	defaultMaxInputs    = 512
 	maxInputValueBytes  = 1_000_000
 	maxInputExpression  = 1024
 	maxInterpolatedSize = 8 << 20
@@ -45,7 +45,7 @@ type inputRule struct {
 
 var conditionalInputPattern = regexp.MustCompile(`\$\[\[\s*inputs\.([A-Za-z0-9_-]+)\s*\]\]`)
 
-func parseInputDefinitions(value any) (map[string]inputDefinition, error) {
+func parseInputDefinitions(value any, maxInputs int) (map[string]inputDefinition, error) {
 	raw := configMap(value)
 	if value != nil && raw == nil {
 		return nil, errors.New("spec:inputs must be a mapping")

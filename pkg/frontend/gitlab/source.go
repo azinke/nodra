@@ -54,6 +54,14 @@ type sourceLoader struct {
 	remote          bool
 	contexts        map[string]sourceContext
 	offline         bool
+	maxInputs       int
+}
+
+func (loader *sourceLoader) inputLimit() int {
+	if loader == nil || loader.maxInputs < 1 {
+		return defaultMaxInputs
+	}
+	return loader.maxInputs
 }
 
 type sourceMark struct {

@@ -54,6 +54,7 @@ type Settings struct {
 	ArtifactMaxFiles     int   `json:"artifact_max_files"`
 	ArtifactMaxFileSize  int64 `json:"artifact_max_file_size"`
 	ArtifactMaxTotalSize int64 `json:"artifact_max_total_size"`
+	GitLabMaxInputs      int   `json:"gitlab_max_inputs"`
 	// GitLabURL is the home GitLab instance; its host is a trusted source.
 	GitLabURL string `json:"gitlab_url"`
 	// SourceHosts trusts additional GitLab configuration source hosts.
@@ -174,6 +175,8 @@ func (e Effective) UserSettingResult(key string) (bool, any, bool) {
 		value = s.ArtifactMaxFileSize
 	case "artifact_max_total_size":
 		value = s.ArtifactMaxTotalSize
+	case "gitlab_max_inputs":
+		value = s.GitLabMaxInputs
 	case "gitlab_url":
 		value = s.GitLabURL
 	case "source_hosts":
@@ -259,6 +262,7 @@ var fields = []struct{ key, env string }{
 	{"artifact_max_files", "NOD_ARTIFACT_MAX_FILES"},
 	{"artifact_max_file_size", "NOD_ARTIFACT_MAX_FILE_SIZE"},
 	{"artifact_max_total_size", "NOD_ARTIFACT_MAX_TOTAL_SIZE"},
+	{"gitlab_max_inputs", "NOD_GITLAB_MAX_INPUTS"},
 	{"gitlab_url", "NOD_GITLAB_URL"},
 	{"source_hosts", "NOD_SOURCE_HOSTS"},
 	{"artifact_source", "NOD_ARTIFACT_SOURCE"},
@@ -461,7 +465,7 @@ func load(opts Options, candidate *candidateUserConfig) (Effective, error) {
 			Format: "text", StorageRoot: storage, GracePeriod: 2 * time.Second,
 			Isolation: "isolated", WorkspaceSeed: "copy",
 			ArtifactMaxFiles: limits.Files, ArtifactMaxFileSize: limits.FileBytes, ArtifactMaxTotalSize: limits.TotalBytes,
-			PagesMaxSiteSize: pages.MaxSiteBytes, GitLabURL: "https://gitlab.com",
+			GitLabMaxInputs: 512, PagesMaxSiteSize: pages.MaxSiteBytes, GitLabURL: "https://gitlab.com",
 			Environment: make(map[string]string), SecretProvider: "keyring",
 			SecretEnv: make(map[string]string), SecretGrants: make(map[string]string),
 		},
@@ -908,6 +912,12 @@ func assign(s *Settings, key, value, dir string) error {
 			return invalidf("artifact_max_files must be an integer between 1 and %d", artifact.MaxFiles)
 		}
 		s.ArtifactMaxFiles = n
+	case "gitlab_max_inputs":
+		n, err := strconv.Atoi(value)
+		if err != nil || n < 1 {
+			return invalidf("gitlab_max_inputs must be a positive integer")
+		}
+		s.GitLabMaxInputs = n
 	case "artifact_max_file_size", "artifact_max_total_size":
 		ceiling := int64(artifact.MaxFileBytes)
 		if key == "artifact_max_total_size" {

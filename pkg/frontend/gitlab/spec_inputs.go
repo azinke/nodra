@@ -29,7 +29,7 @@ func (loader *sourceLoader) inputDefinitions(source string, spec *sourceSpec, co
 	if len(raw) == 0 {
 		return nil, nil
 	}
-	definitions, err := parseInputDefinitions(raw)
+	definitions, err := parseInputDefinitions(raw, loader.inputLimit())
 	if err != nil {
 		return nil, invalidConfig(withSource(err, source, nil))
 	}

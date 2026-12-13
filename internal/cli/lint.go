@@ -131,7 +131,7 @@ func (app *application) lintCommand() *cobra.Command {
 				predefined[key] = value
 			}
 		}
-		comparison, err := resolver.CompareLint(cmd.Context(), project, gitlabfrontend.Frontend{GitHistory: localGitFileCommits}, engine.LoadRequest{
+		comparison, err := resolver.CompareLint(cmd.Context(), project, gitlabfrontend.Frontend{MaxInputs: s.GitLabMaxInputs, GitHistory: localGitFileCommits}, engine.LoadRequest{
 			File: s.File, Workspace: s.Workspace, Variables: variables, Predefined: predefined,
 			Inputs: inputs, InputYAML: inputSource, JobInputs: jobInputs, Context: invocation,
 		})

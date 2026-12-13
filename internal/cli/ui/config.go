@@ -42,6 +42,7 @@ func (text *textFields) config(content ConfigShow) {
 		{"artifact_max_files", s.ArtifactMaxFiles},
 		{"artifact_max_file_size", s.ArtifactMaxFileSize},
 		{"artifact_max_total_size", s.ArtifactMaxTotalSize},
+		{"gitlab_max_inputs", s.GitLabMaxInputs},
 		{"pages_max_site_size", s.PagesMaxSiteSize},
 		{"grace_period", s.GracePeriod},
 		{"secret_provider", s.SecretProvider},

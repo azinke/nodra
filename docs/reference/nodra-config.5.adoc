@@ -63,6 +63,7 @@ workspace_seed: copy
 keep_failed_workspaces: false
 no_git_context: false
 pages: false
+gitlab_max_inputs: 512
 artifact_max_files: 10000
 artifact_max_file_size: 1GiB
 artifact_max_total_size: 1GiB
@@ -98,7 +99,7 @@ Environment variables are `NOD++_++WORKSPACE`, `NOD++_++FRONTEND`, `NOD++_++FILE
 `NOD++_++NO++_++COLOR`, `NOD++_++NON++_++INTERACTIVE`, `NOD++_++STORAGE++_++ROOT`, `NOD++_++GRACE++_++PERIOD`,
 `NOD++_++ISOLATION`, `NOD++_++WORKSPACE++_++SEED`, `NOD++_++KEEP++_++FAILED++_++WORKSPACES`,
 `NOD++_++NO++_++GIT++_++CONTEXT`, `NOD++_++PAGES`, `NOD++_++SCRATCH++_++ROOT`, `NOD++_++SECRET++_++PROVIDER`,
-`NOD++_++GITLAB++_++URL`, `NOD++_++SOURCE++_++HOSTS`,
+`NOD++_++GITLAB++_++URL`, `NOD++_++GITLAB++_++MAX++_++INPUTS`, `NOD++_++SOURCE++_++HOSTS`,
 `NOD++_++ARTIFACT++_++MAX++_++FILES`, `NOD++_++ARTIFACT++_++MAX++_++FILE++_++SIZE`, and
 `NOD++_++ARTIFACT++_++MAX++_++TOTAL++_++SIZE`, and `NOD++_++PAGES++_++MAX++_++SITE++_++SIZE`.
 
@@ -110,6 +111,12 @@ or use a `B`, `KiB`, `MiB`, `GiB`, or `TiB` suffix, for example
 hard ceilings of 50000 files, 1 GiB per file, and 4 GiB in total. Limits apply
 when artifacts are published; stored artifacts stay readable after a limit is
 lowered. Project configuration may set them.
+
+`gitlab++_++max++_++inputs` limits the number of entries in a GitLab `spec:inputs`,
+job `inputs`, or `run:inputs` mapping (default: 512). It must be a positive
+integer and can be set in user or project configuration. For example,
+`nod config set gitlab++_++max++_++inputs 1024`. `NOD++_++GITLAB++_++MAX++_++INPUTS`
+overrides the configured value.
 
 ==== GitLab instance and source trust
 

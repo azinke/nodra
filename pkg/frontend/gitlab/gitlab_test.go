@@ -88,6 +88,34 @@ func TestLoadRejectsInvalidConfiguredShell(t *testing.T) {
 	}
 }
 
+func TestLoadConfiguresMaximumInputCount(t *testing.T) {
+	root := t.TempDir()
+	var config strings.Builder
+	config.WriteString("spec:\n  inputs:\n")
+	for i := 0; i <= 512; i++ {
+		fmt.Fprintf(&config, "    input_%03d: {default: value}\n", i)
+	}
+	config.WriteString("---\njob:\n  script: echo $[[ inputs.input_000 ]]\n")
+	write(t, root, ".gitlab-ci.yml", config.String())
+
+	request := engine.LoadRequest{File: ".gitlab-ci.yml", Workspace: root, Offline: true}
+	defaultResult, err := (frontend.Frontend{}).Load(context.Background(), request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(defaultResult.Diagnostics) != 1 || !strings.Contains(defaultResult.Diagnostics[0].Message, "maximum of 512") {
+		t.Fatalf("default input limit diagnostics = %#v", defaultResult.Diagnostics)
+	}
+
+	configuredResult, err := (frontend.Frontend{MaxInputs: 513}).Load(context.Background(), request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(configuredResult.Diagnostics) != 0 {
+		t.Fatalf("configured input limit diagnostics = %#v", configuredResult.Diagnostics)
+	}
+}
+
 func TestLoadUsesSuppliedPipelineVariablesAndExpandsYamlVariables(t *testing.T) {
 	root := t.TempDir()
 	write(t, root, ".gitlab-ci.yml", `variables:

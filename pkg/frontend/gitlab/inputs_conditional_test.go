@@ -16,7 +16,7 @@ func inputDefinitionsForTest(t *testing.T, text string) map[string]inputDefiniti
 	if err := yaml.Unmarshal([]byte(text), &raw); err != nil {
 		t.Fatal(err)
 	}
-	definitions, err := parseInputDefinitions(raw)
+	definitions, err := parseInputDefinitions(raw, defaultMaxInputs)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -263,7 +263,7 @@ func TestConditionalInputDefinitionFailures(t *testing.T) {
 		if err := yaml.Unmarshal([]byte(text), &raw); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := parseInputDefinitions(raw); err == nil {
+		if _, err := parseInputDefinitions(raw, defaultMaxInputs); err == nil {
 			t.Fatalf("accepted invalid definition %s", text)
 		}
 	}
