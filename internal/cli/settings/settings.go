@@ -56,6 +56,7 @@ type Settings struct {
 	ArtifactMaxFileSize      int64 `json:"artifact_max_file_size"`
 	ArtifactMaxTotalSize     int64 `json:"artifact_max_total_size"`
 	GitLabMaxInputs          int   `json:"-"`
+	GitLabMaxExtendsDepth    int   `json:"-"`
 	GitLabMaxSourceFiles     int   `json:"-"`
 	GitLabAllowDuplicateKeys bool  `json:"-"`
 	// GitLabURL is the home GitLab instance; its host is a trusted source.
@@ -85,6 +86,7 @@ func (s Settings) MarshalJSON() ([]byte, error) {
 	type gitLabSettings struct {
 		AllowDuplicateKeys bool     `json:"allow_duplicate_keys"`
 		MaxInputs          int      `json:"max_inputs"`
+		MaxExtendsDepth    int      `json:"max_extends_depth"`
 		MaxSourceFiles     int      `json:"max_source_files"`
 		NoGitContext       bool     `json:"no_git_context"`
 		SourceHosts        []string `json:"source_hosts,omitempty"`
@@ -95,7 +97,7 @@ func (s Settings) MarshalJSON() ([]byte, error) {
 		GracePeriod string         `json:"grace_period"`
 		GitLab      gitLabSettings `json:"gitlab"`
 	}{plain: plain(s), GracePeriod: s.GracePeriod.String(), GitLab: gitLabSettings{
-		AllowDuplicateKeys: s.GitLabAllowDuplicateKeys, MaxInputs: s.GitLabMaxInputs, MaxSourceFiles: s.GitLabMaxSourceFiles,
+		AllowDuplicateKeys: s.GitLabAllowDuplicateKeys, MaxInputs: s.GitLabMaxInputs, MaxExtendsDepth: s.GitLabMaxExtendsDepth, MaxSourceFiles: s.GitLabMaxSourceFiles,
 		NoGitContext: s.NoGitContext, SourceHosts: s.SourceHosts, URL: s.GitLabURL,
 	}})
 }
@@ -192,6 +194,8 @@ func (e Effective) UserSettingResult(key string) (bool, any, bool) {
 		value = s.ArtifactMaxTotalSize
 	case "gitlab.max_inputs":
 		value = s.GitLabMaxInputs
+	case "gitlab.max_extends_depth":
+		value = s.GitLabMaxExtendsDepth
 	case "gitlab.max_source_files":
 		value = s.GitLabMaxSourceFiles
 	case "gitlab.allow_duplicate_keys":
@@ -282,6 +286,7 @@ var fields = []struct{ key, env string }{
 	{"artifact_max_file_size", "NOD_ARTIFACT_MAX_FILE_SIZE"},
 	{"artifact_max_total_size", "NOD_ARTIFACT_MAX_TOTAL_SIZE"},
 	{"gitlab.max_inputs", "NOD_GITLAB_MAX_INPUTS"},
+	{"gitlab.max_extends_depth", "NOD_GITLAB_MAX_EXTENDS_DEPTH"},
 	{"gitlab.max_source_files", "NOD_GITLAB_MAX_SOURCE_FILES"},
 	{"gitlab.allow_duplicate_keys", "NOD_GITLAB_ALLOW_DUPLICATE_KEYS"},
 	{"gitlab.url", "NOD_GITLAB_URL"},
@@ -486,7 +491,7 @@ func load(opts Options, candidate *candidateUserConfig) (Effective, error) {
 			Format: "text", StorageRoot: storage, GracePeriod: 2 * time.Second,
 			Isolation: "isolated", WorkspaceSeed: "copy",
 			ArtifactMaxFiles: limits.Files, ArtifactMaxFileSize: limits.FileBytes, ArtifactMaxTotalSize: limits.TotalBytes,
-			GitLabMaxInputs: 512, GitLabMaxSourceFiles: gitlabfrontend.DefaultMaxSourceFiles,
+			GitLabMaxInputs: 512, GitLabMaxExtendsDepth: gitlabfrontend.DefaultMaxExtendsDepth, GitLabMaxSourceFiles: gitlabfrontend.DefaultMaxSourceFiles,
 			PagesMaxSiteSize: pages.MaxSiteBytes, GitLabURL: "https://gitlab.com",
 			Environment: make(map[string]string), SecretProvider: "keyring",
 			SecretEnv: make(map[string]string), SecretGrants: make(map[string]string),
@@ -946,6 +951,12 @@ func assign(s *Settings, key, value, dir string) error {
 			return invalidf("gitlab.max_source_files must be a positive integer")
 		}
 		s.GitLabMaxSourceFiles = n
+	case "gitlab.max_extends_depth":
+		n, err := strconv.Atoi(value)
+		if err != nil || n < 1 {
+			return invalidf("gitlab.max_extends_depth must be a positive integer")
+		}
+		s.GitLabMaxExtendsDepth = n
 	case "artifact_max_file_size", "artifact_max_total_size":
 		ceiling := int64(artifact.MaxFileBytes)
 		if key == "artifact_max_total_size" {

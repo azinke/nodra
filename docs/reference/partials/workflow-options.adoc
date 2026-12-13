@@ -62,6 +62,10 @@ Override `gitlab.max++_++source++_++files` for this invocation. The positive
 integer limits source-file loads across the GitLab pipeline and its children
 (default: 512); the separate 8 MiB source-byte budget still applies.
 
+`--gitlab-max-extends-depth` _COUNT_::
+Override `gitlab.max++_++extends++_++depth` for this invocation. The positive
+integer limits `extends` inheritance links per job (default: 32).
+
 `--source-host` _HOST_::
 Trust an additional HTTPS host for GitLab configuration sources, such as a
 component on another instance. May be repeated and replaces the saved

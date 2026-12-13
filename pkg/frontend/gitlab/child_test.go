@@ -31,6 +31,24 @@ func TestStaticChildSharesConfiguredSourceLimit(t *testing.T) {
 	}
 }
 
+func TestStaticChildInheritsExtendsLimit(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, ".gitlab-ci.yml", "parent:\n  trigger:\n    include: child.yml\n")
+	write(t, root, "child.yml", extendsChain(2))
+	for _, limit := range []int{1, 2} {
+		result, err := (frontend.Frontend{MaxExtendsDepth: limit}).Load(context.Background(), engine.LoadRequest{File: ".gitlab-ci.yml", Workspace: root})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if limit == 1 && (len(result.Diagnostics) == 0 || !strings.Contains(result.Diagnostics[0].Message, "exceeds extends depth 1")) {
+			t.Fatalf("limit %d diagnostics=%#v", limit, result.Diagnostics)
+		}
+		if limit == 2 && len(result.Diagnostics) != 0 {
+			t.Fatalf("limit %d diagnostics=%#v", limit, result.Diagnostics)
+		}
+	}
+}
+
 func TestLocalChildPipelineCompilesInputsAndForwarding(t *testing.T) {
 	root := t.TempDir()
 	write(t, root, ".gitlab-ci.yml", `variables:

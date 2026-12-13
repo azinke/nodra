@@ -152,6 +152,12 @@
           "description": "Maximum entries in GitLab input mappings; defaults to 512.",
           "examples": [512]
         },
+        "max_extends_depth": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Maximum GitLab extends inheritance links per job; defaults to 32.",
+          "examples": [32]
+        },
         "max_source_files": {
           "type": "integer",
           "minimum": 1,

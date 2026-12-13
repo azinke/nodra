@@ -832,6 +832,41 @@ func TestGitLabMaxSourceFilesSetting(t *testing.T) {
 	}
 }
 
+func TestGitLabMaxExtendsDepthSetting(t *testing.T) {
+	opts := testOptions(t)
+	effective, err := Load(opts)
+	if err != nil || effective.Settings.GitLabMaxExtendsDepth != 32 {
+		t.Fatalf("default: %+v, %v", effective.Settings, err)
+	}
+	writeConfig(t, opts.UserConfig, "version: 1\ngitlab:\n  max_extends_depth: 20\n")
+	writeConfig(t, filepath.Join(opts.Dir, ".nod.yaml"), "version: 1\ngitlab:\n  max_extends_depth: 30\n")
+	for _, test := range []struct {
+		name           string
+		env, overrides map[string]string
+		want           int
+		source         string
+	}{
+		{"project", nil, nil, 30, "project"},
+		{"environment", map[string]string{"NOD_GITLAB_MAX_EXTENDS_DEPTH": "40"}, nil, 40, "env"},
+		{"flag", map[string]string{"NOD_GITLAB_MAX_EXTENDS_DEPTH": "40"}, map[string]string{"gitlab.max_extends_depth": "50"}, 50, "flag"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			opts.LookupEnv, opts.Overrides = environment(test.env), test.overrides
+			got, err := Load(opts)
+			if err != nil || got.Settings.GitLabMaxExtendsDepth != test.want || got.Sources["gitlab.max_extends_depth"] != test.source {
+				t.Fatalf("settings=%+v sources=%v err=%v", got.Settings, got.Sources, err)
+			}
+		})
+	}
+	opts.LookupEnv, opts.Overrides = environment(nil), nil
+	for _, value := range []string{"0", "-1", `"512"`} {
+		writeConfig(t, filepath.Join(opts.Dir, ".nod.yaml"), "version: 1\ngitlab:\n  max_extends_depth: "+value+"\n")
+		if _, err := Load(opts); !IsInvalid(err) {
+			t.Errorf("accepted %s: %v", value, err)
+		}
+	}
+}
+
 func TestArtifactLimitSettings(t *testing.T) {
 	opts := testOptions(t)
 	effective, err := Load(opts)

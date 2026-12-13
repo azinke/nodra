@@ -312,6 +312,7 @@ func TestGitLabNamespaceSettings(t *testing.T) {
 	for key, value := range map[string]string{
 		"gitlab.url":                  "https://gitlab.example",
 		"gitlab.max_inputs":           "600",
+		"gitlab.max_extends_depth":    "42",
 		"gitlab.max_source_files":     "800",
 		"gitlab.no_git_context":       "true",
 		"gitlab.allow_duplicate_keys": "true",
@@ -327,7 +328,7 @@ func TestGitLabNamespaceSettings(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got.Settings.GitLabURL != "https://gitlab.example" || got.Settings.GitLabMaxInputs != 700 ||
-		got.Settings.GitLabMaxSourceFiles != 800 || got.Settings.GitLabAllowDuplicateKeys || !got.Settings.NoGitContext ||
+		got.Settings.GitLabMaxSourceFiles != 800 || got.Settings.GitLabMaxExtendsDepth != 42 || got.Settings.GitLabAllowDuplicateKeys || !got.Settings.NoGitContext ||
 		!reflect.DeepEqual(got.Settings.SourceHosts, []string{"other.example"}) ||
 		got.Sources["gitlab.allow_duplicate_keys"] != "project" {
 		t.Fatalf("merged settings: %+v, sources: %v", got.Settings, got.Sources)
@@ -341,7 +342,7 @@ func TestGitLabNamespaceSettings(t *testing.T) {
 		t.Fatal(err)
 	}
 	namespace, ok := result["gitlab"].(map[string]any)
-	if !ok || namespace["url"] != "https://gitlab.example" || namespace["max_inputs"] != float64(700) || namespace["max_source_files"] != float64(800) ||
+	if !ok || namespace["url"] != "https://gitlab.example" || namespace["max_inputs"] != float64(700) || namespace["max_source_files"] != float64(800) || namespace["max_extends_depth"] != float64(42) ||
 		namespace["allow_duplicate_keys"] != false || result["gitlab_url"] != nil {
 		t.Fatalf("JSON settings = %s", encoded)
 	}

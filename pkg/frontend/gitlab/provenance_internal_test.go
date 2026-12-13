@@ -2,10 +2,83 @@ package gitlab
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"gopkg.in/yaml.v3"
 )
+
+func TestExtendsChainAllocationsGrowLinearly(t *testing.T) {
+	allocations := func(depth int) float64 {
+		jobs := make(map[string]map[string]any, depth+1)
+		tree := &sourceTree{children: make(map[string]*sourceTree, depth+1)}
+		parent := ""
+		for i := 0; i <= depth; i++ {
+			name := fmt.Sprintf(".parent_%d", i)
+			if i == depth {
+				name = "job"
+			}
+			key := fmt.Sprintf("VAR_%d", i)
+			job := map[string]any{"variables": map[string]any{key: "value"}}
+			if parent != "" {
+				job["extends"] = parent
+			}
+			jobs[name] = job
+			tree.children[name] = &sourceTree{children: map[string]*sourceTree{
+				"variables": {children: map[string]*sourceTree{key: {mark: sourceMark{file: "source", line: i + 1}}}},
+			}}
+			parent = name
+		}
+		shared := sharedJobResolutions(jobs)
+		return testing.AllocsPerRun(2, func() {
+			job, err := resolveJobWithMarks("job", jobs, make(map[string]jobResolution), shared, make(map[string]bool), 0, depth, tree)
+			if err != nil || len(configMap(job.config["variables"])) != depth+1 {
+				t.Fatalf("depth %d: config=%v err=%v", depth, job.config, err)
+			}
+			if got := job.marks.children["variables"].children["VAR_0"].mark.line; got != 1 {
+				t.Fatalf("inherited mark line = %d, want 1", got)
+			}
+		})
+	}
+	small, large := allocations(32), allocations(64)
+	if large > small*2.6 {
+		t.Fatalf("chain allocations grew from %.0f to %.0f, want at most 2.6x", small, large)
+	}
+}
+
+func TestExtendsSharedParentDoesNotMutateSiblings(t *testing.T) {
+	jobs := map[string]map[string]any{
+		".base":  {"variables": map[string]any{"VALUE": "base"}},
+		"parent": {"extends": ".base", "variables": map[string]any{"OTHER": "parent"}},
+		"first":  {"extends": "parent", "variables": map[string]any{"VALUE": "first"}},
+		"second": {"extends": "parent"},
+	}
+	tree := &sourceTree{children: map[string]*sourceTree{}}
+	for _, name := range []string{".base", "parent", "first"} {
+		tree.children[name] = &sourceTree{children: map[string]*sourceTree{
+			"variables": {mark: sourceMark{file: name}},
+		}}
+	}
+	cache := make(map[string]jobResolution)
+	shared := sharedJobResolutions(jobs)
+	results := make(map[string]jobResolution)
+	for _, name := range []string{"parent", "first", "second"} {
+		job, err := resolveJobWithMarks(name, jobs, cache, shared, make(map[string]bool), 0, 32, tree)
+		if err != nil {
+			t.Fatal(err)
+		}
+		results[name] = job
+	}
+	for name, want := range map[string]string{"parent": "base", "first": "first", "second": "base"} {
+		variables := configMap(results[name].config["variables"])
+		if variables["VALUE"] != want || variables["OTHER"] != "parent" {
+			t.Fatalf("%s variables = %#v", name, variables)
+		}
+	}
+	if results["parent"].marks.children["variables"].mark.file != "parent" {
+		t.Fatal("resolving a child changed its parent's source mark")
+	}
+}
 
 func TestKeywordMarksIncludesAndExtends(t *testing.T) {
 	sources := map[string]string{
@@ -209,7 +282,7 @@ job:
 	raw := value.(map[string]any)
 	jobs := map[string]map[string]any{".base": configMap(raw[".base"]), "job": configMap(raw["job"])}
 	tree := sourceMarkTree(node, nil, nil, "root")
-	job, err := resolveJobWithMarks("job", jobs, make(map[string]jobResolution), make(map[string]bool), 0, tree)
+	job, err := resolveJobWithMarks("job", jobs, make(map[string]jobResolution), sharedJobResolutions(jobs), make(map[string]bool), 0, DefaultMaxExtendsDepth, tree)
 	if err != nil {
 		t.Fatal(err)
 	}

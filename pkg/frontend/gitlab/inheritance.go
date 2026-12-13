@@ -71,21 +71,47 @@ type jobResolution struct {
 	marks        *sourceTree
 }
 
-func resolveJob(name string, jobs map[string]map[string]any, cache map[string]jobResolution, visiting map[string]bool, depth int) (jobResolution, error) {
-	return resolveJobWithMarks(name, jobs, cache, visiting, depth, nil)
+func sharedJobResolutions(jobs map[string]map[string]any) map[string]bool {
+	uses := make(map[string]int, len(jobs))
+	for name, job := range jobs {
+		if len(name) == 0 || name[0] != '.' {
+			uses[name]++
+		}
+		switch parents := job["extends"].(type) {
+		case string:
+			uses[parents]++
+		case []any:
+			for _, parent := range parents {
+				if name, ok := parent.(string); ok {
+					uses[name]++
+				}
+			}
+		}
+	}
+	shared := make(map[string]bool)
+	for name, count := range uses {
+		if count > 1 {
+			shared[name] = true
+		}
+	}
+	return shared
 }
 
-func resolveJobWithMarks(name string, jobs map[string]map[string]any, cache map[string]jobResolution, visiting map[string]bool, depth int, marks *sourceTree) (jobResolution, error) {
+func resolveJob(name string, jobs map[string]map[string]any, cache map[string]jobResolution, visiting map[string]bool, depth int) (jobResolution, error) {
+	return resolveJobWithMarks(name, jobs, cache, sharedJobResolutions(jobs), visiting, depth, DefaultMaxExtendsDepth, nil)
+}
+
+func resolveJobWithMarks(name string, jobs map[string]map[string]any, cache map[string]jobResolution, shared, visiting map[string]bool, depth, limit int, marks *sourceTree) (jobResolution, error) {
 	if visiting[name] {
 		return jobResolution{}, fmt.Errorf("job %q has an extends cycle", name)
 	}
-	if depth > maxExtendsDepth {
-		return jobResolution{}, fmt.Errorf("job %q exceeds extends depth %d", name, maxExtendsDepth)
+	if depth > limit {
+		return jobResolution{}, fmt.Errorf("job %q exceeds extends depth %d; increase gitlab.max_extends_depth or use --gitlab-max-extends-depth", name, limit)
 	}
 	if value, ok := cache[name]; ok {
 		// A cached job still consumes its full parent chain at this depth.
-		if depth+value.extendsDepth > maxExtendsDepth {
-			return jobResolution{}, fmt.Errorf("job %q exceeds extends depth %d", name, maxExtendsDepth)
+		if value.extendsDepth > limit-depth {
+			return jobResolution{}, fmt.Errorf("job %q exceeds extends depth %d; increase gitlab.max_extends_depth or use --gitlab-max-extends-depth", name, limit)
 		}
 		value.config = cloneMap(value.config)
 		value.marks = cloneSourceTree(value.marks)
@@ -108,13 +134,18 @@ func resolveJobWithMarks(name string, jobs map[string]map[string]any, cache map[
 		if err != nil {
 			return jobResolution{}, inheritanceSourceError(err, marks, name)
 		}
-		for _, parent := range parents {
-			inherited, err := resolveJobWithMarks(parent, jobs, cache, visiting, depth+1, marks)
+		for index, parent := range parents {
+			inherited, err := resolveJobWithMarks(parent, jobs, cache, shared, visiting, depth+1, limit, marks)
 			if err != nil {
 				return jobResolution{}, inheritanceSourceError(err, marks, name)
 			}
 			extendsDepth = max(extendsDepth, inherited.extendsDepth+1)
-			deepMergeWithMarks(result, inherited.config, resultMarks, inherited.marks)
+			// Resolved parents are owned by this call, even on a cache hit.
+			if index == 0 {
+				result, resultMarks = inherited.config, inherited.marks
+			} else {
+				deepMergeWithMarks(result, inherited.config, resultMarks, inherited.marks)
+			}
 		}
 	}
 	child := cloneMap(source)
@@ -124,7 +155,9 @@ func resolveJobWithMarks(name string, jobs map[string]map[string]any, cache map[
 		childMarks = marks.children[name]
 	}
 	deepMergeWithMarks(result, child, resultMarks, childMarks)
-	cache[name] = jobResolution{config: cloneMap(result), extendsDepth: extendsDepth, marks: cloneSourceTree(resultMarks)}
+	if shared[name] {
+		cache[name] = jobResolution{config: cloneMap(result), extendsDepth: extendsDepth, marks: cloneSourceTree(resultMarks)}
+	}
 	return jobResolution{config: result, extendsDepth: extendsDepth, marks: resultMarks}, nil
 }
 
@@ -142,11 +175,12 @@ func inheritanceSourceError(err error, tree *sourceTree, name string) error {
 func resolvedJobSourceMarks(jobs map[string]map[string]any, tree *sourceTree) (map[string]map[string]sourceMark, error) {
 	result := make(map[string]map[string]sourceMark, len(jobs))
 	cache := make(map[string]jobResolution, len(jobs))
+	shared := sharedJobResolutions(jobs)
 	for name := range jobs {
 		if len(name) > 0 && name[0] == '.' {
 			continue
 		}
-		job, err := resolveJobWithMarks(name, jobs, cache, make(map[string]bool), 0, tree)
+		job, err := resolveJobWithMarks(name, jobs, cache, shared, make(map[string]bool), 0, DefaultMaxExtendsDepth, tree)
 		if err != nil {
 			return nil, err
 		}

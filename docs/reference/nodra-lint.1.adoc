@@ -70,6 +70,10 @@ HTTPS server origin. Default: the `gitlab++_++url` setting, otherwise
 Override the source-file load limit for local translation; the server's own
 limits are unchanged. See xref:nodra-config.5.adoc[NODRA-CONFIG(5)].
 
+`--gitlab-max-extends-depth` _COUNT_::
+Override the `extends` inheritance limit for local translation; the server's
+own limit is unchanged.
+
 `--source-host` _HOST_::
 Trust an additional exact configuration source host for local translation.
 Repeatable.

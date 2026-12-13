@@ -9,7 +9,7 @@ import (
 
 var gitLabOnlyWorkflowFlags = []string{
 	"shell", "input", "job-input", "ref", "mr", "event", "changed-path", "compare-to-changes",
-	"gitlab-max-source-files", "source-host", "gitlab-token-env", "gitlab-template-ref", "pages-url",
+	"gitlab-max-source-files", "gitlab-max-extends-depth", "source-host", "gitlab-token-env", "gitlab-template-ref", "pages-url",
 }
 
 // workflowFlagRequested treats an explicit false as opting out of a boolean
@@ -30,6 +30,7 @@ func addWorkflowFlags(cmd *cobra.Command, operation string) {
 	flags.String("runners", "", "Explicit trusted runner profile YAML file")
 	flags.String("gitlab-url", "", "Home GitLab HTTPS instance URL, trusted for sources (default from gitlab.url, else https://gitlab.com)")
 	flags.Int("gitlab-max-source-files", 0, "Maximum GitLab source-file loads (default from gitlab.max_source_files, else 512)")
+	flags.Int("gitlab-max-extends-depth", 0, "Maximum GitLab extends links per job (default from gitlab.max_extends_depth, else 32)")
 	flags.StringArray("source-host", nil, "Trust an additional GitLab configuration host (repeatable)")
 	flags.StringArray("project-workspace", nil, "Trust a local checkout for project triggers: PROJECT=PATH (repeatable)")
 	addArtifactSourceFlags(cmd)

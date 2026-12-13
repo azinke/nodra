@@ -78,6 +78,31 @@ bridge:
 	}
 }
 
+func TestDynamicChildInheritsExtendsLimit(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, ".gitlab-ci.yml", "generate:\n  script: echo generate\n  artifacts: {paths: [child.yml]}\nbridge:\n  needs: [generate]\n  trigger:\n    include:\n      - artifact: child.yml\n        job: generate\n")
+	request := engine.LoadRequest{Workspace: root, File: ".gitlab-ci.yml", RunID: strings.Repeat("a", 32)}
+	for _, limit := range []int{1, 2} {
+		result, err := (frontend.Frontend{MaxExtendsDepth: limit}).Load(context.Background(), request)
+		if err != nil || len(result.Diagnostics) != 0 || result.ChildLoader == nil {
+			t.Fatalf("parent diagnostics=%+v err=%v", result.Diagnostics, err)
+		}
+		bridge, _ := result.Workflow.Job("bridge")
+		child, err := result.ChildLoader.LoadChild(context.Background(), *bridge.Trigger.Source, bridge.Trigger.RunID, []engine.ChildSourceFile{
+			{Source: bridge.Trigger.Source.Artifacts[0], Data: []byte(extendsChain(2))},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if limit == 1 && (len(child.Diagnostics) == 0 || !strings.Contains(child.Diagnostics[0].Message, "exceeds extends depth 1")) {
+			t.Fatalf("limit %d diagnostics=%#v", limit, child.Diagnostics)
+		}
+		if limit == 2 && len(child.Diagnostics) != 0 {
+			t.Fatalf("limit %d diagnostics=%#v", limit, child.Diagnostics)
+		}
+	}
+}
+
 func TestDynamicChildMergedKeywordLocation(t *testing.T) {
 	root := t.TempDir()
 	write(t, root, ".gitlab-ci.yml", `generate:

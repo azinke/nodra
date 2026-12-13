@@ -20,6 +20,8 @@ func sharedFlagSetting(name string) string {
 		return "gitlab.url"
 	case "gitlab-max-source-files":
 		return "gitlab.max_source_files"
+	case "gitlab-max-extends-depth":
+		return "gitlab.max_extends_depth"
 	case "no-git-context":
 		return "gitlab.no_git_context"
 	case "artifact-host":

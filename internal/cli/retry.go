@@ -67,6 +67,7 @@ type retryFingerprintInput struct {
 		ArtifactMaxFileSize      int64
 		ArtifactMaxTotalSize     int64
 		GitLabMaxInputs          int
+		GitLabMaxExtendsDepth    int `json:",omitempty"`
 		GitLabMaxSourceFiles     int `json:",omitempty"`
 		GitLabAllowDuplicateKeys bool
 		PagesMaxSiteSize         int64
@@ -171,6 +172,9 @@ func executionFingerprint(
 	input.Settings.ArtifactMaxFileSize = s.ArtifactMaxFileSize
 	input.Settings.ArtifactMaxTotalSize = s.ArtifactMaxTotalSize
 	input.Settings.GitLabMaxInputs = s.GitLabMaxInputs
+	if s.GitLabMaxExtendsDepth != gitlabfrontend.DefaultMaxExtendsDepth {
+		input.Settings.GitLabMaxExtendsDepth = s.GitLabMaxExtendsDepth
+	}
 	if s.GitLabMaxSourceFiles != gitlabfrontend.DefaultMaxSourceFiles {
 		input.Settings.GitLabMaxSourceFiles = s.GitLabMaxSourceFiles
 	}

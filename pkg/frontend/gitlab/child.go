@@ -18,6 +18,7 @@ const (
 )
 
 type pipelineCompiler struct {
+	maxExtendsDepth int
 	explain         bool
 	explanations    []engine.JobExplanation
 	projects        map[string]ProjectWorkspace
@@ -58,6 +59,7 @@ func (compiler *pipelineCompiler) compile(config map[string]any, variables map[s
 	defer func() { compiler.frames = compiler.frames[:len(compiler.frames)-1] }()
 	origins := compiler.loader.origins
 	var metadata lowerMetadata
+	metadata.maxExtendsDepth = compiler.maxExtendsDepth
 	if compiler.explain {
 		metadata.explanations = &compiler.explanations
 	}

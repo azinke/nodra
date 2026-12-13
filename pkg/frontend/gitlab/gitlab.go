@@ -21,7 +21,8 @@ const (
 	MaxSourceBytes = 8 << 20
 	// DefaultMaxSourceFiles is the shared source-file budget for a pipeline tree.
 	DefaultMaxSourceFiles = 512
-	maxExtendsDepth       = 11
+	// DefaultMaxExtendsDepth is the maximum number of inheritance links per job.
+	DefaultMaxExtendsDepth = 32
 )
 
 type Frontend struct {
@@ -30,6 +31,9 @@ type Frontend struct {
 	// MaxInputs sets the maximum number of entries in GitLab input mappings.
 	// Values below 1 use the default limit.
 	MaxInputs int
+	// MaxExtendsDepth limits inheritance links per job.
+	// Values below 1 use the default limit.
+	MaxExtendsDepth int
 	// MaxSourceFiles limits source loads across the pipeline and its children.
 	// Values below 1 use the default limit.
 	MaxSourceFiles int
@@ -182,8 +186,9 @@ func (frontend Frontend) load(ctx context.Context, request engine.LoadRequest, c
 		files = historyFileSystem{FS: files, ctx: ctx, root: root, history: frontend.GitHistory}
 	}
 	compiler := pipelineCompiler{
-		explain: request.Explain,
-		loader:  &loader, files: files, shell: shell, root: root,
+		explain:         request.Explain,
+		maxExtendsDepth: frontend.extendsLimit(),
+		loader:          &loader, files: files, shell: shell, root: root,
 		active: make(map[string]bool), pipelineIDs: request.RunID != "", generatedIDs: generatedIDs,
 		predefined:   predefined,
 		localPublish: frontend.LocalPublish,
@@ -205,6 +210,13 @@ func (frontend Frontend) load(ctx context.Context, request engine.LoadRequest, c
 	compiler.deferred.filesRead, compiler.deferred.bytesRead = loader.filesRead, loader.bytesRead
 	compiler.deferred.children = compiler.children
 	return engine.LoadResult{Workflow: graph, Diagnostics: diagnostics, Sources: loader.sourceManifest(), ChildLoader: compiler.deferred, Explanations: compiler.explanations}, nil
+}
+
+func (frontend Frontend) extendsLimit() int {
+	if frontend.MaxExtendsDepth < 1 {
+		return DefaultMaxExtendsDepth
+	}
+	return frontend.MaxExtendsDepth
 }
 
 func (frontend Frontend) inputLimit() int {

@@ -141,11 +141,16 @@ func resolveJobs(config map[string]any, metadata *lowerMetadata) (*resolvedJobs,
 	resolved := make(map[string]map[string]any, len(rawJobs))
 	marks := make(map[string]map[string]sourceMark, len(rawJobs))
 	resolutionCache := make(map[string]jobResolution, len(rawJobs))
+	shared := sharedJobResolutions(rawJobs)
 	for name := range rawJobs {
 		if strings.HasPrefix(name, ".") {
 			continue
 		}
-		job, err := resolveJobWithMarks(name, rawJobs, resolutionCache, make(map[string]bool), 0, metadata.sourceTree)
+		limit := metadata.maxExtendsDepth
+		if limit < 1 {
+			limit = DefaultMaxExtendsDepth
+		}
+		job, err := resolveJobWithMarks(name, rawJobs, resolutionCache, shared, make(map[string]bool), 0, limit, metadata.sourceTree)
 		if err != nil {
 			return nil, []workflow.Diagnostic{diagnosticFromError("gitlab.extends.invalid", err, name)}
 		}
@@ -288,6 +293,7 @@ func lowerWorkflow(
 }
 
 type lowerMetadata struct {
+	maxExtendsDepth int
 	explanations    *[]engine.JobExplanation
 	origins         map[string]sourceMark
 	sourceTree      *sourceTree

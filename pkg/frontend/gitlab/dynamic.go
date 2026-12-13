@@ -30,6 +30,7 @@ type deferredChild struct {
 	resolver           SourceResolver
 	offline            bool
 	maxInputs          int
+	maxExtendsDepth    int
 	maxSourceFiles     int
 	allowDuplicateKeys bool
 	jobInputs          map[string]map[string]any
@@ -76,6 +77,7 @@ func (loader *childLoader) register(compiler *pipelineCompiler, trigger string, 
 		contexts: contexts, projects: compiler.projects, history: compiler.history, remoteWorkspace: compiler.remoteWorkspace,
 		resolver: compiler.loader.resolver, offline: compiler.loader.offline, jobInputs: compiler.jobInputs,
 		maxInputs: compiler.loader.inputLimit(), maxSourceFiles: compiler.loader.sourceFileLimit(),
+		maxExtendsDepth:    compiler.maxExtendsDepth,
 		allowDuplicateKeys: compiler.loader.allowDuplicateKeys, localPublish: compiler.localPublish,
 	}
 	return workflow.ChildSource{Identity: identity, Artifacts: files}
@@ -160,7 +162,8 @@ func (loader *childLoader) LoadChild(ctx context.Context, source workflow.ChildS
 		frames[index] = &copy
 	}
 	compiler := pipelineCompiler{
-		loader: sources, files: root.FS(), root: entry.root, shell: entry.shell,
+		maxExtendsDepth: entry.maxExtendsDepth,
+		loader:          sources, files: root.FS(), root: entry.root, shell: entry.shell,
 		active: make(map[string]bool), depth: entry.depth, children: loader.children + 1,
 		pipelineIDs: true, generatedIDs: map[string]bool{runID: true},
 		predefined: entry.predefined, frames: frames, projects: entry.projects,

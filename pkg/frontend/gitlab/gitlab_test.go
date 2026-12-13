@@ -116,6 +116,51 @@ func TestLoadConfiguresMaximumInputCount(t *testing.T) {
 	}
 }
 
+func extendsChain(links int) string {
+	var config strings.Builder
+	config.WriteString(".base: {script: echo ok}\n")
+	parent := ".base"
+	for i := 1; i < links; i++ {
+		name := fmt.Sprintf(".parent_%d", i)
+		fmt.Fprintf(&config, "%s: {extends: %s}\n", name, parent)
+		parent = name
+	}
+	fmt.Fprintf(&config, "job: {extends: %s}\n", parent)
+	return config.String()
+}
+
+func TestLoadExtendsDepthLimit(t *testing.T) {
+	root := t.TempDir()
+	request := engine.LoadRequest{File: ".gitlab-ci.yml", Workspace: root, Offline: true}
+	for _, test := range []struct {
+		name         string
+		links, limit int
+		wantErr      string
+	}{
+		{"default boundary", 32, 0, ""},
+		{"default exceeded", 33, 0, "exceeds extends depth 32"},
+		{"configured boundary", 3, 3, ""},
+		{"configured exceeded", 4, 3, "exceeds extends depth 3"},
+		{"raised limit", 33, 33, ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			write(t, root, ".gitlab-ci.yml", extendsChain(test.links))
+			result, err := (frontend.Frontend{MaxExtendsDepth: test.limit}).Load(context.Background(), request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if test.wantErr == "" {
+				if len(result.Diagnostics) != 0 {
+					t.Fatalf("unexpected diagnostics: %#v", result.Diagnostics)
+				}
+			} else if len(result.Diagnostics) != 1 || !strings.Contains(result.Diagnostics[0].Message, test.wantErr) ||
+				!strings.Contains(result.Diagnostics[0].Message, "gitlab.max_extends_depth") {
+				t.Fatalf("expected actionable depth error, got %#v", result.Diagnostics)
+			}
+		})
+	}
+}
+
 func TestLoadSourceFileLimit(t *testing.T) {
 	root := t.TempDir()
 	write(t, root, "shared.yml", "job: {script: echo ok}\n")

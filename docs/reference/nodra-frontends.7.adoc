@@ -159,7 +159,7 @@ job's local API URL, project ID, and token. Records persist in private
 workspace-scoped storage. A second publication at the same key fails.
 
 Pipeline and jobs::
-`stages`, `workflow:name`, `workflow:rules`, `workflow:auto++_++cancel`, job `description`, `stage`, `script`, `run`, `before++_++script`, `after++_++script`, `image`, `extends`, `variables`, `parallel`/`parallel:matrix`, `resource++_++group`, and `interruptible`. Script and stage arrays can be nested up to 10 levels (including the outer array), with at most 100,000 values. `extends` supports up to 11 inheritance links. The default stages are `.pre`, `build`, `test`, `deploy`, `.post`.
+`stages`, `workflow:name`, `workflow:rules`, `workflow:auto++_++cancel`, job `description`, `stage`, `script`, `run`, `before++_++script`, `after++_++script`, `image`, `extends`, `variables`, `parallel`/`parallel:matrix`, `resource++_++group`, and `interruptible`. Script and stage arrays can be nested up to 10 levels (including the outer array), with at most 100,000 values. `extends` supports 32 inheritance links by default; configure `gitlab.max++_++extends++_++depth` to change this local limit. The default stages are `.pre`, `build`, `test`, `deploy`, `.post`.
 
 `run` accepts ordered named steps with either an inline `script` or a reusable
 `func` reference. GitLab project references use `host/group/project@ref`;

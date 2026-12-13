@@ -412,7 +412,10 @@ func TestExtendsDepthThroughHiddenAndVisibleJobs(t *testing.T) {
 			write(t, root, ".gitlab-ci.yml", config.String())
 
 			for i := 0; i < 20; i++ {
-				result := load(t, root, ".gitlab-ci.yml")
+				result, err := (frontend.Frontend{MaxExtendsDepth: 11}).Load(context.Background(), engine.LoadRequest{File: ".gitlab-ci.yml", Workspace: root})
+				if err != nil {
+					t.Fatal(err)
+				}
 				if !test.wantError {
 					if len(result.Diagnostics) != 0 {
 						t.Fatalf("load diagnostics: %#v", result.Diagnostics)
@@ -462,7 +465,10 @@ func TestExtendsDepthWithSharedHiddenParents(t *testing.T) {
 			fmt.Fprintf(&config, "job:\n  extends: [%s]\n", strings.Join(parents, ", "))
 			write(t, root, ".gitlab-ci.yml", config.String())
 
-			result := load(t, root, ".gitlab-ci.yml")
+			result, err := (frontend.Frontend{MaxExtendsDepth: 11}).Load(context.Background(), engine.LoadRequest{File: ".gitlab-ci.yml", Workspace: root})
+			if err != nil {
+				t.Fatal(err)
+			}
 			if !test.wantError {
 				if len(result.Diagnostics) != 0 {
 					t.Fatalf("load diagnostics: %#v", result.Diagnostics)

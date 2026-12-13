@@ -34,6 +34,25 @@ func TestCLIGitLabSourceFileLimit(t *testing.T) {
 	}
 }
 
+func TestCLIGitLabExtendsDepthLimit(t *testing.T) {
+	_, execute := capabilityFixture(t, map[string]string{
+		".gitlab-ci.yml": ".base: {script: echo ok}\n.parent: {extends: .base}\njob: {extends: .parent}\n",
+		".nod.yaml":      "version: 1\ngitlab:\n  max_extends_depth: 1\n",
+	})
+	code, output, stderr := execute("validate", "--frontend", "gitlab")
+	if code != 2 || !strings.Contains(string(output)+stderr, "exceeds extends depth 1") {
+		t.Fatalf("configured limit: code=%d output=%s stderr=%s", code, output, stderr)
+	}
+	code, output, stderr = execute("validate", "--frontend", "gitlab", "--gitlab-max-extends-depth", "2")
+	if code != 0 {
+		t.Fatalf("flag override: code=%d output=%s stderr=%s", code, output, stderr)
+	}
+	code, output, stderr = execute("validate", "--frontend", "gitlab", "--gitlab-max-extends-depth", "0")
+	if code != 2 || !strings.Contains(string(output)+stderr, "positive integer") {
+		t.Fatalf("invalid flag: code=%d output=%s stderr=%s", code, output, stderr)
+	}
+}
+
 func TestCLIComponentServerVariablesAndCredentials(t *testing.T) {
 	for _, test := range []struct {
 		name, component, host string
