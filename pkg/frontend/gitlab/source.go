@@ -55,7 +55,23 @@ type sourceLoader struct {
 	contexts           map[string]sourceContext
 	offline            bool
 	maxInputs          int
+	maxSourceFiles     int
 	allowDuplicateKeys bool
+}
+
+func (loader *sourceLoader) sourceFileLimit() int {
+	if loader.maxSourceFiles < 1 {
+		return DefaultMaxSourceFiles
+	}
+	return loader.maxSourceFiles
+}
+
+func (loader *sourceLoader) checkSourceFileLimit() error {
+	limit := loader.sourceFileLimit()
+	if loader.filesRead >= limit {
+		return fmt.Errorf("GitLab configuration exceeds %d source files; increase gitlab.max_source_files or use --gitlab-max-source-files", limit)
+	}
+	return nil
 }
 
 func (loader *sourceLoader) inputLimit() int {
@@ -135,8 +151,8 @@ func (loader *sourceLoader) readLocalSource(path string) (string, []byte, error)
 	if loader.stack[path] {
 		return "", nil, invalidConfig(fmt.Errorf("GitLab include cycle at %q", path))
 	}
-	if loader.filesRead >= maxIncludeFiles {
-		return "", nil, invalidConfig(fmt.Errorf("GitLab configuration exceeds %d source files", maxIncludeFiles))
+	if err := loader.checkSourceFileLimit(); err != nil {
+		return "", nil, invalidConfig(err)
 	}
 	info, err := loader.rootFS.Stat(relativePath)
 	if err != nil {
@@ -171,8 +187,8 @@ func (loader *sourceLoader) addSource(path string, data []byte) error {
 	if loader.stack[path] {
 		return invalidConfig(fmt.Errorf("GitLab include cycle at %q", path))
 	}
-	if loader.filesRead >= maxIncludeFiles {
-		return invalidConfig(fmt.Errorf("GitLab configuration exceeds %d source files", maxIncludeFiles))
+	if err := loader.checkSourceFileLimit(); err != nil {
+		return invalidConfig(err)
 	}
 	if int64(len(data)) > int64(MaxSourceBytes)-loader.bytesRead {
 		return invalidConfig(errors.New("GitLab configuration exceeds 8 MiB"))

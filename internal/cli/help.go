@@ -136,7 +136,7 @@ func workflowUsage(cmd *cobra.Command) string {
 		{"Git snapshots", []string{"commit", "staged", "require-clean", "submodule-host"}},
 		{"Run supersession", []string{"supersession-ref", "supersession-commit", "no-supersession"}},
 		{"GitLab context", []string{"shell", "input", "job-input", "ref", "mr", "event", "changed-path", "compare-to-changes", "no-git-context"}},
-		{"GitLab sources and projects", []string{"gitlab-url", "source-host", "project-workspace", "remote-project", "gitlab-token-env", "gitlab-template-ref"}},
+		{"GitLab sources and projects", []string{"gitlab-url", "gitlab-max-source-files", "source-host", "project-workspace", "remote-project", "gitlab-token-env", "gitlab-template-ref"}},
 		{"Variables and secrets", []string{"env", "vars", "vars-from", "vars-url", "vars-token-env", "vars-group", "vars-instance", "protected-ref", "secret-provider", "secret-env", "secret-grant", "child-secret-grant"}},
 		{"Project artifacts", []string{"artifact-source", "artifact-url", "artifact-token-env", "artifact-token-ref", "artifact-host", "record-project-artifacts", "artifact-from"}},
 		{"OCI registry", []string{"registry", "registry-image", "registry-user-env", "registry-password-env"}},

@@ -105,7 +105,7 @@ func environmentReplayFlag(name string, foreground bool) bool {
 	case "config", skipCommandDefaultsFlag, "backend", "runners", "shell", "offline", "pages", "pages-url",
 		"registry", "registry-image", "registry-user-env", "registry-password-env",
 		"isolation", "workspace-seed", "keep-failed-workspaces", "concurrency", "grace-period", "commit", "staged", "require-clean", "submodule-host",
-		"gitlab-url", "source-host", "project-workspace", "gitlab-token-env", "gitlab-template-ref", "ref", "mr", "event", "no-git-context",
+		"gitlab-url", "gitlab-max-source-files", "source-host", "project-workspace", "gitlab-token-env", "gitlab-template-ref", "ref", "mr", "event", "no-git-context",
 		"secret-provider", "secret-env", "secret-grant", "child-secret-grant", "artifact-source", "artifact-url", "artifact-host",
 		"artifact-token-env", "artifact-token-ref", "artifact-from":
 		return true

@@ -66,6 +66,10 @@ frontend, also pass `--frontend gitlab`.
 HTTPS server origin. Default: the `gitlab++_++url` setting, otherwise
 `https://gitlab.com`.
 
+`--gitlab-max-source-files` _COUNT_::
+Override the source-file load limit for local translation; the server's own
+limits are unchanged. See xref:nodra-config.5.adoc[NODRA-CONFIG(5)].
+
 `--source-host` _HOST_::
 Trust an additional exact configuration source host for local translation.
 Repeatable.

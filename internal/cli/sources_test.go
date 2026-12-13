@@ -14,6 +14,26 @@ import (
 	"testing"
 )
 
+func TestCLIGitLabSourceFileLimit(t *testing.T) {
+	_, execute := capabilityFixture(t, map[string]string{
+		".gitlab-ci.yml": "include: shared.yml\n",
+		"shared.yml":     "job: {script: echo ok}\n",
+		".nod.yaml":      "version: 1\ngitlab:\n  max_source_files: 1\n",
+	})
+	code, output, stderr := execute("validate", "--frontend", "gitlab")
+	if code != 2 || !strings.Contains(string(output)+stderr, "exceeds 1 source files") {
+		t.Fatalf("configured limit: code=%d output=%s stderr=%s", code, output, stderr)
+	}
+	code, output, stderr = execute("validate", "--frontend", "gitlab", "--gitlab-max-source-files", "2")
+	if code != 0 {
+		t.Fatalf("flag override: code=%d output=%s stderr=%s", code, output, stderr)
+	}
+	code, output, stderr = execute("validate", "--frontend", "gitlab", "--gitlab-max-source-files", "0")
+	if code != 2 || !strings.Contains(string(output)+stderr, "positive integer") {
+		t.Fatalf("invalid flag: code=%d output=%s stderr=%s", code, output, stderr)
+	}
+}
+
 func TestCLIComponentServerVariablesAndCredentials(t *testing.T) {
 	for _, test := range []struct {
 		name, component, host string

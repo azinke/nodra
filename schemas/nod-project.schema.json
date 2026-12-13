@@ -152,6 +152,12 @@
           "description": "Maximum entries in GitLab input mappings; defaults to 512.",
           "examples": [512]
         },
+        "max_source_files": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Maximum GitLab source-file loads across the pipeline and its children; defaults to 512.",
+          "examples": [512]
+        },
         "no_git_context": {
           "type": "boolean",
           "description": "Do not derive local GitLab Git context.",
@@ -164,7 +170,7 @@
         }
       },
       "examples": [
-        {"url": "https://gitlab.example.com", "max_inputs": 512, "no_git_context": false, "allow_duplicate_keys": true}
+        {"url": "https://gitlab.example.com", "max_inputs": 512, "max_source_files": 512, "no_git_context": false, "allow_duplicate_keys": true}
       ]
     },
     "artifact_max_files": {

@@ -262,11 +262,18 @@ func (loader *sourceLoader) resolveSource(request SourceRequest) (ResolvedSource
 	if loader.resolver == nil {
 		return ResolvedSource{}, errors.New("remote configuration requires an explicitly configured source resolver")
 	}
-	if loader.filesRead >= maxIncludeFiles {
-		return ResolvedSource{}, fmt.Errorf("GitLab configuration exceeds %d source files", maxIncludeFiles)
+	if err := loader.checkSourceFileLimit(); err != nil {
+		return ResolvedSource{}, err
 	}
 	if loader.bytesRead >= MaxSourceBytes {
 		return ResolvedSource{}, errors.New("GitLab configuration exceeds 8 MiB")
+	}
+	return loader.fetchSource(request)
+}
+
+func (loader *sourceLoader) fetchSource(request SourceRequest) (ResolvedSource, error) {
+	if loader.resolver == nil {
+		return ResolvedSource{}, errors.New("remote configuration requires an explicitly configured source resolver")
 	}
 	if request.File != "" {
 		file := strings.TrimPrefix(request.File, "/")

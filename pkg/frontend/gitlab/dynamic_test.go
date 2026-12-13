@@ -45,6 +45,39 @@ bridge:
 	}
 }
 
+func TestDynamicChildSharesConfiguredSourceLimit(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, ".gitlab-ci.yml", `generate:
+  script: echo generate
+  artifacts:
+    paths: [child.yml]
+bridge:
+  needs: [generate]
+  trigger:
+    include:
+      - artifact: child.yml
+        job: generate
+`)
+	request := engine.LoadRequest{Workspace: root, File: ".gitlab-ci.yml", RunID: strings.Repeat("a", 32)}
+	for _, limit := range []int{1, 2} {
+		result, err := (frontend.Frontend{MaxSourceFiles: limit}).Load(context.Background(), request)
+		if err != nil || len(result.Diagnostics) != 0 || result.ChildLoader == nil {
+			t.Fatalf("limit %d parent diagnostics=%+v err=%v", limit, result.Diagnostics, err)
+		}
+		bridge, _ := result.Workflow.Job("bridge")
+		child, err := result.ChildLoader.LoadChild(context.Background(), *bridge.Trigger.Source, bridge.Trigger.RunID, []engine.ChildSourceFile{
+			{Source: bridge.Trigger.Source.Artifacts[0], Data: []byte("job: {script: echo child}\n")},
+		})
+		if limit == 1 {
+			if err == nil || !strings.Contains(err.Error(), "exceeds 1 source files") {
+				t.Fatalf("limit %d child err=%v", limit, err)
+			}
+		} else if err != nil || len(child.Diagnostics) != 0 || child.Workflow.Len() != 1 {
+			t.Fatalf("limit %d child diagnostics=%+v err=%v", limit, child.Diagnostics, err)
+		}
+	}
+}
+
 func TestDynamicChildMergedKeywordLocation(t *testing.T) {
 	root := t.TempDir()
 	write(t, root, ".gitlab-ci.yml", `generate:

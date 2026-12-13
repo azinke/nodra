@@ -796,6 +796,42 @@ func TestGitLabMaxInputsSetting(t *testing.T) {
 	}
 }
 
+func TestGitLabMaxSourceFilesSetting(t *testing.T) {
+	opts := testOptions(t)
+	effective, err := Load(opts)
+	if err != nil || effective.Settings.GitLabMaxSourceFiles != 512 {
+		t.Fatalf("default: %+v, %v", effective.Settings, err)
+	}
+	writeConfig(t, opts.UserConfig, "version: 1\ngitlab:\n  max_source_files: 600\n")
+	writeConfig(t, filepath.Join(opts.Dir, ".nod.yaml"), "version: 1\ngitlab:\n  max_source_files: 700\n")
+	for _, test := range []struct {
+		name      string
+		env       map[string]string
+		overrides map[string]string
+		want      int
+		source    string
+	}{
+		{"project", nil, nil, 700, "project"},
+		{"environment", map[string]string{"NOD_GITLAB_MAX_SOURCE_FILES": "800"}, nil, 800, "env"},
+		{"flag", map[string]string{"NOD_GITLAB_MAX_SOURCE_FILES": "800"}, map[string]string{"gitlab.max_source_files": "900"}, 900, "flag"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			opts.LookupEnv, opts.Overrides = environment(test.env), test.overrides
+			got, err := Load(opts)
+			if err != nil || got.Settings.GitLabMaxSourceFiles != test.want || got.Sources["gitlab.max_source_files"] != test.source {
+				t.Fatalf("settings=%+v sources=%v err=%v", got.Settings, got.Sources, err)
+			}
+		})
+	}
+	opts.LookupEnv, opts.Overrides = environment(nil), nil
+	for _, value := range []string{"0", "-1", `"512"`} {
+		writeConfig(t, filepath.Join(opts.Dir, ".nod.yaml"), "version: 1\ngitlab:\n  max_source_files: "+value+"\n")
+		if _, err := Load(opts); !IsInvalid(err) {
+			t.Errorf("accepted %s: %v", value, err)
+		}
+	}
+}
+
 func TestArtifactLimitSettings(t *testing.T) {
 	opts := testOptions(t)
 	effective, err := Load(opts)

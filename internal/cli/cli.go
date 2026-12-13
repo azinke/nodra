@@ -675,7 +675,7 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 			return app.failure(fmt.Errorf("read shell option: %w", err), true)
 		}
 		frontends = map[string]engine.Frontend{
-			"json": jsonfrontend.Frontend{}, "gitlab": gitlabfrontend.Frontend{Shell: shell, MaxInputs: s.GitLabMaxInputs, AllowDuplicateKeys: s.GitLabAllowDuplicateKeys, Resolver: resolver, GitHistory: localGitFileCommits, Projects: projects, CheckoutProject: checkoutProject, LocalPublish: publicationEndpoint},
+			"json": jsonfrontend.Frontend{}, "gitlab": gitlabfrontend.Frontend{Shell: shell, MaxInputs: s.GitLabMaxInputs, MaxSourceFiles: s.GitLabMaxSourceFiles, AllowDuplicateKeys: s.GitLabAllowDuplicateKeys, Resolver: resolver, GitHistory: localGitFileCommits, Projects: projects, CheckoutProject: checkoutProject, LocalPublish: publicationEndpoint},
 		}
 	}
 	frontend, exists := frontends[s.Frontend]

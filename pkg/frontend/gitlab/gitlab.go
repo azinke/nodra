@@ -18,9 +18,10 @@ import (
 )
 
 const (
-	MaxSourceBytes  = 8 << 20
-	maxIncludeFiles = 32
-	maxExtendsDepth = 11
+	MaxSourceBytes = 8 << 20
+	// DefaultMaxSourceFiles is the shared source-file budget for a pipeline tree.
+	DefaultMaxSourceFiles = 512
+	maxExtendsDepth       = 11
 )
 
 type Frontend struct {
@@ -29,6 +30,9 @@ type Frontend struct {
 	// MaxInputs sets the maximum number of entries in GitLab input mappings.
 	// Values below 1 use the default limit.
 	MaxInputs int
+	// MaxSourceFiles limits source loads across the pipeline and its children.
+	// Values below 1 use the default limit.
+	MaxSourceFiles int
 	// AllowDuplicateKeys makes the last explicit YAML mapping entry win.
 	AllowDuplicateKeys bool
 	Resolver           SourceResolver
@@ -126,7 +130,8 @@ func (frontend Frontend) load(ctx context.Context, request engine.LoadRequest, c
 		ctx: ctx, root: root, rootFS: rootFS, variables: includeVariables, invocation: request.Context,
 		stack: make(map[string]bool), sources: make(map[string]engine.Source), origins: make(map[string]sourceMark),
 		globChecks: pathglob.Budget{}, resolver: resolver, offline: request.Offline,
-		contexts: make(map[string]sourceContext), maxInputs: frontend.inputLimit(), allowDuplicateKeys: frontend.AllowDuplicateKeys,
+		contexts: make(map[string]sourceContext), maxInputs: frontend.inputLimit(), maxSourceFiles: frontend.MaxSourceFiles,
+		allowDuplicateKeys: frontend.AllowDuplicateKeys,
 	}
 	resolved, data, err := loader.readLocalSource(path)
 	var config map[string]any

@@ -30,6 +30,7 @@ type deferredChild struct {
 	resolver           SourceResolver
 	offline            bool
 	maxInputs          int
+	maxSourceFiles     int
 	allowDuplicateKeys bool
 	jobInputs          map[string]map[string]any
 	localPublish       string
@@ -74,7 +75,8 @@ func (loader *childLoader) register(compiler *pipelineCompiler, trigger string, 
 		invocation: invocation, frames: append([]*pipelineFrame(nil), compiler.frames...),
 		contexts: contexts, projects: compiler.projects, history: compiler.history, remoteWorkspace: compiler.remoteWorkspace,
 		resolver: compiler.loader.resolver, offline: compiler.loader.offline, jobInputs: compiler.jobInputs,
-		maxInputs: compiler.loader.inputLimit(), allowDuplicateKeys: compiler.loader.allowDuplicateKeys, localPublish: compiler.localPublish,
+		maxInputs: compiler.loader.inputLimit(), maxSourceFiles: compiler.loader.sourceFileLimit(),
+		allowDuplicateKeys: compiler.loader.allowDuplicateKeys, localPublish: compiler.localPublish,
 	}
 	return workflow.ChildSource{Identity: identity, Artifacts: files}
 }
@@ -118,7 +120,8 @@ func (loader *childLoader) LoadChild(ctx context.Context, source workflow.ChildS
 		filesRead: loader.filesRead, bytesRead: loader.bytesRead, stack: make(map[string]bool),
 		sources: make(map[string]engine.Source), origins: make(map[string]sourceMark),
 		contexts: entry.contexts, resolver: entry.resolver, offline: entry.offline,
-		maxInputs: entry.maxInputs, allowDuplicateKeys: entry.allowDuplicateKeys, globChecks: pathglob.Budget{},
+		maxInputs: entry.maxInputs, maxSourceFiles: entry.maxSourceFiles,
+		allowDuplicateKeys: entry.allowDuplicateKeys, globChecks: pathglob.Budget{},
 	}
 	defer func() {
 		loader.filesRead, loader.bytesRead = sources.filesRead, sources.bytesRead

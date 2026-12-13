@@ -18,6 +18,8 @@ func sharedFlagSetting(name string) string {
 		return strings.ReplaceAll(name, "-", "_")
 	case "gitlab-url":
 		return "gitlab.url"
+	case "gitlab-max-source-files":
+		return "gitlab.max_source_files"
 	case "no-git-context":
 		return "gitlab.no_git_context"
 	case "artifact-host":

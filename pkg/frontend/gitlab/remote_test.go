@@ -192,9 +192,9 @@ func TestRemoteRulesCyclesAndBudgets(t *testing.T) {
 			t.Fatal("exhausted budget called resolver")
 			return ResolvedSource{}, nil
 		}))
-		loader.filesRead = maxIncludeFiles
-		if _, err := loader.loadIncludes("https://trusted.test/config.yml"); err == nil {
-			t.Fatal("file budget not enforced")
+		loader.maxSourceFiles, loader.filesRead = 3, 3
+		if _, err := loader.loadIncludes("https://trusted.test/config.yml"); err == nil || !strings.Contains(err.Error(), "exceeds 3 source files") {
+			t.Fatalf("file budget not enforced: %v", err)
 		}
 	})
 	t.Run("shared byte budget", func(t *testing.T) {

@@ -116,6 +116,68 @@ func TestLoadConfiguresMaximumInputCount(t *testing.T) {
 	}
 }
 
+func TestLoadSourceFileLimit(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, "shared.yml", "job: {script: echo ok}\n")
+	request := engine.LoadRequest{File: ".gitlab-ci.yml", Workspace: root, Offline: true}
+	for _, test := range []struct {
+		name     string
+		includes int
+		limit    int
+		wantErr  string
+	}{
+		{"default boundary", 511, 0, ""},
+		{"default exceeded", 512, 0, "exceeds 512 source files"},
+		{"configured boundary", 2, 3, ""},
+		{"configured exceeded", 3, 3, "exceeds 3 source files"},
+		{"raised limit", 512, 513, ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			write(t, root, ".gitlab-ci.yml", "include:\n"+strings.Repeat("  - shared.yml\n", test.includes))
+			result, err := (frontend.Frontend{MaxSourceFiles: test.limit}).Load(context.Background(), request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if test.wantErr == "" {
+				if len(result.Diagnostics) != 0 {
+					t.Fatalf("unexpected diagnostics: %#v", result.Diagnostics)
+				}
+			} else if len(result.Diagnostics) != 1 || !strings.Contains(result.Diagnostics[0].Message, test.wantErr) ||
+				!strings.Contains(result.Diagnostics[0].Message, "gitlab.max_source_files") {
+				t.Fatalf("expected actionable limit error, got %#v", result.Diagnostics)
+			}
+		})
+	}
+}
+
+func TestLoadSourceFileLimitCountsGlobAndInputIncludes(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, "includes/one.yml", ".one: {script: echo one}\n")
+	write(t, root, "includes/two.yml", ".two: {script: echo two}\n")
+	write(t, root, "inputs.yml", "inputs:\n  value: {default: ok}\n")
+	write(t, root, ".gitlab-ci.yml", `spec:
+  include:
+    - local: inputs.yml
+---
+include: includes/*.yml
+job: {script: echo ok}
+`)
+	request := engine.LoadRequest{File: ".gitlab-ci.yml", Workspace: root, Offline: true}
+	for _, limit := range []int{3, 4} {
+		result, err := (frontend.Frontend{MaxSourceFiles: limit}).Load(context.Background(), request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if limit == 3 {
+			if len(result.Diagnostics) != 1 || !strings.Contains(result.Diagnostics[0].Message, "exceeds 3 source files") {
+				t.Fatalf("limit %d diagnostics=%#v", limit, result.Diagnostics)
+			}
+		} else if len(result.Diagnostics) != 0 {
+			t.Fatalf("limit %d diagnostics=%#v", limit, result.Diagnostics)
+		}
+	}
+}
+
 func TestLoadUsesSuppliedPipelineVariablesAndExpandsYamlVariables(t *testing.T) {
 	root := t.TempDir()
 	write(t, root, ".gitlab-ci.yml", `variables:

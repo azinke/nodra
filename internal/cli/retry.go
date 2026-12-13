@@ -21,6 +21,7 @@ import (
 	"github.com/azinke/nodra/internal/cli/logs"
 	"github.com/azinke/nodra/internal/cli/settings"
 	"github.com/azinke/nodra/pkg/engine"
+	gitlabfrontend "github.com/azinke/nodra/pkg/frontend/gitlab"
 	"github.com/azinke/nodra/pkg/storage"
 	"github.com/azinke/nodra/pkg/workflow"
 	"gopkg.in/yaml.v3"
@@ -66,6 +67,7 @@ type retryFingerprintInput struct {
 		ArtifactMaxFileSize      int64
 		ArtifactMaxTotalSize     int64
 		GitLabMaxInputs          int
+		GitLabMaxSourceFiles     int `json:",omitempty"`
 		GitLabAllowDuplicateKeys bool
 		PagesMaxSiteSize         int64
 	}
@@ -169,6 +171,9 @@ func executionFingerprint(
 	input.Settings.ArtifactMaxFileSize = s.ArtifactMaxFileSize
 	input.Settings.ArtifactMaxTotalSize = s.ArtifactMaxTotalSize
 	input.Settings.GitLabMaxInputs = s.GitLabMaxInputs
+	if s.GitLabMaxSourceFiles != gitlabfrontend.DefaultMaxSourceFiles {
+		input.Settings.GitLabMaxSourceFiles = s.GitLabMaxSourceFiles
+	}
 	input.Settings.GitLabAllowDuplicateKeys = s.GitLabAllowDuplicateKeys
 	input.Settings.PagesMaxSiteSize = s.PagesMaxSiteSize
 	encoded, err := json.Marshal(input)

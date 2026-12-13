@@ -65,6 +65,7 @@ pages: false
 gitlab:
   no_git_context: false
   max_inputs: 512
+  max_source_files: 512
   allow_duplicate_keys: false
 artifact_max_files: 10000
 artifact_max_file_size: 1GiB
@@ -101,7 +102,7 @@ Environment variables are `NOD++_++WORKSPACE`, `NOD++_++FRONTEND`, `NOD++_++FILE
 `NOD++_++NO++_++COLOR`, `NOD++_++NON++_++INTERACTIVE`, `NOD++_++STORAGE++_++ROOT`, `NOD++_++GRACE++_++PERIOD`,
 `NOD++_++ISOLATION`, `NOD++_++WORKSPACE++_++SEED`, `NOD++_++KEEP++_++FAILED++_++WORKSPACES`,
 `NOD++_++NO++_++GIT++_++CONTEXT`, `NOD++_++PAGES`, `NOD++_++SCRATCH++_++ROOT`, `NOD++_++SECRET++_++PROVIDER`,
-`NOD++_++GITLAB++_++URL`, `NOD++_++GITLAB++_++MAX++_++INPUTS`, `NOD++_++GITLAB++_++ALLOW++_++DUPLICATE++_++KEYS`, `NOD++_++SOURCE++_++HOSTS`,
+`NOD++_++GITLAB++_++URL`, `NOD++_++GITLAB++_++MAX++_++INPUTS`, `NOD++_++GITLAB++_++MAX++_++SOURCE++_++FILES`, `NOD++_++GITLAB++_++ALLOW++_++DUPLICATE++_++KEYS`, `NOD++_++SOURCE++_++HOSTS`,
 `NOD++_++ARTIFACT++_++MAX++_++FILES`, `NOD++_++ARTIFACT++_++MAX++_++FILE++_++SIZE`, and
 `NOD++_++ARTIFACT++_++MAX++_++TOTAL++_++SIZE`, and `NOD++_++PAGES++_++MAX++_++SITE++_++SIZE`.
 
@@ -119,6 +120,17 @@ job `inputs`, or `run:inputs` mapping (default: 512). It must be a positive
 integer and can be set in user or project configuration. For example,
 `nod config set gitlab.max++_++inputs 1024`. `NOD++_++GITLAB++_++MAX++_++INPUTS`
 overrides the configured value.
+
+`gitlab.max++_++source++_++files` limits GitLab source-file loads across the
+pipeline and its static and dynamic children (default: 512). It must be a
+positive integer. Set it in user or project configuration, for example with
+`nod config set gitlab.max++_++source++_++files 1000`, or override it with
+`NOD++_++GITLAB++_++MAX++_++SOURCE++_++FILES` or
+`--gitlab-max-source-files`. The root, included files, input definitions and
+child sources count toward the limit; repeated includes count again, and each
+glob match counts separately. The independent 8 MiB source-byte budget remains
+in effect. Run-step sources are counted once per identity within a
+configuration load; repeated references are still resolved and verified.
 
 `gitlab.allow++_++duplicate++_++keys` defaults to `false`: duplicate YAML
 mapping keys in GitLab sources are errors. Set it to `true` with

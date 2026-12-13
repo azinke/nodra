@@ -134,6 +134,91 @@ exec:
 	}
 }
 
+func TestRunStepSourceBudgetAndReuse(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		limit       int
+		second      string
+		wantCalls   int
+		wantMessage string
+		changeData  bool
+	}{
+		{"reuse at limit", 2, "gitlab.test/group/step@v1", 2, "", false},
+		{"alias at limit", 2, "gitlab.test/group/step@v2", 2, "", false},
+		{"reuse below limit", 3, "gitlab.test/group/step@v1", 2, "", false},
+		{"new source at limit", 2, "gitlab.test/group/other@v1", 2, "exceeds 2 source files", false},
+		{"changed source at limit", 2, "gitlab.test/group/step@v1", 2, "different content", true},
+		{"changed source below limit", 3, "gitlab.test/group/step@v1", 2, "different content", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			root := t.TempDir()
+			config := `job:
+  run:
+    - name: first
+      func: gitlab.test/group/step@v1
+      inputs: {message: first}
+    - name: second
+      func: ` + test.second + `
+      inputs: {message: second}
+`
+			if err := os.WriteFile(filepath.Join(root, ".gitlab-ci.yml"), []byte(config), 0600); err != nil {
+				t.Fatal(err)
+			}
+			calls := 0
+			resolver := resolverFunc(func(_ context.Context, request SourceRequest) (ResolvedSource, error) {
+				calls++
+				data := "spec:\n  inputs:\n    message: {type: string}\n---\nexec: {command: [echo, '${{ inputs.message }}']}\n"
+				if test.changeData && calls == 2 {
+					data += "\n"
+				}
+				return ResolvedSource{Identity: request.Project, Data: []byte(data)}, nil
+			})
+			result, err := (Frontend{Resolver: resolver, MaxSourceFiles: test.limit}).Load(context.Background(), engine.LoadRequest{
+				File: ".gitlab-ci.yml", Workspace: root,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if calls != test.wantCalls {
+				t.Fatalf("resolver calls = %d, want %d", calls, test.wantCalls)
+			}
+			if test.wantMessage != "" {
+				if len(result.Diagnostics) != 1 || !strings.Contains(result.Diagnostics[0].Message, test.wantMessage) {
+					t.Fatalf("diagnostics = %#v, want %q", result.Diagnostics, test.wantMessage)
+				}
+				return
+			}
+			if len(result.Diagnostics) != 0 {
+				t.Fatalf("load diagnostics = %#v", result.Diagnostics)
+			}
+			job, ok := result.Workflow.Job("job")
+			if !ok || len(job.Steps) != 2 || len(job.Steps[0].Command.Args) != 1 ||
+				job.Steps[0].Command.Args[0] != "first" || len(job.Steps[1].Command.Args) != 1 ||
+				job.Steps[1].Command.Args[0] != "second" {
+				t.Fatalf("expanded steps = %#v", job.Steps)
+			}
+		})
+	}
+}
+
+func TestRunStepReuseAtSourceByteLimit(t *testing.T) {
+	data := []byte("script: echo ok\n")
+	loader := newTestSourceLoader(t, resolverFunc(func(_ context.Context, request SourceRequest) (ResolvedSource, error) {
+		return ResolvedSource{Identity: request.Project, Data: data}, nil
+	}))
+	loader.bytesRead = MaxSourceBytes
+	loader.sources["group/step"] = engine.Source{Identity: "group/step", Digest: sourceDigest(data)}
+	resolver := &runStepResolver{loader: loader}
+	steps := []any{map[string]any{"name": "first", "step": "gitlab.test/group/step@v1"}}
+	if _, _, err := runSteps(steps, nil, nil, "", resolver); err != nil {
+		t.Fatalf("reused source at byte limit: %v", err)
+	}
+	steps = []any{map[string]any{"name": "other", "step": "gitlab.test/group/other@v1"}}
+	if _, _, err := runSteps(steps, nil, nil, "", resolver); err == nil || !strings.Contains(err.Error(), "exceeds 8 MiB") {
+		t.Fatalf("new source at byte limit: %v", err)
+	}
+}
+
 func TestRunStepReferenceCycleIsRejected(t *testing.T) {
 	resolver := resolverFunc(func(_ context.Context, request SourceRequest) (ResolvedSource, error) {
 		return ResolvedSource{

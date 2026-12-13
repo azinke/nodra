@@ -312,6 +312,7 @@ func TestGitLabNamespaceSettings(t *testing.T) {
 	for key, value := range map[string]string{
 		"gitlab.url":                  "https://gitlab.example",
 		"gitlab.max_inputs":           "600",
+		"gitlab.max_source_files":     "800",
 		"gitlab.no_git_context":       "true",
 		"gitlab.allow_duplicate_keys": "true",
 		"gitlab.source_hosts":         `["other.example"]`,
@@ -326,7 +327,7 @@ func TestGitLabNamespaceSettings(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got.Settings.GitLabURL != "https://gitlab.example" || got.Settings.GitLabMaxInputs != 700 ||
-		got.Settings.GitLabAllowDuplicateKeys || !got.Settings.NoGitContext ||
+		got.Settings.GitLabMaxSourceFiles != 800 || got.Settings.GitLabAllowDuplicateKeys || !got.Settings.NoGitContext ||
 		!reflect.DeepEqual(got.Settings.SourceHosts, []string{"other.example"}) ||
 		got.Sources["gitlab.allow_duplicate_keys"] != "project" {
 		t.Fatalf("merged settings: %+v, sources: %v", got.Settings, got.Sources)
@@ -340,7 +341,7 @@ func TestGitLabNamespaceSettings(t *testing.T) {
 		t.Fatal(err)
 	}
 	namespace, ok := result["gitlab"].(map[string]any)
-	if !ok || namespace["url"] != "https://gitlab.example" || namespace["max_inputs"] != float64(700) ||
+	if !ok || namespace["url"] != "https://gitlab.example" || namespace["max_inputs"] != float64(700) || namespace["max_source_files"] != float64(800) ||
 		namespace["allow_duplicate_keys"] != false || result["gitlab_url"] != nil {
 		t.Fatalf("JSON settings = %s", encoded)
 	}
@@ -396,7 +397,7 @@ func TestSetRejectsInvalidWithoutChangingConfiguration(t *testing.T) {
 		"version": "1", "unknown": "value", "file": "", "storage_root": "",
 		"concurrency": "-1", "grace_period": "0s", "format": "yaml", "quiet": "invalid",
 		"artifact_max_files": "50001", "artifact_max_file_size": "2GiB", "artifact_max_total_size": "1GB",
-		"pages_max_site_size": "5GiB", "gitlab.max_inputs": "0",
+		"pages_max_site_size": "5GiB", "gitlab.max_inputs": "0", "gitlab.max_source_files": "0",
 	} {
 		if err := Set(opts.UserConfig, key, value, opts.Dir); !IsInvalid(err) {
 			t.Errorf("%s should be invalid: %v", key, err)

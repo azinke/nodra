@@ -786,6 +786,9 @@ successful published attempt. Missing, expired, malformed, or oversized
 configuration artifacts fail explicitly. Child plans are added to retained
 run graphs when resolved. Source loading uses the same include/input rules
 and budgets as static children.
+The source-file budget defaults to 512 loads across the whole pipeline tree;
+configure it with `gitlab.max++_++source++_++files`. The separate source-byte
+budget remains 8 MiB.
 
 `trigger:project` (including string shorthand) runs a project in an isolated
 child workspace with its own artifact/cache scope. With

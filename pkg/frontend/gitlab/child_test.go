@@ -1,12 +1,35 @@
 package gitlab_test
 
 import (
+	"context"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/azinke/nodra/pkg/engine"
+	frontend "github.com/azinke/nodra/pkg/frontend/gitlab"
 	"github.com/azinke/nodra/pkg/workflow"
 )
+
+func TestStaticChildSharesConfiguredSourceLimit(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, ".gitlab-ci.yml", "parent:\n  trigger:\n    include: child.yml\n    strategy: mirror\n")
+	write(t, root, "child.yml", "child: {script: echo ok}\n")
+	request := engine.LoadRequest{File: ".gitlab-ci.yml", Workspace: root, Offline: true}
+	for _, limit := range []int{1, 2} {
+		result, err := (frontend.Frontend{MaxSourceFiles: limit}).Load(context.Background(), request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if limit == 1 {
+			if len(result.Diagnostics) != 1 || !strings.Contains(result.Diagnostics[0].Message, "exceeds 1 source files") {
+				t.Fatalf("limit %d diagnostics=%#v", limit, result.Diagnostics)
+			}
+		} else if len(result.Diagnostics) != 0 {
+			t.Fatalf("limit %d diagnostics=%#v", limit, result.Diagnostics)
+		}
+	}
+}
 
 func TestLocalChildPipelineCompilesInputsAndForwarding(t *testing.T) {
 	root := t.TempDir()

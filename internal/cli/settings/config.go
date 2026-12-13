@@ -181,7 +181,7 @@ func configLayerValues(document *yaml.Node, project, skipCommandDefaults bool) (
 		}
 		tag := "!!str"
 		switch key {
-		case "version", "concurrency", "artifact_max_files", "gitlab.max_inputs":
+		case "version", "concurrency", "artifact_max_files", "gitlab.max_inputs", "gitlab.max_source_files":
 			tag = "!!int"
 		case "artifact_max_file_size", "artifact_max_total_size", "pages_max_site_size":
 			// Sizes are plain integers or strings with a unit; both are
@@ -631,7 +631,7 @@ func mapEntryKey(key string) (field, name string, ok bool) {
 func scalar(key, value string) *yaml.Node {
 	tag := "!!str"
 	switch key {
-	case "version", "concurrency", "artifact_max_files", "gitlab.max_inputs":
+	case "version", "concurrency", "artifact_max_files", "gitlab.max_inputs", "gitlab.max_source_files":
 		tag = "!!int"
 		n, _ := strconv.Atoi(value)
 		value = strconv.Itoa(n)

@@ -159,7 +159,9 @@ func (expansion *runStepExpansion) resolveReference(reference, file string, prov
 	if err != nil {
 		return false, nil, err
 	}
-	source, err := loader.resolveSource(request)
+	// A repeated step may resolve to an already-counted identity even when the
+	// budget is full; addSource enforces both limits for new identities.
+	source, err := loader.fetchSource(request)
 	if err != nil {
 		return false, nil, fmt.Errorf("resolve run step %q: %w", reference, err)
 	}
