@@ -28,13 +28,14 @@ hexadecimal run ID prefix is accepted. Jobs that have not been attempted have
 no execution ID.
 The stored graph ignores workflow-specific flags and warns when they are
 supplied explicitly. Global options such as `--storage-root` and `--format`
-still apply.
+still apply; `--warnings` controls text presentation and is not ignored.
 Both support `--format json`; graph JSON contains a versioned display plan and,
 for an executed run, its result.
-Ignored or unavailable GitLab feature notices, such as `gitlab.retry.ignored`,
-are shown only with `--verbose` (`-v`) in text output for both current and stored
-graphs. Unmatched-runner warnings, other warnings, and errors remain visible.
-JSON/JSON Lines output retains all diagnostics.
+Text output groups warning counts by job and diagnostic code by default.
+`--warnings=all` shows all warning details without streaming job output;
+`--verbose` also shows every warning. An explicit `--warnings` value takes
+precedence over `--verbose`. Errors remain visible, and JSON/JSON Lines output
+retains all diagnostics.
 
 === Child pipelines
 
@@ -88,8 +89,12 @@ colors and summaries, and job output behavior.
 == OPTIONS
 
 `--verbose, -v`::
-Show ignored or unavailable GitLab feature notices. Applies to current and
-stored graphs.
+Show all warnings. Applies to current and stored graphs.
+
+`--warnings` _MODE_::
+Select warning output: `summary` (the default) groups counts by job and
+diagnostic code; `all` shows full warning details. An explicit value takes
+precedence over `--verbose`. JSON output always retains all diagnostics.
 
 === Workflow options
 

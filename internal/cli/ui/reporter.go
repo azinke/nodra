@@ -27,15 +27,23 @@ type Outcome struct {
 	Error       string                `json:"error,omitempty"`
 }
 
+type WarningMode string
+
+const (
+	WarningModeSummary WarningMode = "summary"
+	WarningModeAll     WarningMode = "all"
+)
+
 type Options struct {
-	Stdin   io.Reader
-	Stdout  io.Writer
-	Stderr  io.Writer
-	Format  string
-	Quiet   bool
-	NoColor bool
-	Verbose bool
-	// FilterNotices hides unsupported-feature notices in non-verbose text output.
+	Stdin       io.Reader
+	Stdout      io.Writer
+	Stderr      io.Writer
+	Format      string
+	Quiet       bool
+	NoColor     bool
+	Verbose     bool
+	WarningMode WarningMode
+	// FilterNotices applies the legacy notice filter when WarningMode is unset.
 	FilterNotices bool
 	// Terminal enables styling and, unless Verbose is set, an animated window.
 	// Windows consoles without virtual-terminal support fall back to streaming.
@@ -383,14 +391,20 @@ func (reporter *Reporter) Finish(outcome Outcome) error {
 		reporter.clearWindow()
 	}
 	reporter.breakVerboseLine()
-	displayed := reporter.summaryWarnings(outcome.Data)
 	skip := make([]bool, len(outcome.Diagnostics))
-	// Match from the end so identical warnings from earlier attempts remain visible.
-	for i := len(outcome.Diagnostics) - 1; i >= 0; i-- {
-		diagnostic := outcome.Diagnostics[i]
-		if displayed[diagnostic] > 0 {
-			displayed[diagnostic]--
-			skip[i] = true
+	if reporter.options.WarningMode == WarningModeSummary {
+		if err := reporter.writeWarningSummary(outcome.Diagnostics); err != nil {
+			reporter.recordError(err)
+		}
+	} else {
+		displayed := reporter.summaryWarnings(outcome.Data)
+		// Match from the end so identical warnings from earlier attempts remain visible.
+		for i := len(outcome.Diagnostics) - 1; i >= 0; i-- {
+			diagnostic := outcome.Diagnostics[i]
+			if displayed[diagnostic] > 0 {
+				displayed[diagnostic]--
+				skip[i] = true
+			}
 		}
 	}
 	for i, diagnostic := range outcome.Diagnostics {
@@ -415,6 +429,14 @@ func (reporter *Reporter) Finish(outcome Outcome) error {
 }
 
 func (reporter *Reporter) showDiagnostic(diagnostic workflow.Diagnostic) bool {
+	if diagnostic.Severity == workflow.SeverityWarning {
+		switch reporter.options.WarningMode {
+		case WarningModeSummary:
+			return false
+		case WarningModeAll:
+			return true
+		}
+	}
 	if !reporter.options.FilterNotices || reporter.options.Verbose || diagnostic.Severity != workflow.SeverityWarning {
 		return true
 	}
@@ -424,6 +446,55 @@ func (reporter *Reporter) showDiagnostic(diagnostic workflow.Diagnostic) bool {
 	default:
 		return true
 	}
+}
+
+func (reporter *Reporter) writeWarningSummary(diagnostics []workflow.Diagnostic) error {
+	type warningGroup struct {
+		jobID string
+		code  string
+	}
+	groups := make(map[warningGroup]int)
+	for _, diagnostic := range diagnostics {
+		if diagnostic.Severity == workflow.SeverityWarning {
+			groups[warningGroup{jobID: diagnostic.JobID, code: diagnostic.Code}]++
+		}
+	}
+	if len(groups) == 0 {
+		return nil
+	}
+	ordered := make([]warningGroup, 0, len(groups))
+	total := 0
+	for group, count := range groups {
+		ordered = append(ordered, group)
+		total += count
+	}
+	sort.Slice(ordered, func(i, j int) bool {
+		if ordered[i].jobID != ordered[j].jobID {
+			return ordered[i].jobID < ordered[j].jobID
+		}
+		return ordered[i].code < ordered[j].code
+	})
+	var summary strings.Builder
+	fmt.Fprintf(&summary, "%d warning", total)
+	if total != 1 {
+		summary.WriteByte('s')
+	}
+	fmt.Fprintf(&summary, " in %d group", len(ordered))
+	if len(ordered) != 1 {
+		summary.WriteByte('s')
+	}
+	summary.WriteString(" (details hidden; use --warnings=all):\n")
+	for _, group := range ordered {
+		jobID, code := group.jobID, group.code
+		if jobID == "" {
+			jobID = "run"
+		}
+		if code == "" {
+			code = "uncategorized"
+		}
+		fmt.Fprintf(&summary, "  %s / %s: %d\n", jobID, code, groups[group])
+	}
+	return reporter.writeSeverity(workflow.SeverityWarning, summary.String())
 }
 
 // summaryWarnings counts root-run diagnostics that the final job summary displays.

@@ -306,6 +306,8 @@ func TestGitLabIgnoredRetryDiagnosticVisibility(t *testing.T) {
 		{name: "run text", command: "run", format: "text", flags: []string{"--simulate"}},
 		{name: "run verbose", command: "run", format: "text", flags: []string{"--simulate", "--verbose"}, visible: true},
 		{name: "run short verbose", command: "run", format: "text", flags: []string{"--simulate", "-v"}, visible: true},
+		{name: "run all warnings", command: "run", format: "text", flags: []string{"--simulate", "--warnings=all"}, visible: true},
+		{name: "explicit summary overrides verbose", command: "run", format: "text", flags: []string{"--simulate", "--verbose", "--warnings=summary"}},
 		{name: "run json", command: "run", format: "json", flags: []string{"--simulate"}, visible: true},
 	}
 	for _, test := range tests {
@@ -323,7 +325,9 @@ func TestGitLabIgnoredRetryDiagnosticVisibility(t *testing.T) {
 			}
 			if test.format == "text" {
 				if !test.visible {
-					if strings.Contains(stderr.String(), "gitlab.retry.ignored") {
+					if !strings.Contains(stderr.String(), "1 warning in 1 group") ||
+						!strings.Contains(stderr.String(), "gitlab.retry.ignored") ||
+						strings.Contains(stderr.String(), "scheduler_failure") {
 						t.Fatalf("non-verbose run displayed ignored retry notice: %q", stderr.String())
 					}
 					return

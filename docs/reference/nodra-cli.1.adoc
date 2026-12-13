@@ -151,6 +151,10 @@ job output. Warning and error messages have `!` and `●` markers, colored amber
 and red on supported terminals. `--no-color` disables color while preserving
 markers, Unicode, and status text. Redirected output never includes
 reporter-generated ANSI.
+`nod run` and `nod graph` group warning counts by job and diagnostic code by
+default; use `--warnings=all` to show the full warning details. `--verbose`
+also shows all warnings, and an explicit `--warnings` value takes precedence.
+JSON output retains every diagnostic regardless of the text warning mode.
 Job terminal escapes and control characters are sanitized in every output mode.
 Ordinary workflow commands never prompt; secret management and destructive
 age-based storage maintenance require explicit confirmation.

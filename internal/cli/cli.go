@@ -359,9 +359,25 @@ func (app *application) configure(cmd *cobra.Command) (settings.Effective, error
 			return effective, app.failure(err, true)
 		}
 	}
+	warningMode := ui.WarningMode("")
+	if flag := cmd.Flags().Lookup("warnings"); flag != nil {
+		value, err := cmd.Flags().GetString("warnings")
+		if err != nil {
+			return effective, app.failure(err, true)
+		}
+		switch mode := ui.WarningMode(value); mode {
+		case ui.WarningModeSummary, ui.WarningModeAll:
+			warningMode = mode
+		default:
+			return effective, app.failure(fmt.Errorf("unsupported --warnings mode %q (expected summary or all)", value), true)
+		}
+		if !flag.Changed && verbose {
+			warningMode = ui.WarningModeAll
+		}
+	}
 	app.reporter, err = ui.New(ui.Options{
 		Stdout: app.options.Stdout, Stderr: app.options.Stderr, Format: s.Format,
-		Quiet: s.Quiet, NoColor: s.NoColor, Verbose: verbose,
+		Quiet: s.Quiet, NoColor: s.NoColor, Verbose: verbose, WarningMode: warningMode,
 		FilterNotices: runReport || cmd.Name() == "graph",
 		Terminal:      ui.IsTerminal(app.options.Stdout) && ui.IsTerminal(app.options.Stderr),
 		Stdin:         input, Cancel: app.cancel,

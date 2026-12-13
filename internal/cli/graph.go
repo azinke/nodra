@@ -27,7 +27,7 @@ func (app *application) storedGraph(cmd *cobra.Command, id string) error {
 	cmd.Annotations["stored-graph"] = "true"
 	var ignored []string
 	cmd.LocalNonPersistentFlags().VisitAll(func(flag *pflag.Flag) {
-		if flag.Changed && flag.Name != "help" {
+		if flag.Changed && flag.Name != "help" && flag.Name != "warnings" {
 			ignored = append(ignored, "--"+flag.Name)
 		}
 	})

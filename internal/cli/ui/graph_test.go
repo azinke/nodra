@@ -1015,6 +1015,43 @@ func TestRunSummaryShowsFailedAttemptWarnings(t *testing.T) {
 	}
 }
 
+func TestRunSummaryWarningModeHidesAttemptDetails(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	reporter, err := New(Options{Stdout: &stdout, Stderr: &stderr, WarningMode: WarningModeSummary})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reporter.Close()
+	if err := reporter.SetPlan(graphPlan(t, workflow.Job{ID: "build"})); err != nil {
+		t.Fatal(err)
+	}
+	const message = "publish artifacts: artifact limit exceeded"
+	for _, event := range []engine.Event{
+		{Type: engine.EventRunStarted, RunID: "run"},
+		{Type: engine.EventJobStarted, RunID: "run", JobID: "build", Attempt: 1},
+		{Type: engine.EventWarning, RunID: "run", JobID: "build", Attempt: 1, Message: message},
+		{Type: engine.EventJobFinished, RunID: "run", JobID: "build", Attempt: 1, Status: engine.StatusFailed},
+	} {
+		if err := reporter.Emit(context.Background(), event); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := reporter.Finish(Outcome{
+		Data: engine.RunResult{ID: "run", Outcome: engine.OutcomeFailed, Jobs: []engine.JobRunResult{
+			{JobID: "build", Status: engine.StatusFailed, Attempts: []engine.AttemptResult{{Number: 1}}},
+		}},
+		Diagnostics: []workflow.Diagnostic{{
+			Severity: workflow.SeverityWarning, Code: "run.warning", JobID: "build", Message: message,
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(stdout.String(), message) || strings.Contains(stderr.String(), message) ||
+		!strings.Contains(stderr.String(), "build / run.warning: 1") {
+		t.Fatalf("summary stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
+}
+
 func TestRunSummaryDeduplicatesOnlyDisplayedWarnings(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	reporter, err := New(Options{Stdout: &stdout, Stderr: &stderr, Quiet: true})

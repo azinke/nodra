@@ -62,6 +62,8 @@ func flagChoices(cmd *cobra.Command, name string) []string {
 	switch name {
 	case "backend":
 		return []string{"local"}
+	case "warnings":
+		return []string{"summary", "all"}
 	case "notify":
 		return []string{"", "bell", "desktop"}
 	case "kind":

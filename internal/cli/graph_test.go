@@ -68,7 +68,7 @@ func TestGraphDiagnosticVisibility(t *testing.T) {
 		t.Fatalf("publish=%v close=%v", publishErr, closeErr)
 	}
 	for _, stored := range []bool{false, true} {
-		for _, flag := range []string{"", "--verbose", "-v", "--format=json", "--format=jsonl"} {
+		for _, flag := range []string{"", "--verbose", "-v", "--warnings=all", "--format=json", "--format=jsonl"} {
 			t.Run(fmt.Sprintf("stored=%t/flag=%s", stored, flag), func(t *testing.T) {
 				args := []string{"graph"}
 				if stored {
@@ -93,9 +93,14 @@ func TestGraphDiagnosticVisibility(t *testing.T) {
 					if len(outcome.Diagnostics) != len(decoded.Diagnostics) || stderr != "" {
 						t.Fatalf("structured diagnostics changed: stdout=%q stderr=%q", stdout, stderr)
 					}
-				} else if strings.Contains(stderr, "gitlab.retry.ignored") != (flag != "") ||
-					!strings.Contains(stderr, "plan.runner.no_match") || strings.Contains(stderr, "cli.graph.stored_flags") {
-					t.Fatalf("unexpected diagnostic visibility: stdout=%q stderr=%q", stdout, stderr)
+				} else {
+					all := flag == "--verbose" || flag == "-v" || flag == "--warnings=all"
+					if !strings.Contains(stderr, "gitlab.retry.ignored") ||
+						strings.Contains(stderr, "scheduler_failure") != all ||
+						!strings.Contains(stderr, "plan.runner.no_match") ||
+						strings.Contains(stderr, "cli.graph.stored_flags") {
+						t.Fatalf("unexpected diagnostic visibility: stdout=%q stderr=%q", stdout, stderr)
+					}
 				}
 			})
 		}

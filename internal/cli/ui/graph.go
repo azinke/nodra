@@ -1011,7 +1011,7 @@ func (graph *runGraph) jobOutputWithTail(reporter *Reporter, job *graphJob, fina
 			lines = append(lines, line)
 		}
 	}
-	if final && job.status == string(engine.StatusFailed) {
+	if final && job.status == string(engine.StatusFailed) && reporter.options.WarningMode != WarningModeSummary {
 		for _, warning := range job.warnings {
 			lines = append(lines, "   "+reporter.severityIcon(workflow.SeverityWarning)+" warning: "+safeInline(warning))
 		}

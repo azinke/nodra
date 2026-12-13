@@ -64,7 +64,7 @@ func addWorkflowFlags(cmd *cobra.Command, operation string) {
 		flags.Bool("merged", false, "Print merged source configuration")
 	}
 	if operation == "graph" {
-		cmd.PersistentFlags().BoolP("verbose", "v", false, "Show unsupported-feature notices")
+		cmd.PersistentFlags().BoolP("verbose", "v", false, "Show all warnings")
 	}
 	if operation == "plan" || operation == "run" || operation == "pull" {
 		flags.StringArray("stage", nil, "Select all jobs in this stage (repeatable)")
@@ -90,12 +90,15 @@ func addWorkflowFlags(cmd *cobra.Command, operation string) {
 		flags.Bool("publish", false, "Emulate release and generic package publication locally")
 		flags.BoolP("detach", "d", false, "Start a background run and return its ID")
 		flags.Bool("record-project-artifacts", false, "Retain exact project artifact inputs from this run for replay")
-		flags.BoolP("verbose", "v", false, "Stream all job output permanently and show unsupported-feature notices")
+		flags.BoolP("verbose", "v", false, "Stream all job output permanently and show all warnings")
 		flags.String("attach-shell", "", "Absolute executable path for the F3 job shell (defaults to the job platform's shell)")
 		flags.Bool("shell-on-failure", false, "Pause a failing command while its job environment is available for a shell")
 		flags.Bool("keep-attached-shell", true, "Keep the job environment available until open job shells exit")
 		flags.Duration("failure-shell-wait", 5*time.Minute, "Maximum pause for --shell-on-failure")
 		flags.String("notify", "", "Notify on completion: bell or desktop")
+	}
+	if operation == "run" || operation == "stop" || operation == "graph" {
+		flags.String("warnings", "summary", "Warning output: summary or all")
 	}
 	if operation == "run" {
 		flags.Bool("simulate", false, "Exercise scheduling and artifact flow without running jobs")

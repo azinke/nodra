@@ -105,6 +105,7 @@ func configureWorkflowFlagHelp(root *cobra.Command) {
 		"approve":           "Explicitly approve manual `JOB` (repeatable)",
 		"attach-shell":      "Use the absolute `EXECUTABLE` path for the F3 job shell",
 		"concurrency":       "Run at most `JOBS` in parallel (0 uses GOMAXPROCS)",
+		"warnings":          "Show warning counts or all warning details",
 	}
 	var configure func(*cobra.Command)
 	configure = func(cmd *cobra.Command) {
@@ -124,7 +125,7 @@ func workflowUsage(cmd *cobra.Command) string {
 		title string
 		names []string
 	}{
-		{"Common flags", []string{"file", "frontend", "stage", "concurrency", "verbose", "offline", "help"}},
+		{"Common flags", []string{"file", "frontend", "stage", "concurrency", "verbose", "warnings", "offline", "help"}},
 		{"Plan output", []string{"names"}},
 		{"Job selection", []string{"job-pattern", "job-regex", "exclude", "from", "until"}},
 		{"GitLab inspection", []string{"explain", "merged"}},

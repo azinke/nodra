@@ -253,6 +253,57 @@ func TestRunDiagnosticVisibility(t *testing.T) {
 	}
 }
 
+func TestWarningSummaryGroupsByJobAndCode(t *testing.T) {
+	var stderr bytes.Buffer
+	reporter, err := New(Options{Stderr: &stderr, WarningMode: WarningModeSummary})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reporter.Close()
+	err = reporter.Finish(Outcome{Diagnostics: []workflow.Diagnostic{
+		{Severity: workflow.SeverityWarning, Code: "run.warning", JobID: "build", Message: "first"},
+		{Severity: workflow.SeverityWarning, Code: "run.warning", JobID: "build", Message: "second"},
+		{Severity: workflow.SeverityWarning, Code: "plan.runner.no_match", JobID: "test", Message: "third"},
+		{Severity: workflow.SeverityError, Code: "invalid", Message: "failure"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := stderr.String()
+	for _, expected := range []string{
+		"3 warnings in 2 groups (details hidden; use --warnings=all)",
+		"build / run.warning: 2",
+		"test / plan.runner.no_match: 1",
+		"error [invalid]: failure",
+	} {
+		if !strings.Contains(got, expected) {
+			t.Errorf("summary %q does not contain %q", got, expected)
+		}
+	}
+	for _, hidden := range []string{"first", "second", "third"} {
+		if strings.Contains(got, hidden) {
+			t.Errorf("summary exposed warning detail %q: %q", hidden, got)
+		}
+	}
+}
+
+func TestAllWarningsShowsFullDetails(t *testing.T) {
+	var stderr bytes.Buffer
+	reporter, err := New(Options{Stderr: &stderr, WarningMode: WarningModeAll})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reporter.Close()
+	if err := reporter.Finish(Outcome{Diagnostics: []workflow.Diagnostic{
+		{Severity: workflow.SeverityWarning, Code: "gitlab.keyword.unavailable", JobID: "build", Message: "ignored keyword"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if got := stderr.String(); !strings.Contains(got, "[gitlab.keyword.unavailable] (build): ignored keyword") {
+		t.Fatalf("all-warning output = %q", got)
+	}
+}
+
 func TestJSONRunWarningsRemainInDiagnostics(t *testing.T) {
 	var stdout bytes.Buffer
 	reporter, err := New(Options{Stdout: &stdout, Format: "json"})
