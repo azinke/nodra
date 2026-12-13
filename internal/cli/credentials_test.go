@@ -117,7 +117,7 @@ func TestGitLabSourceUsesKeyringCredential(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, ".gitlab-ci.yml"), []byte(workflow), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if code, output, stderr := configInvocation(t, dir, user, nil, "config", "credential", "set", "gitlab.example", "--gitlab-ref", "default/gitlab-api"); code != 0 {
+	if code, output, stderr := configInvocation(t, dir, user, nil, "config", "credential", "set", "gitlab.example", "--ref", "default/gitlab-api"); code != 0 {
 		t.Fatalf("set credential: code=%d %s %s", code, output, stderr)
 	}
 	store := newFakeSecretStore()

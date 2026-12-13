@@ -17,7 +17,7 @@ nod config show [OPTIONS]
 nod config set KEY VALUE [OPTIONS]
 nod config remove KEY [OPTIONS]
 nod config rm KEY [OPTIONS]
-nod config credential set HOST (--gitlab-ref SCOPE/NAME | --gitlab-env NAME) [OPTIONS]
+nod config credential set HOST (--ref SCOPE/NAME | --env NAME) [OPTIONS]
 nod config credential remove HOST [OPTIONS]
 ----
 
@@ -76,9 +76,11 @@ or `nod config remove commands` to clear all command defaults in one update.
 === credential set HOST, credential remove HOST
 
 Set or remove a GitLab API credential reference for one exact host (including
-port, if present). `--gitlab-ref` names a keyring entry created with
-`nod secret set`; `--gitlab-env` names an environment variable. Supply exactly
-one. Other hosts and registry credentials on the same host are preserved.
+port, if present). `--ref` names a keyring entry created with
+`nod secret set`; `--env` names an environment variable. Supply exactly
+one. `--gitlab-ref` and `--gitlab-env` are deprecated aliases. The command
+currently manages only GitLab bindings, despite the generic source flags.
+Other hosts and registry credentials on the same host are preserved.
 Removing a reference does not remove its secret from the keyring.
 The host mapping grants trust for GitLab configuration sources. Higher-priority
 `NOD++_++CREDENTIALS` still replaces the whole effective mapping.
@@ -148,7 +150,7 @@ Store a GitLab token in the keyring and bind it to one host:
 [source,sh]
 ----
 nod secret set gitlab-api
-nod config credential set gitlab.example.com --gitlab-ref default/gitlab-api
+nod config credential set gitlab.example.com --ref default/gitlab-api
 nod config credential remove gitlab.example.com
 ----
 

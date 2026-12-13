@@ -83,13 +83,14 @@ project or component includes, configure its URL and an API-read token:
 ```sh
 nod config set gitlab.url https://gitlab.example.com
 nod secret set gitlab-api
-nod config credential set gitlab.example.com --gitlab-ref default/gitlab-api
+nod config credential set gitlab.example.com --ref default/gitlab-api
 ```
 
 `nod secret set` prompts for the token and stores it in the OS keyring. The
 credential host must match exactly, including any port; other credential
-mappings are preserved. Alternatively, use `--gitlab-env GITLAB_TOKEN` instead
-of `--gitlab-ref` to read a token from your environment.
+mappings are preserved. Alternatively, use `--env GITLAB_TOKEN` instead
+of `--ref` to read a token from your environment. This command currently
+sets a GitLab API binding; it does not set credentials for other services.
 
 See [remote source resolution](docs/reference/nodra-engine.7.adoc#remote-source-resolution)
 for template and source trust details.

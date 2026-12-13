@@ -62,7 +62,7 @@ func TestConfigCredentialCommandsPreserveMappings(t *testing.T) {
 		t.Fatalf("seed credentials: code=%d %s %s", code, output, stderr)
 	}
 	override := map[string]string{"NOD_CREDENTIALS": `{"override.example":{"gitlab":{"env":"OVERRIDE"}}}`}
-	code, output, stderr := configInvocation(t, dir, user, override, "config", "credential", "set", "GitLab.Example", "--gitlab-ref", "default/gitlab-api", "--format", "json")
+	code, output, stderr := configInvocation(t, dir, user, override, "config", "credential", "set", "GitLab.Example", "--ref", "default/gitlab-api", "--format", "json")
 	if code != 0 || document(t, output, code)["data"].(map[string]any)["effective"] != false {
 		t.Fatalf("set credential: code=%d %s %s", code, output, stderr)
 	}
@@ -72,14 +72,19 @@ func TestConfigCredentialCommandsPreserveMappings(t *testing.T) {
 	}
 	for _, args := range [][]string{
 		{"config", "credential", "set", "gitlab.example"},
-		{"config", "credential", "set", "gitlab.example", "--gitlab-ref", "invalid"},
-		{"config", "credential", "set", "gitlab.example", "--gitlab-ref", "default/token", "--gitlab-env", "TOKEN"},
+		{"config", "credential", "set", "gitlab.example", "--ref", "invalid"},
+		{"config", "credential", "set", "gitlab.example", "--ref", "default/token", "--env", "TOKEN"},
+		{"config", "credential", "set", "gitlab.example", "--ref", "default/token", "--gitlab-env", "TOKEN"},
+		{"config", "credential", "set", "gitlab.example", "--gitlab-ref", "default/token", "--env", "TOKEN"},
+		{"config", "credential", "set", "gitlab.example", "--ref", "default/token", "--gitlab-ref", "default/other"},
+		{"config", "credential", "set", "gitlab.example", "--env", "TOKEN", "--gitlab-env", "OTHER"},
+		{"config", "set", "commands.config.credential.set.env", "TOKEN"},
 	} {
 		if code, output, stderr := configInvocation(t, dir, user, nil, args...); code != 2 {
 			t.Fatalf("invalid input accepted: %v code=%d %s %s", args, code, output, stderr)
 		}
 	}
-	code, output, stderr = configInvocation(t, dir, user, nil, "config", "credential", "set", "gitlab.example", "--gitlab-env", "SECRET_TOKEN")
+	code, output, stderr = configInvocation(t, dir, user, nil, "config", "credential", "set", "gitlab.example", "--env", "SECRET_TOKEN")
 	if code != 0 {
 		t.Fatalf("replace keyring reference with environment reference: code=%d %s %s", code, output, stderr)
 	}
@@ -94,6 +99,25 @@ func TestConfigCredentialCommandsPreserveMappings(t *testing.T) {
 	code, output, stderr = configInvocation(t, dir, user, nil, "config", "list", "--format", "json")
 	if code != 0 || strings.Contains(output, "SECRET_TOKEN") || !strings.Contains(output, "default/registry") || !strings.Contains(output, "OTHER_TOKEN") {
 		t.Fatalf("remove affected other mappings: code=%d %s %s", code, output, stderr)
+	}
+}
+
+func TestConfigCredentialDeprecatedFlags(t *testing.T) {
+	dir := t.TempDir()
+	user := filepath.Join(dir, "config.yaml")
+	for _, args := range [][]string{
+		{"--gitlab-ref", "default/token"},
+		{"--gitlab-env", "SECRET_TOKEN"},
+	} {
+		command := append([]string{"config", "credential", "set", "gitlab.example"}, args...)
+		code, output, stderr := configInvocation(t, dir, user, nil, command...)
+		if code != 0 {
+			t.Fatalf("deprecated flag %s: code=%d %s %s", args[0], code, output, stderr)
+		}
+		code, output, stderr = configInvocation(t, dir, user, nil, "config", "list", "--format", "json")
+		if code != 0 || !strings.Contains(output, args[1]) {
+			t.Fatalf("deprecated flag %s did not set reference: code=%d %s %s", args[0], code, output, stderr)
+		}
 	}
 }
 

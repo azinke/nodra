@@ -33,6 +33,9 @@ func commandFlagKey(path string, flag *pflag.Flag) string {
 	if path == "runners.add." && flag.Name == "interactive" {
 		return ""
 	}
+	if path == "config.credential.set." && flag.Name == "env" {
+		return ""
+	}
 	if flag.Hidden || flag.Deprecated != "" || sharedFlagSetting(flag.Name) != "" || !canSaveCommandFlag(flag.Name) {
 		return ""
 	}

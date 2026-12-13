@@ -219,10 +219,12 @@ To update one GitLab host without replacing other mappings:
 [source,sh]
 ----
 nod secret set gitlab-api
-nod config credential set gitlab.example.com --gitlab-ref default/gitlab-api
+nod config credential set gitlab.example.com --ref default/gitlab-api
 ----
 
-Use `--gitlab-env GITLAB_TOKEN` instead to reference an environment variable.
+Use `--env GITLAB_TOKEN` instead to reference an environment variable.
+These source flags currently set only a GitLab binding; `--gitlab-ref` and
+`--gitlab-env` are deprecated aliases.
 Remove just this host's GitLab binding with
 `nod config credential remove gitlab.example.com`; registry bindings and the
 keyring entry remain intact.

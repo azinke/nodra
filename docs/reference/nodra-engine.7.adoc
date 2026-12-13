@@ -834,7 +834,7 @@ instance (`gitlab.url` from user or project configuration, or
 [source,sh]
 ----
 nod config set gitlab.url https://gitlab.example.com
-nod config credential set gitlab.example.com --gitlab-env GITLAB_TOKEN
+nod config credential set gitlab.example.com --env GITLAB_TOKEN
 nod validate --frontend gitlab --file .gitlab-ci.yml
 ----
 
@@ -845,7 +845,7 @@ other credentials:
 [source,sh]
 ----
 nod secret set gitlab-api
-nod config credential set gitlab.example.com --gitlab-ref default/gitlab-api
+nod config credential set gitlab.example.com --ref default/gitlab-api
 ----
 
 Use `--gitlab-token-env GITLAB_TOKEN` for one invocation instead of saving a
