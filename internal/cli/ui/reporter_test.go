@@ -44,9 +44,9 @@ func TestTextSeverityMarkers(t *testing.T) {
 		warning  string
 		err      string
 	}{
-		{"terminal", true, false, "\x1b[1;38;5;214m!\x1b[0m", "\x1b[31m✕\x1b[0m"},
-		{"no color", true, true, "!", "✕"},
-		{"redirected", false, false, "!", "✕"},
+		{"terminal", true, false, "\x1b[1;38;5;214m!\x1b[0m", "\x1b[31m●\x1b[0m"},
+		{"no color", true, true, "!", "●"},
+		{"redirected", false, false, "!", "●"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

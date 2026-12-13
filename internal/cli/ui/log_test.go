@@ -115,7 +115,7 @@ func TestLogReplayTextFailureHasErrorMarker(t *testing.T) {
 	err = reporter.Finish(Outcome{Data: LogContent{
 		Copy: func(io.Writer) error { return failure },
 	}})
-	if !errors.Is(err, failure) || stderr.String() != "✕ error: corrupt blob\n" {
+	if !errors.Is(err, failure) || stderr.String() != "● error: corrupt blob\n" {
 		t.Fatalf("error = %v, stderr = %q", err, stderr.String())
 	}
 }

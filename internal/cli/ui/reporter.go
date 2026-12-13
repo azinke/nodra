@@ -712,7 +712,7 @@ func (reporter *Reporter) writeSeverity(severity workflow.Severity, message stri
 func (reporter *Reporter) severityIcon(severity workflow.Severity) string {
 	icon, color := "!", "1;38;5;214"
 	if severity == workflow.SeverityError {
-		icon, color = "✕", "31"
+		icon, color = "●", "31"
 	}
 	if reporter.color {
 		icon = "\x1b[" + color + "m" + icon + "\x1b[0m"
