@@ -586,6 +586,8 @@ them, and they are not forwarded as pipeline variables; each child pipeline deri
 them again. `before++_++script` and `script` share a shell;
 `after++_++script` runs in a fresh shell with `CI++_++JOB++_++STATUS` set to `success` or
 `failed`, and does not change the job exit status.
+An explicit `exit` in `after++_++script` cannot turn a successful main script into
+a failure or suppress a main-script failure.
 The configured home GitLab instance supplies `CI++_++SERVER++_++HOST` (without
 port), `CI++_++SERVER++_++FQDN` (host and optional port),
 `CI++_++SERVER++_++PORT` (default `443`), `CI++_++SERVER++_++PROTOCOL`, and
@@ -656,6 +658,9 @@ The final attempt determines job and dependency outcomes. Retry selectors are
 ORed: `exit++_++codes` can be combined with `when`; local `always` covers script
 failures and action timeouts. Retries are additional attempts, stop at the
 configured maximum, and do not retry output/preflight failures or cancellation.
+A plain `retry: 2` follows GitLab's default and can run a failed build three times;
+use `when: runner++_++system++_++failure` to exclude script failures. A successful
+main script is not retried, even if `after++_++script` fails.
 `runner++_++system++_++failure` retries failures classified by Nodra as local
 runner system failures (such as artifact transfer or Pages deployment
 failures). It does not cover all GitLab-hosted runner failures, and backend

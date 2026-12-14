@@ -1,14 +1,79 @@
 package gitlab_test
 
 import (
+	"context"
 	"fmt"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/azinke/nodra/pkg/backend/local"
+	"github.com/azinke/nodra/pkg/engine"
 	"github.com/azinke/nodra/pkg/workflow"
 )
+
+func TestLocalRetryUsesMainScriptExitStatus(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		script   int
+		after    int
+		retry    string
+		attempts int
+	}{
+		{"success despite cleanup failure", 0, 23, "2", 1},
+		{"default retries script failure", 17, 0, "2", 3},
+		{"runner selector excludes build failure", 17, 0, "{max: 2, when: runner_system_failure}", 1},
+		{"exit selector uses main status", 17, 23, "{max: 2, exit_codes: [17]}", 3},
+		{"exit selector ignores cleanup status", 17, 23, "{max: 2, exit_codes: [23]}", 1},
+		{"explicit 124 is not a timeout", 124, 0, "{max: 2, when: job_execution_timeout}", 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			root := t.TempDir()
+			write(t, root, ".gitlab-ci.yml", fmt.Sprintf(`job:
+  script: exit %d
+  after_script: exit %d
+  retry: %s
+`, test.script, test.after, test.retry))
+			loaded := load(t, root, ".gitlab-ci.yml")
+			if len(loaded.Diagnostics) != 0 {
+				t.Fatal(loaded.Diagnostics)
+			}
+			backend, err := local.New(local.Options{Workspace: root})
+			if err != nil {
+				t.Fatal(err)
+			}
+			runner, err := engine.New(engine.Options{Backends: map[string]engine.Backend{"local": backend}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			planned, err := runner.Plan(ctx, engine.PlanRequest{Workflow: loaded.Workflow, Backend: "local"})
+			if err != nil || planned.Plan == nil {
+				t.Fatalf("plan=%#v, error=%v", planned, err)
+			}
+			result, err := runner.Run(ctx, planned.Plan, engine.RunOptions{})
+			if err != nil || len(result.Jobs) != 1 {
+				t.Fatalf("run=%#v, error=%v", result, err)
+			}
+			status, outcome := engine.StatusSuccess, engine.OutcomeSuccess
+			var failure workflow.FailureKind
+			if test.script != 0 {
+				status, outcome, failure = engine.StatusFailed, engine.OutcomeFailed, workflow.FailureScript
+			}
+			job := result.Jobs[0]
+			if result.Outcome != outcome || job.Status != status || len(job.Attempts) != test.attempts {
+				t.Fatalf("run=%#v; want outcome=%s status=%s attempts=%d", result, outcome, status, test.attempts)
+			}
+			for _, attempt := range job.Attempts {
+				if attempt.ExitCode != test.script || attempt.FailureKind != failure {
+					t.Fatalf("attempt=%#v; want exit=%d failure=%s", attempt, test.script, failure)
+				}
+			}
+		})
+	}
+}
 
 func TestDefaultInheritanceForAllSupportedKeywords(t *testing.T) {
 	root := t.TempDir()

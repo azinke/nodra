@@ -2,6 +2,7 @@ package gitlab
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -127,6 +128,71 @@ func TestLowerCommandExposesJobStatusToAfterScript(t *testing.T) {
 		_ = run.Run()
 		if got, err := os.ReadFile(out); err != nil || string(got) != want {
 			t.Errorf("script %q: CI_JOB_STATUS = %q, %v; want %q", script, got, err, want)
+		}
+	}
+}
+
+func TestLowerCommandPreservesMainExitCode(t *testing.T) {
+	for _, shell := range []string{"sh", "bash"} {
+		if _, err := exec.LookPath(shell); err != nil {
+			t.Skipf("%s is unavailable", shell)
+		}
+		for _, wrapped := range []bool{false, true} {
+			for _, test := range []struct {
+				name   string
+				before string
+				script string
+				after  string
+				code   int
+				output string
+			}{
+				{"success", "", "exit 0", "", 0, ""},
+				{"failure", "", "exit 17", "", 17, ""},
+				{"timeout-like code", "", "exit 124", "", 124, ""},
+				{"runtime-like code", "", "exit 125", "", 125, ""},
+				{"maximum code", "", "exit 255", "", 255, ""},
+				{"successful cleanup", "", "exit 17", `printf '%s\n' "$CI_JOB_STATUS"; exit 0`, 17, "failed\n"},
+				{"failed cleanup after success", "", "exit 0", `printf '%s\n' "$CI_JOB_STATUS"; exit 23`, 0, "success\n"},
+				{"failed cleanup after failure", "", "exit 17", `printf '%s\n' "$CI_JOB_STATUS"; exit 23`, 17, "failed\n"},
+				{"before failure", "exit 19", "echo must-not-run", `printf '%s\n' "$CI_JOB_STATUS"`, 19, "failed\n"},
+				{"errexit", "", "false\necho must-not-run", `printf '%s\n' "$CI_JOB_STATUS"`, 1, "failed\n"},
+				{"previous status", "", "set +e\nsh -c 'exit 42'\nexit $?", "exit 23", 42, ""},
+			} {
+				t.Run(fmt.Sprintf("%s/wrapped=%t/%s", shell, wrapped, test.name), func(t *testing.T) {
+					raw := map[string]any{"script": test.script}
+					if test.before != "" {
+						raw["before_script"] = test.before
+					}
+					if test.after != "" {
+						raw["after_script"] = test.after
+					}
+					command, err := lowerCommand(raw, nil, shell)
+					if err != nil {
+						t.Fatal(err)
+					}
+					args := command.Args
+					if wrapped {
+						body := args[len(args)-1]
+						body = ": | eval " + shellQuote(body) + "\n"
+						if args[0] == "-e" {
+							body = "set -e\n" + body
+						}
+						args = []string{"-c", body}
+					}
+					output, err := runLoweredCommand(command.Path, args...)
+					code := 0
+					if err != nil {
+						var exitErr *exec.ExitError
+						if !errors.As(err, &exitErr) {
+							t.Fatal(err)
+						}
+						code = exitErr.ExitCode()
+					}
+					if code != test.code || string(output) != test.output {
+						t.Fatalf("exit=%d output=%q; want exit=%d output=%q", code, output, test.code, test.output)
+					}
+				})
+			}
 		}
 	}
 }
