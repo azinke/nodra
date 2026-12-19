@@ -170,7 +170,7 @@ image-info:
 	}
 	checkGraph(stdout)
 
-	code, stdout, stderr = invoke("run", "--frontend", "gitlab", "--file", path, "--offline", "--format", "json")
+	code, stdout, stderr = invoke("run", "--frontend", "gitlab", "--file", path, "--offline", "--workspace-seed", "copy", "--format", "json")
 	if code != 0 || !onlyCommandPreviews(stderr) {
 		t.Fatalf("run: %d %q %q", code, stdout, stderr)
 	}

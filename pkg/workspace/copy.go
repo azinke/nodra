@@ -151,17 +151,89 @@ func removeAll(path string) error {
 // gitFiles selects tracked and untracked, non-ignored files, including those
 // of initialized submodules. Untracked nested repositories are skipped.
 func gitFiles(ctx context.Context, source string) (func(string, bool) bool, error) {
+	return selectGitFiles(ctx, source, false)
+}
+
+func gitFilesWithMetadata(ctx context.Context, source string) (func(string, bool) bool, error) {
+	return selectGitFiles(ctx, source, true)
+}
+
+func selectGitFiles(ctx context.Context, source string, metadata bool) (func(string, bool) bool, error) {
 	files, directories := map[string]bool{}, map[string]bool{}
+	var metadataPaths []string
 	count := 0
-	if err := listGitFiles(ctx, source, "", 0, &count, files, directories); err != nil {
+	if err := listGitFiles(ctx, source, "", 0, &count, files, directories, &metadataPaths, metadata); err != nil {
 		return nil, err
 	}
 	return func(rel string, dir bool) bool {
+		for _, path := range metadataPaths {
+			if rel == path || strings.HasPrefix(rel, path+string(filepath.Separator)) {
+				return true
+			}
+		}
 		if dir {
 			return directories[rel]
 		}
 		return files[rel]
 	}, nil
+}
+
+// gitNonRepository distinguishes ordinary non-repositories from damaged
+// repositories and other Git failures, which must not trigger a fallback.
+func gitNonRepository(ctx context.Context, source string) (bool, error) {
+	var stdout, stderr bytes.Buffer
+	command := gitCommand(ctx, source, "rev-parse", "--is-inside-work-tree")
+	command.Env = append(command.Env, "LC_ALL=C")
+	command.Stdout, command.Stderr = &stdout, &stderr
+	err := command.Run()
+	if err == nil {
+		if strings.TrimSpace(stdout.String()) != "true" {
+			return false, fmt.Errorf("source %s is not a Git working tree", source)
+		}
+		return false, nil
+	}
+	message := strings.TrimSpace(stderr.String())
+	var exitErr *exec.ExitError
+	if ctx.Err() == nil && (errors.Is(err, exec.ErrNotFound) ||
+		errors.As(err, &exitErr) && exitErr.ExitCode() == 128 && strings.HasPrefix(message, "fatal: not a git repository")) {
+		noMarker, markerErr := noGitMarker(source)
+		if markerErr != nil {
+			return false, markerErr
+		}
+		if noMarker {
+			return true, nil
+		}
+	}
+	return false, fmt.Errorf("inspect Git repository in %s: %w: %s", source, err, message)
+}
+
+func noGitMarker(source string) (bool, error) {
+	ceilings := make(map[string]bool)
+	for _, path := range filepath.SplitList(os.Getenv("GIT_CEILING_DIRECTORIES")) {
+		if filepath.IsAbs(path) {
+			if resolved, err := filepath.EvalSymlinks(path); err == nil {
+				ceilings[resolved] = true
+			} else {
+				ceilings[filepath.Clean(path)] = true
+			}
+		}
+	}
+	for dir := source; ; dir = filepath.Dir(dir) {
+		if dir != source && ceilings[dir] {
+			return true, nil
+		}
+		_, err := os.Lstat(filepath.Join(dir, ".git"))
+		if err == nil {
+			return false, nil
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			return false, fmt.Errorf("inspect Git repository marker: %w", err)
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return true, nil
+		}
+	}
 }
 
 // CopyGitTree copies selected working tree files into a new target directory.
@@ -193,7 +265,16 @@ func copyNewTree(ctx context.Context, source, target string, include func(string
 
 func gitFileList(ctx context.Context, source string, args ...string) (string, error) {
 	var stdout, stderr bytes.Buffer
-	command := exec.CommandContext(ctx, "git", append([]string{"-C", source, "-c", "core.fsmonitor=false", "ls-files", "-z"}, args...)...)
+	command := gitCommand(ctx, source, append([]string{"ls-files", "-z"}, args...)...)
+	command.Stdout, command.Stderr = &stdout, &stderr
+	if err := command.Run(); err != nil {
+		return "", fmt.Errorf("list git files in %s: %w: %s", source, err, strings.TrimSpace(stderr.String()))
+	}
+	return stdout.String(), nil
+}
+
+func gitCommand(ctx context.Context, source string, args ...string) *exec.Cmd {
+	command := exec.CommandContext(ctx, "git", append([]string{"-C", source, "-c", "core.fsmonitor=false"}, args...)...)
 	// Source selection belongs to source, including when the caller is a hook
 	// with a temporary index or repository environment. The staged-input adapter
 	// has already frozen that explicit index into its own checkout.
@@ -206,14 +287,10 @@ func gitFileList(ctx context.Context, source string, args ...string) (string, er
 		}
 	}
 	command.Env = append(command.Env, "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0", "GIT_NO_LAZY_FETCH=1")
-	command.Stdout, command.Stderr = &stdout, &stderr
-	if err := command.Run(); err != nil {
-		return "", fmt.Errorf("list git files in %s: %w: %s", source, err, strings.TrimSpace(stderr.String()))
-	}
-	return stdout.String(), nil
+	return command
 }
 
-func listGitFiles(ctx context.Context, source, prefix string, depth int, count *int, files, directories map[string]bool) error {
+func listGitFiles(ctx context.Context, source, prefix string, depth int, count *int, files, directories map[string]bool, metadataPaths *[]string, metadata bool) error {
 	selected, err := gitFileList(ctx, source, "--cached", "--others", "--exclude-standard")
 	if err != nil {
 		return err
@@ -223,6 +300,11 @@ func listGitFiles(ctx context.Context, source, prefix string, depth int, count *
 		for parent := filepath.Dir(rel); parent != "." && !directories[parent]; parent = filepath.Dir(parent) {
 			directories[parent] = true
 		}
+	}
+	if metadata {
+		path := filepath.Join(prefix, ".git")
+		*metadataPaths = append(*metadataPaths, path)
+		markFile(path)
 	}
 	for name := range strings.SplitSeq(selected, "\x00") {
 		if name == "" || strings.HasSuffix(name, "/") {
@@ -258,7 +340,7 @@ func listGitFiles(ctx context.Context, source, prefix string, depth int, count *
 		if resolved, err := filepath.EvalSymlinks(child); err != nil || resolved != child {
 			return fmt.Errorf("git submodule %q must be a real directory inside its source", name)
 		}
-		if err := listGitFiles(ctx, child, filepath.Join(prefix, name), depth+1, count, files, directories); err != nil {
+		if err := listGitFiles(ctx, child, filepath.Join(prefix, name), depth+1, count, files, directories, metadataPaths, metadata); err != nil {
 			return err
 		}
 	}

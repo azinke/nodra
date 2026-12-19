@@ -82,6 +82,11 @@ to find the profile name. For example, if your OCI profile is named `build`,
 replace a bare `backend: oci` in your user settings with
 `nod config set --user backend oci/build`.
 
+The `workspace_seed: copy` shown above is an explicit setting. When
+`workspace_seed` is not configured, OCI jobs instead use Git-selected files
+plus `.git` metadata; shell jobs use the full copy. See
+xref:nodra-engine.7.adoc#job-workspaces[Job workspaces].
+
 The `environment` map supplies literal, non-secret workflow variable values.
 The GitLab frontend uses them during variable expansion and job selection;
 other frontends forward them to child processes. This map does not express

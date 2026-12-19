@@ -463,7 +463,9 @@ Select job workspace handling: `isolated` gives each attempt a private copy;
 
 `--workspace-seed` _MODE_::
 Choose the contents of isolated workspaces: `copy`, `git` (tracked and unignored
-files), or `empty`.
+files without Git metadata), or `empty`. Without an explicit seed, OCI jobs use
+Git-selected files plus `.git` metadata and shell jobs use the full copy; OCI
+jobs outside Git fall back to a full copy with a warning.
 
 `--keep-failed-workspaces`::
 Keep failed-attempt workspaces for inspection; retained workspaces are eventually

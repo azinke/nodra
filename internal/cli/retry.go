@@ -55,6 +55,7 @@ type retryFingerprintInput struct {
 		Backend                  string
 		Isolation                string
 		WorkspaceSeed            string
+		ContainerGitSeed         bool `json:",omitempty"`
 		Concurrency              int
 		GracePeriod              string
 		Pages                    bool
@@ -101,6 +102,7 @@ func executionFingerprint(
 	projectArtifacts *projectArtifactConfig,
 	runtimeVariables *variableSourceIdentity,
 	publicationEndpoint string,
+	containerGitSeed bool,
 ) (string, error) {
 	var sourceDigest string
 	if file != "" {
@@ -160,6 +162,7 @@ func executionFingerprint(
 	input.Settings.Backend = s.Backend
 	input.Settings.Isolation = s.Isolation
 	input.Settings.WorkspaceSeed = s.WorkspaceSeed
+	input.Settings.ContainerGitSeed = containerGitSeed
 	input.Settings.Concurrency = s.Concurrency
 	input.Settings.GracePeriod = s.GracePeriod.String()
 	input.Settings.Pages = s.Pages

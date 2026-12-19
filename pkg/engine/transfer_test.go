@@ -103,6 +103,10 @@ func (backend permissionBackend) NeedsWritableWorkspace(job workflow.Job) bool {
 	return backend.defaultImage || job.Action.Image != ""
 }
 
+func (backend permissionBackend) UsesContainerWorkspace(job workflow.Job) bool {
+	return backend.defaultImage || job.Action.Image != ""
+}
+
 func TestWorkspaceExecutionPreparationOrder(t *testing.T) {
 	for _, failAt := range []int{0, 1, 2} {
 		t.Run(fmt.Sprintf("failAt=%d", failAt), func(t *testing.T) {
@@ -159,7 +163,10 @@ func TestWorkspacePreparationSelectsContainerCommands(t *testing.T) {
 			var order []string
 			transfer := fileTransfer{
 				workspaces: executionWorkspaceProvider{fakeWorkspaces: newFakeWorkspaces(t), order: &order},
-				sources: sourcePreparerFunc(func(context.Context, JobInvocation, JobOutput) error {
+				sources: sourcePreparerFunc(func(_ context.Context, invocation JobInvocation, _ JobOutput) error {
+					if want := test.name != "local"; invocation.ContainerWorkspace != want {
+						t.Errorf("container workspace = %t, want %t", invocation.ContainerWorkspace, want)
+					}
 					order = append(order, "sources")
 					return nil
 				}),

@@ -67,7 +67,7 @@ func projectWorkspaces(cmd *cobra.Command, s settings.Settings) (map[string]gitl
 	return result, nil
 }
 
-func childWorkspaceBindings(ctx context.Context, s settings.Settings, projects map[string]gitlab.ProjectWorkspace, hasOCI bool, poolRoot string, store storage.ExpiringStore) (map[string]engine.ChildWorkspace, error) {
+func childWorkspaceBindings(ctx context.Context, s settings.Settings, projects map[string]gitlab.ProjectWorkspace, hasOCI bool, poolRoot string, store storage.ExpiringStore, containerGitSeed bool) (map[string]engine.ChildWorkspace, error) {
 	bindings := make(map[string]engine.ChildWorkspace, len(projects))
 	for name, project := range projects {
 		childSettings := s
@@ -75,7 +75,7 @@ func childWorkspaceBindings(ctx context.Context, s settings.Settings, projects m
 		if project.Origin != "" && childSettings.WorkspaceSeed == "git" {
 			childSettings.WorkspaceSeed = "copy"
 		}
-		workspaces, err := workspaceProvider(childSettings, workflow.Workflow{}, hasOCI || s.Frontend == "gitlab", poolRoot)
+		workspaces, err := workspaceProvider(childSettings, workflow.Workflow{}, hasOCI || s.Frontend == "gitlab", poolRoot, containerGitSeed && childSettings.WorkspaceSeed == "copy")
 		if err != nil {
 			return nil, err
 		}

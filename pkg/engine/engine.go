@@ -25,6 +25,12 @@ type WritableWorkspaceBackend interface {
 	NeedsWritableWorkspace(job workflow.Job) bool
 }
 
+// ContainerWorkspaceBackend reports whether a single-command job uses a
+// container workspace.
+type ContainerWorkspaceBackend interface {
+	UsesContainerWorkspace(job workflow.Job) bool
+}
+
 // SecretFileBackend reports whether a backend can inject file-backed secrets.
 // The engine owns the paths for one attempt and keeps them valid across all
 // Execute calls in that attempt, removing them after backend cleanup completes.

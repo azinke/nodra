@@ -374,6 +374,11 @@ func (backend stepsBackend) NeedsWritableWorkspace(job workflow.Job) bool {
 	return ok && checker.NeedsWritableWorkspace(job)
 }
 
+func (backend stepsBackend) UsesContainerWorkspace(job workflow.Job) bool {
+	checker, ok := backend.Backend.(ContainerWorkspaceBackend)
+	return ok && checker.UsesContainerWorkspace(job)
+}
+
 func (backend stepsBackend) Execute(ctx context.Context, invocation JobInvocation, output JobOutput) (JobResult, error) {
 	for index, command := range commands(invocation.Job) {
 		if err := ctx.Err(); err != nil {

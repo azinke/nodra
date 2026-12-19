@@ -1026,15 +1026,29 @@ preserving whether regular files are executable. This is done before OCI source
 hooks and after restoring inputs for OCI job commands; local-only jobs retain
 their original permissions. Symbolic links are not followed, and hard-linked
 files requiring permission changes are rejected. The source workspace is not changed.
-`workspace++_++seed` (`--workspace-seed`) selects the snapshot:
+By default, shell jobs receive the whole snapshot. OCI jobs receive tracked and
+untracked, non-ignored files plus `.git` metadata, so ignored host build outputs
+are not carried into containers. In a mixed workflow, each job gets the
+appropriate view of the same snapshot. Outside a Git repository, OCI jobs use
+the whole snapshot and emit a warning. Restored artifacts or caches can still
+contain build outputs. If the source is a Git repository but Git is unavailable
+or cannot inspect it, the OCI job fails rather than silently copying ignored
+files; explicitly select `copy` to use the whole workspace.
+
+An explicitly configured `workspace++_++seed` (`--workspace-seed`) overrides
+this default for all jobs:
 
 [cols=",",options="header",]
 |===
 |Seed |Content
-|`copy` (default) |The whole workspace, including `.git`; the storage and scratch roots are excluded.
+|`copy` |The whole workspace, including `.git`; the storage and scratch roots are excluded.
 |`git` |Tracked and untracked, non-ignored files reported by `git`.
 |`empty` |Nothing; jobs start from artifacts and caches only.
 |===
+
+The explicit `git` seed excludes repository metadata. As with `copy`, copied
+Git metadata can refer to paths outside the workspace (for example, in linked
+worktrees), which may not be accessible in a container.
 
 Each attempt goes through the same stages: restore caches (key, then
 `fallback++_++keys`), extract producer artifacts in declared order, execute, publish

@@ -5,11 +5,143 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
 )
+
+func TestCLIOCIGitSeedDefaultAndOverrides(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake OCI runtime uses a POSIX executable")
+	}
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("requires git")
+	}
+	root, dir := t.TempDir(), t.TempDir()
+	git := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, output)
+		}
+	}
+	git("init", "-q")
+	if err := os.Mkdir(filepath.Join(dir, "target"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for name, content := range map[string]string{
+		".gitignore":  "target/\n",
+		"target/host": "host build",
+		"tracked":     "source",
+		".gitlab-ci.yml": `shell-job:
+  tags: [shell]
+  script: 'if test -f target/host; then echo shell-present; else echo shell-absent; fi'
+container-job:
+  tags: [container]
+  script: echo container
+`,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	git("add", ".gitignore", "tracked")
+	trace := filepath.Join(root, "container-view")
+	runtimePath := filepath.Join(root, "runtime")
+	script := fmt.Sprintf(`#!/bin/sh
+if [ "$1" = run ]; then
+  for arg do
+    case "$arg" in
+      type=bind,source=*,target=/workspace) workspace=${arg#type=bind,source=}; workspace=${workspace%%,target=/workspace} ;;
+      *:/workspace:z) workspace=${arg%%:/workspace:z} ;;
+    esac
+  done
+  [ -n "$workspace" ] || exit 78
+  for file in target/host .git/HEAD tracked; do
+    if [ -f "$workspace/$file" ]; then echo "$file:present"; else echo "$file:absent"; fi
+  done > %q
+  if git -C "$workspace" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    echo git:working >> %q
+  else
+    echo git:unavailable >> %q
+  fi
+fi
+`, trace, trace, trace)
+	if err := os.WriteFile(runtimePath, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	config := fmt.Sprintf(`runners:
+  shell: {executor: shell, tags: [shell], concurrency: 1}
+  container:
+    executor: oci
+    tags: [container]
+    concurrency: 1
+    oci: {runtime: %q, default_image: alpine}
+`, runtimePath)
+	if err := os.WriteFile(filepath.Join(dir, "runners.yaml"), []byte(config), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name, env, config string
+		flags             []string
+		containerTarget   bool
+		metadata          bool
+		shellTarget       bool
+	}{
+		{name: "default", metadata: true, shellTarget: true},
+		{name: "copy flag", flags: []string{"--workspace-seed", "copy"}, containerTarget: true, metadata: true, shellTarget: true},
+		{name: "copy environment", env: "copy", containerTarget: true, metadata: true, shellTarget: true},
+		{name: "copy config", config: "version: 1\nworkspace_seed: copy\n", containerTarget: true, metadata: true, shellTarget: true},
+		{name: "explicit git", flags: []string{"--workspace-seed", "git"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			userConfig := filepath.Join(root, test.name+".yaml")
+			if test.config != "" {
+				if err := os.WriteFile(userConfig, []byte(test.config), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			lookup := func(name string) (string, bool) {
+				if name == "NOD_WORKSPACE_SEED" && test.env != "" {
+					return test.env, true
+				}
+				if name == "NOD_WORKSPACE_SEED" {
+					return "", false
+				}
+				return os.LookupEnv(name)
+			}
+			var stdout, stderr bytes.Buffer
+			args := []string{"run", "--frontend", "gitlab", "--file", ".gitlab-ci.yml", "--runners", "runners.yaml",
+				"--storage-root", filepath.Join(root, test.name+"-state"), "--no-git-context", "--format", "json"}
+			args = append(args, test.flags...)
+			code := Execute(context.Background(), args, Options{Dir: dir, UserConfig: userConfig, LookupEnv: lookup, Stdout: &stdout, Stderr: &stderr})
+			if code != 0 {
+				t.Fatalf("run: code=%d stdout=%s stderr=%s", code, &stdout, &stderr)
+			}
+			view, err := os.ReadFile(trace)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, check := range []struct {
+				file string
+				want bool
+			}{{"target/host", test.containerTarget}, {".git/HEAD", test.metadata}, {"tracked", true}} {
+				got := strings.Contains(string(view), check.file+":present")
+				if got != check.want {
+					t.Errorf("%s present = %t, want %t; view=%s", check.file, got, check.want, view)
+				}
+				if got := strings.Contains(string(view), "git:working"); got != test.metadata {
+					t.Errorf("git working = %t, want %t; view=%s", got, test.metadata, view)
+				}
+			}
+			if got := strings.Contains(stderr.String(), "\nshell-present\n"); got != test.shellTarget {
+				t.Errorf("shell target present = %t, want %t; stderr=%s", got, test.shellTarget, &stderr)
+			}
+		})
+	}
+}
 
 func TestCLIPresetRunnersAndUserDefault(t *testing.T) {
 	if runtime.GOOS == "windows" {
@@ -124,6 +256,20 @@ func TestCLIJSONImageUsesExplicitOCIRunner(t *testing.T) {
 	if code != 0 || !strings.Contains(stdout.String(), `"runner":"container"`) {
 		t.Fatalf("JSON container run: code=%d stdout=%s stderr=%s", code, &stdout, &stderr)
 	}
+	if !strings.Contains(stderr.String(), "not a Git repository") {
+		t.Fatalf("missing non-Git fallback warning: %s", &stderr)
+	}
+	t.Run("non-git without git", func(t *testing.T) {
+		t.Setenv("PATH", t.TempDir())
+		var out, diagnostics bytes.Buffer
+		code := Execute(context.Background(), []string{
+			"run", "--frontend", "json", "--file", "workflow.json", "--runners", "runners.yaml",
+			"--storage-root", filepath.Join(dir, "no-git-state"), "--format", "json",
+		}, Options{Dir: dir, UserConfig: filepath.Join(dir, "user.yaml"), Stdout: &out, Stderr: &diagnostics})
+		if code != 0 || !strings.Contains(diagnostics.String(), "not a Git repository") {
+			t.Fatalf("non-Git fallback: code=%d stdout=%s stderr=%s", code, &out, &diagnostics)
+		}
+	})
 	untagged := `{"version":1,"jobs":[{"id":"job","command":{"path":"sh","image":"alpine"}}]}`
 	if err := os.WriteFile(filepath.Join(dir, "untagged.json"), []byte(untagged), 0o600); err != nil {
 		t.Fatal(err)

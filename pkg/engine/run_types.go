@@ -53,6 +53,9 @@ type JobInvocation struct {
 	// engine has no WorkspaceProvider, and backends then use their own
 	// configured workspace.
 	Workspace string
+	// ContainerWorkspace reports whether any command in this attempt uses a
+	// container workspace, including source and build hooks.
+	ContainerWorkspace bool
 	// RecordContainerRuntime records a runtime before it starts containers so
 	// abandoned workspaces can later be cleaned by the same runtime.
 	RecordContainerRuntime func(ContainerRuntime) error

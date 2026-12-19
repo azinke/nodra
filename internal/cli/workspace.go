@@ -39,7 +39,7 @@ func storeScope(s settings.Settings) string {
 // workspaceProvider returns nil in shared mode, where every job runs in the
 // configured workspace itself. Known container jobs are marked up front;
 // deferred children record and sync their runtime before starting containers.
-func workspaceProvider(s settings.Settings, loaded workflow.Workflow, hasOCI bool, poolRoot string) (engine.WorkspaceProvider, error) {
+func workspaceProvider(s settings.Settings, loaded workflow.Workflow, hasOCI bool, poolRoot string, containerGitSeed bool) (engine.WorkspaceProvider, error) {
 	if s.Isolation == "shared" {
 		return nil, nil
 	}
@@ -54,8 +54,9 @@ func workspaceProvider(s settings.Settings, loaded workflow.Workflow, hasOCI boo
 	}
 	return workspace.New(workspace.Options{
 		Root: root, Source: s.Workspace, Seed: seed, KeepOnFailure: s.KeepFailedWorkspaces,
-		DeferredSources: s.WorkspaceSeed != "empty",
-		Exclude:         excluded, Containers: hasOCI || s.Frontend == "gitlab" && workflowUsesContainers(loaded),
+		DeferredSources:  s.WorkspaceSeed != "empty",
+		ContainerGitSeed: containerGitSeed,
+		Exclude:          excluded, Containers: hasOCI || s.Frontend == "gitlab" && workflowUsesContainers(loaded),
 	})
 }
 

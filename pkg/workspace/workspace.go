@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -85,6 +86,10 @@ type Options struct {
 	// DeferredSources allocates empty attempts and materializes their source
 	// snapshot only when PrepareSources is called, after pre-source hooks.
 	DeferredSources bool
+	// ContainerGitSeed filters deferred container attempts using the run's Git
+	// selection while preserving the full snapshot for non-container attempts.
+	// It requires SeedCopy and DeferredSources.
+	ContainerGitSeed bool
 }
 
 // Manager provides isolated attempt workspaces. It is safe for concurrent use.
@@ -107,9 +112,12 @@ type run struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	// done is closed once start has set err and lease.
-	done  chan struct{}
-	err   error
-	lease *os.File
+	done             chan struct{}
+	err              error
+	lease            *os.File
+	containerInclude func(string, bool) bool
+	containerGitErr  error
+	containerNonGit  bool
 
 	mu         sync.Mutex
 	started    bool
@@ -135,6 +143,9 @@ func New(options Options) (*Manager, error) {
 	options.Seed = seed
 	if options.DeferredSources && seed == SeedEmpty {
 		return nil, errors.New("deferred source materialization requires a copy or git seed")
+	}
+	if options.ContainerGitSeed && (seed != SeedCopy || !options.DeferredSources) {
+		return nil, errors.New("container git seed requires a copy seed and deferred sources")
 	}
 	if !filepath.IsAbs(options.Root) {
 		return nil, fmt.Errorf("workspace root %q must be absolute", options.Root)
@@ -308,7 +319,7 @@ func (m *Manager) Prepare(ctx context.Context, identity engine.JobIdentity) (eng
 
 // PrepareSources materializes the run's source snapshot into its allocated
 // attempt. Existing hook-created paths are never followed or overwritten.
-func (m *Manager) PrepareSources(ctx context.Context, invocation engine.JobInvocation, _ engine.JobOutput) error {
+func (m *Manager) PrepareSources(ctx context.Context, invocation engine.JobInvocation, output engine.JobOutput) error {
 	if !m.options.DeferredSources {
 		return errors.New("workspace manager does not defer source materialization")
 	}
@@ -326,6 +337,28 @@ func (m *Manager) PrepareSources(ctx context.Context, invocation engine.JobInvoc
 		return errors.New("source materialization does not match an active attempt workspace")
 	}
 	pending.once.Do(func() {
+		var include func(string, bool) bool
+		if m.options.ContainerGitSeed && invocation.ContainerWorkspace {
+			if r.containerGitErr != nil {
+				pending.err = fmt.Errorf("select container workspace sources: %w", r.containerGitErr)
+				return
+			}
+			if r.containerNonGit {
+				if output.Diagnostics != nil {
+					const warning = "warning: source is not a Git repository; copying the full workspace\n"
+					n, err := io.WriteString(output.Diagnostics, warning)
+					if err == nil && n != len(warning) {
+						err = io.ErrShortWrite
+					}
+					if err != nil {
+						pending.err = fmt.Errorf("write workspace warning: %w", err)
+						return
+					}
+				}
+			} else {
+				include = r.containerInclude
+			}
+		}
 		info, err := os.Lstat(pending.path)
 		if err != nil {
 			pending.err = fmt.Errorf("inspect source workspace: %w", err)
@@ -335,7 +368,7 @@ func (m *Manager) PrepareSources(ctx context.Context, invocation engine.JobInvoc
 			pending.err = errors.New("source workspace must be a directory, not a symlink")
 			return
 		}
-		if err := copyTree(ctx, filepath.Join(r.dir, seedName), pending.path, nil, nil); err != nil {
+		if err := copyTree(ctx, filepath.Join(r.dir, seedName), pending.path, nil, include); err != nil {
 			pending.err = fmt.Errorf("materialize attempt sources (hook-created paths must not conflict): %w", err)
 		}
 	})
@@ -369,6 +402,12 @@ func (m *Manager) start(ctx context.Context, r *run) error {
 	if m.options.Seed == SeedGit {
 		if include, err = gitFiles(ctx, m.source); err != nil {
 			return err
+		}
+	}
+	if m.options.ContainerGitSeed {
+		r.containerNonGit, r.containerGitErr = gitNonRepository(ctx, m.source)
+		if r.containerGitErr == nil && !r.containerNonGit {
+			r.containerInclude, r.containerGitErr = gitFilesWithMetadata(ctx, m.source)
 		}
 	}
 	if err := copyTree(ctx, m.source, seed, m.exclude, include); err != nil {

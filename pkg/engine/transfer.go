@@ -163,6 +163,21 @@ func needsWritableWorkspace(backend Backend, job workflow.Job, list []workflow.C
 	return false
 }
 
+func usesContainerWorkspace(backend Backend, job workflow.Job, list []workflow.Command) bool {
+	checker, ok := backend.(ContainerWorkspaceBackend)
+	if !ok {
+		return false
+	}
+	for _, command := range list {
+		check := workflow.CloneJob(job)
+		check.Action, check.Steps, check.Hooks = command, nil, nil
+		if checker.UsesContainerWorkspace(check) {
+			return true
+		}
+	}
+	return false
+}
+
 func hookCommands(job workflow.Job, hooks []workflow.Command) []workflow.Command {
 	result := make([]workflow.Command, 0, len(hooks))
 	for _, hook := range hooks {
@@ -224,10 +239,19 @@ func (transfer *fileTransfer) run(ctx context.Context, backend Backend, invocati
 	}
 	root := workspace.Path()
 	invocation.Workspace = root
+	job := invocation.Job
+	containerCommands := commands(job)
+	if job.Hooks != nil {
+		for _, hooks := range [][]workflow.Command{
+			job.Hooks.PreGetSources, job.Hooks.PostGetSources, job.Hooks.PreBuild, job.Hooks.PostBuild,
+		} {
+			containerCommands = append(containerCommands, hookCommands(job, hooks)...)
+		}
+	}
+	invocation.ContainerWorkspace = usesContainerWorkspace(backend, job, containerCommands)
 	if recorder, ok := workspace.(ContainerRuntimeRecorder); ok {
 		invocation.RecordContainerRuntime = recorder.RecordContainerRuntime
 	}
-	job := invocation.Job
 
 	if job.Hooks != nil && needsWritableWorkspace(backend, job, hookCommands(job, job.Hooks.PreGetSources)) {
 		if preparer, ok := workspace.(WorkspaceExecutionPreparer); ok {

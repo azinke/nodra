@@ -878,11 +878,13 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 	}
 	jobSettings := s
 	workspaceModel := loaded.Workflow
+	containerGitSeed := effective.Sources["workspace_seed"] == "default" && snapshot.root == "" &&
+		!simulated && (hasOCI || s.Frontend == "gitlab")
 	if simulated {
 		jobSettings.WorkspaceSeed = "empty"
 		workspaceModel = workflow.Workflow{}
 	}
-	workspaces, err := workspaceProvider(jobSettings, workspaceModel, hasOCI, poolRoot)
+	workspaces, err := workspaceProvider(jobSettings, workspaceModel, hasOCI, poolRoot, containerGitSeed)
 	if err != nil {
 		return app.failure(err, false)
 	}
@@ -915,7 +917,7 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 	}
 	runnerOptions.PipelineStatuses, _ = projectArtifacts.(engine.PipelineStatusProvider)
 	runnerOptions.ChildLoader = loaded.ChildLoader
-	runnerOptions.ChildWorkspaces, err = childWorkspaceBindings(cmd.Context(), jobSettings, projects, hasOCI, poolRoot, nil)
+	runnerOptions.ChildWorkspaces, err = childWorkspaceBindings(cmd.Context(), jobSettings, projects, hasOCI, poolRoot, nil, containerGitSeed)
 	if err != nil {
 		return app.failure(err, false)
 	}
@@ -1122,7 +1124,7 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 			cmd.Context(), store, storeScope(projectSettings), s.Frontend, identity, s.File, loaded, plan,
 			environment, predefined, app.executionEnvironment(s, environment),
 			inputs, jobInputs, invocationContext, runnerConfig, grants, childGrants, runID, shell,
-			runnerFile, workspaceHash, app.securityOptions, s, projectHashes, artifactConfig, variableIdentity, publicationEndpoint,
+			runnerFile, workspaceHash, app.securityOptions, s, projectHashes, artifactConfig, variableIdentity, publicationEndpoint, containerGitSeed,
 		)
 	}
 	var fingerprint, sourceFingerprint string
@@ -1214,7 +1216,7 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 	if err != nil {
 		return app.failure(errors.Join(err, recorder.Close(), releaseRun(), store.Close()), true)
 	}
-	runnerOptions.ChildWorkspaces, err = childWorkspaceBindings(cmd.Context(), jobSettings, projects, hasOCI, poolRoot, store)
+	runnerOptions.ChildWorkspaces, err = childWorkspaceBindings(cmd.Context(), jobSettings, projects, hasOCI, poolRoot, store, containerGitSeed)
 	if err != nil {
 		return app.failure(errors.Join(err, recorder.Close(), releaseRun(), store.Close()), false)
 	}
