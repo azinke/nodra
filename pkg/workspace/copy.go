@@ -222,11 +222,15 @@ func noGitMarker(source string) (bool, error) {
 		if dir != source && ceilings[dir] {
 			return true, nil
 		}
-		_, err := os.Lstat(filepath.Join(dir, ".git"))
+		marker := filepath.Join(dir, ".git")
+		info, err := os.Lstat(marker)
 		if err == nil {
-			return false, nil
-		}
-		if !errors.Is(err, fs.ErrNotExist) {
+			// An empty directory above the source, such as a stray /tmp/.git,
+			// holds no repository to damage. Git skips it during discovery too.
+			if dir == source || !info.IsDir() || !emptyDirectory(marker) {
+				return false, nil
+			}
+		} else if !errors.Is(err, fs.ErrNotExist) {
 			return false, fmt.Errorf("inspect Git repository marker: %w", err)
 		}
 		parent := filepath.Dir(dir)
@@ -234,6 +238,17 @@ func noGitMarker(source string) (bool, error) {
 			return true, nil
 		}
 	}
+}
+
+// emptyDirectory reports whether path is a readable directory without entries.
+func emptyDirectory(path string) bool {
+	dir, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer dir.Close()
+	_, err = dir.Readdirnames(1)
+	return errors.Is(err, io.EOF)
 }
 
 // CopyGitTree copies selected working tree files into a new target directory.

@@ -88,6 +88,29 @@ func TestWatchTuningRequiresWatchWhenExplicit(t *testing.T) {
 	}
 }
 
+func TestSimulateInGitRepositoryWithCommit(t *testing.T) {
+	dir, git, write := mrRepository(t)
+	// The GitLab frontend supplies the ref and commit without explicit options.
+	write(".gitlab-ci.yml", "build:\n  script: [echo hi]\n")
+	git("add", ".gitlab-ci.yml")
+	git("commit", "--quiet", "-m", "workflow")
+	private := t.TempDir()
+	user := filepath.Join(private, "user.yaml")
+	for name, flags := range map[string][]string{
+		"default":  nil,
+		"staged":   {"--staged"},
+		"explicit": {"--supersession-ref=main", "--supersession-commit=" + strings.Repeat("a", 40)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			args := append([]string{"run", "--simulate", "--storage-root", filepath.Join(private, name), "--format=json"}, flags...)
+			code, output, stderr := configInvocation(t, dir, user, nil, args...)
+			if code != 0 || !strings.Contains(output, `"outcome":"success"`) {
+				t.Fatalf("simulate exit=%d stdout=%s stderr=%s", code, output, stderr)
+			}
+		})
+	}
+}
+
 func TestStagedRunCommandDefaultsRespectDisabledRequireClean(t *testing.T) {
 	dir, git, write := mrRepository(t)
 	git("checkout", "--quiet", "--orphan", "first-commit")

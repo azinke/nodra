@@ -169,6 +169,35 @@ func TestContainerGitSeedWithoutGitExecutable(t *testing.T) {
 	}
 }
 
+func TestContainerGitSeedAncestorMarker(t *testing.T) {
+	for _, git := range []bool{false, true} {
+		t.Run(fmt.Sprintf("git=%t", git), func(t *testing.T) {
+			if git {
+				requireGit(t)
+			} else {
+				t.Setenv("PATH", t.TempDir())
+			}
+			parent := t.TempDir()
+			t.Setenv("GIT_CEILING_DIRECTORIES", filepath.Dir(parent))
+			source := filepath.Join(parent, "nested", "source")
+			if err := os.MkdirAll(source, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			marker := filepath.Join(parent, ".git")
+			if err := os.Mkdir(marker, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if nonrepo, err := gitNonRepository(context.Background(), source); err != nil || !nonrepo {
+				t.Fatalf("empty ancestor marker: nonrepo=%t err=%v", nonrepo, err)
+			}
+			writeFile(t, filepath.Join(marker, "config"), "")
+			if nonrepo, err := gitNonRepository(context.Background(), source); err == nil || nonrepo {
+				t.Fatalf("damaged ancestor repository: nonrepo=%t err=%v", nonrepo, err)
+			}
+		})
+	}
+}
+
 var errDiagnostic = errors.New("diagnostic failed")
 
 func TestContainerGitSeedGitFailureOnlyFailsContainer(t *testing.T) {

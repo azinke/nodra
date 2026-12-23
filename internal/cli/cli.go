@@ -1078,6 +1078,10 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 		(supersession.Ref == "" || supersession.Commit == "") {
 		return app.failure(errors.New("explicit local coordination requires both a ref and a commit outside Git"), true)
 	}
+	if simulated {
+		// Simulations have no coordination scope, so they carry no ref or commit.
+		supersession = engine.SupersessionContext{}
+	}
 	noSupersession = noSupersession || simulated || snapshot.root != "" || stop.runID != ""
 	supersession.NewCommit = !noSupersession && supersession.Ref != "" && supersession.Commit != ""
 	if runtime.GOOS != "linux" {
