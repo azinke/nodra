@@ -453,7 +453,7 @@ job:
 		{
 			name: "unsupported inherited service option",
 			config: `.base:
-  services: [{name: redis, kubernetes: {user: "1000"}}]
+  services: [{name: redis, kubernetes: {namespace: test}}]
 .template:
   extends: .base
 job:

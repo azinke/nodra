@@ -25,7 +25,12 @@ Manage retained isolated job workspaces and related container resources.
 Removes workspaces, containers, and service networks from finished or abandoned
 runs. Failed workspaces retained for inspection are removed after seven days.
 Workspaces of running invocations are never removed.
-If a job used an unrecorded OCI client context, first verify its containers and
+Anonymous volumes are removed with their containers.
+`nod run` with isolated workspaces cleans up interrupted runs in the same way, but
+never removes failed workspaces retained for inspection. When it warns that
+leftovers could not be removed, use this command to see the reason.
+If a job overrode a variable that controls the OCI client, such as `DOCKER_HOST` or
+`HOME`, its client context is not recorded. First verify its containers and
 service networks are removed, then pass `--confirm-stopped` to prune that workspace.
 Default text output reports removed run IDs and the number of retained
 workspaces. With `--format json`, `data` contains `removed_runs` and

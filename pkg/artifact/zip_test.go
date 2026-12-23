@@ -20,7 +20,11 @@ func TestMaterializeZIPRejectsUnsafeOrOversizedEntriesBeforeWriting(t *testing.T
 	}{
 		{"../escape", 0o644, "payload"},
 		{".git/hooks/pre-commit", 0o755, "payload"},
-		{"link", fs.ModeSymlink | 0o777, "outside"},
+		{"link", fs.ModeSymlink | 0o777, "../x"},
+		{"link", fs.ModeSymlink | 0o777, "/x"},
+		{"first", fs.ModeSymlink | 0o777, "target"},
+		{"first/link", fs.ModeSymlink | 0o777, "target"},
+		{"pipe", fs.ModeNamedPipe | 0o644, ""},
 		{"oversized", 0o644, "123456789"},
 		{"first", 0o644, "duplicate"},
 		{"first/second", 0o644, "conflict"},
@@ -55,6 +59,56 @@ func TestMaterializeZIPRejectsUnsafeOrOversizedEntriesBeforeWriting(t *testing.T
 				t.Fatalf("archive wrote a file before all entries were validated: %v", err)
 			}
 		})
+	}
+}
+
+func TestMaterializeZIPImportsLinksAfterFiles(t *testing.T) {
+	pack := func(items ...[2]string) []byte {
+		t.Helper()
+		var payload bytes.Buffer
+		archive := zip.NewWriter(&payload)
+		for _, item := range items {
+			header := &zip.FileHeader{Name: item[0]}
+			header.SetMode(0o644)
+			if strings.HasSuffix(item[0], "link") {
+				header.SetMode(fs.ModeSymlink | 0o777)
+			}
+			writer, err := archive.CreateHeader(header)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := writer.Write([]byte(item[1])); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := archive.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return payload.Bytes()
+	}
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "kept"), []byte("kept"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("kept", filepath.Join(root, "link")); err != nil {
+		t.Skipf("symbolic links unavailable: %v", err)
+	}
+	payload := pack([2]string{"link", "out"}, [2]string{"out/link", "../out/file"}, [2]string{"out/file", "data"})
+	if err := MaterializeZIP(t.Context(), bytes.NewReader(payload), int64(len(payload)), root, DefaultLimits()); err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]string{"kept": "kept", "link/link": "data", "out/file": "data"} {
+		if data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(name))); err != nil || string(data) != want {
+			t.Errorf("%s = %q, %v; want %q", name, data, err, want)
+		}
+	}
+	empty := t.TempDir()
+	payload = pack([2]string{"link", "out"}, [2]string{"link/file", "data"})
+	if err := MaterializeZIP(t.Context(), bytes.NewReader(payload), int64(len(payload)), empty, DefaultLimits()); err == nil {
+		t.Error("accepted a file beneath a link")
+	}
+	if entries, err := os.ReadDir(empty); err != nil || len(entries) != 0 {
+		t.Errorf("rejected archive wrote %v, %v", entries, err)
 	}
 }
 

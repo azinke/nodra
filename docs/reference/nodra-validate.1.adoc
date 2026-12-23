@@ -17,8 +17,8 @@ nod validate [OPTIONS]
 == DESCRIPTION
 
 Checks a workflow without running jobs. The CLI supports provider-neutral JSON
-and a bounded GitLab CI frontend; unsupported execution capabilities fail
-closed and harmless omissions are reported as warnings.
+and a bounded GitLab CI frontend; unavailable execution capabilities, which
+block their jobs, and harmless omissions are reported as warnings.
 Use xref:nodra-plan.1.adoc[NODRA-PLAN(1)] to examine selected jobs and dependencies.
 Default text output reports validation status, job count, source identities
 and digests, and any workflow name or variable metadata. Use `--format json`

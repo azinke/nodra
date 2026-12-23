@@ -60,10 +60,10 @@ func TestOCIWorkflowRuntime(t *testing.T) {
 	if err := os.Mkdir(project, 0700); err != nil {
 		t.Fatal(err)
 	}
-	gitInfo := filepath.Join(project, ".git", "info")
-	if err := os.MkdirAll(gitInfo, 0700); err != nil {
-		t.Fatal(err)
+	if output, err := exec.Command("git", "init", "--quiet", project).CombinedOutput(); err != nil {
+		t.Fatalf("initialize project repository: %v\n%s", err, output)
 	}
+	gitInfo := filepath.Join(project, ".git", "info")
 	if err := os.WriteFile(filepath.Join(gitInfo, "exclude"), []byte("original\n"), 0600); err != nil {
 		t.Fatal(err)
 	}

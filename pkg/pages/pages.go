@@ -100,7 +100,8 @@ func clock(store any) time.Time {
 
 // Publish archives the files under spec.Publish from source, rebased to the
 // site root, as a new deployment of scope. When the store supports it, the
-// deployments it replaces are expired at once; see also Superseded.
+// deployments it replaces are expired at once; see also Superseded. Symbolic
+// links in source are not published.
 func Publish(ctx context.Context, store storage.Store, scope string, source artifact.Snapshot, spec workflow.Pages) (Deployment, error) {
 	return PublishWithLimit(ctx, store, scope, source, spec, MaxSiteBytes)
 }
@@ -118,9 +119,10 @@ func PublishWithLimit(ctx context.Context, store storage.Store, scope string, so
 		return Deployment{}, errors.New("invalid pages specification")
 	}
 	directory := spec.Publish + "/"
+	links, _ := source.(interface{ Symlink(string) bool })
 	var names []string
 	for _, name := range source.Paths() {
-		if strings.HasPrefix(name, directory) {
+		if strings.HasPrefix(name, directory) && (links == nil || !links.Symlink(name)) {
 			names = append(names, name)
 		}
 	}

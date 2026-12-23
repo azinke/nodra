@@ -125,7 +125,12 @@ func (frontend Frontend) load(ctx context.Context, request engine.LoadRequest, c
 	if sessions, ok := resolver.(SessionSourceResolver); ok {
 		resolver = sessions.NewSession()
 	}
-	predefined := request.Predefined
+	predefined := cloneStringMap(request.Predefined)
+	if _, exists := predefined["CI_CONFIG_PATH"]; !exists {
+		if name := configPath(root, path); name != "" {
+			predefined["CI_CONFIG_PATH"] = name
+		}
+	}
 	if http, ok := resolver.(*HTTPSourceResolver); ok {
 		predefined = serverDefaults(http.endpoint, predefined)
 	}
@@ -210,6 +215,20 @@ func (frontend Frontend) load(ctx context.Context, request engine.LoadRequest, c
 	compiler.deferred.filesRead, compiler.deferred.bytesRead = loader.filesRead, loader.bytesRead
 	compiler.deferred.children = compiler.children
 	return engine.LoadResult{Workflow: graph, Diagnostics: diagnostics, Sources: loader.sourceManifest(), ChildLoader: compiler.deferred, Explanations: compiler.explanations}, nil
+}
+
+// configPath returns the slash-separated configuration path relative to the
+// project root, or nothing when the file lies outside it.
+func configPath(root, path string) string {
+	directory, err := filepath.EvalSymlinks(filepath.Dir(path))
+	if err != nil {
+		return ""
+	}
+	relative, err := filepath.Rel(root, filepath.Join(directory, filepath.Base(path)))
+	if err != nil || !filepath.IsLocal(relative) {
+		return ""
+	}
+	return filepath.ToSlash(relative)
 }
 
 func (frontend Frontend) extendsLimit() int {

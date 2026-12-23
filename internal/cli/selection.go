@@ -112,6 +112,10 @@ func reuseState(snapshot engine.RunSnapshot, plan *engine.Plan, rerun []string) 
 			retained.Status = engine.StatusFailed
 			retained.Tests = nil
 			retained.ArtifactsPublished, retained.ArtifactRunID, retained.Attempt = false, "", 0
+		} else if retained.Status == engine.StatusSkipped {
+			// Evaluate the job again: keeping an outdated skip could let later
+			// stages run before it.
+			retained.Status = engine.StatusFailed
 		} else if retained.Status != engine.StatusSuccess && retained.Status != engine.StatusReused {
 			return nil, fmt.Errorf("selected job %q did not succeed in reuse source; include it with --rerun", job.ID)
 		}

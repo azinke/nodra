@@ -61,7 +61,8 @@ func (job PlannedJob) Fallback() bool { return job.fallback }
 // preference order. A job without explicit routing has no candidates.
 func (job PlannedJob) CandidateRunners() []string { return append([]string(nil), job.candidates...) }
 
-// BlockedReason is non-empty when no configured runner can accept the job.
+// BlockedReason is non-empty when the job cannot run locally: no configured
+// runner accepts it or it needs an unavailable capability.
 func (job PlannedJob) BlockedReason() string { return job.blockedReason }
 
 // Child returns the planned child workflow of a trigger job, or nil.

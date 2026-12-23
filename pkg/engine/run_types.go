@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"io"
@@ -22,8 +23,19 @@ type JobIdentity struct {
 
 // AttemptID identifies one execution attempt, independently of its output digest.
 func (identity JobIdentity) AttemptID() string {
-	digest := sha256.Sum256([]byte(identity.RunID + "\x00" + identity.JobID + "\x00" + strconv.Itoa(identity.Attempt)))
+	digest := identity.digest()
 	return hex.EncodeToString(digest[:])
+}
+
+// NumericID identifies the attempt like AttemptID, as a positive decimal number
+// that a 53-bit floating-point integer represents exactly.
+func (identity JobIdentity) NumericID() string {
+	digest := identity.digest()
+	return strconv.FormatUint(max(binary.BigEndian.Uint64(digest[:])>>11, 1), 10)
+}
+
+func (identity JobIdentity) digest() [sha256.Size]byte {
+	return sha256.Sum256([]byte(identity.RunID + "\x00" + identity.JobID + "\x00" + strconv.Itoa(identity.Attempt)))
 }
 
 type JobOutput struct {
@@ -205,6 +217,7 @@ type JobRunResult struct {
 	JobID              string                `json:"job_id"`
 	Description        string                `json:"description,omitempty"`
 	BlockedReason      string                `json:"blocked_reason,omitempty"`
+	SkipReason         string                `json:"skip_reason,omitempty"`
 	ManualConfirmation string                `json:"manual_confirmation,omitempty"`
 	Status             JobStatus             `json:"status"`
 	AllowedFailure     bool                  `json:"allowed_failure"`

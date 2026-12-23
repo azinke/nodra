@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/azinke/nodra/pkg/fsroot"
+	"github.com/azinke/nodra/pkg/workflow"
 )
 
 const LocalPublishToken = "NOD_LOCAL_PUBLISH_TOKEN"
@@ -27,7 +28,7 @@ func localReleaseCommand(endpoint string, raw any, environment map[string]string
 	mapping := configMap(raw)
 	data := make(map[string]any, len(mapping))
 	var notesFile string
-	expand := func(value string) (string, error) { return expandStringBounded(value, environment) }
+	expand := func(value string) (string, error) { return expandRuntimeString(value, environment) }
 	for _, key := range []string{"tag_name", "tag_message", "name", "description", "ref", "released_at"} {
 		raw, set := mapping[key].(string)
 		if !set {
@@ -43,7 +44,7 @@ func localReleaseCommand(endpoint string, raw any, environment map[string]string
 				return "", errors.New("release:tag_name must expand to a valid tag")
 			}
 		case "released_at":
-			if _, err := time.Parse(time.RFC3339, value); err != nil {
+			if _, err := time.Parse(time.RFC3339, value); err != nil && value != workflow.AttemptStartPlaceholder {
 				return "", errors.New("release:released_at must be an RFC3339 timestamp")
 			}
 		case "description":

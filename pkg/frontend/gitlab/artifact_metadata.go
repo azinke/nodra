@@ -29,7 +29,7 @@ func artifactMetadata(config map[string]any, environment map[string]string) (*wo
 			}
 			var err error
 			if field.key == "name" {
-				text, err = expandStringBounded(text, environment)
+				text, err = expandTransferString(text, environment)
 				if err != nil {
 					return nil, err
 				}

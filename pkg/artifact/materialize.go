@@ -16,7 +16,8 @@ import (
 // directories and replacing existing files, so later artifacts overwrite
 // earlier ones. Paths are resolved through os.Root and cannot escape the
 // workspace. Executable files are written with mode 0755, others with 0644.
-// A file whose copy fails is removed; files written earlier are kept.
+// Symbolic links are written after every file. A file whose copy fails is
+// removed; files written earlier are kept.
 func Materialize(ctx context.Context, stored Stored, workspace string) (resultErr error) {
 	return materialize(ctx, stored, workspace, true, true)
 }
@@ -52,12 +53,23 @@ func materialize(ctx context.Context, stored Stored, workspace string, overwrite
 			}
 		}
 	}
-	writeFile := fsroot.CreateFile
+	writeFile, writeLinks := fsroot.CreateFile, fsroot.CreateLinks
 	if overwrite {
-		writeFile = fsroot.WriteFile
+		writeFile, writeLinks = fsroot.WriteFile, fsroot.WriteLinks
+	}
+	var links []fsroot.Link
+	for _, file := range stored.manifest.Files {
+		if !file.Symlink || downloadableOnly && file.ReportOnly {
+			continue
+		}
+		target, err := linkTarget(ctx, stored, file.Path)
+		if err != nil {
+			return fmt.Errorf("read artifact link %q: %w", file.Path, err)
+		}
+		links = append(links, fsroot.Link{Name: file.Path, Target: target})
 	}
 	for _, file := range stored.manifest.Files {
-		if downloadableOnly && file.ReportOnly {
+		if file.Symlink || downloadableOnly && file.ReportOnly {
 			continue
 		}
 		if err := ctx.Err(); err != nil {
@@ -73,6 +85,9 @@ func materialize(ctx context.Context, stored Stored, workspace string, overwrite
 		}); err != nil {
 			return fmt.Errorf("materialize artifact %q: %w", name, err)
 		}
+	}
+	if err := writeLinks(ctx, root, links); err != nil {
+		return fmt.Errorf("materialize artifact links: %w", err)
 	}
 	return nil
 }

@@ -49,8 +49,9 @@ they may fetch declared sources unless `--offline` is set.
 
 Provider compatibility is split into independently checked capabilities rather than treating
 accepted YAML as executable support. Informational omissions produce source-marked warnings.
-Unavailable execution requirements remain on the neutral job and prevent planning; dropping
-an identity, routing, selection, deployment, or publication requirement is not a fallback.
+Unavailable execution requirements remain on the neutral job and block it, with a
+`plan.capability.unavailable` warning; dropping an identity, routing, selection, deployment,
+or publication requirement is not a fallback.
 
 The local extensions retain the existing command action and add ordered named command steps
 and typed child workflows. Frontends own provider syntax and child-source resolution. The
@@ -157,7 +158,9 @@ For local shell runs, `nod run --publish` provides a loopback GitLab-compatible
 publication API. The release operation runs after a successful main script and
 before the job's after-script. Generic package uploads and downloads use the
 job's local API URL, project ID, and token. Records persist in private
-workspace-scoped storage. A second publication at the same key fails.
+workspace-scoped storage. A second publication at the same key fails. Without
+`--publish`, a `release` job is blocked: other jobs run, except those in later
+stages. An optional manual `release` job is blocked only once it is approved.
 
 Pipeline and jobs::
 `stages`, `workflow:name`, `workflow:rules`, `workflow:auto++_++cancel`, job `description`, `stage`, `script`, `run`, `before++_++script`, `after++_++script`, `image`, `extends`, `variables`, `parallel`/`parallel:matrix`, `resource++_++group`, and `interruptible`. Script and stage arrays can be nested up to 10 levels (including the outer array), with at most 100,000 values. `extends` supports 32 inheritance links by default; configure `gitlab.max++_++extends++_++depth` to change this local limit. The default stages are `.pre`, `build`, `test`, `deploy`, `.post`.
@@ -205,6 +208,25 @@ job's matrix does not define.
 
 Eligibility and graph::
 Ordered first-match job `rules` with `if`, `exists`, `changes`, `needs`, `when`, boolean `allow++_++failure`, `variables`, `start++_++in`, and `interruptible`; `rules:needs` replaces job-level needs (including with `++[]++`). Workflow rules also support targeted `auto++_++cancel` overrides. `needs` lists, `optional`, `needs: ++[]++`, and `needs:artifacts` remain supported, along with implicit prior-stage barriers. `rules:if` supports variables, parentheses, `!`, `&&`, `++||++`, `==`, `!=`, `=~`, and `!~`.
++
+`rules:if` expressions follow GitLab. Quote strings: a bare word other than `true`, `false`, or
+`null` is an error. A string is true unless it is empty or only
+whitespace, so a variable set to `false` is true; an unset variable equals `null`
+but not an empty string. `!` applies to the next operand only: write
+`!($A == "x")` to negate a comparison. Unlike in GitLab, a blank string on the
+left of `&&` or `++||++` counts as false.
++
+The right side of `=~` and `!~` is a `/pattern/` in RE2 syntax with optional `i`,
+`s`, `m`, and `U` flags, or a string or variable that contains one. Any other string,
+including one with an invalid pattern, is searched for the text on the left. An
+unset right side never matches. An invalid pattern written directly in the
+expression is an error. Expressions are limited to 4096 bytes and 1024 tokens.
++
+As in GitLab, a skipped job does not hold back the `on++_++success`, `manual`, and
+`delayed` jobs of later stages, but skips jobs that list it in `needs`. A
+failed, canceled, or unapproved blocking manual job still holds back every later
+stage. A `when: on++_++failure` job without any earlier job (in the first stage or
+with `needs: ++[]++`) is planned but always skipped.
 +
 Job and workflow rules can reuse mappings or lists with `!reference` or YAML aliases.
 Nested rule lists are evaluated in order and may be nested up to 10 levels
@@ -307,7 +329,8 @@ Archives can redirect to the provider origin or HTTPS hosts trusted with
 `--artifact-host`. The GitLab token is omitted from redirected requests.
 ZIP imports obey the configured artifact
 limits and allow up to 16 MiB of ZIP overhead. They import regular files and
-reject unsafe paths, links, and Git metadata. GitLab 19.4 and later can also
+symbolic links that stay inside the workspace, and reject unsafe paths, other
+links, and Git metadata. GitLab 19.4 and later can also
 provide a producer's dotenv report by job ID, including jobs that publish only
 that report. On older versions project restores use the archive when present.
 Project dotenv variables have job-runtime precedence over YAML variables, while
@@ -344,6 +367,8 @@ including architecture shorthand such as `arm64/v8`. `image:docker:user`
 selects the container user and accepts an optional group, for example
 `1000:1000`. Both settings support CI variable interpolation. The selected
 user needs the usual read or write permissions for the mounted workspace files.
+`image:kubernetes` is validated but ignored with a warning, because jobs do not
+run on the Kubernetes executor.
 
 Service containers::
 `services` accepts up to 100 image strings or mappings with `name`, optional
@@ -391,8 +416,8 @@ service; failures to pull can fall back, but container setup failures cannot.
 Offline mode overrides all policies with `never` and never pulls a helper image.
 `docker:platform` overrides the OCI profile platform and `docker:user` selects
 the service container user (including `uid:gid`); both support job-variable
-expansion. `kubernetes` diagnoses the unavailable Kubernetes executor rather than
-pretending to apply its options on OCI. `ports` and other options are rejected.
+expansion. `kubernetes` is validated but ignored with a warning, as for `image`.
+`ports` and other options are rejected.
 
 OCI service jobs require a job image and cannot combine services with `run`
 steps or pre-source hooks; the local backend does not run services. The job and
@@ -455,7 +480,7 @@ as jobs; executable jobs must still use supported keywords after inheritance.
 |Partial |The forms in the feature table above; the frontend deliberately supports only a strict subset of each schema keyword's GitLab behavior.
 |Local capabilities |Routing, selection, inline steps, child runs, hooks, explicitly granted local substitutes for external secrets, and coverage below. ID tokens are ignored with a warning.
 |Local capabilities (opt-in) |Pages deployment with `--pages`, served by `nod pages serve`.
-|Service-gated |Release publication, identity issuance/federation, DAST and actual external secret retrieval.
+|Service-gated |Release publication (without `--publish`), identity issuance/federation, DAST and actual external secret retrieval.
 |Unsupported |Other custom YAML tags.
 |===
 
@@ -580,7 +605,20 @@ as `rules:exists` and `include:local` read the real project directory. `CI` and
 from a non-empty `workflow:name`; otherwise both stay unset.
 `CI++_++JOB++_++NAME`, `CI++_++JOB++_++NAME++_++SLUG`, `CI++_++JOB++_++GROUP++_++NAME`
 (the job name without its parallel or matrix suffix), and `CI++_++JOB++_++STAGE` are provided for lowered
-jobs, and non-parallel jobs get `CI++_++NODE++_++TOTAL=1`. Like GitLab predefined variables,
+jobs, and non-parallel jobs get `CI++_++NODE++_++TOTAL=1`.
+`CI++_++CONFIG++_++PATH` is the configuration file's path relative to the project root; it stays
+unset for a file outside that root. `CI++_++API++_++V4++_++URL` is `CI++_++SERVER++_++URL` followed by
+`/api/v4`, and `CI++_++PROJECT++_++URL` is `CI++_++SERVER++_++URL` followed by `CI++_++PROJECT++_++PATH`; each
+stays unset when a variable that it needs is unknown.
+`CI++_++JOB++_++ID`, `CI++_++JOB++_++STARTED++_++AT`, and `CI++_++BUILDS++_++DIR` exist only in jobs.
+`CI++_++JOB++_++ID` is a positive decimal number that differs for each run, job, and attempt. It
+is local to Nodra and does not identify a job on a GitLab server. `CI++_++JOB++_++STARTED++_++AT` is
+the start of the attempt in UTC, for example `2024-01-31T16:47:55Z`. `CI++_++BUILDS++_++DIR` is
+the parent directory of the attempt's workspace. Because they are known only when an
+attempt starts, `rules`, `workflow`, and `include` cannot use them. Scripts, steps, hooks,
+services, and other variables can, and so can artifact names, artifact and cache paths,
+and cache keys, except for `CI++_++BUILDS++_++DIR`. In other job keywords, such as `image`,
+`tags`, and `environment`, they expand to an empty string. Like GitLab predefined variables,
 these derived values have the lowest precedence: YAML `variables` and `--env` override
 them, and they are not forwarded as pipeline variables; each child pipeline derives
 them again. `before++_++script` and `script` share a shell;
@@ -662,9 +700,10 @@ A plain `retry: 2` follows GitLab's default and can run a failed build three tim
 use `when: runner++_++system++_++failure` to exclude script failures. A successful
 main script is not retried, even if `after++_++script` fails.
 `runner++_++system++_++failure` retries failures classified by Nodra as local
-runner system failures (such as artifact transfer or Pages deployment
-failures). It does not cover all GitLab-hosted runner failures, and backend
-infrastructure errors are not retried. `stuck++_++or++_++timeout++_++failure`
+runner system failures (such as artifact transfer, Pages deployment, image
+pull, service startup or container startup failures). It does not cover all
+GitLab-hosted runner failures, and backend infrastructure errors are not
+retried. `stuck++_++or++_++timeout++_++failure`
 retries local action timeouts; hosted jobs stuck waiting for a runner have no
 local equivalent. Unsupported or unrecognized `retry:when` reasons, such as
 `runner++_++interrupted`, `api++_++failure`, and `scheduler++_++failure`, are
@@ -748,9 +787,9 @@ depends on the installed OCI runtime.
 }
 ----
 
-Dependencies use `job`, `condition` (`success`, `failure`, or `always`; default
-`success`), and `optional`. Jobs default to automatic, no retries, and disallowed
-failure. `allow++_++failure++_++exit++_++codes`, `retry++_++policy`, `delay`,
+Dependencies use `job`, `condition` (`success`, `success++_++or++_++skipped`, `failure`,
+or `always`; default `success`), and `optional`. Jobs default to automatic, no
+retries, and disallowed failure. `allow++_++failure++_++exit++_++codes`, `retry++_++policy`, `delay`,
 `manual++_++confirmation`, `resource++_++group`, and `interruptible` are provider-neutral
 job fields; workflow policies use `policies.auto++_++cancel`. `artifacts` uses
 `paths`, `exclude` (matches files only, not directories), `when` (`on++_++success`,

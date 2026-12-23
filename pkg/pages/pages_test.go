@@ -424,3 +424,16 @@ func TestPublishUsesConfiguredSiteLimit(t *testing.T) {
 		t.Fatalf("publish site within configured limit: %v", err)
 	}
 }
+
+type linkedSnapshot struct{ snapshot }
+
+func (linkedSnapshot) Symlink(name string) bool { return strings.HasSuffix(name, "link.html") }
+
+func TestPublishOmitsSymbolicLinks(t *testing.T) {
+	source := linkedSnapshot{snapshot{identity: artifact.Identity{RunID: "run", JobID: "pages", Attempt: 1},
+		files: map[string]string{"public/index.html": "home", "public/link.html": "index.html"}}}
+	deployment, err := Publish(context.Background(), openStore(t), "a", source, workflow.Pages{Publish: "public"})
+	if err != nil || deployment.Files != 1 {
+		t.Fatalf("deployment = %+v, %v", deployment, err)
+	}
+}

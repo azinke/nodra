@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -24,6 +25,7 @@ type Workspace struct{ state *workspaceState }
 
 type workspaceState struct {
 	mu      sync.RWMutex
+	path    string
 	handles []windows.Handle
 	volume  uint32
 	closed  bool
@@ -104,7 +106,7 @@ func OpenWorkspace(ctx context.Context, workspace string) (result *Workspace, re
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return &Workspace{state: &workspaceState{handles: handles, volume: rootInfo.VolumeSerialNumber}}, nil
+	return &Workspace{state: &workspaceState{path: absolute, handles: handles, volume: rootInfo.VolumeSerialNumber}}, nil
 }
 
 // Close releases the pinned root; it is safe to call repeatedly.
@@ -142,6 +144,47 @@ func CopyWorkspaceFile(ctx context.Context, workspace, name string, destination 
 func (workspace *Workspace) CopyFile(ctx context.Context, name string, destination io.Writer, limit int64) (int64, [32]byte, error) {
 	size, digest, _, err := workspace.capture(ctx, name, destination, limit)
 	return size, digest, err
+}
+
+// readLink returns the slash-separated target of name when it is a symbolic
+// link, and false for any other entry. It never follows a link.
+func (workspace *Workspace) readLink(name string) (target string, link bool, resultErr error) {
+	if err := validatePath(name); err != nil {
+		return "", false, err
+	}
+	state := workspace.state
+	state.mu.RLock()
+	defer state.mu.RUnlock()
+	if state.closed || len(state.handles) == 0 {
+		return "", false, errors.New("artifact workspace is closed")
+	}
+	// The pinned handles keep the workspace path from being moved.
+	root, err := os.OpenRoot(state.path)
+	if err != nil {
+		return "", false, fmt.Errorf("open artifact workspace: %w", err)
+	}
+	defer func() { resultErr = errors.Join(resultErr, root.Close()) }()
+	for parent := path.Dir(name); parent != "."; parent = path.Dir(parent) {
+		info, err := root.Lstat(filepath.FromSlash(parent))
+		if err != nil {
+			return "", false, fmt.Errorf("validate artifact component %q: %w", parent, err)
+		}
+		if !info.IsDir() {
+			return "", false, fmt.Errorf("artifact component %q is not a directory", parent)
+		}
+	}
+	info, err := root.Lstat(filepath.FromSlash(name))
+	if err != nil {
+		return "", false, fmt.Errorf("validate artifact %q: %w", name, err)
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		return "", false, nil
+	}
+	target, err = root.Readlink(filepath.FromSlash(name))
+	if err != nil {
+		return "", false, fmt.Errorf("read artifact link %q: %w", name, err)
+	}
+	return filepath.ToSlash(target), true, nil
 }
 
 // capture is CopyFile that reports executable status. Windows has no execute

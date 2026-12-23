@@ -227,6 +227,24 @@ size:
 	}
 }
 
+func TestConditionalInputBooleanCondition(t *testing.T) {
+	definitions := inputDefinitionsForTest(t, `
+publish: {type: boolean, default: false}
+label: {default: "false"}
+size:
+  rules:
+    - if: $[[ inputs.publish ]] && $[[ inputs.label ]]
+      default: large
+    - default: small
+`)
+	for publish, want := range map[bool]string{false: "small", true: "large"} {
+		values, err := resolveInputs(definitions, map[string]any{"publish": publish})
+		if err != nil || values["size"] != want {
+			t.Fatalf("publish=%v: values=%v error=%v", publish, values, err)
+		}
+	}
+}
+
 func TestConditionalInputNullDefaultRequiresExplicitValue(t *testing.T) {
 	definitions := inputDefinitionsForTest(t, `
 mode: {default: custom}

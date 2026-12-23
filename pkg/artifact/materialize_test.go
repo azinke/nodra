@@ -70,8 +70,11 @@ func TestMaterializePreservesExecutableAndReplacesFiles(t *testing.T) {
 	if err := os.Symlink(escaped, filepath.Join(blocked, "bin")); err != nil {
 		t.Fatal(err)
 	}
-	if err := artifact.Materialize(ctx, stored, blocked); err == nil {
-		t.Fatal("materialized through a symlinked directory")
+	if err := artifact.Materialize(ctx, stored, blocked); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Lstat(filepath.Join(blocked, "bin")); err != nil || !info.IsDir() {
+		t.Fatalf("symlinked directory was not replaced: %v, %v", info, err)
 	}
 	if entries, _ := os.ReadDir(escaped); len(entries) != 0 {
 		t.Fatalf("wrote outside the workspace: %v", entries)

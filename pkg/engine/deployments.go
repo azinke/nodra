@@ -110,13 +110,16 @@ func (plan *Plan) PlanEnvironmentStop(name string, source RunResult) (Environmen
 		}
 		if stops[id] {
 			if item.blockedReason != "" {
-				return EnvironmentStopPlan{}, fmt.Errorf("environment stop job %q has no eligible runner: %s", id, item.blockedReason)
+				return EnvironmentStopPlan{}, fmt.Errorf("environment stop job %q is blocked: %s", id, item.blockedReason)
 			}
-		} else if !succeeded(id) && !(result.AllowedFailure && (result.Status == StatusFailed || result.Status == StatusManual)) {
-			return EnvironmentStopPlan{}, fmt.Errorf("environment stop prerequisite %q did not complete successfully or with an allowed failure in run %s", id, source.ID)
+		} else if !DependencySatisfied(workflow.OnSuccessOrSkipped, result.Status, result.AllowedFailure) {
+			return EnvironmentStopPlan{}, fmt.Errorf("environment stop prerequisite %q did not complete successfully, with an allowed failure or as skipped in run %s", id, source.ID)
 		}
 		selected[id] = true
 		for _, dep := range item.job.Dependencies {
+			if stops[id] && !stops[dep.JobID] && !dep.AnyOf && dep.Condition == workflow.OnSuccess && results[dep.JobID].Status == StatusSkipped {
+				return EnvironmentStopPlan{}, fmt.Errorf("environment stop prerequisite %q was skipped in run %s", dep.JobID, source.ID)
+			}
 			if _, exists := byID[dep.JobID]; exists || !dep.Optional {
 				pending = append(pending, dep.JobID)
 			}

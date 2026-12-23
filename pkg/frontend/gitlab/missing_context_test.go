@@ -190,3 +190,40 @@ func TestRuleFirstMatchSkipsUnavailableChanges(t *testing.T) {
 		t.Fatalf("job = %#v", job)
 	}
 }
+
+func TestExpressionVariablesInWorkflowIncludeAndJobRules(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, "included.yml", "included: {script: echo ok}\n")
+	write(t, root, ".gitlab-ci.yml", `include:
+  - local: included.yml
+    rules:
+      - if: '$FLAG && $BRANCH =~ $PATTERN'
+variables:
+  RELEASE: '/^release\/.*$/'
+workflow:
+  rules:
+    - if: '$FLAG && $BRANCH =~ $PATTERN'
+matched:
+  script: echo ok
+  rules:
+    - if: '$FLAG && $BRANCH !~ $RELEASE'
+unmatched:
+  script: echo ok
+  rules:
+    - if: '$BRANCH =~ $RELEASE'
+legacy:
+  script: echo ok
+  only: {variables: ['$FLAG && $BRANCH =~ $PATTERN']}
+`)
+	result := loadWithRequest(t, root, engine.LoadRequest{Variables: map[string]string{
+		"FLAG": "false", "BRANCH": "feat/login", "PATTERN": "/^feat.*/",
+	}})
+	if len(result.Diagnostics) != 0 {
+		t.Fatal(result.Diagnostics)
+	}
+	for name, want := range map[string]bool{"included": true, "matched": true, "unmatched": false, "legacy": true} {
+		if _, ok := result.Workflow.Job(name); ok != want {
+			t.Errorf("job %q selected = %v, want %v", name, ok, want)
+		}
+	}
+}

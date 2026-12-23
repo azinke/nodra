@@ -36,13 +36,23 @@ func openDirectory(name string) (int, error) {
 	return fd, nil
 }
 
-func openArtifact(rootFD int, name string) (resultFD int, resultErr error) {
-	pathFD, err := unix.Openat2(rootFD, name, &unix.OpenHow{
-		Flags:   uint64(unix.O_PATH | unix.O_CLOEXEC),
+// openArtifactPath returns an O_PATH descriptor of name. With O_NOFOLLOW in
+// flags, name itself may be a symbolic link.
+func openArtifactPath(rootFD int, name string, flags int) (int, error) {
+	fd, err := unix.Openat2(rootFD, name, &unix.OpenHow{
+		Flags:   uint64(unix.O_PATH | unix.O_CLOEXEC | flags),
 		Resolve: uint64(unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_XDEV),
 	})
 	if err != nil {
 		return -1, fmt.Errorf("open artifact %q with openat2 no-symlink/no-mount resolution: %w", name, err)
+	}
+	return fd, nil
+}
+
+func openArtifact(rootFD int, name string) (resultFD int, resultErr error) {
+	pathFD, err := openArtifactPath(rootFD, name, 0)
+	if err != nil {
+		return -1, err
 	}
 	defer func() {
 		if err := unix.Close(pathFD); err != nil {

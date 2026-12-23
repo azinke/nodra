@@ -19,6 +19,10 @@ import (
 type PruneOptions struct {
 	// Retention is how long kept workspaces survive; older ones are removed.
 	Retention time.Duration
+	// InterruptedOnly removes only what interrupted runs left behind. Kept
+	// workspaces survive regardless of Retention, and runs holding nothing
+	// else are skipped without calling BeforeRemove.
+	InterruptedOnly bool
 	// Now returns the current time; nil means time.Now.
 	Now func() time.Time
 	// BeforeRemove runs for each inactive run while its lease is held, before
@@ -68,6 +72,9 @@ func Prune(ctx context.Context, root string, options PruneOptions) (PruneResult,
 		return result, fmt.Errorf("workspace root %s must be a directory, not a symlink or file", root)
 	}
 	if marker, err := os.Lstat(filepath.Join(root, rootMarker)); err != nil || !marker.Mode().IsRegular() {
+		if options.InterruptedOnly && errors.Is(err, fs.ErrNotExist) {
+			return result, nil // no run has used this root yet
+		}
 		return result, fmt.Errorf("%s is not a nod workspace root (missing %s); refusing to prune", root, rootMarker)
 	}
 	entries, err := os.ReadDir(root)
@@ -98,6 +105,12 @@ func pruneRun(ctx context.Context, dir string, now time.Time, options PruneOptio
 	lease, held, err := lockLease(dir, false)
 	if err != nil || !held || lease == nil {
 		return false, 0, err
+	}
+	if options.InterruptedOnly {
+		interrupted, err := interruptedRun(dir)
+		if err != nil || !interrupted {
+			return false, 0, errors.Join(err, lease.Close())
+		}
 	}
 	mark, readErr := io.ReadAll(io.NewSectionReader(lease, 0, maxLeaseBytes+1))
 	if readErr != nil {
@@ -156,7 +169,7 @@ func pruneRun(ctx context.Context, dir string, now time.Time, options PruneOptio
 		case name == leaseName:
 		case entry.IsDir():
 			marker, err := os.Lstat(path + keptSuffix)
-			if err == nil && marker.Mode().IsRegular() && now.Sub(marker.ModTime()) <= retention {
+			if err == nil && marker.Mode().IsRegular() && (options.InterruptedOnly || now.Sub(marker.ModTime()) <= retention) {
 				kept++
 				continue
 			}
@@ -175,4 +188,25 @@ func pruneRun(ctx context.Context, dir string, now time.Time, options PruneOptio
 	}
 	_, err = os.Lstat(dir)
 	return errors.Is(err, fs.ErrNotExist), kept, nil
+}
+
+// interruptedRun reports whether an inactive run holds more than kept
+// workspaces. A finished run removes everything else.
+func interruptedRun(dir string) (bool, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false, err
+	}
+	kept := false
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		marker, err := os.Lstat(filepath.Join(dir, entry.Name()) + keptSuffix)
+		if err != nil || !marker.Mode().IsRegular() {
+			return true, nil
+		}
+		kept = true
+	}
+	return !kept, nil
 }

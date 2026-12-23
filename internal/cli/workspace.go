@@ -23,6 +23,10 @@ import (
 // inspection survive before pruning.
 const keptWorkspaceRetention = 7 * 24 * time.Hour
 
+// interruptedPruneTimeout bounds the cleanup of interrupted runs during a new
+// run. It exceeds the ten seconds runtimes allow a container to stop.
+const interruptedPruneTimeout = 15 * time.Second
+
 func scratchRoot(s settings.Settings) string {
 	if s.ScratchRoot != "" {
 		return s.ScratchRoot
@@ -127,7 +131,7 @@ func (app *application) workspaceCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			result, err := app.pruneWorkspaces(cmd, effective.Settings, confirmed)
+			result, err := app.pruneWorkspaces(cmd.Context(), effective.Settings, confirmed, false)
 			if err != nil {
 				return app.failure(err, false)
 			}
@@ -140,17 +144,51 @@ func (app *application) workspaceCommand() *cobra.Command {
 	return command
 }
 
+// pruneInterruptedRuns removes leftovers of interrupted runs while a new run
+// executes. The returned function waits for the cleanup within its time limit
+// and reports a warning when anything could not be removed.
+func (app *application) pruneInterruptedRuns(ctx context.Context, s settings.Settings) func() (workflow.Diagnostic, bool) {
+	pruneCtx, cancel := context.WithTimeout(ctx, interruptedPruneTimeout)
+	done := make(chan error, 1)
+	go func() {
+		_, err := app.pruneWorkspaces(pruneCtx, s, false, true)
+		done <- err
+	}()
+	return func() (workflow.Diagnostic, bool) {
+		defer cancel()
+		var err error
+		select {
+		case err = <-done:
+		case <-pruneCtx.Done():
+			// The run may outlast the limit long after the cleanup finished.
+			select {
+			case err = <-done:
+			default:
+				err = pruneCtx.Err()
+			}
+		}
+		if err == nil || ctx.Err() != nil {
+			return workflow.Diagnostic{}, false
+		}
+		return workflow.Diagnostic{
+			Severity: workflow.SeverityWarning, Code: "cli.workspace.prune",
+			Message: "leftovers of interrupted runs could not be removed; run nod workspace prune for details",
+		}, true
+	}
+}
+
 // pruneWorkspaces removes stale run workspaces. Containers and service networks
 // of each run are removed first, so none can still write into a workspace being deleted.
-func (app *application) pruneWorkspaces(cmd *cobra.Command, s settings.Settings, confirmed bool) (workspace.PruneResult, error) {
+// With interruptedOnly, workspaces kept for inspection are left alone.
+func (app *application) pruneWorkspaces(ctx context.Context, s settings.Settings, confirmed, interruptedOnly bool) (workspace.PruneResult, error) {
 	s.Frontend = "gitlab" // selects the OCI backend
 	backend, err := app.executionBackend(s, nil)
 	if err != nil {
 		return workspace.PruneResult{}, err
 	}
 	containers, _ := backend.(*ocibackend.Backend)
-	return workspace.Prune(cmd.Context(), scratchRoot(s), workspace.PruneOptions{
-		Retention: keptWorkspaceRetention,
+	return workspace.Prune(ctx, scratchRoot(s), workspace.PruneOptions{
+		Retention: keptWorkspaceRetention, InterruptedOnly: interruptedOnly,
 		BeforeRemove: func(ctx context.Context, run workspace.Run) error {
 			if !run.Containers {
 				return nil

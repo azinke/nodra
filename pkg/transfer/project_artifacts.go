@@ -177,7 +177,7 @@ func (records *RecordedProjectArtifacts) captureSnapshot(ctx context.Context, id
 	if err != nil {
 		return projectArtifactSnapshot{}, err
 	}
-	paths, err := pathglob.Select(ctx, root, []string{"**/*"}, nil, records.limits.Files)
+	paths, err := pathglob.SelectWithLinks(ctx, root, []string{"**/*"}, nil, records.limits.Files)
 	if err != nil {
 		return projectArtifactSnapshot{}, fmt.Errorf("select project artifact files for recording: %w", err)
 	}

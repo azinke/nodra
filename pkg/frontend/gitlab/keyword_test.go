@@ -186,6 +186,54 @@ remote:
 	}
 }
 
+func TestKeywordKubernetesOptionsAreIgnored(t *testing.T) {
+	jobs, metadata, diagnostics := lowerKeywordFixture(t, `
+job:
+  script: echo deploy
+  environment:
+    name: production
+    kubernetes:
+      agent: group/project:agent
+      managed_resources: {enabled: false}
+      dashboard: {namespace: app, flux_resource_path: helm.toolkit.fluxcd.io/v2/namespaces/app/helmreleases/app}
+  image: {name: alpine, kubernetes: {user: 1000}}
+  services: [{name: redis, kubernetes: {user: "1000:1001"}}, postgres]
+`, nil, engine.InvocationContext{})
+	if len(diagnostics) != 0 || len(jobs) != 1 {
+		t.Fatalf("jobs=%v diagnostics=%v", jobs, diagnostics)
+	}
+	if job := jobs[0]; job.Environment.Name != "production" || job.Action.Image != "alpine" || len(job.Services) != 2 || len(job.Requirements) != 0 {
+		t.Fatalf("job = %#v", job)
+	}
+	var codes []string
+	for _, warning := range metadata.warnings {
+		codes = append(codes, warning.Code)
+		if warning.Severity != workflow.SeverityWarning || !strings.Contains(warning.Message, ":kubernetes is ignored locally") {
+			t.Errorf("warning = %#v", warning)
+		}
+	}
+	if want := []string{"gitlab.environment.ignored", "gitlab.image.ignored", "gitlab.services.ignored"}; !reflect.DeepEqual(codes, want) {
+		t.Fatalf("warnings = %v, want %v", codes, want)
+	}
+
+	for _, text := range []string{
+		"environment: {name: app, kubernetes: agent}",
+		"environment: {name: app, kubernetes: {agent: 42}}",
+		"environment: {name: app, kubernetes: {cluster: main}}",
+		"environment: {name: app, kubernetes: {managed_resources: true}}",
+		"environment: {name: app, kubernetes: {managed_resources: {enabled: \"yes\"}}}",
+		"environment: {name: app, kubernetes: {dashboard: {agent: main}}}",
+		"image: {name: alpine, kubernetes: root}",
+		"image: {name: alpine, kubernetes: {user: \"\"}}",
+		"image: {name: alpine, kubernetes: {namespace: test}}",
+		"services: [{name: redis, kubernetes: {user: [root]}}]",
+	} {
+		if _, _, diagnostics := lowerKeywordFixture(t, "job:\n  script: echo deploy\n  "+text+"\n", nil, engine.InvocationContext{}); len(diagnostics) == 0 {
+			t.Errorf("accepted invalid options %s", text)
+		}
+	}
+}
+
 func TestExternalSecretsUseLocalBindingsAndIgnoreIDTokens(t *testing.T) {
 	jobs, metadata, diagnostics := lowerKeywordFixture(t, `
 default:

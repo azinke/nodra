@@ -183,7 +183,7 @@ func configLayerValues(document *yaml.Node, project, skipCommandDefaults bool) (
 		switch key {
 		case "version", "concurrency", "artifact_max_files", "gitlab.max_inputs", "gitlab.max_source_files", "gitlab.max_extends_depth":
 			tag = "!!int"
-		case "artifact_max_file_size", "artifact_max_total_size", "pages_max_site_size":
+		case "artifact_max_file_size", "artifact_max_total_size", "pages_max_site_size", "cache_max_size":
 			// Sizes are plain integers or strings with a unit; both are
 			// parsed as base-10 text by assign, never as YAML integers.
 			if valueNode.Tag == "!!int" {
@@ -200,7 +200,7 @@ func configLayerValues(document *yaml.Node, project, skipCommandDefaults bool) (
 			return nil, invalidf("%s must be a %s scalar", key, tag[2:])
 		}
 		value := valueNode.Value
-		if tag == "!!int" && key != "artifact_max_file_size" && key != "artifact_max_total_size" && key != "pages_max_site_size" {
+		if tag == "!!int" && key != "artifact_max_file_size" && key != "artifact_max_total_size" && key != "pages_max_site_size" && key != "cache_max_size" {
 			var n int
 			if err := valueNode.Decode(&n); err != nil {
 				return nil, invalidf("invalid integer for %s: %v", key, err)
@@ -635,7 +635,7 @@ func scalar(key, value string) *yaml.Node {
 		tag = "!!int"
 		n, _ := strconv.Atoi(value)
 		value = strconv.Itoa(n)
-	case "artifact_max_file_size", "artifact_max_total_size", "pages_max_site_size":
+	case "artifact_max_file_size", "artifact_max_total_size", "pages_max_site_size", "cache_max_size":
 		if n, err := strconv.ParseInt(value, 10, 64); err == nil {
 			tag = "!!int"
 			value = strconv.FormatInt(n, 10)

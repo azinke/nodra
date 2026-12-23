@@ -72,6 +72,7 @@ artifact_max_files: 10000
 artifact_max_file_size: 1GiB
 artifact_max_total_size: 1GiB
 pages_max_site_size: 256MiB
+cache_max_size: 1GiB
 environment:
   TOOL_HOME: /opt/tools
 ----
@@ -109,8 +110,9 @@ Environment variables are `NOD++_++WORKSPACE`, `NOD++_++FRONTEND`, `NOD++_++FILE
 `NOD++_++ISOLATION`, `NOD++_++WORKSPACE++_++SEED`, `NOD++_++KEEP++_++FAILED++_++WORKSPACES`,
 `NOD++_++NO++_++GIT++_++CONTEXT`, `NOD++_++PAGES`, `NOD++_++SCRATCH++_++ROOT`, `NOD++_++SECRET++_++PROVIDER`,
 `NOD++_++GITLAB++_++URL`, `NOD++_++GITLAB++_++MAX++_++INPUTS`, `NOD++_++GITLAB++_++MAX++_++EXTENDS++_++DEPTH`, `NOD++_++GITLAB++_++MAX++_++SOURCE++_++FILES`, `NOD++_++GITLAB++_++ALLOW++_++DUPLICATE++_++KEYS`, `NOD++_++SOURCE++_++HOSTS`,
-`NOD++_++ARTIFACT++_++MAX++_++FILES`, `NOD++_++ARTIFACT++_++MAX++_++FILE++_++SIZE`, and
-`NOD++_++ARTIFACT++_++MAX++_++TOTAL++_++SIZE`, and `NOD++_++PAGES++_++MAX++_++SITE++_++SIZE`.
+`NOD++_++ARTIFACT++_++MAX++_++FILES`, `NOD++_++ARTIFACT++_++MAX++_++FILE++_++SIZE`,
+`NOD++_++ARTIFACT++_++MAX++_++TOTAL++_++SIZE`, `NOD++_++PAGES++_++MAX++_++SITE++_++SIZE`, and
+`NOD++_++CACHE++_++MAX++_++SIZE`.
 
 `artifact++_++max++_++files`, `artifact++_++max++_++file++_++size`, and
 `artifact++_++max++_++total++_++size` bound the artifacts one job attempt publishes
@@ -340,6 +342,14 @@ Increasing it also increases the maximum memory used to serve a site.
 For example, set it with `nod config set pages++_++max++_++site++_++size 512MiB`
 or `NOD++_++PAGES++_++MAX++_++SITE++_++SIZE=512MiB`. Project configuration may
 also set this value.
+
+`cache++_++max++_++size` limits one cache archive (default: 1 GiB; maximum: 4 GiB),
+both when it is saved and when it is restored or extracted. A job whose cache
+exceeds it continues with a warning, so lowering the limit makes larger caches
+saved earlier unavailable. Each restore needs space for the archive in the
+system's temporary directory; on Unix, `TMPDIR` selects it.
+For example, set it with `nod config set cache++_++max++_++size 2GiB` or
+`NOD++_++CACHE++_++MAX++_++SIZE=2GiB`. Project configuration may also set this value.
 
 `gitlab.no++_++git++_++context` set to `true` (or `--no-git-context`) stops the GitLab frontend from
 defaulting the pipeline source to `push` and deriving commit variables from local

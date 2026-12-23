@@ -27,8 +27,8 @@ Use xref:nodra-storage.1.adoc[`nod storage prune --kind artifact`] to clean up r
 
 Extracts one attempt's stored artifact files into the required `--output DIR`,
 creating the directory when necessary. Accepts the same attempt ID or unique
-prefix as `inspect` and `log show`. Original relative paths and executable bits
-are preserved; no ZIP archive is involved. Existing files are rejected unless
+prefix as `inspect` and `log show`. Original relative paths, executable bits, and
+symbolic links are preserved; no ZIP archive is involved. Existing files are rejected unless
 `--force` is supplied. Missing, expired, or corrupt artifacts fail explicitly.
 Attempt logs retain their artifact scope, so extraction works from another
 workspace without loading the original workflow, including child-pipeline jobs.

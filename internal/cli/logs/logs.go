@@ -66,8 +66,6 @@ type attempt struct {
 	identity      engine.JobIdentity
 	writer        storage.Writer
 	created       time.Time
-	rootRunID     string
-	runPath       []string
 	started       bool
 	done          bool
 }

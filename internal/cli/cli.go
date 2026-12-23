@@ -964,6 +964,9 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 	planned, err := runner.Plan(cmd.Context(), planRequest)
 	addDiagnostics := func(items []workflow.Diagnostic) {
 		for _, item := range items {
+			if item.Code == "plan.capability.unavailable" && s.Frontend == "gitlab" && strings.HasSuffix(item.Message, ": release") {
+				item.Message += "; use nod run --publish to publish it to a local emulation of the GitLab API"
+			}
 			if item.Code == "plan.pages.disabled" {
 				item.Message += "; use nod run --pages to deploy it locally for nod pages serve"
 				if slices.Contains(app.outcome.Diagnostics, item) {
@@ -1005,7 +1008,9 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 		jobs := make([]plannedJob, 0, len(planned.Plan.Jobs()))
 		for _, job := range planned.Plan.Jobs() {
 			entry := plannedJob{Job: job.Job(), Backend: job.Backend(), Runner: job.Runner()}
-			if job.BlockedReason() != "" {
+			if entry.Job.SkipReason != "" {
+				entry.Status = engine.StatusSkipped
+			} else if job.BlockedReason() != "" {
 				entry.Status = engine.StatusBlocked
 				entry.BlockedReason = job.BlockedReason()
 			}
@@ -1203,7 +1208,7 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 	}
 	recorder.SetRunContext(projectSettings.Workspace, workflowName)
 	recorder.SetRetryContext(s.Frontend, identity, fingerprint, retryOf)
-	files, err := transfer.NewWithPagesLimit(store, storeScope(projectSettings), artifact.Limits{Files: s.ArtifactMaxFiles, FileBytes: s.ArtifactMaxFileSize, TotalBytes: s.ArtifactMaxTotalSize}, s.PagesMaxSiteSize)
+	files, err := transfer.NewWithLimits(store, storeScope(projectSettings), artifact.Limits{Files: s.ArtifactMaxFiles, FileBytes: s.ArtifactMaxFileSize, TotalBytes: s.ArtifactMaxTotalSize}, s.PagesMaxSiteSize, s.CacheMaxSize)
 	if err != nil {
 		return app.failure(errors.Join(err, recorder.Close(), releaseRun(), store.Close()), false)
 	}
@@ -1236,12 +1241,21 @@ func (app *application) workflowCommand(cmd *cobra.Command, operation string, se
 			return app.failure(errors.Join(err, control.Close(), recorder.Close(), releaseRun(), store.Close()), errors.Is(err, errEnvironmentTimerStale))
 		}
 	}
+	var interruptedRunsWarning func() (workflow.Diagnostic, bool)
+	if !simulated && s.Isolation != "shared" {
+		interruptedRunsWarning = app.pruneInterruptedRuns(cmd.Context(), s)
+	}
 	result, err := runner.Run(cmd.Context(), planned.Plan, engine.RunOptions{
 		RunID: runID, Concurrency: s.Concurrency, ApprovedManualJobs: approved, ManualApprovals: control.approvals, Retry: retry,
 		Coordinator: coordinator, CoordinationScope: coordinationScope, Supersession: supersession,
 		SuppressSupersession: noSupersession,
 	})
 	result.Simulated = simulated
+	if interruptedRunsWarning != nil {
+		if item, ok := interruptedRunsWarning(); ok {
+			app.outcome.Diagnostics = append(app.outcome.Diagnostics, item)
+		}
+	}
 	if app.attach != nil {
 		select {
 		case attachErr := <-app.attach.Errors():

@@ -1074,7 +1074,7 @@ func (lifecycleWorkspace) Finish(context.Context, string) error { return nil }
 
 func (provider lifecycleWorkspace) Prepare(context.Context, JobIdentity) (Workspace, error) {
 	*provider.order = append(*provider.order, "workspace")
-	return lifecycleRoot{provider.order}, nil
+	return lifecycleRoot(provider), nil
 }
 
 type lifecycleRoot struct{ order *[]string }
@@ -1150,7 +1150,7 @@ func TestHookAndStepOutputSecretsAreRedactedBeforeCoverage(t *testing.T) {
 	}
 }
 
-func TestEnvironmentProviderLifecycleAndUnavailableRequirements(t *testing.T) {
+func TestEnvironmentProviderLifecycleAndUnavailableTimers(t *testing.T) {
 	provider := NewLocalDeployments()
 	runner := extensionEngine(t, &fakeBackend{}, Options{Deployments: provider})
 	graph := newWorkflow(t, workflow.Job{ID: "deploy", Action: workflow.Command{Path: "deploy"}, Environment: &workflow.Environment{Name: "review", Action: "start", URL: "http://localhost"}})
@@ -1159,16 +1159,155 @@ func TestEnvironmentProviderLifecycleAndUnavailableRequirements(t *testing.T) {
 	if err != nil || result.Outcome != OutcomeSuccess || len(records) != 1 || !records[0].Finished || records[0].Deployment.Identity.RunID != result.ID || result.Jobs[0].Environment.Name != "review" {
 		t.Fatalf("deployment %#v: %#v %v", records, result, err)
 	}
+	job := workflow.Job{ID: "auto-stop", Action: workflow.Command{Path: "run"}, Environment: &workflow.Environment{Name: "review", AutoStopIn: time.Hour}}
+	rejected, err := runner.Plan(context.Background(), PlanRequest{Workflow: newWorkflow(t, job), Backend: "fake"})
+	if err != nil || rejected.Plan != nil || !hasErrors(rejected.Diagnostics) {
+		t.Fatalf("unavailable operation accepted %#v %v", rejected, err)
+	}
+}
+
+func TestUnavailableCapabilityBlocksOnlyItsJob(t *testing.T) {
 	child := newWorkflow(t, workflow.Job{ID: "child", Action: workflow.Command{Path: "run"}})
-	for _, job := range []workflow.Job{
-		{ID: "unsupported", Action: workflow.Command{Path: "run"}, Requirements: []string{"id_tokens"}},
-		{ID: "trigger", Trigger: &workflow.Trigger{Workflow: &child, Strategy: "mirror"}, Requirements: []string{"id_tokens"}},
-		{ID: "auto-stop", Action: workflow.Command{Path: "run"}, Environment: &workflow.Environment{Name: "review", AutoStopIn: time.Hour}},
+	graph := newWorkflow(t,
+		workflow.Job{ID: "build", Action: workflow.Command{Path: "build"}},
+		workflow.Job{ID: "release", Action: workflow.Command{Path: "release"}, Requirements: []string{"release", "identity"}},
+		workflow.Job{ID: "announce", Action: workflow.Command{Path: "announce"}, Dependencies: []workflow.Dependency{{JobID: "release", Condition: workflow.OnSuccess}}},
+		workflow.Job{ID: "trigger", Trigger: &workflow.Trigger{Workflow: &child, Strategy: "mirror"}, Requirements: []string{"identity"}},
+		workflow.Job{ID: "status", PipelineStatus: &workflow.PipelineStatus{Project: "group/project"}, Requirements: []string{"identity"}},
+		workflow.Job{ID: "unreached", Action: workflow.Command{Path: "unreached"}, Requirements: []string{"identity"},
+			Dependencies: []workflow.Dependency{{JobID: "build", Condition: workflow.OnFailure}}},
+	)
+	for name, runners := range map[string]map[string]RunnerProfile{
+		"backend": nil,
+		"runners": {"any": {Backend: "fake", Concurrency: 1, RunUntagged: true}},
 	} {
-		rejected, err := runner.Plan(context.Background(), PlanRequest{Workflow: newWorkflow(t, job), Backend: "fake"})
-		if err != nil || rejected.Plan != nil || !hasErrors(rejected.Diagnostics) {
-			t.Fatalf("unavailable operation accepted %#v %v", rejected, err)
+		t.Run(name, func(t *testing.T) {
+			backend := &fakeBackend{}
+			runner := extensionEngine(t, backend, Options{Runners: runners, PipelineStatuses: pipelineStatusFunc(func(context.Context, workflow.PipelineStatus) (JobStatus, error) {
+				t.Error("blocked status job queried its pipeline")
+				return StatusSuccess, nil
+			})})
+			planned, err := runner.Plan(context.Background(), PlanRequest{Workflow: graph, Backend: "fake"})
+			if err != nil || planned.Plan == nil {
+				t.Fatalf("unavailable capability prevented planning: %#v %v", planned, err)
+			}
+			var warnings []string
+			for _, item := range planned.Diagnostics {
+				if item.Code == "plan.capability.unavailable" && item.Severity == workflow.SeverityWarning {
+					warnings = append(warnings, item.JobID+": "+item.Message)
+				}
+			}
+			if want := []string{
+				"release: unavailable execution capability: release", "release: unavailable execution capability: identity",
+				"trigger: unavailable execution capability: identity", "status: unavailable execution capability: identity",
+				"unreached: unavailable execution capability: identity",
+			}; !reflect.DeepEqual(warnings, want) {
+				t.Fatalf("warnings = %q, want %q", warnings, want)
+			}
+
+			result, err := runner.Run(context.Background(), planned.Plan, RunOptions{})
+			if err != nil || result.Outcome != OutcomeIncomplete || len(result.Children) != 0 || !reflect.DeepEqual(backend.executions, []string{"build"}) {
+				t.Fatalf("run = %#v, %v; executions = %v", result, err, backend.executions)
+			}
+			statuses := make(map[string]JobStatus)
+			for _, job := range result.Jobs {
+				statuses[job.JobID] = job.Status
+				if job.JobID == "release" && job.BlockedReason != "unavailable execution capability: release, identity" {
+					t.Errorf("blocked reason = %q", job.BlockedReason)
+				}
+			}
+			if want := map[string]JobStatus{
+				"build": StatusSuccess, "release": StatusBlocked, "announce": StatusSkipped,
+				"trigger": StatusBlocked, "status": StatusBlocked, "unreached": StatusSkipped,
+			}; !reflect.DeepEqual(statuses, want) {
+				t.Fatalf("statuses = %v, want %v", statuses, want)
+			}
+		})
+	}
+}
+
+func TestUnavailableCapabilityBlocksOptionalManualJobOnlyWhenApproved(t *testing.T) {
+	graph := newWorkflow(t,
+		workflow.Job{ID: "release", Action: workflow.Command{Path: "release"}, Manual: true, AllowFailure: true, Requirements: []string{"release"}},
+		workflow.Job{ID: "next", Action: workflow.Command{Path: "next"}, Dependencies: []workflow.Dependency{{JobID: "release", Condition: workflow.OnSuccessOrSkipped}}},
+	)
+	for _, test := range []struct {
+		approved      []string
+		outcome       RunOutcome
+		release, next JobStatus
+	}{
+		{outcome: OutcomeSuccess, release: StatusManual, next: StatusSuccess},
+		{approved: []string{"release"}, outcome: OutcomeIncomplete, release: StatusBlocked, next: StatusSkipped},
+	} {
+		runner := newTestEngine(t, &fakeBackend{})
+		result, err := runner.Run(context.Background(), plan(t, runner, graph), RunOptions{ApprovedManualJobs: test.approved})
+		if err != nil || result.Outcome != test.outcome || result.Jobs[0].Status != test.release || result.Jobs[1].Status != test.next {
+			t.Errorf("approved %v: %#v, %v", test.approved, result, err)
 		}
+	}
+}
+
+func TestUnavailableCapabilityKeepsConfigurationErrors(t *testing.T) {
+	backend := &fakeBackend{checkResult: []workflow.Diagnostic{errorDiagnostic("test.unsupported", "unsupported command", "")}}
+	runner := extensionEngine(t, backend, Options{})
+	planned, err := runner.Plan(context.Background(), PlanRequest{Backend: "fake", Workflow: newWorkflow(t,
+		workflow.Job{ID: "release", Action: workflow.Command{Path: "release"}, Requirements: []string{"release"}},
+	)})
+	if err != nil || planned.Plan != nil || !hasErrors(planned.Diagnostics) {
+		t.Fatalf("backend configuration error was accepted: %#v %v", planned, err)
+	}
+}
+
+func TestPlanEnvironmentStopKeepsSkippedPrerequisites(t *testing.T) {
+	ctx := context.Background()
+	runner := extensionEngine(t, &fakeBackend{}, Options{Deployments: NewLocalDeployments()})
+	graph := newWorkflow(t,
+		workflow.Job{ID: "notify", Action: workflow.Command{Path: "notify"}, SkipReason: "never runs"},
+		workflow.Job{ID: "deploy", Action: workflow.Command{Path: "deploy"},
+			Dependencies: []workflow.Dependency{{JobID: "notify", Condition: workflow.OnSuccessOrSkipped}},
+			Environment:  &workflow.Environment{Name: "review", OnStop: "cleanup"}},
+		workflow.Job{ID: "cleanup", Action: workflow.Command{Path: "cleanup"}, Manual: true, AllowFailure: true,
+			Dependencies: []workflow.Dependency{{JobID: "notify", Condition: workflow.OnSuccessOrSkipped}},
+			Environment:  &workflow.Environment{Name: "review", Action: "stop"}},
+	)
+	planned := plan(t, runner, graph)
+	source, err := runner.Run(ctx, planned, RunOptions{})
+	if err != nil || source.Outcome != OutcomeSuccess {
+		t.Fatalf("deployment outcome = %q, error = %v", source.Outcome, err)
+	}
+	stop, err := planned.PlanEnvironmentStop("review", source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := runner.Run(ctx, stop.Plan, stop.Options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	statuses := make(map[string]JobStatus, len(result.Jobs))
+	for _, job := range result.Jobs {
+		statuses[job.JobID] = job.Status
+	}
+	if result.Outcome != OutcomeSuccess || statuses["notify"] != StatusSkipped ||
+		statuses["deploy"] != StatusReused || statuses["cleanup"] != StatusSuccess {
+		t.Fatalf("stop result = %#v", result)
+	}
+}
+
+func TestPlanEnvironmentStopRejectsSkippedNeeds(t *testing.T) {
+	runner := extensionEngine(t, &fakeBackend{}, Options{Deployments: NewLocalDeployments()})
+	planned := plan(t, runner, newWorkflow(t,
+		workflow.Job{ID: "notify", Action: workflow.Command{Path: "notify"}, SkipReason: "never runs"},
+		workflow.Job{ID: "deploy", Action: workflow.Command{Path: "deploy"}, Environment: &workflow.Environment{Name: "review", OnStop: "cleanup"}},
+		workflow.Job{ID: "cleanup", Action: workflow.Command{Path: "cleanup"}, Manual: true, AllowFailure: true,
+			Dependencies: []workflow.Dependency{{JobID: "notify", Condition: workflow.OnSuccess}},
+			Environment:  &workflow.Environment{Name: "review", Action: "stop"}},
+	))
+	source, err := runner.Run(context.Background(), planned, RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := planned.PlanEnvironmentStop("review", source); err == nil || !strings.Contains(err.Error(), `prerequisite "notify" was skipped`) {
+		t.Fatalf("stop job with a skipped need was accepted: %v", err)
 	}
 }
 

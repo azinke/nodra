@@ -204,3 +204,32 @@ func TestOptionalMissingDependencyIsAllowed(t *testing.T) {
 		t.Fatalf("New() error = %v, want nil", err)
 	}
 }
+
+func TestBindWorkspaceValueSubstitutesRootAndParent(t *testing.T) {
+	value := WorkspacePlaceholder + "/out:" + WorkspaceParentPlaceholder
+	if got := BindWorkspaceValue(value, "/builds/job"); got != "/builds/job/out:/builds" {
+		t.Errorf("bound value = %q", got)
+	}
+	if got := BindWorkspaceValue(WorkspaceParentPlaceholder, "/workspace"); got != "/" {
+		t.Errorf("container parent = %q", got)
+	}
+	job := CloneJob(Job{ID: "job", Action: Command{Path: value}})
+	if job.Action.Path != value {
+		t.Errorf("clone changed placeholders to %q", job.Action.Path)
+	}
+}
+
+func TestPathPatternsAcceptOnlyAttemptPlaceholders(t *testing.T) {
+	for pattern, valid := range map[string]bool{
+		"out-" + AttemptIDPlaceholder + "/**":       true,
+		"{a,b}/" + AttemptStartPlaceholder + ".log": true,
+		WorkspaceParentPlaceholder + "/out":         false,
+		"{{nod.unknown}}":                           false,
+		"../" + AttemptIDPlaceholder:                false,
+	} {
+		_, err := New([]Job{{ID: "job", Action: Command{Path: "run"}, Artifacts: &ArtifactSpec{Paths: []string{pattern}}}})
+		if (err == nil) != valid {
+			t.Errorf("pattern %q: error = %v, want valid %t", pattern, err, valid)
+		}
+	}
+}

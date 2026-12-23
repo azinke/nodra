@@ -152,7 +152,7 @@ runner routing and isolation; stronger isolation or remote execution requires
 its own backend and trust model.
 
 Release and distribution::
-Decide the license, supported platform and version policy, release notes and
+Decide the supported platform and version policy, release notes and
 distribution channels. If distributing binaries, add reproducible release
 builds, installation verification and an integrity/signing policy appropriate
 to the chosen channels. Keep source installation and the public Go API's

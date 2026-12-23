@@ -176,8 +176,8 @@ func TestJSONOutputIsOneDocumentAndKeepsJobBytesOffStdout(t *testing.T) {
 
 func TestRunDiagnosticVisibility(t *testing.T) {
 	notices := []string{
-		"gitlab.artifacts.ignored", "gitlab.keyword.unavailable", "gitlab.pages.ignored",
-		"gitlab.retry.ignored",
+		"gitlab.artifacts.ignored", "gitlab.environment.ignored", "gitlab.image.ignored", "gitlab.keyword.unavailable",
+		"gitlab.pages.ignored", "gitlab.retry.ignored", "gitlab.services.ignored",
 	}
 	var diagnostics []workflow.Diagnostic
 	for _, code := range notices {

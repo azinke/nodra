@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -159,12 +160,33 @@ child:
 	}
 }
 
-func TestCLIUnavailableCapabilitiesWarnWithoutExecuting(t *testing.T) {
+func TestCLIUnavailableCapabilitiesBlockOnlyTheirJobs(t *testing.T) {
 	dir, execute := capabilityFixture(t, map[string]string{
-		".gitlab-ci.yml": "job:\n  script: echo unavailable-executed && touch must-not-run\n  identity: google_cloud\n",
+		".gitlab-ci.yml": `build:
+  script: echo build-executed
+publish:
+  script: echo unavailable-executed && touch must-not-run
+  release: {tag_name: v1, description: first}
+deploy:
+  script: echo unavailable-executed && touch must-not-run
+  identity: google_cloud
+tagged:
+  rules: [{if: $CI_COMMIT_TAG}]
+  script: echo unavailable-executed && touch must-not-run
+  release: {tag_name: v1, description: first}
+`,
 	})
-	code, output, stderr := execute("run")
-	if code == 0 || !bytes.Contains(output, []byte("gitlab.keyword.unavailable")) || strings.Contains(stderr, "unavailable-executed") {
+	const hint = "unavailable execution capability: release; use nod run --publish"
+	for _, operation := range []string{"validate", "plan", "graph"} {
+		code, output, stderr := execute(operation)
+		if code != 0 || !bytes.Contains(output, []byte(hint)) {
+			t.Fatalf("%s: code=%d output=%s stderr=%s", operation, code, output, stderr)
+		}
+	}
+	code, output, stderr := execute("run", "--isolation", "shared")
+	if code != 1 || !bytes.Contains(output, []byte(hint)) || !bytes.Contains(output, []byte(`"outcome":"incomplete"`)) ||
+		bytes.Count(output, []byte(`"status":"blocked"`)) != 2 ||
+		!strings.Contains(stderr, "build-executed") || strings.Contains(stderr, "unavailable-executed") {
 		t.Fatalf("unavailable capability: code=%d output=%s stderr=%s", code, output, stderr)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "must-not-run")); !os.IsNotExist(err) {
@@ -204,5 +226,117 @@ func TestCLIRunnerWorkflowRestrictionUsesSelectedPath(t *testing.T) {
 	code, output, stderr = execute("plan", "--runners", "runners.yaml")
 	if code != 0 || !bytes.Contains(output, []byte(`"runner":"shell"`)) {
 		t.Fatalf("trusted path rejected: code=%d output=%s stderr=%s", code, output, stderr)
+	}
+}
+
+func TestCLIUntriggeredFailureJobsDoNotSkipLaterStages(t *testing.T) {
+	_, execute := capabilityFixture(t, map[string]string{".gitlab-ci.yml": `stages: [prepare, build, recover, deploy]
+early: {stage: prepare, when: on_failure, script: exit 1}
+build: {stage: build, script: 'test -z "$FAIL_BUILD"'}
+recover: {stage: recover, when: on_failure, script: ':'}
+dependent: {stage: recover, needs: [early], script: exit 1}
+deploy: {stage: deploy, script: ':'}
+`})
+	code, output, stderr := execute("plan")
+	if code != 0 || !bytes.Contains(output, []byte(`"status":"skipped"`)) ||
+		!bytes.Contains(output, []byte(`"skip_reason":"when: on_failure has no earlier job that can fail"`)) {
+		t.Fatalf("plan: code=%d output=%s stderr=%s", code, output, stderr)
+	}
+	for _, test := range []struct {
+		name  string
+		flags []string
+		code  int
+		want  map[string]engine.JobStatus
+	}{
+		{"success", nil, 0, map[string]engine.JobStatus{
+			"early": engine.StatusSkipped, "build": engine.StatusSuccess, "recover": engine.StatusSkipped,
+			"dependent": engine.StatusSkipped, "deploy": engine.StatusSuccess,
+		}},
+		{"failure", []string{"--env", "FAIL_BUILD=1"}, 1, map[string]engine.JobStatus{
+			"early": engine.StatusSkipped, "build": engine.StatusFailed, "recover": engine.StatusSuccess,
+			"dependent": engine.StatusSkipped, "deploy": engine.StatusSkipped,
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			code, output, stderr := execute(append([]string{"run"}, test.flags...)...)
+			var result struct {
+				Data engine.RunResult `json:"data"`
+			}
+			if err := json.Unmarshal(output, &result); err != nil {
+				t.Fatal(err)
+			}
+			if code != test.code || len(result.Data.Jobs) != len(test.want) {
+				t.Fatalf("run: code=%d output=%s stderr=%s", code, output, stderr)
+			}
+			for _, job := range result.Data.Jobs {
+				if job.Status != test.want[job.JobID] {
+					t.Errorf("job %s status = %s, want %s", job.JobID, job.Status, test.want[job.JobID])
+				}
+			}
+		})
+	}
+}
+
+func TestCLIReuseEvaluatesSkippedJobsAgain(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "failed-once")
+	_, execute := capabilityFixture(t, map[string]string{".gitlab-ci.yml": fmt.Sprintf(`stages: [build, test, deploy, publish]
+build: {stage: build, script: 'test -e "%[1]s" || { touch "%[1]s"; exit 1; }'}
+test: {stage: test, script: ':'}
+notify: {stage: test, when: on_failure, script: ':'}
+deploy: {stage: deploy, script: ':'}
+publish: {stage: publish, script: ':'}
+`, marker)})
+	run := func(wantCode int, want map[string]engine.JobStatus, args ...string) engine.RunResult {
+		t.Helper()
+		code, output, stderr := execute(append([]string{"run"}, args...)...)
+		var result struct {
+			Data engine.RunResult `json:"data"`
+		}
+		if err := json.Unmarshal(output, &result); err != nil || code != wantCode {
+			t.Fatalf("run %v: code=%d err=%v output=%s stderr=%s", args, code, err, output, stderr)
+		}
+		for _, job := range result.Data.Jobs {
+			if job.Status != want[job.JobID] {
+				t.Errorf("run %v: job %s status = %s, want %s", args, job.JobID, job.Status, want[job.JobID])
+			}
+		}
+		return result.Data
+	}
+	failed := run(1, map[string]engine.JobStatus{
+		"build": engine.StatusFailed, "test": engine.StatusSkipped, "notify": engine.StatusSuccess, "deploy": engine.StatusSkipped, "publish": engine.StatusSkipped,
+	})
+	// The skipped test job must run before deploy once build succeeds.
+	run(0, map[string]engine.JobStatus{
+		"build": engine.StatusSuccess, "test": engine.StatusSuccess, "notify": engine.StatusReused, "deploy": engine.StatusSuccess, "publish": engine.StatusSuccess,
+	}, "--reuse-from", failed.ID, "--rerun", "build", "--rerun", "deploy")
+	complete := run(0, map[string]engine.JobStatus{
+		"build": engine.StatusSuccess, "test": engine.StatusSuccess, "notify": engine.StatusSkipped, "deploy": engine.StatusSuccess, "publish": engine.StatusSuccess,
+	})
+	reused := run(0, map[string]engine.JobStatus{
+		"build": engine.StatusReused, "test": engine.StatusReused, "notify": engine.StatusSkipped, "deploy": engine.StatusReused, "publish": engine.StatusSuccess,
+	}, "--reuse-from", complete.ID, "--rerun", "publish")
+	for _, diagnostic := range reused.Diagnostics {
+		if strings.Contains(diagnostic.Message, "not recomputed") {
+			t.Errorf("job skipped again made reused outputs look outdated: %s", diagnostic.Message)
+		}
+	}
+}
+
+func TestCLIAttemptVariablesDoNotPreventRetry(t *testing.T) {
+	_, execute := capabilityFixture(t, map[string]string{
+		".gitlab-ci.yml": "job:\n  script: ['echo \"attempt=$CI_JOB_ID=$CI_JOB_STARTED_AT\"', exit 1]\n",
+	})
+	pattern := regexp.MustCompile(`(?m)^attempt=([1-9][0-9]*)=[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$`)
+	var ids []string
+	for _, args := range [][]string{{"run"}, {"run", "--retry"}} {
+		code, output, stderr := execute(args...)
+		match := pattern.FindStringSubmatch(stderr)
+		if code != 1 || match == nil || !bytes.Contains(output, []byte(`"status":"failed"`)) {
+			t.Fatalf("%v: code=%d output=%s stderr=%s", args, code, output, stderr)
+		}
+		ids = append(ids, match[1])
+	}
+	if ids[0] == ids[1] {
+		t.Fatalf("runs shared CI_JOB_ID %s", ids[0])
 	}
 }

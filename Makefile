@@ -1,7 +1,8 @@
 GO ?= go
 ASCIIDOCTOR ?= asciidoctor
+STATICCHECK := honnef.co/go/tools/cmd/staticcheck@v0.8.2
 
-.PHONY: build test docs manpages
+.PHONY: build test lint docs manpages
 .DELETE_ON_ERROR:
 
 REFERENCE_DIR := docs/reference
@@ -19,6 +20,12 @@ build:
 test:
 	$(GO) test -race -timeout 3m ./...
 	cd examples/external && $(GO) test -race -timeout 3m ./...
+
+lint:
+	$(GO) vet ./...
+	GOOS=windows $(GO) vet ./...
+	GOOS=darwin $(GO) vet ./...
+	$(GO) run $(STATICCHECK) ./...
 
 docs: $(DOCS_DIR)/index.html $(DOCS_DIR)/manual.css $(HTML_PAGES)
 

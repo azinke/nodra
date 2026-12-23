@@ -13,7 +13,6 @@ import (
 	"strings"
 
 	"github.com/azinke/nodra/pkg/artifact"
-	"github.com/azinke/nodra/pkg/pathglob"
 	"github.com/azinke/nodra/pkg/workflow"
 )
 
@@ -404,7 +403,7 @@ func validCacheKey(key string, environment map[string]string) (string, error) {
 	if strings.Contains(key, "/") || strings.Contains(lower, "%2f") || strings.Trim(strings.ReplaceAll(lower, "%2e", "."), ".") == "" {
 		return "", fmt.Errorf("cache key %q must be non-empty, must not contain / or %%2F, and must not consist only of dots", key)
 	}
-	expanded, err := expandStringBounded(key, environment)
+	expanded, err := expandTransferString(key, environment)
 	if err != nil {
 		return "", err
 	}
@@ -427,7 +426,7 @@ func workspacePatterns(value any, field string, environment map[string]string) (
 	}
 	patterns := make([]string, 0, len(items))
 	for _, item := range items {
-		pattern, err := expandStringBounded(item, environment)
+		pattern, err := expandTransferString(item, environment)
 		if err != nil {
 			return nil, err
 		}
@@ -439,7 +438,7 @@ func workspacePatterns(value any, field string, environment map[string]string) (
 		for strings.HasPrefix(pattern, "./") {
 			pattern = strings.TrimLeft(pattern[2:], "/")
 		}
-		if _, err := pathglob.Compile(pattern); err != nil {
+		if err := workflow.ValidatePathPattern(pattern); err != nil {
 			return nil, fmt.Errorf("%s pattern %q: %w", field, item, err)
 		}
 		patterns = append(patterns, pattern)

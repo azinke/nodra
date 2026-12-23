@@ -34,9 +34,9 @@ fi`), 1)
 		t.Fatal(err)
 	}
 	var output bytes.Buffer
-	_, err = backend.Execute(context.Background(), engine.JobInvocation{Job: workflow.Job{ID: "job", Action: workflow.Command{Image: "client", Path: "sh"}, Services: []workflow.Service{{Image: "redis"}}}, Workspace: t.TempDir()}, engine.JobOutput{Stderr: &output})
-	if err == nil || !strings.Contains(output.String(), "service application output") {
-		t.Fatalf("logs missing: %v %q", err, output.String())
+	result, err := backend.Execute(context.Background(), engine.JobInvocation{Job: workflow.Job{ID: "job", Action: workflow.Command{Image: "client", Path: "sh"}, Services: []workflow.Service{{Image: "redis"}}}, Workspace: t.TempDir()}, engine.JobOutput{Stderr: &output})
+	if err != nil || result.FailureKind != workflow.FailureRunnerSystem || !strings.Contains(output.String(), "service application output") {
+		t.Fatalf("logs missing: %+v, %v %q", result, err, output.String())
 	}
 }
 
@@ -48,7 +48,7 @@ func TestServiceLogsReadBeforeRemovalWhenFollowerHasNotStarted(t *testing.T) {
 	}
 	addition := `if [ "$1" = rm ]; then
   IFS= read -r service < "$trace.service"
-  if [ "$3" = "$service" ]; then touch "$trace.removed"; fi
+  if [ "$4" = "$service" ]; then touch "$trace.removed"; fi
 fi
 if [ "$1" = logs ]; then
   if [ "$2" = --follow ]; then exec /bin/sleep 10; fi
@@ -61,14 +61,15 @@ fi
 		t.Fatal(err)
 	}
 	var output bytes.Buffer
-	_, err = backend.Execute(context.Background(), engine.JobInvocation{Job: workflow.Job{
+	result, err := backend.Execute(context.Background(), engine.JobInvocation{Job: workflow.Job{
 		ID: "job", Action: workflow.Command{Image: "client", Path: "sh"},
 		Services: []workflow.Service{{Image: "redis", Aliases: []string{"database"}}},
 	}, Workspace: t.TempDir()}, engine.JobOutput{Diagnostics: &output})
-	if err == nil || !strings.Contains(err.Error(), "inspect OCI services") ||
+	if err != nil || result.FailureKind != workflow.FailureRunnerSystem ||
+		!strings.Contains(output.String(), "inspect OCI services") ||
 		!strings.Contains(output.String(), `service 1 logs ("redis" as "database")`) ||
 		!strings.Contains(output.String(), "service failed before readiness") {
-		t.Fatalf("startup failure diagnostics: %v %q", err, output.String())
+		t.Fatalf("startup failure diagnostics: %+v, %v %q", result, err, output.String())
 	}
 }
 
@@ -91,7 +92,7 @@ func TestServiceLogFollowerSurvivesFailedFinalRead(t *testing.T) {
 fi
 if [ "$1" = rm ]; then
   IFS= read -r service < "$trace.service"
-  if [ "$3" != "$service" ]; then
+  if [ "$4" != "$service" ]; then
     touch "$trace.cleaning"
     count=0
     while [ ! -e "$trace.followed" ] && [ "$count" -lt 50 ]; do
@@ -107,13 +108,14 @@ fi
 		t.Fatal(err)
 	}
 	var output bytes.Buffer
-	_, err = backend.Execute(t.Context(), engine.JobInvocation{Job: workflow.Job{
+	result, err := backend.Execute(t.Context(), engine.JobInvocation{Job: workflow.Job{
 		ID: "job", Action: workflow.Command{Image: "client", Path: "sh"},
 		Services: []workflow.Service{{Image: "redis"}},
 	}, Workspace: t.TempDir()}, engine.JobOutput{Diagnostics: &output})
-	if err == nil || !strings.Contains(err.Error(), "inspect OCI services") ||
+	if err != nil || result.FailureKind != workflow.FailureRunnerSystem ||
+		!strings.Contains(output.String(), "inspect OCI services") ||
 		!strings.Contains(output.String(), "delayed service output") {
-		t.Fatalf("final read discarded follower output: %v %q", err, output.String())
+		t.Fatalf("final read discarded follower output: %+v, %v %q", result, err, output.String())
 	}
 	if _, err := os.Stat(trace + ".final-read"); err != nil {
 		t.Fatalf("final read was not attempted: %v", err)

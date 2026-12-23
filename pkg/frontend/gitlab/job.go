@@ -205,7 +205,9 @@ func imageValue(value any, environment map[string]string) (workflow.Command, err
 			switch key {
 			case "name", "entrypoint", "pull_policy", "docker":
 			case "kubernetes":
-				return workflow.Command{}, errors.New("image:kubernetes requires the Kubernetes executor")
+				if err := validateExecutorKubernetes("image", image[key]); err != nil {
+					return workflow.Command{}, err
+				}
 			default:
 				return workflow.Command{}, fmt.Errorf("image keyword %q is not supported", key)
 			}

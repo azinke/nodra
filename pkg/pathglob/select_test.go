@@ -70,3 +70,34 @@ func TestSelectSkipsUnreachableDirectories(t *testing.T) {
 		t.Fatalf("files = %v, want %v", files, want)
 	}
 }
+
+func TestSelectWithLinksReturnsLinksWithoutFollowingThem(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "out", "lib"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "out", "lib", "file"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for name, target := range map[string]string{"dir": "lib", "dangling": "missing", "skip.log": "lib/file"} {
+		if err := os.Symlink(target, filepath.Join(root, "out", name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, test := range []struct {
+		include []string
+		want    []string
+	}{
+		{[]string{"out/"}, []string{"out/dangling", "out/dir", "out/lib/file"}},
+		{[]string{"out/dir"}, []string{"out/dir"}},
+		{[]string{"out/dir/*"}, nil},
+	} {
+		files, err := SelectWithLinks(context.Background(), root, test.include, []string{"**/*.log"}, 3)
+		if err != nil || !slices.Equal(files, test.want) {
+			t.Fatalf("%v = %v, %v; want %v", test.include, files, err, test.want)
+		}
+	}
+	if _, err := SelectWithLinks(context.Background(), root, []string{"out/"}, nil, 3); !errors.Is(err, ErrTooManyFiles) {
+		t.Fatalf("limit error = %v", err)
+	}
+}

@@ -405,7 +405,7 @@ func TestRejectsInvalidServicesAndUnsupportedAttributes(t *testing.T) {
 		"entrypoint":          "job: {script: echo ok, services: [{name: redis, entrypoint: sh}]}\n",
 		"command":             "job: {script: echo ok, services: [{name: redis, command: [42]}]}\n",
 		"pull policy":         "job: {script: echo ok, services: [{name: redis, pull_policy: sometimes}]}\n",
-		"executor options":    "job: {script: echo ok, services: [{name: redis, kubernetes: {user: root}}]}\n",
+		"executor options":    "job: {script: echo ok, services: [{name: redis, kubernetes: {namespace: test}}]}\n",
 		"unknown attribute":   "job: {script: echo ok, services: [{name: redis, bogus: [80]}]}\n",
 		"unused default":      "default: {services: [{name: redis, command: run}]}\njob: {script: echo ok, services: []}\n",
 		"unused global":       "services: [{name: redis, pull_policy: unknown}]\ndefault: {services: []}\njob: {script: echo ok}\n",

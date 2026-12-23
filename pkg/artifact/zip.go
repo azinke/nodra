@@ -21,8 +21,10 @@ import (
 const MaxZIPDirectoryBytes = 16 << 20
 
 // MaterializeZIP overlays an artifact ZIP on a workspace. It preflights every
-// entry and its declared size before writing, imports only regular files, and
-// never follows archive links or writes into Git metadata directories.
+// entry and its declared size before writing, imports only regular files and
+// symbolic links that satisfy fsroot.ValidLink, and never writes through
+// archive links or into Git metadata directories. Any other entry rejects the
+// whole archive.
 func MaterializeZIP(ctx context.Context, source io.ReaderAt, size int64, workspace string, limits Limits) (resultErr error) {
 	if err := limits.Validate(); err != nil {
 		return err
@@ -45,6 +47,7 @@ func MaterializeZIP(ctx context.Context, source io.ReaderAt, size int64, workspa
 		return zip.ErrFormat
 	}
 	var files []*zip.File
+	var links []fsroot.Link
 	paths := make(map[string]bool, len(archive.File))
 	var total uint64
 	for _, file := range archive.File {
@@ -66,17 +69,25 @@ func MaterializeZIP(ctx context.Context, source io.ReaderAt, size int64, workspa
 		if kind == fs.ModeDir {
 			continue
 		}
-		if kind != 0 {
-			return fmt.Errorf("artifact path %q is not a regular file", name)
+		if kind != 0 && kind != fs.ModeSymlink {
+			return fmt.Errorf("artifact path %q is not a regular file or symbolic link", name)
 		}
-		if len(files) >= limits.Files || file.UncompressedSize64 > uint64(limits.FileBytes) || file.UncompressedSize64 > uint64(limits.TotalBytes)-total {
+		if len(files)+len(links) >= limits.Files || file.UncompressedSize64 > uint64(limits.FileBytes) || file.UncompressedSize64 > uint64(limits.TotalBytes)-total {
 			return fmt.Errorf("artifact path %q exceeds file count or size limits: %w", name, ErrLimit)
 		}
 		total += file.UncompressedSize64
+		if kind == fs.ModeSymlink {
+			target, err := zipLinkTarget(ctx, file)
+			if err != nil {
+				return err
+			}
+			links = append(links, fsroot.Link{Name: name, Target: target})
+			continue
+		}
 		files = append(files, file)
 	}
-	if len(files) == 0 {
-		return errors.New("artifact ZIP contains no regular files")
+	if len(files)+len(links) == 0 {
+		return errors.New("artifact ZIP contains no files")
 	}
 	for name := range paths {
 		for prefix := path.Dir(name); prefix != "."; prefix = path.Dir(prefix) {
@@ -109,7 +120,30 @@ func MaterializeZIP(ctx context.Context, source io.ReaderAt, size int64, workspa
 			return fmt.Errorf("materialize artifact %q: %w", file.Name, err)
 		}
 	}
+	if err := fsroot.WriteLinks(ctx, root, links); err != nil {
+		return fmt.Errorf("materialize artifact links: %w", err)
+	}
 	return nil
+}
+
+// zipLinkTarget reads and validates the target of a symbolic link entry.
+func zipLinkTarget(ctx context.Context, file *zip.File) (string, error) {
+	if file.UncompressedSize64 > fsroot.MaxLinkBytes {
+		return "", fmt.Errorf("invalid symbolic link artifact %q", file.Name)
+	}
+	contents, err := file.Open()
+	if err != nil {
+		return "", err
+	}
+	var target strings.Builder
+	_, err = copyBounded(ctx, &target, contents, int64(file.UncompressedSize64))
+	if err := errors.Join(err, contents.Close()); err != nil {
+		return "", fmt.Errorf("read artifact link %q: %w", file.Name, err)
+	}
+	if !fsroot.ValidLink(file.Name, target.String()) {
+		return "", fmt.Errorf("artifact %q is a symbolic link that may leave the workspace", file.Name)
+	}
+	return target.String(), nil
 }
 
 func gitMetadataPath(name string) bool {

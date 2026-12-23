@@ -413,6 +413,54 @@ func TestPrune(t *testing.T) {
 	}
 }
 
+func TestPruneInterruptedOnlyKeepsInspectableWorkspaces(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "scratch")
+	if err := os.Mkdir(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	options := PruneOptions{InterruptedOnly: true, BeforeRemove: func(_ context.Context, run Run) error {
+		if run.ID != "interrupted" || !run.Containers {
+			t.Errorf("unexpected cleanup of run %+v", run)
+		}
+		return nil
+	}}
+	if result, err := Prune(t.Context(), root, options); err != nil || len(result.Runs) != 0 {
+		t.Fatalf("unused root: %+v, %v", result, err)
+	}
+	writeFile(t, filepath.Join(root, rootMarker), "")
+	old := time.Now().Add(-48 * time.Hour)
+	for _, run := range []string{"interrupted", "finished"} {
+		writeFile(t, filepath.Join(root, run, leaseName), containersMark)
+		writeFile(t, filepath.Join(root, run, "failed-a1-x", "output"), "")
+		marker := filepath.Join(root, run, "failed-a1-x"+keptSuffix)
+		writeFile(t, marker, "")
+		if err := os.Chtimes(marker, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	unreleased := filepath.Join(root, "interrupted", "job-a1-x")
+	writeFile(t, filepath.Join(unreleased, "output"), "")
+
+	for range 2 { // the second pass finds nothing left to clean
+		result, err := Prune(t.Context(), root, options)
+		if err != nil || len(result.Runs) != 0 {
+			t.Fatalf("result %+v, %v", result, err)
+		}
+		if _, err := os.Stat(unreleased); !os.IsNotExist(err) {
+			t.Fatalf("interrupted workspace remains: %v", err)
+		}
+		for _, run := range []string{"interrupted", "finished"} {
+			if _, err := os.Stat(filepath.Join(root, run, "failed-a1-x", "output")); err != nil {
+				t.Fatalf("kept workspace of %s run removed: %v", run, err)
+			}
+		}
+		options.BeforeRemove = func(_ context.Context, run Run) error {
+			t.Errorf("run %s cleaned again", run.ID)
+			return nil
+		}
+	}
+}
+
 func TestSeedGit(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git is not installed")
@@ -644,6 +692,7 @@ func TestPruneRequiresCleanupCallbackForContainerRun(t *testing.T) {
 }
 
 func TestPruneRejectsNilContext(t *testing.T) {
+	//lint:ignore SA1012 the test passes a nil context on purpose
 	if _, err := Prune(nil, t.TempDir(), PruneOptions{}); err == nil {
 		t.Fatal("accepted a nil context")
 	}

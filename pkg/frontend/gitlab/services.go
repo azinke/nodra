@@ -66,10 +66,7 @@ func parseServices(value any) ([]serviceDefinition, error) {
 			}
 			sort.Strings(keys)
 			for _, key := range keys {
-				if key == "kubernetes" {
-					return nil, errors.New("services:kubernetes requires the unavailable Kubernetes executor; OCI cannot apply Kubernetes options")
-				}
-				if key != "name" && key != "alias" && key != "variables" && key != "command" && key != "entrypoint" && key != "pull_policy" && key != "ports" && key != "docker" {
+				if key != "name" && key != "alias" && key != "variables" && key != "command" && key != "entrypoint" && key != "pull_policy" && key != "ports" && key != "docker" && key != "kubernetes" {
 					return nil, fmt.Errorf("services:%s is not supported", key)
 				}
 			}
@@ -128,6 +125,9 @@ func parseServices(value any) ([]serviceDefinition, error) {
 						service.user = value
 					}
 				}
+			}
+			if err := validateExecutorKubernetes("services", entry["kubernetes"]); err != nil {
+				return nil, err
 			}
 			service.variables, err = parseServiceVariables(entry["variables"])
 			if err != nil {
@@ -283,9 +283,13 @@ func serviceValues(value any, env map[string]string, jobDefinitions map[string]v
 	var result []workflow.Service
 	var warnings []string
 	usedAliases := make(map[string]int)
+	expandOption := func(value string) (string, error) {
+		expanded, err := expandServiceValue(value, env, jobDefinitions, nil, secretNames)
+		return unknownAtPlanning.Replace(expanded), err
+	}
 	total := 0
 	for index, definition := range definitions {
-		image, err := expandServiceValue(definition.name, env, jobDefinitions, nil, secretNames)
+		image, err := expandOption(definition.name)
 		if err != nil {
 			return nil, nil, fmt.Errorf("services image: %w", err)
 		}
@@ -309,7 +313,7 @@ func serviceValues(value any, env map[string]string, jobDefinitions map[string]v
 			aliases = append(aliases, secondary)
 		}
 		generatedCount := len(aliases)
-		explicit, err := expandServiceValue(definition.alias, env, jobDefinitions, nil, secretNames)
+		explicit, err := expandOption(definition.alias)
 		if err != nil {
 			return nil, nil, fmt.Errorf("services alias: %w", err)
 		}
@@ -324,11 +328,11 @@ func serviceValues(value any, env map[string]string, jobDefinitions map[string]v
 			PullPolicy: definition.pullPolicy,
 			Ports:      definition.ports,
 		}
-		service.Platform, err = expandServiceValue(definition.platform, env, jobDefinitions, nil, secretNames)
+		service.Platform, err = expandOption(definition.platform)
 		if err != nil {
 			return nil, nil, fmt.Errorf("services docker platform: %w", err)
 		}
-		service.User, err = expandServiceValue(definition.user, env, jobDefinitions, nil, secretNames)
+		service.User, err = expandOption(definition.user)
 		if err != nil {
 			return nil, nil, fmt.Errorf("services docker user: %w", err)
 		}

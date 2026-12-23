@@ -47,6 +47,7 @@ func (text *textFields) config(content ConfigShow) {
 		{"gitlab.max_source_files", s.GitLabMaxSourceFiles},
 		{"gitlab.allow_duplicate_keys", s.GitLabAllowDuplicateKeys},
 		{"pages_max_site_size", s.PagesMaxSiteSize},
+		{"cache_max_size", s.CacheMaxSize},
 		{"grace_period", s.GracePeriod},
 		{"secret_provider", s.SecretProvider},
 	}

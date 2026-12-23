@@ -16,6 +16,7 @@ import (
 	"github.com/azinke/nodra/pkg/artifact"
 	"github.com/azinke/nodra/pkg/cache"
 	"github.com/azinke/nodra/pkg/engine"
+	"github.com/azinke/nodra/pkg/fsroot"
 	"github.com/azinke/nodra/pkg/pages"
 	"github.com/azinke/nodra/pkg/pathglob"
 	"github.com/azinke/nodra/pkg/storage"
@@ -39,11 +40,12 @@ var (
 // New returns a FileStore partitioning its records by scope and publishing
 // artifacts within limits.
 func New(store storage.ExpiringStore, scope string, limits artifact.Limits) (*Files, error) {
-	return NewWithPagesLimit(store, scope, limits, pages.MaxSiteBytes)
+	return NewWithLimits(store, scope, limits, pages.MaxSiteBytes, storage.MaxCacheBytes)
 }
 
-// NewWithPagesLimit returns a FileStore with a configurable Pages site limit.
-func NewWithPagesLimit(store storage.ExpiringStore, scope string, limits artifact.Limits, pagesMaxSiteSize int64) (*Files, error) {
+// NewWithLimits returns a FileStore with configurable Pages site and cache
+// archive limits.
+func NewWithLimits(store storage.ExpiringStore, scope string, limits artifact.Limits, pagesMaxSiteSize, cacheMaxSize int64) (*Files, error) {
 	if store == nil || scope == "" {
 		return nil, errors.New("file transfer requires a store and a scope")
 	}
@@ -53,7 +55,7 @@ func NewWithPagesLimit(store storage.ExpiringStore, scope string, limits artifac
 	if pagesMaxSiteSize < 1 || pagesMaxSiteSize > pages.MaxSiteBytesCeiling {
 		return nil, fmt.Errorf("Pages site size limit must be between 1 and %d bytes", pages.MaxSiteBytesCeiling)
 	}
-	caches, err := storage.NewCache(store)
+	caches, err := storage.NewCacheWithLimit(store, cacheMaxSize)
 	if err != nil {
 		return nil, fmt.Errorf("open cache: %w", err)
 	}
@@ -72,7 +74,7 @@ func (files *Files) RestoreArtifacts(ctx context.Context, producer engine.JobIde
 }
 
 func (files *Files) PublishArtifacts(ctx context.Context, job engine.JobIdentity, spec workflow.ArtifactSpec, root string) (bool, error) {
-	selected, err := pathglob.Select(ctx, root, spec.Paths, spec.Exclude, files.limits.Files)
+	selected, err := pathglob.SelectWithLinks(ctx, root, spec.Paths, spec.Exclude, files.limits.Files)
 	if errors.Is(err, pathglob.ErrTooManyFiles) {
 		err := &artifact.LimitError{Kind: artifact.LimitFiles, Limit: int64(files.limits.Files),
 			Detail: fmt.Sprintf("more than %d files match", files.limits.Files)}
@@ -90,6 +92,10 @@ func (files *Files) PublishArtifacts(ctx context.Context, job engine.JobIdentity
 		if err != nil {
 			return false, err
 		}
+	}
+	selected, skipped, err := dropUnsafeLinks(root, selected)
+	if err != nil {
+		return false, fmt.Errorf("select: %w", err)
 	}
 	downloadable := make(map[string]bool, len(selected))
 	for _, name := range selected {
@@ -136,7 +142,7 @@ func (files *Files) PublishArtifacts(ctx context.Context, job engine.JobIdentity
 		sort.Strings(selected)
 	}
 	if len(selected) == 0 {
-		return false, nil
+		return false, skippedLinks(skipped)
 	}
 	output, err := artifact.NewOutput(selected, spec.When)
 	if err != nil {
@@ -159,7 +165,7 @@ func (files *Files) PublishArtifacts(ctx context.Context, job engine.JobIdentity
 	if _, err := artifact.PublishWorkspace(ctx, files.store, files.scope, root, identity(job), output, files.limits); err != nil {
 		return false, fmt.Errorf("%w%s", err, limitHint(err))
 	}
-	return true, nil
+	return true, skippedLinks(skipped)
 }
 
 // PublishPages deploys the publish directory of the job's stored artifacts.
@@ -173,11 +179,15 @@ func (files *Files) PublishPages(ctx context.Context, job engine.JobIdentity, sp
 }
 
 func (files *Files) RestoreCache(ctx context.Context, key, root string) (bool, error) {
-	return cache.Restore(ctx, files.caches, files.scope, key, root)
+	found, err := cache.Restore(ctx, files.caches, files.scope, key, root)
+	if err != nil {
+		return found, fmt.Errorf("%w%s", err, CacheLimitHint(err, files.caches.MaxBytes()))
+	}
+	return found, nil
 }
 
 func (files *Files) SaveCache(ctx context.Context, spec workflow.CacheSpec, root string) error {
-	selected, err := pathglob.Select(ctx, root, spec.Paths, nil, cache.MaxFiles)
+	selected, err := pathglob.SelectWithLinks(ctx, root, spec.Paths, nil, cache.MaxFiles)
 	if err != nil {
 		return fmt.Errorf("select: %w", err)
 	}
@@ -191,13 +201,51 @@ func (files *Files) SaveCache(ctx context.Context, spec workflow.CacheSpec, root
 			return fmt.Errorf("more than %d cache files match", cache.MaxFiles)
 		}
 	}
-	return cache.Save(ctx, files.caches, files.scope, spec.Key, root, selected, cache.DefaultRetention)
+	selected, skipped, err := dropUnsafeLinks(root, selected)
+	if err != nil {
+		return fmt.Errorf("select: %w", err)
+	}
+	if err := cache.Save(ctx, files.caches, files.scope, spec.Key, root, selected, cache.DefaultRetention); err != nil {
+		return fmt.Errorf("%w%s", err, CacheLimitHint(err, files.caches.MaxBytes()))
+	}
+	return skippedLinks(skipped)
+}
+
+// dropUnsafeLinks separates the selected symbolic links that cannot be stored
+// from the names to store.
+func dropUnsafeLinks(root string, selected []string) (stored, skipped []string, err error) {
+	stored = make([]string, 0, len(selected))
+	for _, name := range selected {
+		file := filepath.Join(root, filepath.FromSlash(name))
+		if info, err := os.Lstat(file); err == nil && info.Mode().Type() == fs.ModeSymlink {
+			target, err := os.Readlink(file)
+			if err != nil {
+				return nil, nil, err
+			}
+			if !fsroot.ValidLink(name, filepath.ToSlash(target)) {
+				skipped = append(skipped, name)
+				continue
+			}
+		}
+		stored = append(stored, name)
+	}
+	return stored, skipped, nil
+}
+
+// skippedLinks reports the links dropUnsafeLinks left out of a completed
+// transfer as one warning.
+func skippedLinks(skipped []string) error {
+	if len(skipped) == 0 {
+		return nil
+	}
+	return fmt.Errorf("%w: %q is a symbolic link that is absolute or may leave the workspace (links skipped: %d)",
+		engine.ErrEntriesSkipped, skipped[0], len(skipped))
 }
 
 func untrackedFiles(ctx context.Context, root string) ([]string, error) {
 	repository := exec.CommandContext(ctx, "git", "-C", root, "rev-parse", "--is-inside-work-tree")
 	if output, err := repository.Output(); err != nil || !strings.Contains(string(output), "true") {
-		return walkRegularFiles(ctx, root)
+		return walkFiles(ctx, root)
 	}
 	command := exec.CommandContext(ctx, "git", "-C", root, "ls-files", "--others", "--exclude-standard", "-z", "--")
 	output, err := command.Output()
@@ -206,7 +254,7 @@ func untrackedFiles(ctx context.Context, root string) ([]string, error) {
 		for _, name := range strings.Split(string(output), "\x00") {
 			if name != "" {
 				info, statErr := os.Lstat(filepath.Join(root, filepath.FromSlash(name)))
-				if statErr == nil && info.Mode().IsRegular() {
+				if statErr == nil && storable(info.Mode()) {
 					values = append(values, filepath.ToSlash(name))
 				}
 			}
@@ -217,7 +265,12 @@ func untrackedFiles(ctx context.Context, root string) ([]string, error) {
 	return nil, fmt.Errorf("git ls-files --others: %w", err)
 }
 
-func walkRegularFiles(ctx context.Context, root string) ([]string, error) {
+// storable reports whether mode is that of a regular file or symbolic link.
+func storable(mode fs.FileMode) bool {
+	return mode.IsRegular() || mode.Type() == fs.ModeSymlink
+}
+
+func walkFiles(ctx context.Context, root string) ([]string, error) {
 	var files []string
 	err := filepath.WalkDir(root, func(file string, entry fs.DirEntry, walkErr error) error {
 		if err := ctx.Err(); err != nil {
@@ -239,7 +292,7 @@ func walkRegularFiles(ctx context.Context, root string) ([]string, error) {
 			}
 			return nil
 		}
-		if entry.Type().IsRegular() {
+		if storable(entry.Type()) {
 			name, err := filepath.Rel(root, file)
 			if err != nil {
 				return err
@@ -319,8 +372,20 @@ func limitHint(err error) string {
 	case artifact.LimitTotalBytes:
 		setting, ceiling = "artifact_max_total_size", artifact.MaxTotalBytes
 	}
-	if limit.Limit >= ceiling {
-		return fmt.Sprintf(" (%s is at its hard ceiling; reduce the artifacts)", setting)
+	return settingHint(setting, limit.Limit, ceiling, "artifacts")
+}
+
+// CacheLimitHint is like limitHint for a cache archive exceeding limit.
+func CacheLimitHint(err error, limit int64) string {
+	if !errors.Is(err, storage.ErrCacheTooLarge) {
+		return ""
+	}
+	return settingHint("cache_max_size", limit, storage.MaxCacheBytesCeiling, "cache")
+}
+
+func settingHint(setting string, limit, ceiling int64, content string) string {
+	if limit >= ceiling {
+		return fmt.Sprintf(" (%s is at its hard ceiling; reduce the %s)", setting, content)
 	}
 	return fmt.Sprintf(" (raise %s with nod config set, .nod.yaml or NOD_%s)", setting, strings.ToUpper(setting))
 }

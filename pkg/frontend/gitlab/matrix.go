@@ -124,10 +124,8 @@ func parseParallel(value any) (*MatrixConfig, error) {
 					axisValues[axisName] = make(map[string]bool)
 				}
 
-				values := make([]any, 0)
-				if list, ok := matrixSliceValues(axisValue); ok {
-					values = list
-				} else {
+				values, ok := matrixSliceValues(axisValue)
+				if !ok {
 					values = []any{axisValue}
 				}
 

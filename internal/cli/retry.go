@@ -72,6 +72,7 @@ type retryFingerprintInput struct {
 		GitLabMaxSourceFiles     int `json:",omitempty"`
 		GitLabAllowDuplicateKeys bool
 		PagesMaxSiteSize         int64
+		CacheMaxSize             int64 `json:",omitempty"`
 	}
 }
 
@@ -183,6 +184,9 @@ func executionFingerprint(
 	}
 	input.Settings.GitLabAllowDuplicateKeys = s.GitLabAllowDuplicateKeys
 	input.Settings.PagesMaxSiteSize = s.PagesMaxSiteSize
+	if s.CacheMaxSize != storage.MaxCacheBytes {
+		input.Settings.CacheMaxSize = s.CacheMaxSize
+	}
 	encoded, err := json.Marshal(input)
 	if err != nil {
 		return "", fmt.Errorf("encode retry validation data: %w", err)
@@ -543,7 +547,7 @@ func retryFingerprintKey(store storage.Store, scope string) ([]byte, error) {
 	if _, err := rand.Read(key); err != nil {
 		return nil, fmt.Errorf("generate retry fingerprint key: %w", err)
 	}
-	record, err = storage.Publish(store, storage.Record{
+	_, err = storage.Publish(store, storage.Record{
 		Version: 1, Kind: "retrykeys", ID: id, Created: time.Now().UTC(),
 	}, bytes.NewReader(key))
 	if err == nil {

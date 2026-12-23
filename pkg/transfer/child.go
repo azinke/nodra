@@ -27,6 +27,9 @@ func (files *Files) ReadArtifact(ctx context.Context, job engine.JobIdentity, na
 	if !stored.Downloadable(name) {
 		return nil, fmt.Errorf("artifact file %q is report-only, not a downloadable child source", name)
 	}
+	if stored.Symlink(name) {
+		return nil, fmt.Errorf("artifact file %q is a symbolic link, not a child source", name)
+	}
 	if size > limit {
 		return nil, errors.New("child configuration artifacts exceed 8 MiB")
 	}

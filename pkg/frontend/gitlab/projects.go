@@ -77,6 +77,9 @@ func (compiler *pipelineCompiler) useProject(name, branch string) (string, Proje
 			}
 		}
 	}
+	if _, exists := compiler.predefined["CI_CONFIG_PATH"]; !exists {
+		compiler.predefined["CI_CONFIG_PATH"] = project.ConfigPath()
+	}
 	if compiler.localPublish != "" {
 		projectID := sha256.Sum256([]byte(name))
 		compiler.predefined["CI_PROJECT_ID"] = fmt.Sprintf("local-%x", projectID[:8])

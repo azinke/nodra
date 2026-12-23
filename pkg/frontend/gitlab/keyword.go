@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -202,6 +203,7 @@ func lowerKeywords(name string, raw map[string]any, env map[string]string, defin
 			warnings = append(warnings, warning("gitlab.services.alias", message, name))
 		}
 	}
+	warnings = append(warnings, ignoredKubernetes(name, raw)...)
 	return job, warnings, atKeyword("services", err)
 }
 
@@ -291,6 +293,10 @@ func environmentValue(value any, env map[string]string) (*workflow.Environment, 
 	for key := range mapping {
 		switch key {
 		case "name", "url", "action", "on_stop", "auto_stop_in", "deployment_tier":
+		case "kubernetes":
+			if err := validateEnvironmentKubernetes(mapping[key]); err != nil {
+				return nil, err
+			}
 		default:
 			return nil, fmt.Errorf("environment keyword %q is not supported", key)
 		}
@@ -314,7 +320,7 @@ func environmentValue(value any, env map[string]string) (*workflow.Environment, 
 			if name == "CI_ENVIRONMENT_SLUG" && !provided {
 				return "", false, errors.New("CI_ENVIRONMENT_SLUG cannot be used in environment:name because it is derived from the name")
 			}
-			return value, true, nil
+			return unknownAtPlanning.Replace(value), true, nil
 		}, false, true)
 		if err != nil {
 			return nil, err
@@ -370,6 +376,86 @@ func environmentValue(value any, env map[string]string) (*workflow.Environment, 
 		return nil, errors.New("environment requires a non-empty name")
 	}
 	return result, nil
+}
+
+func validateEnvironmentKubernetes(value any) error {
+	if value == nil {
+		return nil
+	}
+	mapping := configMap(value)
+	if mapping == nil {
+		return errors.New("environment:kubernetes must be a mapping")
+	}
+	for key, raw := range mapping {
+		switch key {
+		case "agent", "namespace", "flux_resource_path":
+			if text, ok := raw.(string); !ok || strings.TrimSpace(text) == "" || len(text) > 4096 {
+				return fmt.Errorf("environment:kubernetes:%s must be a non-empty string of at most 4096 bytes", key)
+			}
+		case "managed_resources":
+			resources := configMap(raw)
+			if _, ok := resources["enabled"].(bool); !ok || len(resources) != 1 {
+				return errors.New("environment:kubernetes:managed_resources supports only an enabled boolean")
+			}
+		case "dashboard":
+			dashboard := configMap(raw)
+			if len(dashboard) == 0 {
+				return errors.New("environment:kubernetes:dashboard must be a non-empty mapping")
+			}
+			for field, raw := range dashboard {
+				text, ok := raw.(string)
+				if !set("namespace", "flux_resource_path")[field] || !ok || strings.TrimSpace(text) == "" || len(text) > 4096 {
+					return errors.New("environment:kubernetes:dashboard supports non-empty namespace and flux_resource_path strings")
+				}
+			}
+		default:
+			return fmt.Errorf("environment:kubernetes keyword %q is not supported", key)
+		}
+	}
+	return nil
+}
+
+// validateExecutorKubernetes checks the Kubernetes executor options of an image
+// or a service.
+func validateExecutorKubernetes(keyword string, value any) error {
+	if value == nil {
+		return nil
+	}
+	mapping := configMap(value)
+	if mapping == nil {
+		return fmt.Errorf("%s:kubernetes must be a mapping", keyword)
+	}
+	for key, raw := range mapping {
+		if key != "user" {
+			return fmt.Errorf("%s:kubernetes:%s is not supported", keyword, key)
+		}
+		if _, ok := integerValue(raw); ok {
+			continue
+		}
+		if text, ok := raw.(string); !ok || text == "" || len(text) > 255 || strings.ContainsRune(text, 0) {
+			return fmt.Errorf("%s:kubernetes:user must be an integer or a non-empty, NUL-free string of at most 255 bytes", keyword)
+		}
+	}
+	return nil
+}
+
+func ignoredKubernetes(name string, raw map[string]any) []workflow.Diagnostic {
+	services, _ := raw["services"].([]any)
+	var warnings []workflow.Diagnostic
+	for _, item := range []struct {
+		keyword string
+		entries []any
+		reason  string
+	}{
+		{"environment", []any{raw["environment"]}, "no cluster resources or dashboards are managed"},
+		{"image", []any{raw["image"]}, "it applies only to the Kubernetes executor"},
+		{"services", services, "it applies only to the Kubernetes executor"},
+	} {
+		if slices.ContainsFunc(item.entries, func(entry any) bool { return configMap(entry)["kubernetes"] != nil }) {
+			warnings = append(warnings, warning("gitlab."+item.keyword+".ignored", fmt.Sprintf("job %q %s:kubernetes is ignored locally; %s", name, item.keyword, item.reason), name))
+		}
+	}
+	return warnings
 }
 
 func hooksValue(value any, env map[string]string, shell string) (*workflow.Hooks, error) {

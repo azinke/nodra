@@ -40,6 +40,7 @@ type graphJob struct {
 	description        string
 	manualConfirmation string
 	blockedReason      string
+	skipReason         string
 	reusedFrom         string
 	attemptID          string
 	dependencies       []workflow.Dependency
@@ -200,6 +201,10 @@ func graphForPlanTree(plan engine.PlanSnapshot) *runGraph {
 		if job.BlockedReason != "" && graph.jobs[job.ID] != nil {
 			graph.jobs[job.ID].status = string(engine.StatusBlocked)
 			graph.jobs[job.ID].blockedReason = job.BlockedReason
+		}
+		if job.SkipReason != "" && graph.jobs[job.ID] != nil {
+			graph.jobs[job.ID].status = string(engine.StatusSkipped)
+			graph.jobs[job.ID].skipReason = job.SkipReason
 		}
 		if job.Child != nil && graph.jobs[job.ID] != nil {
 			graph.jobs[job.ID].child = graphForPlanTree(*job.Child)
@@ -492,6 +497,9 @@ func (graph *runGraph) reset(runID string) {
 		if job.blockedReason != "" {
 			job.status = string(engine.StatusBlocked)
 		}
+		if job.skipReason != "" {
+			job.status = string(engine.StatusSkipped)
+		}
 		job.attemptID, job.attempt, job.exitCode = "", 0, 0
 		job.duration, job.started, job.timedAttempt = 0, time.Time{}, 0
 		job.warnings = nil
@@ -628,11 +636,17 @@ func (graph *runGraph) nestedLine(reporter *Reporter, nested nestedJob, final, o
 	return line
 }
 
+// expectsSuccess reports whether condition is one of the default success
+// conditions, which graphs do not annotate.
+func expectsSuccess(condition workflow.Condition) bool {
+	return condition == "" || condition == workflow.OnSuccess || condition == workflow.OnSuccessOrSkipped
+}
+
 func dependencyLabels(dependencies []workflow.Dependency, final bool) []string {
 	var needs []string
 	for _, dependency := range dependencies {
 		label := safeInline(dependency.JobID)
-		if dependency.Condition != "" && dependency.Condition != workflow.OnSuccess {
+		if !expectsSuccess(dependency.Condition) {
 			label += " on " + string(dependency.Condition)
 		}
 		needs = append(needs, label)
@@ -642,19 +656,6 @@ func dependencyLabels(dependencies []workflow.Dependency, final bool) []string {
 		}
 	}
 	return needs
-}
-
-func (graph *runGraph) progress() string {
-	var complete, running int
-	for _, job := range graph.jobs {
-		if engine.JobStatus(job.status).Terminal() {
-			complete++
-		}
-		if job.status == string(engine.StatusRunning) {
-			running++
-		}
-	}
-	return fmt.Sprintf("%d/%d complete · %d running", complete, len(graph.jobs), running)
 }
 
 func (graph *runGraph) lines(reporter *Reporter, final bool) []string {
@@ -695,9 +696,9 @@ func (graph *runGraph) lines(reporter *Reporter, final bool) []string {
 			}
 			var policies []string
 			for _, dependency := range job.dependencies {
-				if graph.compact || dependency.Condition != "" && dependency.Condition != workflow.OnSuccess {
+				if graph.compact || !expectsSuccess(dependency.Condition) {
 					label := safeInline(dependency.JobID)
-					if dependency.Condition != "" && dependency.Condition != workflow.OnSuccess {
+					if !expectsSuccess(dependency.Condition) {
 						label += " on " + string(dependency.Condition)
 					}
 					policies = append(policies, label)
@@ -784,14 +785,22 @@ func (graph *runGraph) jobState(job *graphJob) string {
 		label = "Waiting"
 	case engine.StatusSkipped:
 		label = "Skipped"
+		if job.skipReason != "" {
+			label += " · " + safeInline(job.skipReason)
+			break
+		}
 		var blockers []string
 		for _, dependency := range job.dependencies {
 			upstream := graph.jobs[dependency.JobID]
-			if upstream == nil || dependency.Condition != "" && dependency.Condition != workflow.OnSuccess {
+			if upstream == nil || !expectsSuccess(dependency.Condition) {
 				continue
 			}
+			condition := dependency.Condition
+			if condition == "" {
+				condition = workflow.OnSuccess
+			}
 			if engine.JobStatus(upstream.status).Terminal() &&
-				!engine.DependencySatisfied(workflow.OnSuccess, engine.JobStatus(upstream.status), upstream.allowFailure) {
+				!engine.DependencySatisfied(condition, engine.JobStatus(upstream.status), upstream.allowFailure) {
 				blockers = append(blockers, safeInline(upstream.id))
 			}
 		}

@@ -149,9 +149,10 @@ func TestServiceReadinessExecutionCleanup(t *testing.T) {
 				ctx, cancel = context.WithTimeout(ctx, 50*time.Millisecond)
 				defer cancel()
 			}
-			_, err := backend.Execute(ctx, engine.JobInvocation{Job: job, Workspace: t.TempDir()}, engine.JobOutput{})
-			if err == nil || (mode == "readiness-timeout" && !errors.Is(err, context.DeadlineExceeded)) {
-				t.Fatalf("readiness setup/cancellation error = %v", err)
+			result, err := backend.Execute(ctx, engine.JobInvocation{Job: job, Workspace: t.TempDir()}, engine.JobOutput{})
+			if mode == "inspect-fail" && (err != nil || result.FailureKind != workflow.FailureRunnerSystem) ||
+				mode == "readiness-timeout" && !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("readiness setup/cancellation = %+v, %v", result, err)
 			}
 			calls, _ := serviceCalls(t, trace)
 			if len(calls) != 6 || calls[2][0] != "inspect" || calls[3][0] != "rm" || calls[4][0] != "rm" ||
@@ -188,9 +189,11 @@ func TestServicePullPlatformAndFailurePreflight(t *testing.T) {
 			backend.offline = false
 			job := workflow.Job{ID: "job", Action: workflow.Command{Image: "client", Path: "sh"},
 				Services: []workflow.Service{{Image: "redis", Platform: "linux/arm64", PullPolicy: []string{"always"}}}}
-			_, err := backend.Execute(context.Background(), engine.JobInvocation{Job: job, Workspace: t.TempDir()}, engine.JobOutput{})
-			if (err != nil) != (mode == "pull-fail") {
-				t.Fatalf("pull error = %v", err)
+			var output bytes.Buffer
+			result, err := backend.Execute(context.Background(), engine.JobInvocation{Job: job, Workspace: t.TempDir()}, engine.JobOutput{Diagnostics: &output})
+			failed := result.FailureKind == workflow.FailureRunnerSystem && strings.Contains(output.String(), `pull service "redis": `)
+			if err != nil || failed != (mode == "pull-fail") {
+				t.Fatalf("pull result = %+v, %v, output %q", result, err, output.String())
 			}
 			calls, _ := serviceCalls(t, trace)
 			if !reflect.DeepEqual(calls[1], []string{"pull", "--platform", "linux/arm64", "redis"}) {
@@ -328,7 +331,7 @@ exit 0
 				t.Fatal(err)
 			}
 			calls, _ := serviceCalls(t, trace)
-			if len(calls) != 4 || !reflect.DeepEqual(calls[2], []string{"rm", "--force", "service"}) ||
+			if len(calls) != 4 || !reflect.DeepEqual(calls[2], []string{"rm", "--force", "--volumes", "service"}) ||
 				!reflect.DeepEqual(calls[3], []string{"network", "rm", "test-network"}) {
 				t.Fatalf("readiness cleanup = %#v", calls)
 			}

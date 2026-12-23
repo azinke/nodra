@@ -458,6 +458,51 @@ recover:
 	}
 }
 
+func TestSkippedJobsPassStageOrderButNotNeeds(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, ".gitlab-ci.yml", `stages: [build, test]
+build: {stage: build, script: ':'}
+success: {stage: test, script: ':'}
+manual: {stage: test, when: manual, script: ':'}
+delayed: {stage: test, when: delayed, start_in: 1s, script: ':'}
+always: {stage: test, when: always, script: ':'}
+needs: {stage: test, needs: [build], script: ':'}
+`)
+	result := load(t, root, ".gitlab-ci.yml")
+	if len(result.Diagnostics) != 0 {
+		t.Fatalf("load diagnostics: %#v", result.Diagnostics)
+	}
+	for name, want := range map[string]workflow.Condition{
+		"success": workflow.OnSuccessOrSkipped, "manual": workflow.OnSuccessOrSkipped, "delayed": workflow.OnSuccessOrSkipped,
+		"always": workflow.Always, "needs": workflow.OnSuccess,
+	} {
+		job, _ := result.Workflow.Job(name)
+		if len(job.Dependencies) != 1 || job.Dependencies[0].Condition != want {
+			t.Errorf("%s dependencies = %#v, want condition %q", name, job.Dependencies, want)
+		}
+	}
+}
+
+func TestFailureJobsWithoutEarlierJobsAreSkipped(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, ".gitlab-ci.yml", `stages: [build, test]
+first: {stage: build, when: on_failure, script: ':'}
+detached: {stage: test, when: on_failure, needs: [], script: ':'}
+optional: {stage: test, when: on_failure, needs: [{job: absent, optional: true}], script: ':'}
+recover: {stage: test, when: on_failure, script: ':'}
+`)
+	result := load(t, root, ".gitlab-ci.yml")
+	if len(result.Diagnostics) != 0 {
+		t.Fatalf("load diagnostics: %#v", result.Diagnostics)
+	}
+	for name, skipped := range map[string]bool{"first": true, "detached": true, "optional": true, "recover": false} {
+		job, ok := result.Workflow.Job(name)
+		if !ok || (job.SkipReason != "") != skipped {
+			t.Errorf("%s = %#v, want skipped %t", name, job, skipped)
+		}
+	}
+}
+
 func TestRulesManualAllowFailurePrecedence(t *testing.T) {
 	tests := []struct {
 		name         string
@@ -674,7 +719,7 @@ func TestClassifiesGitLabKeywordsByConfigLevel(t *testing.T) {
 				t.Fatalf("diagnostics = %#v, want one %s diagnostic", result.Diagnostics, test.code)
 			}
 			if test.requirement != "" {
-				assertUnavailableKeywordCannotPlan(t, result, "job", test.requirement)
+				assertUnavailableKeywordIsBlocked(t, result, "job", test.requirement)
 			} else if result.Diagnostics[0].Severity != workflow.SeverityError && !strings.HasPrefix(test.code, "gitlab.pages.") {
 				t.Fatalf("invalid keyword must retain error severity: %#v", result.Diagnostics)
 			}
@@ -718,7 +763,7 @@ func (backend *keywordCapabilityBackend) Execute(context.Context, engine.JobInvo
 	return engine.JobResult{}, errors.New("unavailable GitLab capability must not execute")
 }
 
-func assertUnavailableKeywordCannotPlan(t *testing.T, result engine.LoadResult, jobID, requirement string) {
+func assertUnavailableKeywordIsBlocked(t *testing.T, result engine.LoadResult, jobID, requirement string) {
 	t.Helper()
 	if len(result.Diagnostics) != 1 || result.Diagnostics[0].Code != "gitlab.keyword.unavailable" ||
 		result.Diagnostics[0].Severity != workflow.SeverityWarning || result.Diagnostics[0].JobID != jobID ||
@@ -735,18 +780,19 @@ func assertUnavailableKeywordCannotPlan(t *testing.T, result engine.LoadResult, 
 		t.Fatal(err)
 	}
 	planned, err := runner.Plan(context.Background(), engine.PlanRequest{Workflow: result.Workflow, Backend: "test"})
-	if err != nil || planned.Plan != nil {
-		t.Fatalf("unavailable keyword produced an executable plan: %#v error=%v", planned, err)
+	if err != nil || planned.Plan == nil {
+		t.Fatalf("unavailable keyword prevented planning: %#v error=%v", planned, err)
 	}
 	found := false
 	for _, diagnostic := range planned.Diagnostics {
-		if diagnostic.Code == "plan.capability.unavailable" && diagnostic.Severity == workflow.SeverityError &&
+		if diagnostic.Code == "plan.capability.unavailable" && diagnostic.Severity == workflow.SeverityWarning &&
 			diagnostic.JobID == jobID && strings.Contains(diagnostic.Message, requirement) {
 			found = true
 		}
 	}
-	if !found || backend.executions != 0 {
-		t.Fatalf("capability gate failed: diagnostics=%#v executions=%d", planned.Diagnostics, backend.executions)
+	run, err := runner.Run(context.Background(), planned.Plan, engine.RunOptions{})
+	if err != nil || !found || backend.executions != 0 || run.Outcome != engine.OutcomeIncomplete || run.Jobs[0].Status != engine.StatusBlocked {
+		t.Fatalf("capability gate failed: diagnostics=%#v run=%#v error=%v executions=%d", planned.Diagnostics, run, err, backend.executions)
 	}
 }
 

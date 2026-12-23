@@ -85,7 +85,7 @@ const (
 	Always    When = "always"
 )
 
-// Output describes exact, workspace-relative regular files to snapshot.
+// Output describes exact, workspace-relative files and symbolic links to snapshot.
 // Patterns and directory expansion are deliberately not part of this contract.
 // Capture does not evaluate the output condition.
 type Output struct {

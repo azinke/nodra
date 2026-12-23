@@ -32,8 +32,9 @@ when necessary. Keys are resolved values (for example `default`, or
 keys are not retained with runs: `nod plan --format json` recomputes them from
 the current workflow, variables, and key files, so keys built from per-run
 values such as `CI++_++PIPELINE++_++ID` cannot be rediscovered this way.
-Existing files are rejected unless `--force` is supplied. Missing, expired, or
-corrupt caches fail explicitly.
+Executable bits and symbolic links are preserved. Existing files are rejected
+unless `--force` is supplied. Missing, expired, or corrupt caches, and caches
+larger than `cache++_++max++_++size`, fail explicitly.
 
 === remove KEY
 

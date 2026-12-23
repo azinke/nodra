@@ -27,7 +27,7 @@ func TestInspectRendersDependencyPoliciesAndSanitizesText(t *testing.T) {
 			},
 		},
 		ArtifactManifestRetained: true,
-		Artifacts:                []ArtifactFile{{Path: "out/result.txt", Size: 12}},
+		Artifacts:                []ArtifactFile{{Path: "out/result.txt", Size: 12}, {Path: "out/latest", Size: 10, Symlink: true}},
 	}
 	if err := reporter.Finish(Outcome{Version: 1, Command: "nod inspect", Data: content}); err != nil {
 		t.Fatal(err)
@@ -36,7 +36,7 @@ func TestInspectRendersDependencyPoliciesAndSanitizesText(t *testing.T) {
 	for _, want := range []string{
 		"Job: test\n", "Image: alpine:3.20\n", "Confirmation: Confirm now\n",
 		"  - build (on success)\n", "  - cleanup (on always, optional)\n", "  - recovery (on failure, any of)\n",
-		"Artifacts:\n  - out/result.txt (12 bytes)\n",
+		"Artifacts:\n  - out/result.txt (12 bytes)\n  - out/latest (symbolic link)\n",
 		"Extract: nod artifact extract abcd --output DIR\n",
 	} {
 		if !strings.Contains(got, want) {

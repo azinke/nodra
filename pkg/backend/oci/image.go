@@ -133,14 +133,10 @@ func imageDefaultShellScript(script string) string {
 	return selectImageShell + "exec \"$nodra_shell\" <<'" + delimiter + "'\n" + script + delimiter + "\n"
 }
 
-// pullImage tries configured policies without starting containers. A failure
-// to start or run a container is therefore never mistaken for a pull failure.
-func pullImage(ctx context.Context, runtimePath, image, platform string, checkPlatform bool, policies []string, environment []string, stderr io.Writer) error {
-	return pullImageUsing(ctx, runtimePath, image, platform, checkPlatform, policies, environment, stderr, nil)
-}
-
 type imagePuller func(context.Context, []string, []string, io.Writer) error
 
+// pullImageUsing tries configured policies without starting containers. A failure
+// to start or run a container is therefore never mistaken for a pull failure.
 func pullImageUsing(ctx context.Context, runtimePath, image, platform string, checkPlatform bool, policies []string, environment []string, stderr io.Writer, pull imagePuller) error {
 	var failures []error
 	for _, policy := range policies {

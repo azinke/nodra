@@ -198,9 +198,9 @@ func writeServiceLogs(resources serviceResources, output io.Writer) {
 		resources.logBudget.mu.Unlock()
 	}
 	for index, log := range resources.logs {
-		data, err, truncated := log.collector.snapshot()
+		data, truncated, err := log.collector.snapshot()
 		if len(data) == 0 && truncated == "" && log.fallback != nil {
-			if fallbackData, fallbackErr, fallbackLimit := log.fallback.snapshot(); fallbackErr == nil {
+			if fallbackData, fallbackLimit, fallbackErr := log.fallback.snapshot(); fallbackErr == nil {
 				if len(fallbackData) > remaining {
 					fallbackData, fallbackLimit = fallbackData[:remaining], totalServiceLogLimit
 				}
@@ -223,8 +223,8 @@ func writeServiceLogs(resources serviceResources, output io.Writer) {
 	}
 }
 
-func (collector *serviceLogCollector) snapshot() ([]byte, error, string) {
+func (collector *serviceLogCollector) snapshot() (data []byte, truncated string, err error) {
 	collector.mu.Lock()
 	defer collector.mu.Unlock()
-	return bytes.Clone(collector.buffer.Bytes()), collector.err, collector.truncated
+	return bytes.Clone(collector.buffer.Bytes()), collector.truncated, collector.err
 }

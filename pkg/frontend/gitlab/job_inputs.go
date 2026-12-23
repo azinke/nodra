@@ -10,22 +10,6 @@ import (
 
 var jobInputExpressionPattern = regexp.MustCompile(`\$\{\{\s*job\.inputs\.([A-Za-z0-9_-]+)\s*\}\}`)
 
-func validateProvidedInputs(value any) (map[string]any, error) {
-	inputs := configMap(value)
-	if inputs == nil {
-		return nil, errors.New("inputs must be a mapping")
-	}
-	for name, value := range inputs {
-		if !inputNamePattern.MatchString(name) {
-			return nil, fmt.Errorf("invalid input name %q", name)
-		}
-		if estimatedValueSize(value, 0) >= maxInputValueBytes {
-			return nil, fmt.Errorf("input %q must be smaller than %d bytes", name, maxInputValueBytes)
-		}
-	}
-	return inputs, nil
-}
-
 func resolveJobInputs(job map[string]any, overrides map[string]any, maxInputs int) (map[string]any, error) {
 	if raw, exists := job["inputs"]; exists && configMap(raw) == nil {
 		return nil, atKeyword("inputs", errors.New("job inputs must be a mapping"))

@@ -39,11 +39,6 @@ func (e windowsInfrastructureError) Is(target error) bool {
 	return errors.Is(e.cause, target)
 }
 
-func runProcess(ctx context.Context, path string, args []string, dir string, environment []string, output engine.JobOutput, grace time.Duration) (int, bool, error) {
-	exitCode, interrupted, _, err := runProcessAttached(ctx, path, args, dir, environment, output, grace, nil, false, 0)
-	return exitCode, interrupted, err
-}
-
 func runProcessAttached(ctx context.Context, path string, args []string, dir string, environment []string, output engine.JobOutput, grace time.Duration,
 	onStart func() *liveattach.Registration, keepAttachedShell bool, failureShellWait time.Duration) (exitCode int, interrupted, retainedShell bool, runErr error) {
 	defer func() {

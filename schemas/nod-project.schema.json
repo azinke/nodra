@@ -239,6 +239,23 @@
         "1GiB"
       ]
     },
+    "cache_max_size": {
+      "oneOf": [
+        {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967296
+        },
+        {
+          "type": "string",
+          "pattern": "^[0-9]+(B|KiB|MiB|GiB|TiB)?$"
+        }
+      ],
+      "description": "Positive size in bytes or binary units, at most 4294967296 bytes; runtime validation also checks string limits.",
+      "examples": [
+        "1GiB"
+      ]
+    },
     "grace_period": {
       "type": "string",
       "minLength": 1,

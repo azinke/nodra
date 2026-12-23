@@ -343,6 +343,7 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 			JobID:              planned.job.ID,
 			Description:        planned.job.Description,
 			BlockedReason:      planned.blockedReason,
+			SkipReason:         planned.job.SkipReason,
 			ManualConfirmation: planned.job.ManualConfirmation,
 			Status:             StatusPending,
 			AllowedFailure:     planned.job.AllowFailure,
@@ -560,14 +561,6 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 		}
 		switch retryJob.Status {
 		case StatusSuccess, StatusReused:
-			for _, dependency := range planned.job.Dependencies {
-				predecessor, exists := retryJobs[dependency.JobID]
-				_, approvedManual := approved[dependency.JobID]
-				if exists && (predecessor.Status == StatusFailed || predecessor.Status == StatusManual && approvedManual) {
-					warn(retryJob.JobID, 0, fmt.Sprintf("reused job %q depends on retried job %q; its outputs are not recomputed", retryJob.JobID, dependency.JobID))
-					break
-				}
-			}
 			resultJob := &result.Jobs[resultIndex[retryJob.JobID]]
 			resultJob.ReusedFrom = options.Retry.SourceRunID
 			resultJob.Tests = retryJob.Tests
@@ -613,6 +606,17 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 			if statuses[id] == StatusPending {
 				cancelPendingJob(id)
 				finishWithoutAttempt(id, status)
+			}
+		}
+	}
+	outdatedReuse := make(map[string]bool)
+	// warnOutdatedReuse waits for the job to start: a retried job that is skipped
+	// or blocked again leaves the reused outputs current.
+	warnOutdatedReuse := func(jobID string) {
+		for _, dependent := range dependents[jobID] {
+			if statuses[dependent] == StatusReused && !outdatedReuse[dependent] {
+				outdatedReuse[dependent] = true
+				warn(dependent, 0, fmt.Sprintf("reused job %q depends on retried job %q; its outputs are not recomputed", dependent, jobID))
 			}
 		}
 	}
@@ -683,6 +687,7 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 			finish(jobID, StatusFailed, 0, 0, workflow.FailureInfrastructure, false)
 			return
 		}
+		warnOutdatedReuse(jobID)
 		statuses[jobID] = StatusRunning
 		result.Jobs[resultIndex[jobID]].Status = StatusRunning
 		if admission.runner != "" {
@@ -705,7 +710,8 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 					diagnosticFlushes = append(diagnosticFlushes, flush)
 				}
 			},
-			Job: cloneWorkflowJob(planned.job), Attempt: attempt, Identity: identity,
+			Job:     workflow.BindAttempt(planned.job, identity.NumericID(), clock.Now().UTC().Format(time.RFC3339)),
+			Attempt: attempt, Identity: identity,
 			Secrets: environmentSecrets(secrets, planned.job.SecretFiles), SecretFilePaths: secretFileSet.Paths(),
 		}
 		producers, inputErr := e.files.producers(planned.job, published, options.upstream)
@@ -874,12 +880,16 @@ func (e *engine) executePlan(ctx context.Context, plan *Plan, setup runSetup, ru
 					finishWithoutAttempt(id, StatusCanceled)
 					continue
 				}
-				if !dependenciesMatch(planned.job, statuses, result.Jobs, resultIndex, plannedByID) {
+				if planned.job.SkipReason != "" || !dependenciesMatch(planned.job, statuses, result.Jobs, resultIndex, plannedByID) {
 					finishWithoutAttempt(id, StatusSkipped)
 					continue
 				}
 				if planned.blockedReason != "" {
-					finishWithoutAttempt(id, StatusBlocked)
+					status := StatusBlocked
+					if _, isApproved := approved[id]; planned.job.Manual && planned.job.AllowFailure && !isApproved {
+						status = StatusManual
+					}
+					finishWithoutAttempt(id, status)
 					continue
 				}
 				if planned.job.Manual {

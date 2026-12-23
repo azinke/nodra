@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"strings"
 
 	"github.com/azinke/nodra/pkg/artifact"
 	"github.com/azinke/nodra/pkg/workflow"
@@ -400,7 +401,7 @@ func (transfer *fileTransfer) run(ctx context.Context, backend Backend, invocati
 		run.published = published
 		if err != nil {
 			run.warn("%v", err)
-			if condition == artifact.OnSuccess {
+			if condition == artifact.OnSuccess && !errors.Is(err, ErrEntriesSkipped) {
 				run.result.FailureKind = workflow.FailureRunnerSystem
 				condition = artifact.OnFailure
 			}
@@ -453,7 +454,23 @@ func (transfer *fileTransfer) prepareInputs(ctx context.Context, invocation *Job
 	if spec == nil {
 		return nil
 	}
-	return applyDotenv(ctx, root, spec.DotenvInputs, spec.DotenvProtected, inherited, &invocation.Job.Action.Env)
+	return applyDotenv(ctx, root, dotenvInputs(spec.DotenvInputs, producers), spec.DotenvProtected, inherited, &invocation.Job.Action.Env)
+}
+
+// dotenvInputs binds report patterns to the attempts that published them. The
+// attempts' start times are not recorded, so any text matches in their place.
+func dotenvInputs(patterns []string, producers []JobIdentity) []string {
+	var bound []string
+	for _, pattern := range patterns {
+		if !strings.Contains(pattern, workflow.AttemptIDPlaceholder) {
+			bound = append(bound, workflow.BindAttemptValue(pattern, "", "*"))
+			continue
+		}
+		for _, producer := range producers {
+			bound = append(bound, workflow.BindAttemptValue(pattern, producer.NumericID(), "*"))
+		}
+	}
+	return bound
 }
 
 func applyDotenv(ctx context.Context, root string, patterns, protected []string, variables map[string]string, environment *map[string]string) error {
@@ -533,7 +550,7 @@ func (transfer *fileTransfer) publish(ctx context.Context, identity JobIdentity,
 	output.When = artifact.Always
 	published, err := transfer.files.PublishArtifacts(ctx, identity, output, root)
 	if err != nil {
-		return false, fmt.Errorf("publish artifacts: %w", err)
+		return published && errors.Is(err, ErrEntriesSkipped), fmt.Errorf("publish artifacts: %w", err)
 	}
 	return published, nil
 }

@@ -116,7 +116,8 @@ incomplete run is not a job state. Skipped jobs remain skipped during a retry; t
 retry does not expand to previously skipped downstream jobs. Skipped jobs do not
 by themselves prevent a successful outcome. Canceled jobs retain their canceled
 status and prevent a successful outcome. If a reused job depends on a retried
-job, the engine warns that the reused output is not recomputed.
+job, the engine warns when the retried job starts that the reused output is not
+recomputed.
 Define dependency outcome predicates and legal policy transitions before phase 1 exits.
 
 The backend receives a prepared `JobInvocation`: job/attempt identity, action, attempt
@@ -148,6 +149,8 @@ An absent optional dependency adds no wait or predicate.
 |`success` |success |either |yes
 |`success` |failed |yes |yes
 |`success` |failed, skipped, canceled, manual |no, or any other state |no
+|`success++_++or++_++skipped` |skipped |either |yes
+|`success++_++or++_++skipped` |any other state |either |same as `success`
 |`failure` |failed |no |yes
 |`failure` |failed |yes |no
 |`failure` |success, skipped, canceled, manual |either |no
@@ -156,11 +159,13 @@ An absent optional dependency adds no wait or predicate.
 |===
 
 `allowFailure` preserves the job's `failed` state while treating that failure as acceptable
-for aggregate run outcome and `success` dependencies. Retries are additional attempts after a
-nonzero command exit; backend/infrastructure errors are returned and are not retried. A
+for aggregate run outcome and for `success` and `success++_++or++_++skipped` dependencies.
+Retries are additional attempts after a nonzero command exit; backend/infrastructure errors are returned and are not retried. A
 manual job runs only when explicitly approved for that run; otherwise it ends in `manual`,
 and the aggregate outcome is `incomplete` unless a non-allowed failure takes precedence.
-`always` dependencies may proceed after a manual gate; `success` and `failure` do not match it.
+`always` dependencies may proceed after a manual gate; the other conditions do not match it.
+A job with a `SkipReason` ends as skipped with that reason without running, even when its
+dependencies match.
 Zero concurrency selects `runtime.GOMAXPROCS(0)`; negative concurrency is invalid.
 
 The engine emits lifecycle events synchronously from its scheduler, assigning increasing
@@ -186,20 +191,32 @@ The engine decides ordering, conditions, and failure classification but moves fi
 through the `engine.FileStore` port (restore/publish artifacts, restore/save a cache key);
 `pkg/transfer` implements it with `pkg/artifact`, `pkg/cache`, and `pkg/pathglob` over an
 `ExpiringStore` scope, so the engine imports no storage package. Workflows refer to the attempt
-directory through the `++{{++nod.workspace}}` placeholder, which backends bind (`/workspace` in
-containers). In isolated mode, command directories must stay inside the workspace. The OCI
+directory through the `++{{++nod.workspace}}` placeholder and to its parent through
+`++{{++nod.workspace.parent}}`, which backends bind (`/workspace` and `/` in containers). The
+engine binds `++{{++nod.attempt.id}}` and `++{{++nod.attempt.started_at}}` when an attempt
+starts, so plans do not depend on them. In isolated mode, command directories must stay
+inside the workspace. The OCI
 backend names and labels job and service containers and per-attempt service networks with their
-run ID. It removes the containers and network after each attempt, and only then gives
-foreign-owned files back to the owner of the mount, which also holds for rootless runtimes.
+run ID. It removes the containers, their anonymous volumes and the network after each
+attempt, and only then gives foreign-owned files back to the owner of the mount, which also
+holds for rootless runtimes.
 Each container removal has its own one-minute deadline, independent of job cancellation.
 Podman's PID-stop timeout is retried within that deadline; other removal errors fail
 immediately. Containers are removed sequentially, so attempts with multiple services
 can take more than one minute to clean up. Network removal and ownership restoration
-then share a separate 30-second deadline. Explicit workspace pruning uses the same
+then share a separate 30-second deadline. Workspace pruning uses the same
 per-container deadlines, also bounded by its caller's cancellation.
+A job image that cannot be pulled, a service that cannot be pulled or started, or a
+job container that the runtime cannot start fails only that attempt as a
+`runner++_++system++_++failure`, with the reason in the job output. A container start
+failure is recognized through the shell wrapper that keeps attached shells available.
+Without that wrapper, the runtime's exit codes 125 to 127 cannot be told apart from
+the command's own and stay a `script++_++failure`. With Podman, a
+container whose init process cannot execute the entrypoint exits with status 1 and
+also stays a `script++_++failure`.
 When container removal cannot be confirmed it wraps `engine.ErrWorkspaceBusy`, and the
 engine leaves that workspace unreleased. Runs that may use containers record so in their lease
-file; `nod workspace prune` removes their containers and networks before their directory and keeps
+file; pruning removes their containers and networks before their directory and keeps
 the run when that cannot be confirmed. Without a provider (shared mode), jobs run in
 the configured workspace, nothing is transferred, and planning warns when a job declares
 artifacts or caches. With a provider, running jobs that transfer files requires an injected
@@ -230,7 +247,9 @@ without a Diagnostics writer, these fall back to stderr.
 
 These features use local execution, not GitLab's hosted runner service. Each
 slice is checked independently. Known service-only keywords produce warnings
-and retain execution requirements that prevent the affected job from running.
+and retain execution requirements that block the affected job. Jobs that do not
+depend on it still run, but later stages do not, and the run is incomplete. An
+optional manual job is blocked only once it is approved.
 Warnings do not turn an unperformed operation into a successful job.
 
 ==== Runner profiles and resource pools
@@ -542,9 +561,8 @@ nod run --frontend gitlab --file .gitlab-ci.yml \
 
 The daemon and registry ports belong to the per-job network; the example
 disables Docker TLS on that network. The service containers are removed at
-the end of the job, so their daemons are not available to later jobs. Depending
-on the runtime and image, anonymous volumes may remain and require separate
-cleanup. For a persistent
+the end of the job together with their anonymous volumes, so their daemons and
+data are not available to later jobs. For a persistent
 registry accessible to host jobs, use xref:nodra-registry.1.adoc[`nod registry serve`]
 and its named volume.
 
@@ -916,7 +934,10 @@ name using GitLab's precedence and falls back to `other`.
 `id++_++tokens` are validated but ignored with a warning; no local identity
 tokens are issued. External secret declarations use explicitly granted local
 values, not their remote provider. `release`, `identity` and
-`dast++_++configuration` require service adapters.
+`dast++_++configuration` require service adapters; jobs that use them are blocked.
+`nod run --publish` provides the adapter for `release`.
+`environment:kubernetes` is validated but ignored with a warning; Nodra does not
+connect to a cluster.
 
 GitLab Pages jobs (`pages: true`, a `pages` mapping, or the legacy job named
 `pages` without `pages: false`) can deploy a local Pages site. The publish
@@ -937,6 +958,7 @@ never ignored to let an otherwise restricted job execute.
 
 Neutral JSON workflows expose corresponding `tags`, `steps`, `coverage`,
 `hooks`, `environment`, `requirements`, and embedded `trigger` fields.
+A job with `requirements` is blocked, because the engine provides none of them.
 Each step has `name` and `command`; hooks use `pre++_++get++_++sources` commands.
 JSON commands may also specify `image` and `image++_++entrypoint` when routed
 to an explicit OCI runner.
@@ -1053,10 +1075,18 @@ worktrees), which may not be accessible in a container.
 Each attempt goes through the same stages: restore caches (key, then
 `fallback++_++keys`), extract producer artifacts in declared order, execute, publish
 artifacts and save caches whose `when` matches the attempt, then release the
-workspace. Artifact selection never follows symbolic links and is limited to
-regular files. An artifact transfer failure fails the attempt as a
-`runner++_++system++_++failure` (retryable when the retry policy lists it); cache and
-cleanup problems are reported as warning diagnostics (code `run.warning`, also in
+workspace. Artifact and cache selection never follows symbolic links. A matched
+link, including a link to a directory or to a missing file, is stored as a link
+when its target is relative and stays inside the workspace, with any `..`
+elements first. Absolute and other links are skipped with one warning per
+artifact publication or cache. Reports and Pages sites contain only regular
+files. Links are restored after all files. A restored link replaces an existing
+file or link, but not a directory. A later artifact or cache entry beneath a
+link replaces the link with a directory; nothing is written through a link. On
+Windows, a user who may not create symbolic links cannot restore them; this is
+reported like any other transfer failure. An artifact transfer failure fails the
+attempt as a `runner++_++system++_++failure` (retryable when the retry policy lists it);
+cache and cleanup problems are reported as warning diagnostics (code `run.warning`, also in
 JSON output) and never fail a job. Timed-out,
 canceled, and errored attempts publish nothing.
 
@@ -1064,22 +1094,29 @@ Artifacts and caches are stored in the private content store, scoped per
 workspace path. Artifacts are retained for 24 hours; caches for 7 days after
 the first save of their key (later saves keep that expiry). One job's artifacts are limited by default to 10000 files, 1 GiB
 per file and 1 GiB in total, configurable up to 50000 files, 1 GiB per file and 4 GiB in total with the
-`artifact++_++max++_++*` settings (see xref:nodra-config.5.adoc[NODRA-CONFIG(5)]); one cache archive to 64 MiB. Only file contents and the
-executable bit are preserved.
+`artifact++_++max++_++*` settings (see xref:nodra-config.5.adoc[NODRA-CONFIG(5)]); one cache archive to 1 GiB by default, configurable up to 4 GiB with
+`cache++_++max++_++size`. A larger cache is neither saved nor restored, which is reported as a
+warning. Only file contents, the executable bit, and symbolic links are preserved.
 
 `--keep-failed-workspaces` (`keep++_++failed++_++workspaces`) keeps the directory of a
 failed attempt and reports its path as a warning. Run directories are removed when
-the run finishes; leftovers from interrupted runs and kept workspaces older than
-7 days are removed by `nod workspace prune`. Before deleting a run that used
+the run finishes. While its jobs execute, a run with isolated workspaces cleans up
+what interrupted runs left behind. This takes at most 15 seconds and never fails
+the run; if anything cannot be removed, the run reports one `cli.workspace.prune`
+warning. `nod workspace prune` cleans up the same leftovers on demand, reports why
+one cannot be removed, and also removes kept workspaces older than 7 days.
+Before deleting a run that used
 containers, prune uses the recorded runtime executables and non-secret client
-paths to force-remove containers and service networks labeled with its run ID.
+paths to force-remove containers, their anonymous volumes, and service networks
+labeled with its run ID.
 It keeps the run when cleanup cannot be confirmed. Older runs without recorded
 runtimes use the default runtime. Keep runtime wrappers and daemon configuration
 consistent until cleanup: changing them can target a different container store.
-Jobs can pass variables and secrets to the OCI client; these are not stored,
-and even a custom runtime wrapper may use them to choose a container store.
-When the full client context cannot be reconstructed, prune retains the workspace.
-This normally includes GitLab jobs with their predefined variables.
+Jobs can pass variables and secrets to the OCI client; these are not stored.
+Variables that control the client, such as `DOCKER_HOST`, `HOME`, or proxy
+settings, can select another container store. When a job sets one of them, the
+client context cannot be reconstructed and prune retains the workspace. A custom
+runtime wrapper must not choose a container store from other job variables.
 After independently verifying those containers and service networks are
 removed, use
 `nod workspace prune --confirm-stopped` to remove it. This skips runtime cleanup
@@ -1098,7 +1135,10 @@ already marked when first used, and must not contain the workspace.
 Workflows refer to the job's workspace with the `++{{++nod.workspace}}` placeholder in
 command paths, directories, arguments, and environment values. Backends replace it
 with the host path, or `/workspace` inside containers; the GitLab frontend sets
-`CI++_++PROJECT++_++DIR` to it.
+`CI++_++PROJECT++_++DIR` to it. `++{{++nod.workspace.parent}}` is replaced
+with the parent directory. In the same fields, and in service variables, artifact names and paths, and cache keys and
+paths, `++{{++nod.attempt.id}}` is replaced with the number of the job attempt and
+`++{{++nod.attempt.started++_++at}}` with its start time in UTC.
 
 `isolation: shared` (`--isolation shared`) runs every job directly in the
 workspace, as earlier versions did. Artifacts and caches are then not transferred

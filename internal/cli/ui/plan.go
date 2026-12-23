@@ -48,6 +48,7 @@ func (text *textFields) command(label string, command workflow.Command) {
 
 func (text *textFields) job(job workflow.Job) {
 	text.optional("Description", job.Description)
+	text.optional("Skip reason", job.SkipReason)
 	if job.Group != nil {
 		text.field("Group", job.Group.Name)
 		text.field("Group order", job.Group.Order)

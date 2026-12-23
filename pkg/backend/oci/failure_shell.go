@@ -11,6 +11,14 @@ import (
 	"time"
 )
 
+// The runtime exits with a status from runtimeFailureExitCode to
+// commandNotFoundExitCode when it cannot create or start a container. Container
+// commands can also exit with them.
+const (
+	runtimeFailureExitCode  = 125
+	commandNotFoundExitCode = 127
+)
+
 const failureMarker = "/nodra-failed-command"
 const failureScript = "/nodra-job-script"
 
@@ -111,6 +119,18 @@ func (debug *failureShell) status() (int, bool) {
 	}
 	status, err := strconv.Atoi(string(data[:n-1]))
 	return status, err == nil && status >= 0 && status <= 255
+}
+
+// runtimeFailed reports whether exitCode comes from the runtime rather than the
+// job command. The wrapper records every failed command before it exits, so a
+// missing record means the command did not run. Without a wrapper the two
+// cannot be told apart.
+func (debug *failureShell) runtimeFailed(exitCode int) bool {
+	if debug == nil || exitCode < runtimeFailureExitCode || exitCode > commandNotFoundExitCode {
+		return false
+	}
+	_, finished := debug.status()
+	return !finished
 }
 
 func (debug *failureShell) close() error {

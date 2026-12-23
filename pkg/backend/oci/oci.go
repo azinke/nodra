@@ -607,10 +607,12 @@ func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvoca
 				runtimeContext["PATH"] = path
 			}
 		}
-		contextUnknown := len(clientEnvironment) != len(runtimeContext)
+		// Only runtime control variables select the daemon or storage that
+		// cleanup must reach; other job variables and secrets do not.
+		contextUnknown := false
 		for name, value := range clientEnvironment {
 			recorded, ok := lookupEnvironment(runtimeContext, name)
-			if !ok || recorded != value {
+			if runtimeControlVariable(name) && (!ok || recorded != value) {
 				contextUnknown = true
 				break
 			}
@@ -640,10 +642,7 @@ func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvoca
 		if errors.Is(runContext.Err(), context.DeadlineExceeded) {
 			return engine.JobResult{ExitCode: timeoutExitCode, FailureKind: workflow.FailureJobTimeout}, nil
 		}
-		if writer := diagnosticOutput(output); writer != nil {
-			_, _ = fmt.Fprintf(writer, "pull job image %q: %v\n", job.Action.Image, err)
-		}
-		return engine.JobResult{FailureKind: workflow.FailureRunnerSystem}, nil
+		return runnerSystemFailure(output, fmt.Errorf("pull job image %q: %w", job.Action.Image, err)), nil
 	}
 	var script string
 	useImageShell := options != nil && options.ShellStdin && job.Action.UseImageShell
@@ -701,7 +700,7 @@ func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvoca
 					return engine.JobResult{ExitCode: timeoutExitCode, FailureKind: workflow.FailureJobTimeout}, nil
 				}
 			}
-			return engine.JobResult{}, err
+			return runnerSystemFailure(output, err), nil
 		}
 	}
 
@@ -738,6 +737,9 @@ func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvoca
 		}
 		var exitError *exec.ExitError
 		if errors.As(err, &exitError) {
+			if debug.runtimeFailed(exitError.ExitCode()) {
+				return runnerSystemFailure(output, fmt.Errorf("start job container from image %q: %w", job.Action.Image, err)), nil
+			}
 			return engine.JobResult{ExitCode: exitError.ExitCode()}, nil
 		}
 		return engine.JobResult{}, fmt.Errorf("run OCI runtime: %w", err)
@@ -746,6 +748,15 @@ func (backend *Backend) Execute(ctx context.Context, invocation engine.JobInvoca
 		return engine.JobResult{}, fmt.Errorf("run OCI job: %w", ctx.Err())
 	}
 	return engine.JobResult{}, nil
+}
+
+// runnerSystemFailure reports a failed container setup in the job output and
+// fails only that job.
+func runnerSystemFailure(output engine.JobOutput, err error) engine.JobResult {
+	if writer := diagnosticOutput(output); writer != nil {
+		_, _ = fmt.Fprintln(writer, err)
+	}
+	return engine.JobResult{FailureKind: workflow.FailureRunnerSystem}
 }
 
 func configureRunCommand(command *exec.Cmd) {

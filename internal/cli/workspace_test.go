@@ -11,11 +11,15 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/azinke/nodra/internal/cli/settings"
+	"github.com/azinke/nodra/internal/filelock"
 	"github.com/azinke/nodra/pkg/backend/oci"
 	"github.com/azinke/nodra/pkg/engine"
 	gitlabfrontend "github.com/azinke/nodra/pkg/frontend/gitlab"
+	"github.com/azinke/nodra/pkg/workflow"
 	"github.com/azinke/nodra/pkg/workspace"
 )
 
@@ -66,7 +70,8 @@ func TestDeferredChildWorkspacePruning(t *testing.T) {
 			trace := filepath.Join(dir, "runtime-calls")
 			image := ""
 			if containers {
-				image = "'  image: alpine' "
+				// DOCKER_CONTEXT makes the client context unrecoverable.
+				image = "'  image: alpine' '  variables: {DOCKER_CONTEXT: other}' "
 				// Every OCI call must see a complete runtime record, including
 				// the first pull/run before the deferred child has finished.
 				quote := func(value string) string {
@@ -203,6 +208,114 @@ bridge:
 				if err != nil || !bytes.Equal(calls, callsBefore) {
 					t.Fatalf("prune invoked an unknown runtime context: %v\n%s", err, calls)
 				}
+			}
+		})
+	}
+}
+
+func TestCleanupOutlastedByRunDoesNotWarn(t *testing.T) {
+	app := &application{options: Options{LookupEnv: func(string) (string, bool) { return "", false }}}
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		// Repeat, because select picks among ready cases at random.
+		for range 20 {
+			wait := app.pruneInterruptedRuns(t.Context(), settings.Settings{Workspace: dir, StorageRoot: filepath.Join(dir, "store")})
+			time.Sleep(interruptedPruneTimeout + time.Second)
+			if item, warned := wait(); warned {
+				t.Fatalf("completed cleanup reported %+v", item)
+			}
+		}
+	})
+}
+
+func TestRunCleansInterruptedRuns(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("requires POSIX shell and file leases")
+	}
+	for _, test := range []struct {
+		name          string
+		unknown       bool
+		active        bool
+		kept          bool
+		args          []string
+		runtimeStatus int
+		wantCleaned   bool
+		wantCalls     bool
+		wantWarning   bool
+	}{
+		{name: "cleaned", wantCleaned: true, wantCalls: true},
+		{name: "active", active: true},
+		{name: "kept for inspection", kept: true},
+		{name: "shared", args: []string{"--isolation", "shared"}},
+		{name: "simulated", args: []string{"--simulate"}},
+		{name: "unknown context", unknown: true, wantWarning: true},
+		{name: "runtime failure", runtimeStatus: 1, wantCalls: true, wantWarning: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dir := t.TempDir()
+			store := filepath.Join(dir, "store")
+			stale := filepath.Join(store, "workspaces", "interrupted")
+			attempt := filepath.Join(stale, "job-a1-x")
+			if err := os.MkdirAll(attempt, 0700); err != nil {
+				t.Fatal(err)
+			}
+			docker, trace := filepath.Join(dir, "docker"), filepath.Join(dir, "runtime-calls")
+			record, err := json.Marshal(engine.ContainerRuntime{Path: docker, ContextUnknown: test.unknown})
+			if err != nil {
+				t.Fatal(err)
+			}
+			files := map[string]string{
+				filepath.Join(stale, "..", ".nod-workspaces"): "",
+				filepath.Join(stale, "lease"):                 "containers\n" + string(record) + "\n",
+				filepath.Join(dir, ".gitlab-ci.yml"):          "job: {script: echo done}",
+				docker:                                        fmt.Sprintf("#!/bin/sh\necho \"$*\" >> '%s'\nexit %d\n", trace, test.runtimeStatus),
+			}
+			if test.kept {
+				files[attempt+".kept"] = ""
+			}
+			for name, content := range files {
+				if err := os.WriteFile(name, []byte(content), 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if test.active {
+				lease, err := os.OpenFile(filepath.Join(stale, "lease"), os.O_RDWR, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer lease.Close()
+				if held, err := filelock.Try(lease); err != nil || !held {
+					t.Fatalf("lease held = %v, %v", held, err)
+				}
+			}
+
+			var out, stderr bytes.Buffer
+			code := Execute(t.Context(), append([]string{
+				"run", "--frontend", "gitlab", "--file", ".gitlab-ci.yml", "--runners=", "--shell", "/bin/sh",
+				"--no-git-context", "--storage-root", store, "--format", "json",
+			}, test.args...), Options{
+				Dir: dir, UserConfig: filepath.Join(dir, "user.yaml"), Stdout: &out, Stderr: &stderr,
+				LookupEnv: func(string) (string, bool) { return "", false },
+			})
+			var response struct{ Diagnostics []workflow.Diagnostic }
+			if err := json.Unmarshal(out.Bytes(), &response); err != nil || code != 0 {
+				t.Fatalf("run = %d, %v\n%s\n%s", code, err, &out, &stderr)
+			}
+			warnings := 0
+			for _, item := range response.Diagnostics {
+				if item.Code == "cli.workspace.prune" && strings.Contains(item.Message, "nod workspace prune") {
+					warnings++
+				}
+			}
+			if warnings != 0 != test.wantWarning || warnings > 1 {
+				t.Fatalf("diagnostics = %+v", response.Diagnostics)
+			}
+			if _, err := os.Stat(stale); os.IsNotExist(err) != test.wantCleaned {
+				t.Fatalf("interrupted run cleaned = %v, want %v", os.IsNotExist(err), test.wantCleaned)
+			}
+			calls, err := os.ReadFile(trace)
+			if (err == nil) != test.wantCalls || test.wantCalls && !strings.Contains(string(calls), "label=nod.run=interrupted") {
+				t.Fatalf("runtime calls = %q, %v", calls, err)
 			}
 		})
 	}

@@ -54,6 +54,11 @@ type ContainerRuntime struct {
 // job process or container, so an acquired runner reservation can be released.
 var ErrExecutionNotStarted = errors.New("backend execution did not start")
 
+// ErrEntriesSkipped is wrapped by file stores that completed a publication or
+// cache save without some selected entries, such as unsafe symbolic links. The
+// engine reports the error as a warning and keeps the result.
+var ErrEntriesSkipped = errors.New("some entries were skipped")
+
 // FileStore keeps job artifacts and caches between attempt workspaces. The
 // engine decides which files move when; implementations only store them.
 // Implementations must be safe for concurrent use.

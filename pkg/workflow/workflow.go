@@ -3,6 +3,7 @@ package workflow
 import (
 	"fmt"
 	"path"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -18,9 +19,10 @@ import (
 type Condition string
 
 const (
-	OnSuccess Condition = "success"
-	OnFailure Condition = "failure"
-	Always    Condition = "always"
+	OnSuccess          Condition = "success"
+	OnSuccessOrSkipped Condition = "success_or_skipped"
+	OnFailure          Condition = "failure"
+	Always             Condition = "always"
 )
 
 type FailureKind string
@@ -127,6 +129,20 @@ type Group struct {
 // BindWorkspace once the attempt workspace is known.
 const WorkspacePlaceholder = "{{nod.workspace}}"
 
+// WorkspaceParentPlaceholder stands for the parent directory of the job's
+// workspace root. BindWorkspace substitutes it like WorkspacePlaceholder.
+const WorkspaceParentPlaceholder = "{{nod.workspace.parent}}"
+
+// Attempt placeholders stand for values that differ in every execution attempt,
+// so that plans stay deterministic. The engine substitutes them with BindAttempt
+// when an attempt starts.
+const (
+	// AttemptIDPlaceholder stands for the attempt's positive decimal ID.
+	AttemptIDPlaceholder = "{{nod.attempt.id}}"
+	// AttemptStartPlaceholder stands for the attempt's start time in UTC.
+	AttemptStartPlaceholder = "{{nod.attempt.started_at}}"
+)
+
 // ArtifactSpec keeps artifact selection separate from ordering dependencies.
 // Paths and Exclude are workspace-relative pathglob patterns; a matching
 // directory selects every regular file beneath it.
@@ -194,9 +210,77 @@ func (spec CacheSpec) Pulls() bool { return spec.Policy != CachePush }
 // Pushes reports whether the cache is saved after the job runs.
 func (spec CacheSpec) Pushes() bool { return spec.Policy != CachePull }
 
-// BindWorkspace substitutes WorkspacePlaceholder with root in a command.
+// BindWorkspace substitutes the workspace placeholders for root in a command.
 func BindWorkspace(command Command, root string) Command {
-	bind := func(value string) string { return strings.ReplaceAll(value, WorkspacePlaceholder, root) }
+	return mapCommand(command, func(value string) string { return BindWorkspaceValue(value, root) })
+}
+
+// BindWorkspaceValue substitutes the workspace placeholders for root in value.
+func BindWorkspaceValue(value, root string) string {
+	parent := filepath.Dir(root)
+	if strings.HasPrefix(root, "/") {
+		// Container roots keep slashes on every host.
+		parent = path.Dir(root)
+	}
+	return strings.NewReplacer(WorkspacePlaceholder, root, WorkspaceParentPlaceholder, parent).Replace(value)
+}
+
+// BindAttempt returns a copy of job with the attempt placeholders substituted in
+// its commands, service variables, artifacts and caches. DotenvInputs name files
+// of other attempts and stay unbound.
+func BindAttempt(job Job, id, startedAt string) Job {
+	job = CloneJob(job)
+	bind := func(value string) string { return BindAttemptValue(value, id, startedAt) }
+	bindAll := func(values []string) {
+		for index, value := range values {
+			values[index] = bind(value)
+		}
+	}
+	job.Action = mapCommand(job.Action, bind)
+	for index := range job.Steps {
+		job.Steps[index].Command = mapCommand(job.Steps[index].Command, bind)
+	}
+	if job.Hooks != nil {
+		for _, hooks := range [][]Command{job.Hooks.PreGetSources, job.Hooks.PostGetSources, job.Hooks.PreBuild, job.Hooks.PostBuild} {
+			for index := range hooks {
+				hooks[index] = mapCommand(hooks[index], bind)
+			}
+		}
+	}
+	for _, service := range job.Services {
+		for name, value := range service.Variables {
+			service.Variables[name] = bind(value)
+		}
+	}
+	if spec := job.Artifacts; spec != nil {
+		spec.Name = bind(spec.Name)
+		bindAll(spec.Paths)
+		bindAll(spec.Exclude)
+		bindAll(spec.DotenvReports)
+		for _, report := range spec.Reports {
+			bindAll(report.Paths)
+		}
+	}
+	for index := range job.Caches {
+		spec := &job.Caches[index]
+		spec.Key = bind(spec.Key)
+		bindAll(spec.FallbackKeys)
+		bindAll(spec.Paths)
+	}
+	return job
+}
+
+// BindAttemptValue substitutes the attempt placeholders in value.
+func BindAttemptValue(value, id, startedAt string) string {
+	return strings.NewReplacer(AttemptIDPlaceholder, id, AttemptStartPlaceholder, startedAt).Replace(value)
+}
+
+func cloneCommand(command Command) Command {
+	return mapCommand(command, func(value string) string { return value })
+}
+
+// mapCommand returns a deep copy of command with bind applied to its strings.
+func mapCommand(command Command, bind func(string) string) Command {
 	command.Path = bind(command.Path)
 	command.Preview = bind(command.Preview)
 	command.Dir = bind(command.Dir)
@@ -249,6 +333,8 @@ type Job struct {
 	ManualConfirmation    string          `json:"manual_confirmation,omitempty"`
 	ResourceGroup         string          `json:"resource_group,omitempty"`
 	Interruptible         bool            `json:"interruptible,omitempty"`
+	// SkipReason explains why a job that can never run is planned; the engine skips it.
+	SkipReason string `json:"skip_reason,omitempty"`
 	// Secrets maps logical binding names to destination environment variable names.
 	Secrets     map[string]string `json:"secrets,omitempty"`
 	SecretFiles []string          `json:"secret_files,omitempty"`
@@ -723,7 +809,7 @@ func cycleDiagnostics(jobs []Job, byID map[string]Job) []Diagnostic {
 }
 
 func validCondition(condition Condition) bool {
-	return condition == OnSuccess || condition == OnFailure || condition == Always
+	return condition == OnSuccess || condition == OnSuccessOrSkipped || condition == OnFailure || condition == Always
 }
 
 func hasErrors(diagnostics []Diagnostic) bool {
@@ -747,11 +833,18 @@ func validatePatterns(include, exclude []string) error {
 		return fmt.Errorf("path lists must contain at most %d patterns", MaxPathPatterns)
 	}
 	for _, pattern := range append(append([]string(nil), include...), exclude...) {
-		if _, err := pathglob.Compile(pattern); err != nil {
+		if err := ValidatePathPattern(pattern); err != nil {
 			return fmt.Errorf("invalid path pattern %q: %w", pattern, err)
 		}
 	}
 	return nil
+}
+
+// ValidatePathPattern checks a workspace path pattern, which may contain
+// attempt placeholders.
+func ValidatePathPattern(pattern string) error {
+	_, err := pathglob.Compile(BindAttemptValue(pattern, "1", "1"))
+	return err
 }
 
 // ValidCacheKey reports whether key can name a cache entry.
@@ -882,7 +975,7 @@ func cloneJobGraph(job Job, seen map[*Workflow]*Workflow) Job {
 	job.Requirements = append([]string(nil), job.Requirements...)
 	job.Steps = append([]Step(nil), job.Steps...)
 	for i := range job.Steps {
-		job.Steps[i].Command = BindWorkspace(job.Steps[i].Command, WorkspacePlaceholder)
+		job.Steps[i].Command = cloneCommand(job.Steps[i].Command)
 	}
 	if job.Hooks != nil {
 		hooks := *job.Hooks
@@ -891,16 +984,16 @@ func cloneJobGraph(job Job, seen map[*Workflow]*Workflow) Job {
 		hooks.PreBuild = append([]Command(nil), hooks.PreBuild...)
 		hooks.PostBuild = append([]Command(nil), hooks.PostBuild...)
 		for i := range hooks.PreGetSources {
-			hooks.PreGetSources[i] = BindWorkspace(hooks.PreGetSources[i], WorkspacePlaceholder)
+			hooks.PreGetSources[i] = cloneCommand(hooks.PreGetSources[i])
 		}
 		for i := range hooks.PostGetSources {
-			hooks.PostGetSources[i] = BindWorkspace(hooks.PostGetSources[i], WorkspacePlaceholder)
+			hooks.PostGetSources[i] = cloneCommand(hooks.PostGetSources[i])
 		}
 		for i := range hooks.PreBuild {
-			hooks.PreBuild[i] = BindWorkspace(hooks.PreBuild[i], WorkspacePlaceholder)
+			hooks.PreBuild[i] = cloneCommand(hooks.PreBuild[i])
 		}
 		for i := range hooks.PostBuild {
-			hooks.PostBuild[i] = BindWorkspace(hooks.PostBuild[i], WorkspacePlaceholder)
+			hooks.PostBuild[i] = cloneCommand(hooks.PostBuild[i])
 		}
 		job.Hooks = &hooks
 	}
@@ -997,7 +1090,7 @@ func cloneJobGraph(job Job, seen map[*Workflow]*Workflow) Job {
 		job.Secrets = bindings
 	}
 	job.SecretFiles = append([]string(nil), job.SecretFiles...)
-	job.Action = BindWorkspace(job.Action, WorkspacePlaceholder)
+	job.Action = cloneCommand(job.Action)
 	job.Dependencies = append([]Dependency(nil), job.Dependencies...)
 	job.AllowFailureExitCodes = append([]int(nil), job.AllowFailureExitCodes...)
 	if job.RetryPolicy != nil {

@@ -41,10 +41,46 @@ jobs:
       - name: Test external Go consumer
         working-directory: examples/external
         run: go test -timeout 3m ./...
-      - name: Static analysis
-        run: go vet ./...
       - name: Run documented CLI example
         run: go run ./cmd/nod run report --file examples/workflow.json --format json
+
+  race:
+    name: Race detector
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CGO_ENABLED: '1'
+      GOFLAGS: '-mod=readonly'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.26.x'
+          cache-dependency-path: |
+            go.sum
+            examples/external/go.sum
+      - name: Test with the race detector
+        run: make test
+
+  lint:
+    name: Static analysis
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CGO_ENABLED: '0'
+      GOFLAGS: '-mod=readonly'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.26.x'
+          cache-dependency-path: go.sum
+      - name: Vet every platform and run staticcheck
+        run: make lint
 
   linux-oci:
     name: Linux OCI / ${{ matrix.runtime }}

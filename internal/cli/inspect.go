@@ -146,7 +146,7 @@ func inspectJob(ctx context.Context, store storage.Store, id string) (ui.Inspect
 		if !ok {
 			return content, fmt.Errorf("artifact %q is missing its size", path)
 		}
-		content.Artifacts = append(content.Artifacts, ui.ArtifactFile{Path: path, Size: size})
+		content.Artifacts = append(content.Artifacts, ui.ArtifactFile{Path: path, Size: size, Symlink: stored.Symlink(path)})
 	}
 	return content, nil
 }

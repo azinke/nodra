@@ -308,9 +308,6 @@ func (e *engine) checkJob(ctx context.Context, backend Backend, job workflow.Job
 			diagnostics = append(diagnostics, errorDiagnostic("plan.secret_files.unsupported", "selected backend does not support file-backed secrets", job.ID))
 		}
 	}
-	for _, requirement := range job.Requirements {
-		diagnostics = append(diagnostics, errorDiagnostic("plan.capability.unavailable", "unavailable execution capability: "+requirement, job.ID))
-	}
 	if item, ok := e.files.checkPages(job); ok {
 		diagnostics = append(diagnostics, item)
 	}

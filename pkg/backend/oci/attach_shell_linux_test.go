@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/azinke/nodra/pkg/engine"
 	"github.com/azinke/nodra/pkg/liveattach"
+	"github.com/azinke/nodra/pkg/workflow"
 )
 
 func TestWaitContainerReadyBacksOff(t *testing.T) {
@@ -203,6 +205,78 @@ exec /bin/sleep 10
 	err = backend.runAttachable(ctx, command, runtimePath, nil, "container", "/workspace", identity, new(atomic.Bool), debug, nil)
 	if err != nil || ctx.Err() != nil {
 		t.Fatalf("job completion waited for the runtime startup probe: %v, context %v", err, ctx.Err())
+	}
+}
+
+func TestRuntimeStartFailureIsDistinguishedFromCommandExit(t *testing.T) {
+	root, err := os.MkdirTemp(".", "attach-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(root)
+	root, err = filepath.Abs(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, err := liveattach.NewServer(filepath.Join(root, "ipc"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	for _, test := range []struct {
+		name    string
+		code    int
+		fails   bool
+		wrapped bool
+		want    engine.JobResult
+	}{
+		{name: "runtime 125", code: 125, fails: true, wrapped: true, want: engine.JobResult{FailureKind: workflow.FailureRunnerSystem}},
+		{name: "runtime 126", code: 126, fails: true, wrapped: true, want: engine.JobResult{FailureKind: workflow.FailureRunnerSystem}},
+		{name: "runtime 127", code: 127, fails: true, wrapped: true, want: engine.JobResult{FailureKind: workflow.FailureRunnerSystem}},
+		{name: "entrypoint", code: 1, fails: true, wrapped: true, want: engine.JobResult{ExitCode: 1}},
+		{name: "command 125", code: 125, wrapped: true, want: engine.JobResult{ExitCode: 125}},
+		{name: "command 127", code: 127, wrapped: true, want: engine.JobResult{ExitCode: 127}},
+		{name: "runtime without wrapper", code: 125, fails: true, want: engine.JobResult{ExitCode: 125}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			runtimePath := filepath.Join(t.TempDir(), "runtime")
+			script := fmt.Sprintf(`#!/bin/sh
+[ "$1" = run ] || exit 0
+if [ %[1]t = true ]; then echo 'cannot start container' >&2; exit %[3]d; fi
+for arg do
+  case "$arg" in *,target=%[2]s) marker=${arg#type=bind,source=}; marker=${marker%%,target=*} ;; esac
+done
+while [ "$1" != --entrypoint ]; do shift; done
+shell=$2
+shift 4
+command=$(printf '%%s' "$1" | /bin/sed "s|%[2]s|$marker|")
+shift
+exec "$shell" -c "$command" "$@"
+`, test.fails, failureMarker, test.code)
+			if err := os.WriteFile(runtimePath, []byte(script), 0700); err != nil {
+				t.Fatal(err)
+			}
+			options := Options{Workspace: t.TempDir(), Runtime: runtimePath, SecurityOptions: []string{"label=disable"}}
+			if test.wrapped {
+				options.Attach, options.KeepAttachedShell = server, true
+			}
+			backend, err := New(&localBackend{}, options)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var output bytes.Buffer
+			result, err := backend.Execute(t.Context(), engine.JobInvocation{
+				Identity: engine.JobIdentity{RunID: "run", JobID: "image", Attempt: 1},
+				Job:      workflow.Job{ID: "image", Action: workflow.Command{Image: "fixture", Path: "/bin/sh", Args: []string{"-c", fmt.Sprintf("exit %d", test.code)}}},
+			}, engine.JobOutput{Stderr: &output})
+			if err != nil || result.ExitCode != test.want.ExitCode || result.FailureKind != test.want.FailureKind {
+				t.Fatalf("result = %+v, %v, want %+v", result, err, test.want)
+			}
+			reported := strings.Contains(output.String(), fmt.Sprintf(`start job container from image "fixture": exit status %d`, test.code))
+			if reported != (test.want.FailureKind != "") {
+				t.Fatalf("job output = %q", output.String())
+			}
+		})
 	}
 }
 

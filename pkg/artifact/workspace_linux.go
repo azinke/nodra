@@ -11,6 +11,7 @@ import (
 	"os"
 	"sync"
 
+	"github.com/azinke/nodra/pkg/fsroot"
 	"golang.org/x/sys/unix"
 )
 
@@ -79,6 +80,38 @@ func CopyWorkspaceFile(ctx context.Context, workspace, name string, destination 
 func (workspace *Workspace) CopyFile(ctx context.Context, name string, destination io.Writer, limit int64) (int64, [32]byte, error) {
 	size, digest, _, err := workspace.capture(ctx, name, destination, limit)
 	return size, digest, err
+}
+
+// readLink returns the target of name when it is a symbolic link, and false
+// for any other entry. It never follows a link.
+func (workspace *Workspace) readLink(name string) (target string, link bool, resultErr error) {
+	if err := validatePath(name); err != nil {
+		return "", false, err
+	}
+	state := workspace.state
+	state.mu.RLock()
+	defer state.mu.RUnlock()
+	if !state.ready || state.closed {
+		return "", false, errors.New("artifact workspace is closed")
+	}
+	fd, err := openArtifactPath(state.rootFD, name, unix.O_NOFOLLOW)
+	if err != nil {
+		return "", false, err
+	}
+	defer func() { resultErr = errors.Join(resultErr, unix.Close(fd)) }()
+	var info unix.Stat_t
+	if err := unix.Fstat(fd, &info); err != nil {
+		return "", false, err
+	}
+	if info.Mode&unix.S_IFMT != unix.S_IFLNK {
+		return "", false, nil
+	}
+	buffer := make([]byte, fsroot.MaxLinkBytes+1)
+	n, err := unix.Readlinkat(fd, "", buffer)
+	if err != nil {
+		return "", false, fmt.Errorf("read artifact link %q: %w", name, err)
+	}
+	return string(buffer[:n]), true, nil
 }
 
 // capture is CopyFile that also reports whether any execute bit is set.

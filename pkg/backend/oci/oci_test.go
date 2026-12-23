@@ -456,7 +456,7 @@ if [ "$1" = run ]; then printf 'arg:%%s\n' "$@" >> %q; fi
 		t.Fatal(err)
 	}
 	want := map[string]string{"HOME": client["HOME"], "XDG_RUNTIME_DIR": client["XDG_RUNTIME_DIR"], "PATH": "/bin"}
-	if recorded.Path != resolvedRuntime || !recorded.ContextUnknown || !reflect.DeepEqual(recorded.Environment, want) {
+	if recorded.Path != resolvedRuntime || recorded.ContextUnknown || !reflect.DeepEqual(recorded.Environment, want) {
 		t.Fatalf("recorded runtime = %#v", recorded)
 	}
 	cleanup, err := New(&localBackend{}, Options{
@@ -498,24 +498,31 @@ func TestLegacyRuntimeControlContextIsNotRecorded(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	token, err := secret.NewValue([]byte("private-daemon"))
+	value, err := secret.NewValue([]byte("private-value"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	var recorded engine.ContainerRuntime
-	_, err = backend.Execute(context.Background(), engine.JobInvocation{
-		Job:     workflow.Job{ID: "job", Action: workflow.Command{Path: "sh", Image: "alpine"}},
-		Secrets: map[string]secret.Value{"DOCKER_HOST": token},
-		RecordContainerRuntime: func(runtime engine.ContainerRuntime) error {
-			recorded = runtime
-			return nil
-		},
-	}, engine.JobOutput{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !recorded.ContextUnknown || len(recorded.Environment) != 1 || recorded.Environment["PATH"] != "/bin" {
-		t.Fatalf("unsafe runtime context or secret was recorded: %#v", recorded)
+	for _, test := range []struct {
+		name    string
+		unknown bool
+	}{{"DOCKER_HOST", true}, {"HOME", true}, {"TOKEN", false}} {
+		var recorded engine.ContainerRuntime
+		_, err = backend.Execute(context.Background(), engine.JobInvocation{
+			Job: workflow.Job{ID: "job", Action: workflow.Command{
+				Path: "sh", Image: "alpine", Env: map[string]string{"CI_JOB_NAME": "job"},
+			}},
+			Secrets: map[string]secret.Value{test.name: value},
+			RecordContainerRuntime: func(runtime engine.ContainerRuntime) error {
+				recorded = runtime
+				return nil
+			},
+		}, engine.JobOutput{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if recorded.ContextUnknown != test.unknown || len(recorded.Environment) != 1 || recorded.Environment["PATH"] != "/bin" {
+			t.Fatalf("%s: recorded runtime context = %#v", test.name, recorded)
+		}
 	}
 }
 
@@ -613,7 +620,7 @@ if [ "$1" = inspect ]; then printf '[{}]\n'; fi
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !recorded.ContextUnknown || recorded.Environment["HOME"] != "/host/home" ||
+			if recorded.ContextUnknown || recorded.Environment["HOME"] != "/host/home" ||
 				recorded.Environment["DOCKER_HOST"] != "" || recorded.Environment["XDG_CACHE_HOME"] != client["XDG_CACHE_HOME"] {
 				t.Fatalf("recorded runtime context = %#v", recorded)
 			}
@@ -812,7 +819,7 @@ func TestImageExecutionMountsAttemptWorkspaceAndBindsPlaceholder(t *testing.T) {
 	}
 	job := workflow.Job{ID: "image", Action: workflow.Command{
 		Path: "sh", Image: "alpine:latest", Dir: workflow.WorkspacePlaceholder + "/sub",
-		Args: []string{"-c", "ls " + workflow.WorkspacePlaceholder},
+		Args: []string{"-c", "ls " + workflow.WorkspacePlaceholder + " " + workflow.WorkspaceParentPlaceholder},
 	}}
 	invocation := engine.JobInvocation{Job: job, Workspace: attempt, Identity: engine.JobIdentity{RunID: "run-1", JobID: "image", Attempt: 1}}
 	if result, err := backend.Execute(context.Background(), invocation, engine.JobOutput{}); err != nil || result.ExitCode != 0 {
@@ -825,7 +832,7 @@ func TestImageExecutionMountsAttemptWorkspaceAndBindsPlaceholder(t *testing.T) {
 	arguments := string(data)
 	for _, want := range []string{
 		"type=bind,source=" + attempt + ",target=/workspace\n", "--workdir\n/workspace/sub\n",
-		"nod.run=run-1\n", "ls /workspace\n",
+		"nod.run=run-1\n", "ls /workspace /\n",
 	} {
 		if !strings.Contains(arguments, want) {
 			t.Fatalf("arguments %q do not contain %q", arguments, want)
@@ -914,7 +921,7 @@ func serviceTestBackend(t *testing.T, mode string) (*Backend, string) {
 	fi
 	if [ "$1" = rm ] && { [ "$mode" = remove-fail ] || [ "$mode" = timeout-remove-fail ]; } && [ -f "$trace.service" ]; then
 	  IFS= read -r service < "$trace.service"
-	  [ "$3" = "$service" ] && exit 5
+	  [ "$4" = "$service" ] && exit 5
 	fi
 	exit 0
 	`, trace, mode)
@@ -1004,8 +1011,8 @@ func TestServiceExecutionSharesNetworkAndCleansUp(t *testing.T) {
 		t.Fatalf("service arguments = %#v", serviceRun)
 	}
 	if !reflect.DeepEqual(calls[2], []string{"inspect", serviceName}) ||
-		!reflect.DeepEqual(calls[4], []string{"rm", "--force", jobName}) ||
-		!reflect.DeepEqual(calls[5], []string{"rm", "--force", serviceName}) ||
+		!reflect.DeepEqual(calls[4], []string{"rm", "--force", "--volumes", jobName}) ||
+		!reflect.DeepEqual(calls[5], []string{"rm", "--force", "--volumes", serviceName}) ||
 		!reflect.DeepEqual(calls[6], []string{"network", "rm", network}) {
 		t.Fatalf("cleanup calls = %#v", calls[2:])
 	}
@@ -1042,8 +1049,8 @@ func TestMultipleServicesUseTheSameAttemptNetwork(t *testing.T) {
 		optionValue(calls[1], "--network-alias") != "database" ||
 		optionValue(calls[2], "--network-alias") != "cache" ||
 		!reflect.DeepEqual(calls[3], []string{"inspect", first, second}) ||
-		!reflect.DeepEqual(calls[6], []string{"rm", "--force", second}) ||
-		!reflect.DeepEqual(calls[7], []string{"rm", "--force", first}) {
+		!reflect.DeepEqual(calls[6], []string{"rm", "--force", "--volumes", second}) ||
+		!reflect.DeepEqual(calls[7], []string{"rm", "--force", "--volumes", first}) {
 		t.Fatalf("service networking/cleanup = %#v", calls)
 	}
 }
@@ -1090,19 +1097,19 @@ func TestFailedSecondServiceRemovesEarlierServices(t *testing.T) {
 		ID: "job", Action: workflow.Command{Image: "client", Path: "sh"},
 		Services: []workflow.Service{{Image: "postgres"}, {Image: "redis"}},
 	}
-	_, err := backend.Execute(context.Background(), engine.JobInvocation{
+	result, err := backend.Execute(context.Background(), engine.JobInvocation{
 		Job: job, Workspace: t.TempDir(), Identity: engine.JobIdentity{RunID: "run-1"},
 	}, engine.JobOutput{})
-	if err == nil {
-		t.Fatal("second service startup unexpectedly succeeded")
+	if err != nil || result.FailureKind != workflow.FailureRunnerSystem {
+		t.Fatalf("second service startup = %+v, %v, want runner system failure", result, err)
 	}
 	calls, _ := serviceCalls(t, trace)
 	if len(calls) != 7 {
 		t.Fatalf("runtime calls = %#v", calls)
 	}
 	first, second := optionValue(calls[1], "--name"), optionValue(calls[2], "--name")
-	if !reflect.DeepEqual(calls[4], []string{"rm", "--force", second}) ||
-		!reflect.DeepEqual(calls[5], []string{"rm", "--force", first}) ||
+	if !reflect.DeepEqual(calls[4], []string{"rm", "--force", "--volumes", second}) ||
+		!reflect.DeepEqual(calls[5], []string{"rm", "--force", "--volumes", first}) ||
 		!reflect.DeepEqual(calls[6][:2], []string{"network", "rm"}) {
 		t.Fatalf("partial startup cleanup = %#v", calls)
 	}
@@ -1129,9 +1136,14 @@ func TestServiceStartupAndCleanupFailures(t *testing.T) {
 				ctx, cancel = context.WithTimeout(ctx, 100*time.Millisecond)
 				defer cancel()
 			}
+			var stderr bytes.Buffer
+			output := engine.JobOutput{}
+			if mode == "start-fail" {
+				output.Stderr = &stderr
+			}
 			result, err := backend.Execute(ctx, engine.JobInvocation{
 				Job: job, Workspace: t.TempDir(), Identity: engine.JobIdentity{RunID: "run-1"},
-			}, engine.JobOutput{})
+			}, output)
 			switch mode {
 			case "timeout-remove-fail":
 				if !errors.Is(err, engine.ErrWorkspaceBusy) || errors.Is(err, context.DeadlineExceeded) {
@@ -1150,8 +1162,11 @@ func TestServiceStartupAndCleanupFailures(t *testing.T) {
 					t.Fatalf("cleanup error = %v, want workspace busy", err)
 				}
 			default:
-				if err == nil {
-					t.Fatalf("%s unexpectedly succeeded", mode)
+				if err != nil || result.ExitCode != 0 || result.FailureKind != workflow.FailureRunnerSystem {
+					t.Fatalf("%s = %+v, %v, want runner system failure", mode, result, err)
+				}
+				if mode == "start-fail" && stderr.String() != "start service \"postgres\": exit status 4\n" {
+					t.Fatalf("service failure output = %q", stderr.String())
 				}
 			}
 			calls, _ := serviceCalls(t, trace)
@@ -1235,7 +1250,7 @@ func TestPruneRemovesRunServiceNetworks(t *testing.T) {
 				t.Fatal(err)
 			}
 			want := "ps --all --quiet --filter label=nod.run=run-1\n" +
-				"rm --force job-id\nrm --force service-id\n" +
+				"rm --force --volumes job-id\nrm --force --volumes service-id\n" +
 				"network ls --quiet --filter label=nod.run=run-1\n" +
 				"network rm network-id\n"
 			if string(data) != want {
@@ -1283,7 +1298,7 @@ func TestContainerCleanupRetriesPodmanStopTimeout(t *testing.T) {
 			fakeRuntime := filepath.Join(dir, "runtime")
 			script := fmt.Sprintf(`#!/bin/sh
 printf '%%s\n' "$*" >> %q
-if [ "$1" = rm ] && [ "$3" = service ]; then
+if [ "$1" = rm ] && [ "$4" = service ]; then
   if [ ! -f %q ]; then
     touch %q
     echo 'cannot remove container service as it could not be stopped: given PID did not die within timeout' >&2
@@ -1313,7 +1328,7 @@ exit 0
 			if err != nil {
 				t.Fatal(err)
 			}
-			want := "rm --force job\nrm --force other-service\nrm --force service\nrm --force service\nnetwork rm network\n"
+			want := "rm --force --volumes job\nrm --force --volumes other-service\nrm --force --volumes service\nrm --force --volumes service\nnetwork rm network\n"
 			if string(data) != want {
 				t.Fatalf("cleanup calls = %q, want %q", data, want)
 			}
@@ -1336,7 +1351,7 @@ func TestRemoveContainersPreservesFailuresAndCancellation(t *testing.T) {
 			}
 			script := fmt.Sprintf(`#!/bin/sh
 printf '%%s\n' "$*" >> %q
-if [ "$3" = first ]; then echo %q >&2; exit 125; fi
+if [ "$4" = first ]; then echo %q >&2; exit 125; fi
 exit 0
 `, trace, message)
 			if err := os.WriteFile(fakeRuntime, []byte(script), 0o700); err != nil {
@@ -1357,10 +1372,10 @@ exit 0
 				t.Fatal(readErr)
 			}
 			if mode == "stop-timeout" {
-				if !errors.Is(err, context.DeadlineExceeded) || strings.Count(string(data), "rm --force first\n") < 2 {
+				if !errors.Is(err, context.DeadlineExceeded) || strings.Count(string(data), "rm --force --volumes first\n") < 2 {
 					t.Fatalf("stop timeout was not retried until cancellation: %v, calls %q", err, data)
 				}
-			} else if string(data) != "rm --force first\nrm --force second\n" {
+			} else if string(data) != "rm --force --volumes first\nrm --force --volumes second\n" {
 				t.Fatalf("permanent failure was retried or skipped later container: %q", data)
 			}
 		})

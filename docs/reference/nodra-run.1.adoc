@@ -58,7 +58,7 @@ of the named environment. An unambiguous run ID prefix is accepted. Use the
 same workflow, workspace contents, and execution settings as the retained run.
 The source plan must include the linked stop jobs. The command approves those
 manual jobs, reuses successful prerequisites and their retained artifacts, and
-preserves allowed failures and optional manual jobs.
+preserves allowed failures, skipped jobs, and optional manual jobs.
 
 For example, `nod env stop review/example a13b72d9` creates a new cleanup run.
 If a stop job fails, pass the cleanup run ID to retry it and reuse the stop jobs
@@ -93,7 +93,7 @@ for failure, and amber (ANSI palette 214) for jobs that fail but are configured
 to allow failure (also labeled explicitly). These are ordinary text glyphs,
 not emoji: `○` waiting, `⠋` running, and `●` finished. Pending, manual, skipped,
 and canceled jobs have distinct status labels; dependency conditions other than
-success are annotated on the graph.
+`success` and `success++_++or++_++skipped` are annotated on the graph.
 
 GitLab runs group jobs vertically by their declared stages, using the exact
 stage names and stage order from the CI YAML (or GitLab's default stages when
@@ -172,7 +172,8 @@ groups warnings by job and diagnostic code, showing counts and a hint to use
 `--warnings=all` for details. `--warnings=all` shows every warning without
 enabling live job output; `--verbose` also shows all warnings where supported.
 An explicit `--warnings` value takes precedence over `--verbose`.
-Blocked-job reasons remain in the job summary, and errors are always shown.
+Blocked-job and skipped-job reasons remain in the job summary, and errors are
+always shown.
 JSON/JSON Lines output retains all diagnostics.
 Retries retain their own output. Interleaved partial lines are separated and
 relabeled so concurrent jobs remain identifiable. Default tails indicate
@@ -257,7 +258,8 @@ variables. `--protected-ref` explicitly enables protected entries.
 `--publish`::
 Start a private loopback emulation of the GitLab release and generic
 packages API for local shell jobs. It supplies `CI_API_V4_URL`,
-`CI_PROJECT_ID`, and a per-run `CI_JOB_TOKEN`. A `release:` job needs
+`CI_PROJECT_ID`, and a per-run `CI_JOB_TOKEN`. Without this option, a
+`release:` job is blocked. A `release:` job needs
 `curl`, and a release description loaded from a file also needs `realpath`.
 Use `nod publish serve` to read the same workspace's retained data.
 
@@ -434,7 +436,8 @@ The source may have succeeded. Its entire original selection is re-planned and
 authenticated against the current workflow, workspace contents, environment,
 runner configuration, grants, and other execution settings. Selecting a subset
 does not bypass these checks. Every retained job in the current plan
-must have succeeded; failed dependencies must be explicitly rerun. Missing
+must have succeeded or been skipped; failed dependencies must be explicitly
+rerun, and skipped jobs are evaluated again. Missing
 artifacts fail restoration rather than silently running a different producer.
 Cannot combine with `--retry` or `--retry-from`.
 
@@ -459,7 +462,9 @@ Set the time allowed for a job to stop after cancellation, for example `2s`.
 
 `--isolation` _MODE_::
 Select job workspace handling: `isolated` gives each attempt a private copy;
-`shared` uses the workspace directly.
+`shared` uses the workspace directly. Runs with isolated workspaces also clean up
+workspaces and container resources left by interrupted runs. A warning refers to
+xref:nodra-workspace.1.adoc[`nod workspace prune`] if any remain.
 
 `--workspace-seed` _MODE_::
 Choose the contents of isolated workspaces: `copy`, `git` (tracked and unignored

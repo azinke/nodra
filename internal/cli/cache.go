@@ -11,6 +11,7 @@ import (
 	"github.com/azinke/nodra/pkg/cache"
 	"github.com/azinke/nodra/pkg/storage"
 	storelocal "github.com/azinke/nodra/pkg/storage/local"
+	"github.com/azinke/nodra/pkg/transfer"
 	"github.com/azinke/nodra/pkg/workflow"
 	"github.com/spf13/cobra"
 )
@@ -48,7 +49,7 @@ func (app *application) cacheCommand() *cobra.Command {
 				return app.failure(err, false)
 			}
 			content, extractErr := func() (ui.CacheExtraction, error) {
-				caches, err := storage.NewCache(store)
+				caches, err := storage.NewCacheWithLimit(store, effective.Settings.CacheMaxSize)
 				if err != nil {
 					return ui.CacheExtraction{}, err
 				}
@@ -68,7 +69,7 @@ func (app *application) cacheCommand() *cobra.Command {
 					err = fmt.Errorf("cache %q: %w", key, err)
 				}
 				if err != nil {
-					return ui.CacheExtraction{}, err
+					return ui.CacheExtraction{}, fmt.Errorf("%w%s", err, transfer.CacheLimitHint(err, caches.MaxBytes()))
 				}
 				return ui.CacheExtraction{Key: key, Output: destination, Files: files}, nil
 			}()

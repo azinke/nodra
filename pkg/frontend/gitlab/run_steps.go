@@ -419,7 +419,7 @@ func expandRunStepInput(value any, env map[string]string, depth int) (any, error
 	}
 	switch current := value.(type) {
 	case string:
-		return expandStringBounded(current, env)
+		return expandRuntimeString(current, env)
 	case []any:
 		result := make([]any, len(current))
 		for index, item := range current {
@@ -463,7 +463,7 @@ func runStepEnvironment(parent map[string]string, raw any, present bool) (map[st
 		if !ok || !variableNamePattern.MatchString(key) {
 			return nil, errors.New("run:env requires valid environment names and string values")
 		}
-		expanded, err := expandStringBounded(text, parent)
+		expanded, err := expandRuntimeString(text, parent)
 		if err != nil {
 			return nil, err
 		}

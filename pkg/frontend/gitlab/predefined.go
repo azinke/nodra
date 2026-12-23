@@ -55,21 +55,29 @@ func pipelineDefaults(supplied, predefined map[string]string) map[string]string 
 	if _, exists := defaults["CI_PAGES_HOSTNAME"]; !exists {
 		defaults["CI_PAGES_HOSTNAME"] = "localhost"
 	}
-	// Derive the slug only from a known ref; otherwise it remains undefined.
-	ref, exists := supplied["CI_COMMIT_REF_NAME"]
-	if !exists {
-		ref, exists = predefined["CI_COMMIT_REF_NAME"]
-	}
-	if exists {
-		defaults["CI_COMMIT_REF_SLUG"] = slugify(ref)
-	}
-	for _, name := range []string{"CI_PROJECT_PATH", "CI_PROJECT_NAMESPACE"} {
+	known := func(name string) (string, bool) {
 		value, exists := supplied[name]
 		if !exists {
 			value, exists = predefined[name]
 		}
-		if exists {
+		return value, exists
+	}
+	// Derive the slug only from a known ref; otherwise it remains undefined.
+	if ref, exists := known("CI_COMMIT_REF_NAME"); exists {
+		defaults["CI_COMMIT_REF_SLUG"] = slugify(ref)
+	}
+	for _, name := range []string{"CI_PROJECT_PATH", "CI_PROJECT_NAMESPACE"} {
+		if value, exists := known(name); exists {
 			defaults[name+"_SLUG"] = slugify(value)
+		}
+	}
+	if server, _ := known("CI_SERVER_URL"); server != "" {
+		if _, exists := defaults["CI_API_V4_URL"]; !exists {
+			defaults["CI_API_V4_URL"] = server + "/api/v4"
+		}
+		project, _ := known("CI_PROJECT_PATH")
+		if _, exists := defaults["CI_PROJECT_URL"]; !exists && project != "" {
+			defaults["CI_PROJECT_URL"] = server + "/" + project
 		}
 	}
 	return defaults

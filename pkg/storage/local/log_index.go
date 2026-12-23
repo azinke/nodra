@@ -12,6 +12,7 @@ import (
 	"github.com/azinke/nodra/internal/privatefs"
 	"github.com/azinke/nodra/pkg/storage"
 	bolt "go.etcd.io/bbolt"
+	bolterrors "go.etcd.io/bbolt/errors"
 )
 
 // The log index is a derived, versioned cache of log record IDs that lets
@@ -38,8 +39,8 @@ var (
 )
 
 func corruptLogIndex(err error) bool {
-	return errors.Is(err, bolt.ErrInvalid) || errors.Is(err, bolt.ErrChecksum) ||
-		errors.Is(err, bolt.ErrVersionMismatch) || errors.Is(err, errLogIndexIncomplete)
+	return errors.Is(err, bolterrors.ErrInvalid) || errors.Is(err, bolterrors.ErrChecksum) ||
+		errors.Is(err, bolterrors.ErrVersionMismatch) || errors.Is(err, errLogIndexIncomplete)
 }
 
 // Index handles exist only under the store lock, never for the lifetime of a
@@ -165,7 +166,7 @@ func (store *Store) stampLogIndexLocked(db *bolt.DB) error {
 }
 
 func replaceLogIndex(tx *bolt.Tx, ids [][]byte) error {
-	if err := tx.DeleteBucket(logIndexBucket); err != nil && !errors.Is(err, bolt.ErrBucketNotFound) {
+	if err := tx.DeleteBucket(logIndexBucket); err != nil && !errors.Is(err, bolterrors.ErrBucketNotFound) {
 		return err
 	}
 	bucket, err := tx.CreateBucket(logIndexBucket)

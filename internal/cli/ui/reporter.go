@@ -441,7 +441,8 @@ func (reporter *Reporter) showDiagnostic(diagnostic workflow.Diagnostic) bool {
 		return true
 	}
 	switch diagnostic.Code {
-	case "gitlab.artifacts.ignored", "gitlab.keyword.unavailable", "gitlab.pages.ignored", "gitlab.retry.ignored":
+	case "gitlab.artifacts.ignored", "gitlab.environment.ignored", "gitlab.image.ignored", "gitlab.keyword.unavailable",
+		"gitlab.pages.ignored", "gitlab.retry.ignored", "gitlab.services.ignored":
 		return false
 	default:
 		return true
@@ -647,7 +648,7 @@ func (reporter *Reporter) startShellFor(parent context.Context, identity engine.
 	go func() {
 		// Wait for the initiating poll to release the lock before the callback.
 		reporter.mu.Lock()
-		reporter.mu.Unlock()
+		reporter.mu.Unlock() //lint:ignore SA2001 only the wait matters
 		err := ctx.Err()
 		if err == nil {
 			err = handler(ctx, identity)
@@ -1493,17 +1494,6 @@ func (writer *streamWriter) writeSanitized(data []byte, retainTail bool) error {
 		}
 	}
 	return flush()
-}
-
-func (writer *streamWriter) consume(value byte) {
-	safe, ok := writer.sanitize(value)
-	if !ok {
-		return
-	}
-	if safe == '\r' {
-		safe = '\n'
-	}
-	writer.consumeSafe(safe)
 }
 
 func (writer *streamWriter) consumeSafe(safe byte) {

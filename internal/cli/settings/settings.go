@@ -19,6 +19,7 @@ import (
 	"github.com/azinke/nodra/pkg/artifact"
 	gitlabfrontend "github.com/azinke/nodra/pkg/frontend/gitlab"
 	"github.com/azinke/nodra/pkg/pages"
+	"github.com/azinke/nodra/pkg/storage"
 )
 
 // ValidFormat reports whether the CLI supports the requested output format.
@@ -69,6 +70,7 @@ type Settings struct {
 	ArtifactTokenRef string            `json:"artifact_token_ref,omitempty"`
 	ArtifactHosts    []string          `json:"artifact_hosts,omitempty"`
 	PagesMaxSiteSize int64             `json:"pages_max_site_size"`
+	CacheMaxSize     int64             `json:"cache_max_size"`
 	GracePeriod      time.Duration     `json:"grace_period"`
 	Environment      map[string]string `json:"environment"`
 	EnvironmentMerge bool              `json:"environment_merge,omitempty"`
@@ -218,6 +220,8 @@ func (e Effective) UserSettingResult(key string) (bool, any, bool) {
 		value = s.Credentials
 	case "pages_max_site_size":
 		value = s.PagesMaxSiteSize
+	case "cache_max_size":
+		value = s.CacheMaxSize
 	case "grace_period":
 		value = s.GracePeriod.String()
 	case "secret_provider":
@@ -298,6 +302,7 @@ var fields = []struct{ key, env string }{
 	{"artifact_hosts", "NOD_ARTIFACT_HOSTS"},
 	{"credentials", "NOD_CREDENTIALS"},
 	{"pages_max_site_size", "NOD_PAGES_MAX_SITE_SIZE"},
+	{"cache_max_size", "NOD_CACHE_MAX_SIZE"},
 	{"grace_period", "NOD_GRACE_PERIOD"},
 	{"secret_provider", "NOD_SECRET_PROVIDER"},
 }
@@ -479,7 +484,7 @@ func load(opts Options, candidate *candidateUserConfig) (Effective, error) {
 	if lookup == nil {
 		lookup = os.LookupEnv
 	}
-	storage, err := defaultStorage(lookup)
+	storageRoot, err := defaultStorage(lookup)
 	if err != nil {
 		return Effective{}, err
 	}
@@ -488,11 +493,11 @@ func load(opts Options, candidate *candidateUserConfig) (Effective, error) {
 		Settings: Settings{
 			Version: 1, Workspace: dir, Frontend: "json",
 			File: filepath.Join(dir, "nod.workflow.json"), Backend: "local",
-			Format: "text", StorageRoot: storage, GracePeriod: 2 * time.Second,
+			Format: "text", StorageRoot: storageRoot, GracePeriod: 2 * time.Second,
 			Isolation: "isolated", WorkspaceSeed: "copy",
 			ArtifactMaxFiles: limits.Files, ArtifactMaxFileSize: limits.FileBytes, ArtifactMaxTotalSize: limits.TotalBytes,
 			GitLabMaxInputs: 512, GitLabMaxExtendsDepth: gitlabfrontend.DefaultMaxExtendsDepth, GitLabMaxSourceFiles: gitlabfrontend.DefaultMaxSourceFiles,
-			PagesMaxSiteSize: pages.MaxSiteBytes, GitLabURL: "https://gitlab.com",
+			PagesMaxSiteSize: pages.MaxSiteBytes, CacheMaxSize: storage.MaxCacheBytes, GitLabURL: "https://gitlab.com",
 			Environment: make(map[string]string), SecretProvider: "keyring",
 			SecretEnv: make(map[string]string), SecretGrants: make(map[string]string),
 		},
@@ -981,6 +986,12 @@ func assign(s *Settings, key, value, dir string) error {
 			return invalidf("%s must be a positive size of at most %s, in bytes or with a KiB, MiB or GiB suffix", key, formatByteSize(pages.MaxSiteBytesCeiling))
 		}
 		s.PagesMaxSiteSize = size
+	case "cache_max_size":
+		size, err := parseByteSize(value)
+		if err != nil || size > storage.MaxCacheBytesCeiling {
+			return invalidf("%s must be a positive size of at most %s, in bytes or with a KiB, MiB or GiB suffix", key, formatByteSize(storage.MaxCacheBytesCeiling))
+		}
+		s.CacheMaxSize = size
 	case "grace_period":
 		duration, err := time.ParseDuration(value)
 		if err != nil || duration <= 0 {

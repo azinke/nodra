@@ -25,9 +25,9 @@ The CLI supports provider-neutral JSON workflows and an intentionally
 bounded GitLab CI frontend. GitLab syntax is lowered to the shared workflow
 model; the automatic backend uses Podman or Docker for GitLab image jobs and
 local processes otherwise. Explicit runner profiles can select shell or OCI
-execution for either frontend. This is not GitLab Runner parity: unavailable
-execution capabilities fail closed. Harmless omissions are reported as warnings
-rather than being silently ignored.
+execution for either frontend. This is not GitLab Runner parity: a job that
+needs an unavailable execution capability is blocked. Harmless omissions are
+reported as warnings rather than being silently ignored.
 
 The reference pages cover commands, subcommands, and aliases. Version and help
 are documented here. Invoke `nod help COMMAND...`

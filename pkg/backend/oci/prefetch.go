@@ -35,10 +35,10 @@ func (backend *Backend) Prefetch(ctx context.Context, job workflow.Job, seen map
 		if !backend.isolatesJobEnvironment() {
 			variables := cloneEnvironment(backend.environment)
 			for key, value := range job.Action.Env {
-				setEnvironment(variables, key, strings.ReplaceAll(value, workflow.WorkspacePlaceholder, containerWorkspace))
+				setEnvironment(variables, key, workflow.BindWorkspaceValue(value, containerWorkspace))
 			}
 			for key, value := range command.Env {
-				setEnvironment(variables, key, strings.ReplaceAll(value, workflow.WorkspacePlaceholder, containerWorkspace))
+				setEnvironment(variables, key, workflow.BindWorkspaceValue(value, containerWorkspace))
 			}
 			environment = environmentList(backend.jobClientEnvironment(variables))
 		}

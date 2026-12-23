@@ -25,7 +25,11 @@ func (app *application) pullImages(ctx context.Context, plan *engine.Plan, backe
 	var pull func(*engine.Plan) error
 	pull = func(plan *engine.Plan) error {
 		for _, planned := range plan.Jobs() {
-			job := planned.Job()
+			if planned.BlockedReason() != "" {
+				continue
+			}
+			// Images are pulled outside any attempt.
+			job := workflow.BindAttempt(planned.Job(), "", "")
 			if job.Trigger != nil {
 				if planned.Child() != nil {
 					if err := pull(planned.Child()); err != nil {
@@ -37,9 +41,6 @@ func (app *application) pullImages(ctx context.Context, plan *engine.Plan, backe
 						Message: "child workflow is resolved at run time; its images could not be prefetched",
 					})
 				}
-				continue
-			}
-			if planned.BlockedReason() != "" {
 				continue
 			}
 			names := []string{planned.Backend()}

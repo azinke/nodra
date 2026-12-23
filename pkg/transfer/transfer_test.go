@@ -15,6 +15,7 @@ import (
 
 	"github.com/azinke/nodra/pkg/artifact"
 	"github.com/azinke/nodra/pkg/engine"
+	"github.com/azinke/nodra/pkg/storage"
 	storagelocal "github.com/azinke/nodra/pkg/storage/local"
 	"github.com/azinke/nodra/pkg/workflow"
 )
@@ -237,6 +238,124 @@ func TestPublishArtifactsEnforcesConfiguredLimits(t *testing.T) {
 	}
 	if _, err := New(store, "scope", artifact.Limits{Files: artifact.MaxFiles + 1, FileBytes: 1, TotalBytes: 1}); err == nil {
 		t.Error("accepted limits above the ceiling")
+	}
+}
+
+// writeLinks creates one link that can be stored and two that cannot.
+func writeLinks(t *testing.T, root string) {
+	t.Helper()
+	write(t, root, "out/app", "binary", 0o755)
+	for name, target := range map[string]string{
+		"out/current": "app", "out/escape": "../../x", "out/root": filepath.Join(root, "out", "app"),
+	} {
+		if err := os.Symlink(filepath.FromSlash(target), filepath.Join(root, filepath.FromSlash(name))); err != nil {
+			t.Skipf("symbolic links unavailable: %v", err)
+		}
+	}
+}
+
+// checkLinks verifies the restored links and the warning of writeLinks.
+func checkLinks(t *testing.T, root string, warning error) {
+	t.Helper()
+	const want = `some entries were skipped: "out/escape" is a symbolic link that is absolute or may leave the workspace (links skipped: 2)`
+	if !errors.Is(warning, engine.ErrEntriesSkipped) || warning.Error() != want {
+		t.Errorf("warning = %v, want %s", warning, want)
+	}
+	if target, err := os.Readlink(filepath.Join(root, "out", "current")); err != nil || target != "app" {
+		t.Errorf("restored link -> %q, %v", target, err)
+	}
+	for _, name := range []string{"escape", "root"} {
+		if _, err := os.Lstat(filepath.Join(root, "out", name)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("restored %s: %v", name, err)
+		}
+	}
+}
+
+func TestArtifactsKeepLinksAndReportSkippedOnes(t *testing.T) {
+	requireArtifactWorkspaceCapture(t)
+	ctx := context.Background()
+	files := newFiles(t, "scope")
+	producer := t.TempDir()
+	writeLinks(t, producer)
+	for name, spec := range map[string]workflow.ArtifactSpec{
+		"paths":     {Paths: []string{"out/"}},
+		"untracked": {Untracked: true},
+	} {
+		job := engine.JobIdentity{RunID: "run", JobID: name, Attempt: 1}
+		published, warning := files.PublishArtifacts(ctx, job, spec, producer)
+		if !published {
+			t.Fatalf("%s: publish = %v", name, warning)
+		}
+		consumer := t.TempDir()
+		if err := files.RestoreArtifacts(ctx, job, consumer); err != nil {
+			t.Fatal(err)
+		}
+		checkLinks(t, consumer, warning)
+		if _, err := files.ReadArtifact(ctx, job, "out/current", 1<<10); err == nil || !strings.Contains(err.Error(), "symbolic link") {
+			t.Errorf("%s: read link as a child source = %v", name, err)
+		}
+	}
+	// Reports contain regular files only.
+	job := engine.JobIdentity{RunID: "run", JobID: "report", Attempt: 1}
+	if published, err := files.PublishArtifacts(ctx, job, workflow.ArtifactSpec{DotenvReports: []string{"out/current"}}, producer); published || err != nil {
+		t.Errorf("publish link as a report = %v, %v", published, err)
+	}
+	job.JobID = "unsafe"
+	if published, err := files.PublishArtifacts(ctx, job, workflow.ArtifactSpec{Paths: []string{"out/root"}}, producer); published || !errors.Is(err, engine.ErrEntriesSkipped) {
+		t.Errorf("publish only a skipped link = %v, %v", published, err)
+	}
+}
+
+func TestCachesKeepLinksAndReportSkippedOnes(t *testing.T) {
+	ctx := context.Background()
+	files := newFiles(t, "scope")
+	source, target := t.TempDir(), t.TempDir()
+	writeLinks(t, source)
+	warning := files.SaveCache(ctx, workflow.CacheSpec{Key: "deps", Paths: []string{"out/"}}, source)
+	if found, err := files.RestoreCache(ctx, "deps", target); err != nil || !found {
+		t.Fatalf("restore = %v, %v", found, err)
+	}
+	checkLinks(t, target, warning)
+}
+
+func TestCacheLimitNamesSetting(t *testing.T) {
+	ctx := context.Background()
+	store, err := storagelocal.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	open := func(limit int64) *Files {
+		t.Helper()
+		files, err := NewWithLimits(store, "scope", artifact.DefaultLimits(), 1<<20, limit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return files
+	}
+	source, target := t.TempDir(), t.TempDir()
+	write(t, source, "deps/lib", strings.Repeat("x", 8<<10), 0o644)
+	spec := workflow.CacheSpec{Key: "deps", Paths: []string{"deps/"}}
+	check := func(operation string, err error) {
+		t.Helper()
+		if !errors.Is(err, storage.ErrCacheTooLarge) || !strings.Contains(err.Error(), "raise cache_max_size") {
+			t.Errorf("%s = %v", operation, err)
+		}
+	}
+	check("save", open(4<<10).SaveCache(ctx, spec, source))
+	if err := open(64<<10).SaveCache(ctx, spec, source); err != nil {
+		t.Fatal(err)
+	}
+	_, err = open(4<<10).RestoreCache(ctx, "deps", target)
+	check("restore", err)
+	if entries, err := os.ReadDir(target); err != nil || len(entries) != 0 {
+		t.Errorf("rejected cache wrote %v, %v", entries, err)
+	}
+	if hint := CacheLimitHint(storage.ErrCacheTooLarge, storage.MaxCacheBytesCeiling); !strings.Contains(hint, "hard ceiling") {
+		t.Errorf("hint at the ceiling = %q", hint)
+	}
+	if _, err := NewWithLimits(store, "scope", artifact.DefaultLimits(), 1<<20, storage.MaxCacheBytesCeiling+1); err == nil {
+		t.Error("accepted a cache limit above the ceiling")
 	}
 }
 

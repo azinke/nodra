@@ -6,6 +6,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/azinke/nodra/pkg/workflow"
 )
 
 type variable struct {
@@ -249,7 +251,29 @@ func resolveVariables(environment map[string]variable, keepUnknown bool) (map[st
 	return expanded, nil
 }
 
+// Placeholders for values that are unknown when a field is fixed expand to
+// nothing, like undefined variables.
+var (
+	unknownAtPlanning = strings.NewReplacer(
+		workflow.AttemptIDPlaceholder, "", workflow.AttemptStartPlaceholder, "", workflow.WorkspaceParentPlaceholder, "")
+	unknownAtTransfer = strings.NewReplacer(workflow.WorkspaceParentPlaceholder, "")
+)
+
+// expandStringBounded expands a field that is fixed at planning.
 func expandStringBounded(value string, environment map[string]string) (string, error) {
+	expanded, err := expandRuntimeString(value, environment)
+	return unknownAtPlanning.Replace(expanded), err
+}
+
+// expandTransferString expands an artifact or cache field, which the engine
+// binds to each attempt.
+func expandTransferString(value string, environment map[string]string) (string, error) {
+	expanded, err := expandRuntimeString(value, environment)
+	return unknownAtTransfer.Replace(expanded), err
+}
+
+// expandRuntimeString expands text that a job command uses at run time.
+func expandRuntimeString(value string, environment map[string]string) (string, error) {
 	return substituteVariables(value, func(name string) (string, bool, error) {
 		return environment[name], true, nil
 	}, false, true)

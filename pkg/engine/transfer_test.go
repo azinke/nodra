@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -609,6 +610,54 @@ func TestRunReportsKeptFailedWorkspaceAsWarning(t *testing.T) {
 	t.Fatalf("no kept-workspace warning in %#v", sink.events)
 }
 
+// partialFiles stores everything but reports skipped entries.
+type partialFiles struct{ *memoryFiles }
+
+func (files partialFiles) PublishArtifacts(ctx context.Context, identity JobIdentity, spec workflow.ArtifactSpec, root string) (bool, error) {
+	published, err := files.memoryFiles.PublishArtifacts(ctx, identity, spec, root)
+	return published, errors.Join(err, fmt.Errorf("%w: artifact link", ErrEntriesSkipped))
+}
+
+func (files partialFiles) SaveCache(ctx context.Context, spec workflow.CacheSpec, root string) error {
+	return errors.Join(files.memoryFiles.SaveCache(ctx, spec, root), fmt.Errorf("%w: cache link", ErrEntriesSkipped))
+}
+
+func TestSkippedEntriesAreWarnings(t *testing.T) {
+	var consumed string
+	backend := scriptBackend{scripts: map[string]func(string, int) (int, error){
+		"build": func(root string, _ int) (int, error) {
+			writeFile(t, root, "out/app", "built")
+			return 0, nil
+		},
+		"test": func(root string, _ int) (int, error) {
+			data, err := os.ReadFile(filepath.Join(root, "out", "app"))
+			consumed = string(data)
+			return 0, err
+		},
+	}}
+	runner, err := New(Options{Backends: map[string]Backend{"fake": backend}, Workspaces: newFakeWorkspaces(t), Files: partialFiles{newMemoryFiles()}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := runTransfer(t, runner, newWorkflow(t,
+		workflow.Job{ID: "build", Action: workflow.Command{Path: "build"},
+			Artifacts: &workflow.ArtifactSpec{Paths: []string{"out/"}}, Caches: []workflow.CacheSpec{{Key: "deps", Paths: []string{"out/"}}}},
+		workflow.Job{ID: "test", Action: workflow.Command{Path: "test"},
+			Dependencies: []workflow.Dependency{{JobID: "build", Condition: workflow.OnSuccess}},
+			Artifacts:    &workflow.ArtifactSpec{Producers: []string{"build"}}},
+	))
+	if result.Outcome != OutcomeSuccess || consumed != "built" {
+		t.Fatalf("outcome = %s, consumed = %q", result.Outcome, consumed)
+	}
+	for _, want := range []string{"artifact link", "cache link"} {
+		if !slices.ContainsFunc(result.Diagnostics, func(item workflow.Diagnostic) bool {
+			return item.Code == "run.warning" && item.JobID == "build" && strings.Contains(item.Message, want)
+		}) {
+			t.Errorf("no %q warning in %#v", want, result.Diagnostics)
+		}
+	}
+}
+
 func TestRunWithoutStoreRejectsFileTransfers(t *testing.T) {
 	backend := scriptBackend{}
 	runner, err := New(Options{Backends: map[string]Backend{"fake": backend}, Workspaces: newFakeWorkspaces(t)})
@@ -871,5 +920,72 @@ func TestRunRejectsUpstreamProducersInSharedWorkspace(t *testing.T) {
 	if err != nil || executed || result.Outcome != OutcomeFailed || len(result.Diagnostics) == 0 ||
 		result.Diagnostics[0].Code != "run.artifacts.upstream" || result.Diagnostics[0].JobID != "use" {
 		t.Fatalf("run = %#v, executed = %v, %v", result, executed, err)
+	}
+}
+
+func TestAttemptValuesAreBoundPerAttempt(t *testing.T) {
+	id, started := workflow.AttemptIDPlaceholder, workflow.AttemptStartPlaceholder
+	var mu sync.Mutex
+	seen := make(map[string]string)
+	attempts := make(map[string]int)
+	backend := extensionBackend{execute: func(_ context.Context, invocation JobInvocation, _ JobOutput) (JobResult, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		job := invocation.Job
+		key := fmt.Sprintf("%s-a%d", job.ID, invocation.Attempt)
+		attempts[key]++
+		value := job.Action.Env["ID"]
+		if number, err := strconv.ParseUint(value, 10, 53); err != nil || number == 0 || value != invocation.Identity.NumericID() {
+			return JobResult{}, fmt.Errorf("attempt ID = %q, %v", value, err)
+		}
+		if previous, exists := seen[key]; exists && previous != value {
+			return JobResult{}, fmt.Errorf("attempt %s changed its ID from %s to %s", key, previous, value)
+		}
+		seen[key] = value
+		if job.Action.Env["STARTED"] != "1970-01-01T00:01:40Z" || !slices.Equal(job.Action.Args, []string{"-c", "echo " + value}) {
+			return JobResult{}, fmt.Errorf("unbound command %#v", job.Action)
+		}
+		if job.ID == "deploy" {
+			if job.Action.Env["FROM"] != seen["build-a2"] {
+				return JobResult{}, fmt.Errorf("dotenv value = %q, want producer attempt %q", job.Action.Env["FROM"], seen["build-a2"])
+			}
+			return JobResult{}, nil
+		}
+		if job.Services[0].Variables["ID"] != value {
+			return JobResult{}, fmt.Errorf("service variables = %v", job.Services[0].Variables)
+		}
+		writeFile(t, invocation.Workspace, "out-"+value+"/file", value)
+		writeFile(t, invocation.Workspace, value+".env", "FROM="+value+"\n")
+		return JobResult{ExitCode: 2 - invocation.Attempt}, nil
+	}}
+	files := newMemoryFiles()
+	runner := extensionEngine(t, backend, Options{Workspaces: newFakeWorkspaces(t), Files: files})
+	command := workflow.Command{Path: "sh", Args: []string{"-c", "echo " + id}, Env: map[string]string{"ID": id, "STARTED": started}, Image: "image"}
+	graph := newWorkflow(t,
+		workflow.Job{ID: "build", Action: command, Retries: 1,
+			Hooks:    &workflow.Hooks{PreBuild: []workflow.Command{command}},
+			Services: []workflow.Service{{Image: "redis", Aliases: []string{"redis"}, Variables: map[string]string{"ID": id}}},
+			Artifacts: &workflow.ArtifactSpec{
+				Name: "build-" + id, Paths: []string{"out-" + id}, DotenvReports: []string{id + ".env"},
+			},
+			Caches: []workflow.CacheSpec{{Key: "key-" + id, Paths: []string{"out-" + id}}},
+		},
+		workflow.Job{ID: "deploy", Action: command,
+			Dependencies: []workflow.Dependency{{JobID: "build", Condition: workflow.OnSuccess}},
+			Artifacts:    &workflow.ArtifactSpec{Producers: []string{"build"}, DotenvInputs: []string{id + ".env"}}},
+	)
+	planned := plan(t, runner, graph)
+	result, err := runner.Run(context.Background(), planned, RunOptions{Clock: newManualClock()})
+	if err != nil || result.Outcome != OutcomeSuccess {
+		t.Fatalf("run = %#v, %v", result, err)
+	}
+	if attempts["build-a1"] != 1 || attempts["build-a2"] != 2 || seen["build-a1"] == seen["build-a2"] || seen["build-a2"] == seen["deploy-a1"] {
+		t.Fatalf("attempts = %v, IDs = %v", attempts, seen)
+	}
+	if files.caches["key-"+seen["build-a2"]]["out-"+seen["build-a2"]+"/file"] == nil || len(files.artifacts[JobIdentity{RunID: result.ID, JobID: "build", Attempt: 2}]) != 2 {
+		t.Fatalf("caches = %v, artifacts = %v", files.caches, files.artifacts)
+	}
+	if env := planned.Jobs()[0].Job().Action.Env; env["ID"] != id || env["STARTED"] != started {
+		t.Fatalf("run changed the plan: %v", env)
 	}
 }

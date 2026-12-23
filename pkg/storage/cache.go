@@ -6,17 +6,21 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"time"
 )
 
 const (
-	// MaxCacheBytes limits each cache blob both on publication and replay.
-	MaxCacheBytes = 64 << 20
-	cacheKind     = "cache"
-	maxCacheScope = 4096
-	maxCacheKey   = 4096
-	cacheDomain   = "nodra-cache-v1\x00"
+	// MaxCacheBytes limits each cache blob both on publication and replay,
+	// unless the cache has its own limit; see NewCacheWithLimit.
+	MaxCacheBytes = 1 << 30
+	// MaxCacheBytesCeiling is the largest supported cache blob limit.
+	MaxCacheBytesCeiling = 4 << 30
+	cacheKind            = "cache"
+	maxCacheScope        = 4096
+	maxCacheKey          = 4096
+	cacheDomain          = "nodra-cache-v1\x00"
 )
 
 var (
@@ -29,14 +33,30 @@ var (
 // project scope is required on every operation; scope is not authorization.
 // The store must satisfy Store's atomic publication and update contracts. Each
 // publication stores the original payload bytes, shared with every other kind.
-type Cache struct{ store ExpiringStore }
+type Cache struct {
+	store    ExpiringStore
+	maxBytes int64
+}
 
+// NewCache returns a cache limited to MaxCacheBytes per blob.
 func NewCache(store ExpiringStore) (*Cache, error) {
+	return NewCacheWithLimit(store, MaxCacheBytes)
+}
+
+// NewCacheWithLimit returns a cache using maxBytes as its blob size limit. A
+// larger blob saved under another limit cannot be restored.
+func NewCacheWithLimit(store ExpiringStore, maxBytes int64) (*Cache, error) {
 	if store == nil {
 		return nil, errors.New("cache requires a store")
 	}
-	return &Cache{store: store}, nil
+	if maxBytes < 1 || maxBytes > MaxCacheBytesCeiling {
+		return nil, fmt.Errorf("cache size limit must be between 1 and %d bytes", int64(MaxCacheBytesCeiling))
+	}
+	return &Cache{store: store, maxBytes: maxBytes}, nil
 }
+
+// MaxBytes returns the blob size limit.
+func (c *Cache) MaxBytes() int64 { return c.maxBytes }
 
 func cacheID(scope, key string) (string, error) {
 	if len(scope) == 0 || len(scope) > maxCacheScope || len(key) == 0 || len(key) > maxCacheKey {
@@ -101,7 +121,7 @@ func (c *Cache) Publish(ctx context.Context, scope, key string, expires time.Tim
 			return ErrCacheExpiryMismatch
 		}
 	}
-	reader := &cacheReader{ctx: ctx, source: source, remaining: MaxCacheBytes}
+	reader := &cacheReader{ctx: ctx, source: source, remaining: c.maxBytes}
 	switch {
 	case errors.Is(err, ErrNotFound):
 		_, err = Publish(c.store, Record{Version: 1, Kind: cacheKind, ID: id, Created: now, Expires: expires}, reader)
@@ -179,7 +199,7 @@ func (c *Cache) Restore(ctx context.Context, scope, key string, destination io.W
 	if !validCacheRecord(record, id) {
 		return errors.New("invalid cache record")
 	}
-	writer := &cacheWriter{ctx: ctx, destination: destination, remaining: MaxCacheBytes}
+	writer := &cacheWriter{ctx: ctx, destination: destination, remaining: c.maxBytes}
 	err = c.store.Read(record, writer)
 	if errors.Is(err, ErrNotFound) {
 		// Read can race an atomic replacement after Lookup. That is not a miss.

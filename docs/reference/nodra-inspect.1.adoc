@@ -24,7 +24,8 @@ references were retained do not have this field.
 
 Lists the original workspace-relative paths and sizes recorded for that exact
 attempt when its artifact manifest is retained; artifact files are stored in
-the private content store, not at those paths on disk. Missing or expired
+the private content store, not at those paths on disk. Symbolic links are marked,
+with `symlink` in JSON, where their size is that of the target text. Missing or expired
 artifacts are reported as unavailable.
 
 Accepts the same attempt ID or unambiguous hexadecimal prefix as `log show`.

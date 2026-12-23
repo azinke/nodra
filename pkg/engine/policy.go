@@ -31,6 +31,8 @@ func DependencySatisfied(condition workflow.Condition, status JobStatus, allowFa
 	case workflow.OnSuccess:
 		return status == StatusSuccess || status == StatusReused || (status == StatusFailed && allowFailure) ||
 			(status == StatusManual && allowFailure)
+	case workflow.OnSuccessOrSkipped:
+		return status == StatusSkipped || DependencySatisfied(workflow.OnSuccess, status, allowFailure)
 	case workflow.OnFailure:
 		return status == StatusFailed && !allowFailure
 	case workflow.Always:

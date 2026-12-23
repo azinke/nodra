@@ -10,10 +10,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path"
 	"strings"
 	"time"
 	"unicode/utf8"
 
+	"github.com/azinke/nodra/pkg/fsroot"
 	"github.com/azinke/nodra/pkg/storage"
 )
 
@@ -34,10 +36,13 @@ type Snapshot interface {
 	Copy(context.Context, string, io.Writer) error
 }
 
+// entry describes one stored file. The content of a symbolic link is its
+// slash-separated target.
 type entry struct {
 	Path       string         `json:"path"`
 	Size       int64          `json:"size"`
 	Executable bool           `json:"executable,omitempty"`
+	Symlink    bool           `json:"symlink,omitempty"`
 	ReportOnly bool           `json:"report_only,omitempty"`
 	Record     storage.Record `json:"record"`
 }
@@ -46,6 +51,20 @@ type entry struct {
 // the executable file mode, such as Stored.
 type executableSnapshot interface {
 	Executable(string) bool
+}
+
+// symlinkSnapshot is optionally implemented by snapshots that preserve
+// symbolic links, such as Stored. The content of a link is its target.
+type symlinkSnapshot interface {
+	Symlink(string) bool
+}
+
+// captured describes the content copied for one entry.
+type captured struct {
+	size       int64
+	digest     [32]byte
+	executable bool
+	symlink    bool
 }
 
 type manifest struct {
@@ -96,6 +115,7 @@ func Publish(ctx context.Context, store storage.Store, scope string, snapshot Sn
 		return Stored{}, errors.New("artifact publication requires context, store and snapshot")
 	}
 	modes, _ := snapshot.(executableSnapshot)
+	links, _ := snapshot.(symlinkSnapshot)
 	metadata := Metadata{}
 	if stored, ok := snapshot.(interface{ Metadata() Metadata }); ok {
 		metadata = stored.Metadata()
@@ -108,24 +128,32 @@ func Publish(ctx context.Context, store storage.Store, scope string, snapshot Sn
 			}
 		}
 	}
-	return publish(ctx, store, scope, snapshot.Identity(), snapshot.Paths(), CeilingLimits(), metadata, nil, reportOnly, func(path string, destination io.Writer, limit int64) (int64, [32]byte, bool, error) {
+	return publish(ctx, store, scope, snapshot.Identity(), snapshot.Paths(), CeilingLimits(), metadata, nil, reportOnly, func(path string, destination io.Writer, limit int64) (captured, error) {
 		size, ok := snapshot.Size(path)
 		digest, hasDigest := snapshot.Digest(path)
 		if !ok || !hasDigest || size < 0 {
-			return 0, [32]byte{}, false, errors.New("invalid artifact size or digest")
+			return captured{}, errors.New("invalid artifact size or digest")
 		}
 		if size > limit {
-			return 0, [32]byte{}, false, fmt.Errorf("%w at %q", ErrLimit, path)
+			return captured{}, fmt.Errorf("%w at %q", ErrLimit, path)
 		}
-		return size, digest, modes != nil && modes.Executable(path), snapshot.Copy(ctx, path, destination)
+		if links != nil && links.Symlink(path) {
+			if _, err := linkTarget(ctx, snapshot, path); err != nil {
+				return captured{}, err
+			}
+			return captured{size: size, digest: digest, symlink: true}, snapshot.Copy(ctx, path, destination)
+		}
+		return captured{size: size, digest: digest, executable: modes != nil && modes.Executable(path)}, snapshot.Copy(ctx, path, destination)
 	})
 }
 
 // PublishWorkspace captures exact files from one pinned workspace directory
 // directly into the shared blob store. The producer must have stopped writing
 // before capture. It does not evaluate the output condition. Execute
-// permission is recorded where the platform has one. Files beyond limits fail
-// with ErrLimit. A close error may accompany a committed result.
+// permission is recorded where the platform has one. Symbolic links are
+// recorded without being followed and must satisfy fsroot.ValidLink. Files
+// beyond limits fail with ErrLimit. A close error may accompany a committed
+// result.
 func PublishWorkspace(ctx context.Context, store storage.Store, scope, workspace string, id Identity, output Output, limits Limits) (result Stored, resultErr error) {
 	if workspace == "" {
 		return Stored{}, errors.New("artifact workspace must not be empty")
@@ -149,12 +177,70 @@ func PublishWorkspace(ctx context.Context, store storage.Store, scope, workspace
 			resultErr = errors.Join(resultErr, err)
 		}
 	}()
-	return publish(ctx, store, scope, id, paths, limits, output.metadata, output.expireIn, output.reportOnly, func(path string, destination io.Writer, limit int64) (int64, [32]byte, bool, error) {
-		return root.capture(ctx, path, destination, limit)
+	return publish(ctx, store, scope, id, paths, limits, output.metadata, output.expireIn, output.reportOnly, func(path string, destination io.Writer, limit int64) (captured, error) {
+		target, link, err := root.readLink(path)
+		if err != nil {
+			return captured{}, err
+		}
+		if link {
+			return captureLink(path, target, destination, limit)
+		}
+		size, digest, executable, err := root.capture(ctx, path, destination, limit)
+		return captured{size: size, digest: digest, executable: executable}, err
 	})
 }
 
-func publish(ctx context.Context, store storage.Store, scope string, id Identity, paths []string, limits Limits, metadata Metadata, expireIn *time.Duration, reportOnly map[string]bool, copyFile func(string, io.Writer, int64) (int64, [32]byte, bool, error)) (Stored, error) {
+// captureLink copies the target of the symbolic link at name as its content.
+func captureLink(name, target string, destination io.Writer, limit int64) (captured, error) {
+	if !fsroot.ValidLink(name, target) {
+		return captured{}, fmt.Errorf("artifact %q is a symbolic link that may leave the workspace", name)
+	}
+	if int64(len(target)) > limit {
+		return captured{}, fmt.Errorf("%w at %q", ErrLimit, name)
+	}
+	_, err := io.WriteString(destination, target)
+	return captured{size: int64(len(target)), digest: sha256.Sum256([]byte(target)), symlink: true}, err
+}
+
+// linkTarget reads and validates the target of the symbolic link at name.
+func linkTarget(ctx context.Context, snapshot Snapshot, name string) (string, error) {
+	size, ok := snapshot.Size(name)
+	if !ok || size > fsroot.MaxLinkBytes {
+		return "", fmt.Errorf("invalid symbolic link artifact %q", name)
+	}
+	var target bytes.Buffer
+	if err := snapshot.Copy(ctx, name, &boundedWriter{ctx: ctx, dst: &target, remaining: size}); err != nil {
+		return "", err
+	}
+	if !fsroot.ValidLink(name, target.String()) {
+		return "", fmt.Errorf("artifact %q is a symbolic link that may leave the workspace", name)
+	}
+	return target.String(), nil
+}
+
+// checkLinks rejects entries beneath a symbolic link, so that no entry is ever
+// written through another one.
+func checkLinks(files []entry) error {
+	links := make(map[string]bool)
+	for _, file := range files {
+		if file.Symlink {
+			links[file.Path] = true
+		}
+	}
+	if len(links) == 0 {
+		return nil
+	}
+	for _, file := range files {
+		for parent := path.Dir(file.Path); parent != "."; parent = path.Dir(parent) {
+			if links[parent] {
+				return fmt.Errorf("artifact path %q conflicts with symbolic link %q", file.Path, parent)
+			}
+		}
+	}
+	return nil
+}
+
+func publish(ctx context.Context, store storage.Store, scope string, id Identity, paths []string, limits Limits, metadata Metadata, expireIn *time.Duration, reportOnly map[string]bool, copyFile func(string, io.Writer, int64) (captured, error)) (Stored, error) {
 	if ctx == nil || store == nil || !validScope(scope) || id.validate() != nil {
 		return Stored{}, errors.New("artifact publication requires a valid scope, identity, context and store")
 	}
@@ -215,7 +301,7 @@ func publish(ctx context.Context, store storage.Store, scope string, id Identity
 		hash := sha256.New()
 		limit := min(limits.FileBytes, limits.TotalBytes-total)
 		limited := &boundedWriter{ctx: ctx, dst: io.MultiWriter(writer, hash), remaining: limit}
-		size, digest, executable, copyErr := copyFile(path, limited, limit)
+		file, copyErr := copyFile(path, limited, limit)
 		if errors.Is(copyErr, ErrLimit) {
 			if limit < limits.FileBytes {
 				copyErr = &LimitError{Kind: LimitTotalBytes, Limit: limits.TotalBytes,
@@ -225,7 +311,7 @@ func publish(ctx context.Context, store storage.Store, scope string, id Identity
 					Detail: fmt.Sprintf("%q exceeds the per-file limit of %d bytes", path, limits.FileBytes)}
 			}
 		}
-		if copyErr == nil && (size < 0 || size != limit-limited.remaining || !bytes.Equal(hash.Sum(nil), digest[:])) {
+		if copyErr == nil && (file.size < 0 || file.size != limit-limited.remaining || !bytes.Equal(hash.Sum(nil), file.digest[:])) {
 			copyErr = errors.New("artifact content does not match snapshot")
 		}
 		if copyErr == nil {
@@ -234,15 +320,18 @@ func publish(ctx context.Context, store storage.Store, scope string, id Identity
 		var record storage.Record
 		if copyErr == nil {
 			record, copyErr = writer.Commit(storage.Record{Version: 1, Kind: fileKind, ID: fileID, Created: now, Expires: expires, Retain: retain})
-			if copyErr == nil && record.Blob != hex.EncodeToString(digest[:]) {
+			if copyErr == nil && record.Blob != hex.EncodeToString(file.digest[:]) {
 				copyErr = errors.New("storage returned an incorrect artifact digest")
 			}
 		}
 		if err := errors.Join(copyErr, writer.Close()); err != nil {
 			return Stored{}, err
 		}
-		total += size
-		m.Files = append(m.Files, entry{Path: path, Size: size, Executable: executable, ReportOnly: reportOnly[path], Record: record})
+		total += file.size
+		m.Files = append(m.Files, entry{Path: path, Size: file.size, Executable: file.executable, Symlink: file.symlink, ReportOnly: reportOnly[path], Record: record})
+	}
+	if err := checkLinks(m.Files); err != nil {
+		return Stored{}, err
 	}
 	data, err := json.Marshal(m)
 	if err != nil || len(data) > maxManifest {
@@ -312,7 +401,7 @@ func Load(ctx context.Context, store storage.Store, scope string, id Identity) (
 	for _, file := range m.Files {
 		paths = append(paths, file.Path)
 		r := file.Record
-		if file.Size < 0 || file.Size > MaxFileBytes || file.Size > MaxTotalBytes-total ||
+		if file.Size < 0 || file.Size > MaxFileBytes || file.Size > MaxTotalBytes-total || file.Symlink && file.Executable ||
 			r.Version != 1 || r.Kind != fileKind || !validDigest(r.ID) || !validDigest(r.Blob) ||
 			ids[r.ID] || !r.Created.Equal(record.Created) || !r.Expires.Equal(record.Expires) {
 			return Stored{}, errors.New("invalid artifact manifest entry")
@@ -321,6 +410,9 @@ func Load(ctx context.Context, store storage.Store, scope string, id Identity) (
 		total += file.Size
 	}
 	if _, err := NewOutput(paths, OnSuccess); err != nil {
+		return Stored{}, err
+	}
+	if err := checkLinks(m.Files); err != nil {
 		return Stored{}, err
 	}
 	selected := make(map[string]bool, len(paths))
@@ -398,6 +490,12 @@ func (s Stored) Digest(name string) ([32]byte, bool) {
 func (s Stored) Executable(name string) bool {
 	index, ok := s.byPath[name]
 	return ok && s.manifest.Files[index].Executable
+}
+
+// Symlink reports whether name is a symbolic link, whose content is its target.
+func (s Stored) Symlink(name string) bool {
+	index, ok := s.byPath[name]
+	return ok && s.manifest.Files[index].Symlink
 }
 
 func (s Stored) Paths() []string {

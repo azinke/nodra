@@ -24,6 +24,16 @@ var ErrTooManyFiles = errors.New("path selection exceeds the file limit")
 // files are never followed or selected; callers must still open selected files
 // without following links because the tree may change after selection.
 func Select(ctx context.Context, root string, include, exclude []string, limit int) ([]string, error) {
+	return selectEntries(ctx, root, include, exclude, limit, false)
+}
+
+// SelectWithLinks is like Select but also selects symbolic links, including
+// links to directories, as entries of their own. Links are never followed.
+func SelectWithLinks(ctx context.Context, root string, include, exclude []string, limit int) ([]string, error) {
+	return selectEntries(ctx, root, include, exclude, limit, true)
+}
+
+func selectEntries(ctx context.Context, root string, include, exclude []string, limit int, links bool) ([]string, error) {
 	includes, err := compileAll(include)
 	if err != nil {
 		return nil, err
@@ -87,7 +97,7 @@ func Select(ctx context.Context, root string, include, exclude []string, limit i
 			}
 			return nil
 		}
-		if !entry.Type().IsRegular() {
+		if !entry.Type().IsRegular() && !(links && entry.Type() == fs.ModeSymlink) {
 			return nil
 		}
 		included := inherited

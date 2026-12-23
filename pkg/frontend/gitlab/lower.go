@@ -641,6 +641,10 @@ func lower(
 			if _, exists := jobDefinitions["CI_PROJECT_DIR"]; !exists || resolvedJob["image"] != nil {
 				jobDefinitions["CI_PROJECT_DIR"] = variable{value: workflow.WorkspacePlaceholder, expand: false}
 			}
+			// These exist only while the job runs, so its rules cannot use them.
+			setDefault("CI_JOB_ID", workflow.AttemptIDPlaceholder)
+			setDefault("CI_JOB_STARTED_AT", workflow.AttemptStartPlaceholder)
+			setDefault("CI_BUILDS_DIR", workflow.WorkspaceParentPlaceholder)
 			// Resolve the environment first so job variables and keywords can
 			// reference CI_ENVIRONMENT_* like predefined variables in GitLab.
 			if raw := resolvedJob["environment"]; raw != nil {
@@ -1007,15 +1011,17 @@ func (l *dependencyLinker) link() []workflow.Diagnostic {
 					}
 				}
 			}
-			if when == "on_failure" && len(job.Dependencies) == 0 {
-				return []workflow.Diagnostic{diagnostic("gitlab.when.dependencies", "when: on_failure requires at least one dependency", job.ID)}
-			}
 		} else {
 			jobStage := "test"
 			if value, ok := raw["stage"].(string); ok {
 				jobStage = value
 			}
 			jobStageIndex := l.stageIndex[jobStage]
+			condition := conditionFor(when)
+			if condition == workflow.OnSuccess {
+				// Unlike needs, stage order lets skipped jobs pass.
+				condition = workflow.OnSuccessOrSkipped
+			}
 			for _, earlier := range l.included {
 				if earlier.ID == job.ID {
 					continue
@@ -1026,13 +1032,13 @@ func (l *dependencyLinker) link() []workflow.Diagnostic {
 				}
 				if l.stageIndex[earlierStage] < jobStageIndex {
 					job.Dependencies = append(job.Dependencies, workflow.Dependency{
-						JobID: earlier.ID, Condition: conditionFor(when), AnyOf: when == "on_failure",
+						JobID: earlier.ID, Condition: condition, AnyOf: when == "on_failure",
 					})
 				}
 			}
-			if when == "on_failure" && len(job.Dependencies) == 0 {
-				return []workflow.Diagnostic{diagnostic("gitlab.when.dependencies", "when: on_failure requires an earlier-stage job", job.ID)}
-			}
+		}
+		if when == "on_failure" && len(job.Dependencies) == 0 {
+			job.SkipReason = "when: on_failure has no earlier job that can fail"
 		}
 		if job.Trigger == nil && job.PipelineStatus == nil {
 			if err := linkArtifacts(job, raw, present, noArtifacts, l.included, l.baseIDs, l.rawJobs); err != nil {

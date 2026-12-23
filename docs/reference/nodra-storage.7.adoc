@@ -20,14 +20,17 @@ whose concurrent `Copy` operations use the store's verified replay and leases. M
 handles need no close; the caller owns the injected store's lifetime.
 
 Linux workspace collection pins one directory and uses `openat2` with
-`RESOLVE++_++BENEATH++|++RESOLVE++_++NO++_++SYMLINKS++|++RESOLVE++_++NO++_++XDEV`, rejecting symlinks, mounts,
-multiply-linked files, and non-regular files. Collection supports Linux and fixed local
+`RESOLVE++_++BENEATH++|++RESOLVE++_++NO++_++SYMLINKS++|++RESOLVE++_++NO++_++XDEV`, rejecting symlinked
+directories, mounts, multiply-linked files, and special files. A selected symbolic link is
+never followed: its target text is stored as the content of a manifest entry marked
+`symlink`, and a target that is absolute or may leave the workspace is rejected. Manifests
+with an entry beneath a link are rejected. Collection supports Linux and fixed local
 Windows NTFS volumes; macOS fails closed. The Windows
 path is covered by platform tests but has not been validated natively in this environment.
 Capture rejects symlinked workspace ancestors; on Windows, writers must also close their
 file handles before capture. Producers must stop writing before collection: observed changes
 are rejected, but this is not a filesystem point-in-time snapshot against malicious same-UID
-writers. File bytes and the owner-executable bit are retained; other modes are not. Collection checks cancellation
+writers. File bytes, the owner-executable bit, and symbolic links are retained; other modes are not. Collection checks cancellation
 between bounded copy operations; a blocked OS filesystem call cannot be interrupted.
 Limits are the `artifact++_++max++_++*` settings (default 10000 files, 1 GiB per file, and 1 GiB
 total; at most 50000 files, 1 GiB per file, and 4 GiB total), not a store-wide disk quota.
@@ -110,7 +113,7 @@ viewer (for the selected job in grouped views) or `nod log show ID`. Redacted di
 plans and run results share the content-addressed store; `nod graph` resolves
 the current plan, and `nod graph RUN-ID` renders a stored execution separately
 from normal run output. Jobs run in isolated attempt workspaces by default, with artifact
-and cache transfer through the same store (`nod workspace prune` removes leftovers).
+and cache transfer through the same store (later runs and `nod workspace prune` remove leftovers).
 See xref:persisted-logs-and-content-storage[Persisted logs and content storage] for
 log replay, retention, and expiration behavior.
 
@@ -150,7 +153,8 @@ a trusted boundary, not a defense against arbitrary same-user modifications.
 Callers supply a nonempty stable project/tenant scope, key, and expiry; only a
 length-encoded hash of scope and key is stored as the record ID. The hash is not an
 authorization mechanism or a way to conceal guessable secrets. Publication and replay
-are limited to 64 MiB per payload. Cache blobs contain exactly the source bytes and
+are limited to 1 GiB per payload by default; `NewCacheWithLimit` sets another limit of at
+most 4 GiB, as `cache++_++max++_++size` does. Cache blobs contain exactly the source bytes and
 deduplicate with logs and artifacts. A generic per-publication record revision, separate
 from the content digest, prevents stale updates/replays after same-content replacement.
 Existing records without revisions remain readable; their next update assigns a revision.
@@ -162,9 +166,10 @@ store provides it without cache-specific methods or policies, and checks expiry 
 record kind immediately before publication.
 Replay returns a miss separately from storage and corruption errors;
 callers must discard partial output on error. Failed publications may leave unreferenced
-blobs until storage pruning. `pkg/cache` layers bounded tar archives of workspace files on
-top of it: restore validates the whole archive before writing through `os.Root`, and save
-retries conflicting concurrent publications.
+blobs until storage pruning. `pkg/cache` layers bounded tar archives of workspace files and
+symbolic links on top of it: restore validates the whole archive before writing through
+`os.Root`, writes links last, and rejects entries beneath a link and link targets that are
+absolute or may leave the workspace. Save retries conflicting concurrent publications.
 
 Create a dedicated managed subdirectory under the configured root with owner-only directory
 and file permissions where supported; validate ownership and reject unsafe existing
@@ -227,7 +232,8 @@ durable generation records whose removal could make an older deployment active
 again.
 
 Local Pages deployments are `pages` records holding a zip archive of the
-published site, scoped by workspace and path prefix. Main deployments do not
+published site, scoped by workspace and path prefix. Symbolic links among the
+artifacts are not published. Main deployments do not
 expire unless `pages:expire++_++in` is set; prefix deployments expire after
 24 hours by default. Only the newest deployment of a workspace and prefix is
 active: publishing a deployment immediately expires the ones it replaces, and
@@ -349,7 +355,8 @@ paths: artifact bytes are stored as content-addressed blobs.
 
 Use `nod artifact extract ATTEMPT-ID --output ./artifacts` to restore files from the
 store into a directory you can browse. Paths beneath that directory match the
-paths listed by `inspect`; executable bits are preserved. No archive is created.
+paths listed by `inspect`; executable bits and symbolic links are preserved. No archive is
+created.
 The output reports the absolute destination path. `--format json` returns
 `data.id`, `data.output`, and `data.files`. The same job-attempt prefixes and
 `--storage-root` selection as `log show` apply. Missing, expired, or corrupt

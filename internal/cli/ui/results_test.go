@@ -197,7 +197,7 @@ func TestPlanTextIncludesNestedSettingsAndPreservesJSON(t *testing.T) {
 	}
 	expand := false
 	job := workflow.Job{
-		ID: "build", Description: "Compile\x1b[31m safely\x1b[0m", Group: &workflow.Group{Name: "stage", Order: 2},
+		ID: "build", Description: "Compile\x1b[31m safely\x1b[0m", SkipReason: "never runs", Group: &workflow.Group{Name: "stage", Order: 2},
 		Tags: []string{"linux"}, Requirements: []string{"network"},
 		Action: workflow.Command{Path: "sh", Args: []string{"-c", "echo hello\nworld", "column\tvalue", "\x1b[31mred"}, Dir: "src",
 			Env: map[string]string{"Z": "last", "A": "first"}, Timeout: time.Minute, Image: "builder", ImageEntrypoint: []string{"sh"}},
@@ -223,7 +223,7 @@ func TestPlanTextIncludesNestedSettingsAndPreservesJSON(t *testing.T) {
 	for _, want := range []string{
 		"Workflow: pipeline", "workflow.json (digest: digest)", "Variable: MODE", "Expand: false", "prod",
 		"Job: build", "Backend: local", "Runner: runner", "Executor: shell", "Pool: pool", "Blocked reason: no capacity",
-		"Description: Compile safely", "Group: stage", "Group order: 2", "linux", "network", "Command: sh",
+		"Description: Compile safely", "Skip reason: never runs", "Group: stage", "Group order: 2", "linux", "network", "Command: sh",
 		`"echo hello\nworld"`, `"column\tvalue"`, `"\x1b[31mred"`, "Directory: src", "A: first", "Z: last", "Timeout: 1m0s", "Image: builder", "Image entrypoint:",
 		"Name: check", "Job: prepare", "Condition: always", "Optional: true", "Any of: true", "Allow failure: true",
 		"Allowed failure exit codes:", "Manual: true", "Manual confirmation: continue?", "Retries: 2", "script_failure",

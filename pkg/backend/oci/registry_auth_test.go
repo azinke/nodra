@@ -377,12 +377,8 @@ func TestRegistryCredentialsPullScope(t *testing.T) {
 							return nil
 						},
 					}, engine.JobOutput{Stderr: &stderr})
-					if mode == "service-failure" {
-						if err == nil || strings.Contains(err.Error(), "registry-password") {
-							t.Fatalf("service pull failure = %v", err)
-						}
-					} else if err != nil || mode != "failure" && (result.ExitCode != 0 || result.FailureKind != "") ||
-						mode == "failure" && result.FailureKind != workflow.FailureRunnerSystem {
+					if err != nil || !failure && (result.ExitCode != 0 || result.FailureKind != "") ||
+						failure && result.FailureKind != workflow.FailureRunnerSystem {
 						t.Fatalf("execute = %+v, %v", result, err)
 					}
 				}

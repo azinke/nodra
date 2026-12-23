@@ -654,6 +654,17 @@ func TestDependencySatisfiedTruthTable(t *testing.T) {
 		{workflow.OnSuccess, StatusSuccess, false, true},
 		{workflow.OnSuccess, StatusFailed, true, true},
 		{workflow.OnSuccess, StatusFailed, false, false},
+		{workflow.OnSuccess, StatusSkipped, false, false},
+		{workflow.OnSuccessOrSkipped, StatusSuccess, false, true},
+		{workflow.OnSuccessOrSkipped, StatusReused, false, true},
+		{workflow.OnSuccessOrSkipped, StatusSkipped, false, true},
+		{workflow.OnSuccessOrSkipped, StatusFailed, true, true},
+		{workflow.OnSuccessOrSkipped, StatusFailed, false, false},
+		{workflow.OnSuccessOrSkipped, StatusManual, true, true},
+		{workflow.OnSuccessOrSkipped, StatusManual, false, false},
+		{workflow.OnSuccessOrSkipped, StatusBlocked, false, false},
+		{workflow.OnSuccessOrSkipped, StatusCanceled, false, false},
+		{workflow.OnSuccessOrSkipped, StatusPending, false, false},
 		{workflow.OnFailure, StatusFailed, false, true},
 		{workflow.OnFailure, StatusFailed, true, false},
 		{workflow.OnFailure, StatusSuccess, false, false},
@@ -665,6 +676,77 @@ func TestDependencySatisfiedTruthTable(t *testing.T) {
 		if got := DependencySatisfied(test.condition, test.status, test.allowed); got != test.want {
 			t.Errorf("DependencySatisfied(%q, %q, %t) = %t, want %t", test.condition, test.status, test.allowed, got, test.want)
 		}
+	}
+}
+
+func TestSuccessOrSkippedDependenciesStopAtUnsuccessfulJobs(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		build  workflow.Job
+		exit   int
+		status JobStatus
+		unit   JobStatus
+		notify JobStatus
+		deploy JobStatus
+	}{
+		{"success", workflow.Job{}, 0, StatusSuccess, StatusSuccess, StatusSkipped, StatusSuccess},
+		{"failed", workflow.Job{}, 1, StatusFailed, StatusSkipped, StatusSuccess, StatusSkipped},
+		{"blocking manual", workflow.Job{Manual: true}, 0, StatusManual, StatusSkipped, StatusSkipped, StatusSkipped},
+		{"blocked", workflow.Job{Tags: []string{"missing"}}, 0, StatusBlocked, StatusSkipped, StatusSkipped, StatusSkipped},
+		{"skipped", workflow.Job{SkipReason: "never runs"}, 0, StatusSkipped, StatusSkipped, StatusSkipped, StatusSuccess},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			runner := newTestEngine(t, &fakeBackend{exitCodes: map[string][]int{"build": {test.exit}}})
+			build := test.build
+			build.ID, build.Action = "build", workflow.Command{Path: "build"}
+			graph := newWorkflow(t, build,
+				workflow.Job{ID: "unit", Action: workflow.Command{Path: "unit"}, Dependencies: []workflow.Dependency{{JobID: "build", Condition: workflow.OnSuccess}}},
+				workflow.Job{ID: "notify", Action: workflow.Command{Path: "notify"}, Dependencies: []workflow.Dependency{{JobID: "build", Condition: workflow.OnFailure, AnyOf: true}}},
+				workflow.Job{ID: "deploy", Action: workflow.Command{Path: "deploy"}, Dependencies: []workflow.Dependency{
+					{JobID: "build", Condition: workflow.OnSuccessOrSkipped},
+					{JobID: "unit", Condition: workflow.OnSuccessOrSkipped},
+					{JobID: "notify", Condition: workflow.OnSuccessOrSkipped},
+				}},
+			)
+			result, err := runner.Run(context.Background(), plan(t, runner, graph), RunOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := make(map[string]JobStatus, len(result.Jobs))
+			for _, job := range result.Jobs {
+				got[job.JobID] = job.Status
+			}
+			want := map[string]JobStatus{"build": test.status, "unit": test.unit, "notify": test.notify, "deploy": test.deploy}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("job statuses = %#v, want %#v", got, want)
+			}
+		})
+	}
+}
+
+func TestSkipReasonSkipsJobWithoutAttempt(t *testing.T) {
+	backend := &fakeBackend{}
+	runner := newTestEngine(t, backend)
+	graph := newWorkflow(t,
+		workflow.Job{ID: "build", Action: workflow.Command{Path: "build"}},
+		workflow.Job{ID: "never", Action: workflow.Command{Path: "never"}, SkipReason: "never runs", Manual: true, Dependencies: []workflow.Dependency{
+			{JobID: "build", Condition: workflow.OnSuccess},
+		}},
+	)
+	executionPlan := plan(t, runner, graph)
+	if got := NewPlanSnapshot(executionPlan).Jobs[1].SkipReason; got != "never runs" {
+		t.Fatalf("plan snapshot skip reason = %q", got)
+	}
+	result, err := runner.Run(context.Background(), executionPlan, RunOptions{ApprovedManualJobs: []string{"never"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job := result.Jobs[1]; result.Outcome != OutcomeSuccess || job.Status != StatusSkipped ||
+		job.SkipReason != "never runs" || len(job.Attempts) != 0 {
+		t.Fatalf("run result = %#v", result)
+	}
+	if !reflect.DeepEqual(backend.executions, []string{"build"}) {
+		t.Fatalf("backend executions = %v, want only build", backend.executions)
 	}
 }
 

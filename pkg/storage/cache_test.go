@@ -114,13 +114,18 @@ type zeroReader struct{}
 func (zeroReader) Read(p []byte) (int, error) { clear(p); return len(p), nil }
 
 func TestCacheBoundedAndCorruptReadsFail(t *testing.T) {
-	cache, store, root := newCache(t)
+	_, store, root := newCache(t)
+	const limit = 1 << 20
+	cache, err := storage.NewCacheWithLimit(store, limit)
+	if err != nil {
+		t.Fatal(err)
+	}
 	ctx := context.Background()
 	expiry := time.Now().Add(time.Hour)
 	if err := cache.Publish(ctx, "p", "k", expiry, strings.NewReader("original")); err != nil {
 		t.Fatal(err)
 	}
-	if err := cache.Publish(ctx, "p", "k", expiry, io.LimitReader(zeroReader{}, storage.MaxCacheBytes+1)); !errors.Is(err, storage.ErrCacheTooLarge) {
+	if err := cache.Publish(ctx, "p", "k", expiry, io.LimitReader(zeroReader{}, limit+1)); !errors.Is(err, storage.ErrCacheTooLarge) {
 		t.Fatalf("oversized update = %v", err)
 	}
 	var result bytes.Buffer
@@ -142,6 +147,31 @@ func TestCacheBoundedAndCorruptReadsFail(t *testing.T) {
 	err = cache.Restore(ctx, "p", "k", io.Discard)
 	if err == nil || errors.Is(err, storage.ErrNotFound) {
 		t.Fatalf("corruption misreported as miss: %v", err)
+	}
+}
+
+func TestCacheLimitIsConfigurable(t *testing.T) {
+	cache, store, _ := newCache(t)
+	if cache.MaxBytes() != storage.MaxCacheBytes {
+		t.Fatalf("default limit = %d", cache.MaxBytes())
+	}
+	ctx := context.Background()
+	if err := cache.Publish(ctx, "p", "k", time.Now().Add(time.Hour), strings.NewReader("12345678")); err != nil {
+		t.Fatal(err)
+	}
+	for limit, want := range map[int64]error{8: nil, 7: storage.ErrCacheTooLarge} {
+		limited, err := storage.NewCacheWithLimit(store, limit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := limited.Restore(ctx, "p", "k", io.Discard); !errors.Is(err, want) {
+			t.Errorf("restore with limit %d = %v, want %v", limit, err, want)
+		}
+	}
+	for _, limit := range []int64{0, -1, storage.MaxCacheBytesCeiling + 1} {
+		if _, err := storage.NewCacheWithLimit(store, limit); err == nil {
+			t.Errorf("accepted limit %d", limit)
+		}
 	}
 }
 

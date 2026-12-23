@@ -78,6 +78,9 @@ concurrent-job logs cannot bypass the shared redaction stage.
 * Import-boundary checks prevent core-to-CLI/provider/backend dependencies; static checks
 reject process-global output/exit and terminal calls outside their designated layers.
 
+`make test` runs the tests with the race detector. `make lint` vets the code for
+Linux, Windows, and macOS and runs staticcheck. CI runs both.
+
 Release acceptance requires all applicable tests above passing, no silent execution of
 unsupported syntax/capabilities, and offline fixtures requiring no live CI service.
 Use deterministic injected adapters; do not depend on a developer's real credentials.

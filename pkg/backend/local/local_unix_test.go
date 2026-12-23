@@ -596,8 +596,8 @@ func TestExecuteRunsInAttemptWorkspaceAndBindsPlaceholder(t *testing.T) {
 	}
 	var stdout bytes.Buffer
 	job := workflow.Job{ID: "pwd", Action: workflow.Command{
-		Path: "/bin/sh", Args: []string{"-c", `pwd; echo "$ROOT"`},
-		Env: map[string]string{"ROOT": workflow.WorkspacePlaceholder},
+		Path: "/bin/sh", Args: []string{"-c", `pwd; echo "$ROOT"; echo "$PARENT"`},
+		Env: map[string]string{"ROOT": workflow.WorkspacePlaceholder, "PARENT": workflow.WorkspaceParentPlaceholder},
 	}}
 	invocation := engine.JobInvocation{Job: job, Workspace: attempt}
 	if _, err := backend.Execute(context.Background(), invocation, engine.JobOutput{Stdout: &stdout}); err != nil {
@@ -608,7 +608,7 @@ func TestExecuteRunsInAttemptWorkspaceAndBindsPlaceholder(t *testing.T) {
 		t.Fatal(err)
 	}
 	lines := strings.Fields(stdout.String())
-	if len(lines) != 2 || (lines[0] != attempt && lines[0] != resolved) || lines[1] != attempt {
+	if len(lines) != 3 || (lines[0] != attempt && lines[0] != resolved) || lines[1] != attempt || lines[2] != filepath.Dir(attempt) {
 		t.Fatalf("output = %q, want attempt workspace %s", stdout.String(), attempt)
 	}
 

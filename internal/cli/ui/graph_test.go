@@ -331,6 +331,34 @@ func TestBlockedJobGraphStateAndColor(t *testing.T) {
 	}
 }
 
+func TestSkippedJobGraphStateAndReason(t *testing.T) {
+	graph := graphForPlan(engine.PlanSnapshot{Jobs: []engine.JobSnapshot{
+		{ID: "build"},
+		{ID: "notify", SkipReason: "never runs"},
+		{ID: "deploy", Dependencies: []workflow.Dependency{
+			{JobID: "build", Condition: workflow.OnSuccessOrSkipped}, {JobID: "notify", Condition: workflow.OnSuccessOrSkipped},
+		}},
+	}})
+	graph.reset("run")
+	if got := graph.jobState(graph.jobs["notify"]); got != "Skipped · never runs" {
+		t.Fatalf("planned state = %q", got)
+	}
+	if got := strings.Join(dependencyLabels(graph.jobs["deploy"].dependencies, true), ", "); got != "build, notify" {
+		t.Fatalf("dependency labels = %q", got)
+	}
+	graph.finish(engine.RunResult{ID: "run", Outcome: engine.OutcomeFailed, Jobs: []engine.JobRunResult{
+		{JobID: "build", Status: engine.StatusFailed},
+		{JobID: "notify", Status: engine.StatusSkipped, SkipReason: "never runs"},
+		{JobID: "deploy", Status: engine.StatusSkipped},
+	}})
+	if got := graph.jobState(graph.jobs["notify"]); got != "Skipped · never runs" {
+		t.Fatalf("finished state = %q", got)
+	}
+	if got := graph.jobState(graph.jobs["deploy"]); got != "Blocked by build" {
+		t.Fatalf("blocked state = %q", got)
+	}
+}
+
 func TestDependencyGraphFinalStatusesAndColors(t *testing.T) {
 	plan := graphPlan(t,
 		workflow.Job{ID: "build"},

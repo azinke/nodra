@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -27,6 +28,11 @@ func (source *recordingTestSource) RestoreProjectArtifactsWithVariables(_ contex
 	source.calls++
 	if err := os.WriteFile(filepath.Join(root, "package"), []byte(source.value), 0600); err != nil {
 		return nil, err
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.Symlink("package", filepath.Join(root, "latest")); err != nil {
+			return nil, err
+		}
 	}
 	return map[string]string{"PACKAGE_VERSION": source.value}, nil
 }
@@ -54,6 +60,9 @@ func TestRecordedProjectArtifactsReplayExactRunAndWorkspace(t *testing.T) {
 		}
 		if got, err := os.ReadFile(filepath.Join(root, "package")); err != nil || string(got) != "original" {
 			t.Fatalf("package = %q, %v", got, err)
+		}
+		if target, err := os.Readlink(filepath.Join(root, "latest")); runtime.GOOS != "windows" && (err != nil || target != "package") {
+			t.Fatalf("latest -> %q, %v", target, err)
 		}
 	}
 	check(recorder)

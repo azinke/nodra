@@ -33,7 +33,8 @@ into common dependencies and policies. The scheduler must not interpret GitLab k
 An ordering dependency is distinct from an artifact-transfer dependency.
 
 Do not reduce every dependency to "all parents must succeed". The common model separates
-waiting for predecessors to finish from the outcome predicate: success, failure, or always.
+waiting for predecessors to finish from the outcome predicate: success,
+success or skipped, failure, or always.
 Explicit policies cover allowed failures, manual gates, retries, and canceled predecessors.
 The frontend must demonstrate these mappings with fixtures; reject unsupported semantics
 rather than approximating them. No provider-specific expression evaluator runs in the engine.

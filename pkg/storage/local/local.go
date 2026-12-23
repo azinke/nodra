@@ -721,11 +721,6 @@ func (store *Store) Prune(now time.Time) error {
 	return err
 }
 
-func (store *Store) pruneBlob(name string, retained bool) error {
-	_, _, err := store.pruneBlobWithStats(name, retained)
-	return err
-}
-
 func (store *Store) pruneBlobWithStats(name string, retained bool) (bool, int64, error) {
 	if retained {
 		return false, 0, nil

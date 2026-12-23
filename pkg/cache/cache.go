@@ -1,5 +1,5 @@
 // Package cache stores workspace path caches in storage.Cache as bounded tar
-// archives of regular files.
+// archives of regular files and symbolic links.
 package cache
 
 import (
@@ -33,10 +33,11 @@ const (
 var errPublishDone = errors.New("cache publication stopped reading")
 
 // Save archives the selected files (relative slash paths, e.g. from
-// pathglob.Select) from root and publishes them under scope and key. Files
-// that vanished or are no longer regular files are skipped; files are opened
-// through os.Root, so symbolic links cannot escape root. A live entry keeps
-// its expiry; otherwise the entry expires after retention.
+// pathglob.SelectWithLinks) from root and publishes them under scope and key.
+// Symbolic links are archived as links and never followed. Files that vanished,
+// special files and links that do not satisfy fsroot.ValidLink are skipped;
+// files are opened through os.Root, so symbolic links cannot escape root. A
+// live entry keeps its expiry; otherwise the entry expires after retention.
 func Save(ctx context.Context, c *storage.Cache, scope, key, root string, files []string, retention time.Duration) (resultErr error) {
 	if ctx == nil || c == nil || root == "" {
 		return errors.New("cache save requires context, cache and root")
@@ -76,7 +77,7 @@ func save(ctx context.Context, c *storage.Cache, scope, key string, dir *os.Root
 	reader, writer := io.Pipe()
 	done := make(chan error, 1)
 	go func() {
-		err := writeArchive(ctx, dir, files, nonEmptyWriter{writer})
+		err := writeArchive(ctx, dir, files, nonEmptyWriter{writer}, c.MaxBytes())
 		_ = writer.CloseWithError(err)
 		done <- err
 	}()
@@ -88,14 +89,14 @@ func save(ctx context.Context, c *storage.Cache, scope, key string, dir *os.Root
 	return publishErr
 }
 
-func writeArchive(ctx context.Context, dir *os.Root, files []string, destination io.Writer) error {
+func writeArchive(ctx context.Context, dir *os.Root, files []string, destination io.Writer, limit int64) error {
 	archive := tar.NewWriter(destination)
 	var total int64
 	for _, name := range files {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		size, err := addFile(ctx, archive, dir, name, storage.MaxCacheBytes-total)
+		size, err := addFile(ctx, archive, dir, name, limit-total)
 		if err != nil {
 			return err
 		}
@@ -104,7 +105,8 @@ func writeArchive(ctx context.Context, dir *os.Root, files []string, destination
 	return archive.Close()
 }
 
-// addFile appends one regular file and returns the archive bytes it used.
+// addFile appends one regular file or symbolic link and returns the archive
+// bytes it used.
 func addFile(ctx context.Context, archive *tar.Writer, dir *os.Root, name string, budget int64) (used int64, resultErr error) {
 	native := filepath.FromSlash(name)
 	info, err := dir.Lstat(native)
@@ -113,6 +115,9 @@ func addFile(ctx context.Context, archive *tar.Writer, dir *os.Root, name string
 	}
 	if err != nil {
 		return 0, err
+	}
+	if info.Mode().Type() == fs.ModeSymlink {
+		return addLink(archive, dir, name, budget)
 	}
 	if !info.Mode().IsRegular() {
 		return 0, nil
@@ -151,10 +156,31 @@ func addFile(ctx context.Context, archive *tar.Writer, dir *os.Root, name string
 	return size + tarOverhead, nil
 }
 
+func addLink(archive *tar.Writer, dir *os.Root, name string, budget int64) (int64, error) {
+	target, err := dir.Readlink(filepath.FromSlash(name))
+	if errors.Is(err, fs.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	target = filepath.ToSlash(target)
+	if !fsroot.ValidLink(name, target) {
+		return 0, nil
+	}
+	size := int64(len(target)) + tarOverhead
+	if size > budget {
+		return 0, storage.ErrCacheTooLarge
+	}
+	return size, archive.WriteHeader(&tar.Header{Typeflag: tar.TypeSymlink, Name: name, Linkname: target, Mode: 0o777})
+}
+
 // Restore extracts the entry stored under scope and key into root, creating
 // directories and overwriting existing files. found is false on a cache miss.
 // The entry is downloaded and fully validated before root is modified; only
-// regular files with clean relative paths and mode 0644 or 0755 are accepted.
+// regular files with mode 0644 or 0755 and symbolic links that satisfy
+// fsroot.ValidLink are accepted, all with clean relative paths. Links are
+// written after every file, and an entry beneath a link is rejected.
 func Restore(ctx context.Context, c *storage.Cache, scope, key, root string) (found bool, resultErr error) {
 	_, err := extract(ctx, c, scope, key, root, true)
 	if errors.Is(err, storage.ErrNotFound) {
@@ -179,13 +205,19 @@ func extract(ctx context.Context, c *storage.Cache, scope, key, root string, ove
 	if err != nil {
 		return nil, err
 	}
+	// Unlink the open file where the platform allows it, so that an interrupted
+	// restore cannot leave it behind.
+	removeErr := os.Remove(temp.Name())
 	defer func() {
-		resultErr = errors.Join(resultErr, temp.Close(), os.Remove(temp.Name()))
+		resultErr = errors.Join(resultErr, temp.Close())
+		if removeErr != nil {
+			resultErr = errors.Join(resultErr, os.Remove(temp.Name()))
+		}
 	}()
 	if err := c.Restore(ctx, scope, key, temp); err != nil {
 		return nil, err
 	}
-	files, err = validateArchive(temp)
+	files, err = validateArchive(temp, c.MaxBytes())
 	if err != nil {
 		return nil, err
 	}
@@ -203,14 +235,14 @@ func extract(ctx context.Context, c *storage.Cache, scope, key, root string, ove
 			}
 		}
 	}
-	if err := extractArchive(ctx, dir, temp, overwrite); err != nil {
+	if err := extractArchive(ctx, dir, temp, overwrite, c.MaxBytes()); err != nil {
 		return nil, err
 	}
 	return files, nil
 }
 
-// validateArchive returns the archived file names in archive order.
-func validateArchive(source io.ReadSeeker) ([]string, error) {
+// validateArchive returns the archived file and link names in archive order.
+func validateArchive(source io.ReadSeeker, limit int64) ([]string, error) {
 	if _, err := source.Seek(0, io.SeekStart); err != nil {
 		return nil, err
 	}
@@ -231,11 +263,12 @@ func validateArchive(source io.ReadSeeker) ([]string, error) {
 			return nil, fmt.Errorf("cache archive exceeds %d files", MaxFiles)
 		}
 		name := header.Name
-		if header.Typeflag != tar.TypeReg || !fsroot.ValidName(name) || header.Size < 0 ||
-			header.Mode != 0o644 && header.Mode != 0o755 || sparse(header) {
+		file := header.Typeflag == tar.TypeReg && header.Size >= 0 && (header.Mode == 0o644 || header.Mode == 0o755)
+		link := header.Typeflag == tar.TypeSymlink && header.Size == 0 && fsroot.ValidLink(name, header.Linkname)
+		if !file && !link || !fsroot.ValidName(name) || sparse(header) {
 			return nil, fmt.Errorf("invalid cache archive entry %q", name)
 		}
-		if header.Size > storage.MaxCacheBytes-total {
+		if header.Size > limit-total {
 			return nil, storage.ErrCacheTooLarge
 		}
 		total += header.Size
@@ -253,26 +286,30 @@ func validateArchive(source io.ReadSeeker) ([]string, error) {
 	}
 }
 
-func extractArchive(ctx context.Context, dir *os.Root, source io.ReadSeeker, overwrite bool) error {
+func extractArchive(ctx context.Context, dir *os.Root, source io.ReadSeeker, overwrite bool, remaining int64) error {
 	if _, err := source.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
 	archive := tar.NewReader(source)
-	remaining := int64(storage.MaxCacheBytes)
-	writeFile := fsroot.CreateFile
+	writeFile, writeLinks := fsroot.CreateFile, fsroot.CreateLinks
 	if overwrite {
-		writeFile = fsroot.WriteFile
+		writeFile, writeLinks = fsroot.WriteFile, fsroot.WriteLinks
 	}
+	var links []fsroot.Link
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		header, err := archive.Next()
 		if errors.Is(err, io.EOF) {
-			return nil
+			break
 		}
 		if err != nil {
 			return err
+		}
+		if header.Typeflag == tar.TypeSymlink {
+			links = append(links, fsroot.Link{Name: header.Name, Target: header.Linkname})
+			continue
 		}
 		if err := writeFile(dir, header.Name, fs.FileMode(header.Mode), func(destination io.Writer) error {
 			n, err := io.Copy(destination, io.LimitReader(contextReader{ctx, archive}, remaining+1))
@@ -284,6 +321,10 @@ func extractArchive(ctx context.Context, dir *os.Root, source io.ReadSeeker, ove
 			return fmt.Errorf("restore cache file %q: %w", header.Name, err)
 		}
 	}
+	if err := writeLinks(ctx, dir, links); err != nil {
+		return fmt.Errorf("restore cache links: %w", err)
+	}
+	return nil
 }
 
 // nonEmptyWriter drops empty writes, which io.Pipe would deliver as reads

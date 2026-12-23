@@ -36,6 +36,7 @@ type JobSnapshot struct {
 	ID            string                `json:"id"`
 	Description   string                `json:"description,omitempty"`
 	BlockedReason string                `json:"blocked_reason,omitempty"`
+	SkipReason    string                `json:"skip_reason,omitempty"`
 	Group         *workflow.Group       `json:"group,omitempty"`
 	Dependencies  []workflow.Dependency `json:"dependencies,omitempty"`
 	// Upstream lists the ancestor-run jobs whose artifacts the job consumes.
@@ -77,7 +78,7 @@ func NewPlanSnapshot(plan *Plan) PlanSnapshot {
 		job := planned.Job()
 		item := JobSnapshot{
 			LinkedEnvironmentStop: plan.linkedEnvironmentStops[job.ID],
-			ID:                    job.ID, Description: job.Description, BlockedReason: planned.blockedReason, Group: job.Group, Dependencies: job.Dependencies,
+			ID:                    job.ID, Description: job.Description, BlockedReason: planned.blockedReason, SkipReason: job.SkipReason, Group: job.Group, Dependencies: job.Dependencies,
 			AllowFailure: job.AllowFailure, AllowFailureExitCodes: job.AllowFailureExitCodes,
 			Manual: job.Manual, ManualConfirmation: job.ManualConfirmation, Environment: job.Environment, Retries: job.Retries,
 			RetryPolicy: job.RetryPolicy, Delay: job.Delay, Interruptible: job.Interruptible,

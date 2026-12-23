@@ -235,7 +235,7 @@ func resolveInputs(definitions map[string]inputDefinition, provided map[string]a
 		definition := definitions[name]
 		if len(definition.rules) > 0 {
 			for _, rule := range definition.rules {
-				environment := make(map[string]string)
+				inputs := make(map[string]expressionToken, len(rule.references))
 				for index, reference := range rule.references {
 					value, err := resolve(reference)
 					if err != nil {
@@ -244,12 +244,22 @@ func resolveInputs(definitions map[string]inputDefinition, provided map[string]a
 					if _, array := value.([]any); array {
 						return nil, fmt.Errorf("input %q rule cannot compare array input %q", name, reference)
 					}
-					environment[fmt.Sprintf("INPUT_%d", index)] = fmt.Sprint(value)
+					token := expressionToken{kind: "string", text: fmt.Sprint(value)}
+					if _, boolean := value.(bool); boolean {
+						token.kind = "literal"
+					}
+					inputs[fmt.Sprintf("INPUT_%d", index)] = token
 				}
 				matched := rule.condition == ""
 				if !matched {
+					tokens, _ := tokenizeExpression(rule.condition)
+					for index, token := range tokens {
+						if input, exists := inputs[token.text]; exists && token.kind == "variable" {
+							tokens[index] = input
+						}
+					}
 					var err error
-					matched, err = evaluateExpression(rule.condition, environment)
+					matched, err = evaluateExpressionTokens(tokens, nil)
 					if err != nil {
 						return nil, fmt.Errorf("input %q rule: %w", name, err)
 					}

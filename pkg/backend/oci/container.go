@@ -116,7 +116,7 @@ func removeContainer(ctx context.Context, runtimePath string, environment []stri
 	defer cancel()
 	var stopErr error
 	for {
-		command := exec.CommandContext(ctx, runtimePath, "rm", "--force", name)
+		command := exec.CommandContext(ctx, runtimePath, "rm", "--force", "--volumes", name)
 		command.Env = environment
 		command.WaitDelay = cleanupGracePeriod
 		output, err := command.CombinedOutput()

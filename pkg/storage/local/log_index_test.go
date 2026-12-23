@@ -87,26 +87,6 @@ func TestLogIndexMigrationAndReopen(t *testing.T) {
 	}
 }
 
-func logIndexIsCurrent(t *testing.T, store *Store) bool {
-	t.Helper()
-	stamp, err := store.logRecordsStamp()
-	if err != nil {
-		t.Fatal(err)
-	}
-	current := false
-	if err := store.locked(func() error {
-		return store.withLogIndexLocked(true, func(db *bolt.DB) error {
-			return db.View(func(tx *bolt.Tx) error {
-				current = logIndexCurrent(tx, stamp)
-				return nil
-			})
-		})
-	}); err != nil {
-		t.Fatal(err)
-	}
-	return current
-}
-
 // Writers that do not maintain the index, such as older nod versions, must
 // not make indexed prefix lookups miss their records.
 func TestLogIndexRebuildsAfterUnindexedChanges(t *testing.T) {

@@ -153,7 +153,7 @@ func (backend *Backend) startServices(ctx context.Context, runtimePath string, j
 			serviceForwarded[name] = true
 		}
 		for name, value := range service.Variables {
-			setEnvironment(serviceEnvironment, name, strings.ReplaceAll(value, workflow.WorkspacePlaceholder, containerWorkspace))
+			setEnvironment(serviceEnvironment, name, workflow.BindWorkspaceValue(value, containerWorkspace))
 			setForwarded(serviceForwarded, name)
 		}
 		variables := containerEnvironmentArguments(serviceEnvironment, serviceForwarded, nil, backend.isolatesJobEnvironment())

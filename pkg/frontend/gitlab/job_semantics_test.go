@@ -561,7 +561,7 @@ func TestImageDockerOptionsAndOrderedPullPolicy(t *testing.T) {
 		t.Fatalf("options = %+v", options)
 	}
 	for key, value := range map[string]any{
-		"pull_policy": "if-needed", "docker": map[string]any{"platform": 42}, "kubernetes": map[string]any{"user": "1000"},
+		"pull_policy": "if-needed", "docker": map[string]any{"platform": 42}, "kubernetes": map[string]any{"user": true},
 	} {
 		if _, err := imageValue(map[string]any{"name": "alpine", key: value}, nil); err == nil {
 			t.Errorf("accepted invalid option %s", key)

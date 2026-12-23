@@ -88,6 +88,57 @@ func TestSaveRestoreRoundTrip(t *testing.T) {
 	}
 }
 
+func TestSymbolicLinksRoundTrip(t *testing.T) {
+	c := newCache(t)
+	ctx := context.Background()
+	source := t.TempDir()
+	writeFile(t, source, "lib/v1/file", "data", 0o644)
+	links := map[string]string{"bin/tool": "../lib/v1/file", "lib/current": "v1", "lib/dangling": "missing"}
+	files := []string{"lib/v1/file"}
+	if err := os.Mkdir(filepath.Join(source, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, target := range links {
+		if err := os.Symlink(target, filepath.Join(source, filepath.FromSlash(name))); err != nil {
+			t.Fatal(err)
+		}
+		files = append(files, name)
+	}
+	if err := cache.Save(ctx, c, "project", "key", source, files, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	target := t.TempDir()
+	writeFile(t, target, "other", "kept", 0o644)
+	// An existing link and an existing file are both replaced, not followed.
+	if err := os.MkdirAll(filepath.Join(target, "lib", "v1"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../../other", filepath.Join(target, "lib", "v1", "file")); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, target, "bin/tool", "stale", 0o644)
+	if found, err := cache.Restore(ctx, c, "project", "key", target); err != nil || !found {
+		t.Fatalf("restore = %v, %v", found, err)
+	}
+	for name, want := range links {
+		got, err := os.Readlink(filepath.Join(target, filepath.FromSlash(name)))
+		if err != nil || filepath.ToSlash(got) != want {
+			t.Errorf("%s -> %q, %v; want %q", name, got, err, want)
+		}
+	}
+	for name, want := range map[string]string{"other": "kept", "bin/tool": "data", "lib/current/file": "data"} {
+		if data, err := os.ReadFile(filepath.Join(target, filepath.FromSlash(name))); err != nil || string(data) != want {
+			t.Errorf("%s = %q, %v; want %q", name, data, err, want)
+		}
+	}
+
+	blocked := t.TempDir()
+	writeFile(t, blocked, "lib/current/file", "kept", 0o644)
+	if _, err := cache.Restore(ctx, c, "project", "key", blocked); err == nil {
+		t.Fatal("replaced a directory with a link")
+	}
+}
+
 func TestRestoreMiss(t *testing.T) {
 	found, err := cache.Restore(context.Background(), newCache(t), "project", "missing", t.TempDir())
 	if found || err != nil {
@@ -176,22 +227,34 @@ func TestSaveKeepsLiveExpiry(t *testing.T) {
 func TestRestoreRejectsUnsafeArchives(t *testing.T) {
 	c := newCache(t)
 	ctx := context.Background()
-	for name, header := range map[string]*tar.Header{
-		"parent":   {Typeflag: tar.TypeReg, Name: "../escape", Mode: 0o644},
-		"absolute": {Typeflag: tar.TypeReg, Name: "/escape", Mode: 0o644},
-		"unclean":  {Typeflag: tar.TypeReg, Name: "a/../escape", Mode: 0o644},
-		"symlink":  {Typeflag: tar.TypeSymlink, Name: "link", Linkname: "/etc/passwd", Mode: 0o777},
-		"dir":      {Typeflag: tar.TypeDir, Name: "dir", Mode: 0o755},
-		"setuid":   {Typeflag: tar.TypeReg, Name: "file", Mode: 0o4755},
+	link := func(name, target string) *tar.Header {
+		return &tar.Header{Typeflag: tar.TypeSymlink, Name: name, Linkname: target, Mode: 0o777}
+	}
+	for name, headers := range map[string][]*tar.Header{
+		"parent":              {{Typeflag: tar.TypeReg, Name: "../escape", Mode: 0o644}},
+		"absolute":            {{Typeflag: tar.TypeReg, Name: "/escape", Mode: 0o644}},
+		"unclean":             {{Typeflag: tar.TypeReg, Name: "a/../escape", Mode: 0o644}},
+		"absolute link":       {link("link", "/etc/passwd")},
+		"parent link":         {link("link", "../x")},
+		"nested parent link":  {link("a/link", "../../x")},
+		"link outside":        {link("../link", "x")},
+		"file beneath link":   {link("link", "dir"), {Typeflag: tar.TypeReg, Name: "link/file", Mode: 0o644}},
+		"file before link":    {{Typeflag: tar.TypeReg, Name: "link/file", Mode: 0o644}, link("link", "dir")},
+		"link beneath link":   {link("link", "."), link("link/up", "../x")},
+		"duplicate link":      {link("link", "a"), link("link", "b")},
+		"file replacing link": {link("link", "a"), {Typeflag: tar.TypeReg, Name: "link", Mode: 0o644}},
+		"hard link":           {{Typeflag: tar.TypeLink, Name: "link", Linkname: "first", Mode: 0o644}},
+		"dir":                 {{Typeflag: tar.TypeDir, Name: "dir", Mode: 0o755}},
+		"setuid":              {{Typeflag: tar.TypeReg, Name: "file", Mode: 0o4755}},
 		// tar.Writer drops GNU.sparse records; the key is patched in below.
-		"sparse": {Typeflag: tar.TypeReg, Name: "sparse", Mode: 0o644, Format: tar.FormatPAX,
-			PAXRecords: map[string]string{"GNU.spars3.numblocks": "1", "GNU.spars3.map": "0,0", "GNU.spars3.size": "1099511627776"}},
+		"sparse": {{Typeflag: tar.TypeReg, Name: "sparse", Mode: 0o644, Format: tar.FormatPAX,
+			PAXRecords: map[string]string{"GNU.spars3.numblocks": "1", "GNU.spars3.map": "0,0", "GNU.spars3.size": "1099511627776"}}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var archive bytes.Buffer
 			writer := tar.NewWriter(&archive)
 			// A valid entry first shows nothing is written before validation.
-			for _, h := range []*tar.Header{{Typeflag: tar.TypeReg, Name: "first", Mode: 0o644}, header} {
+			for _, h := range append([]*tar.Header{{Typeflag: tar.TypeReg, Name: "first", Mode: 0o644}}, headers...) {
 				if err := writer.WriteHeader(h); err != nil {
 					t.Fatal(err)
 				}

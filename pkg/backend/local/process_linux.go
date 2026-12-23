@@ -40,11 +40,6 @@ type processRun struct {
 	inspectErr  error
 }
 
-func runProcess(ctx context.Context, path string, args []string, dir string, environment []string, output engine.JobOutput, grace time.Duration) (int, bool, error) {
-	exitCode, interrupted, _, err := runProcessAttached(ctx, path, args, dir, environment, output, grace, nil, false, 0)
-	return exitCode, interrupted, err
-}
-
 func runProcessAttached(ctx context.Context, path string, args []string, dir string, environment []string, output engine.JobOutput, grace time.Duration,
 	onStart func() *liveattach.Registration, keepAttachedShell bool, failureShellWait time.Duration) (exitCode int, interrupted, retainedShell bool, err error) {
 	if ctx.Err() != nil {

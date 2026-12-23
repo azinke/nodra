@@ -70,6 +70,18 @@ func TestCacheExtractRestoresKeyAndRejectsConflicts(t *testing.T) {
 		t.Fatalf("forced extraction did not restore content: %q, %v", data, err)
 	}
 
+	config := filepath.Join(dir, "user.yaml")
+	if err := os.WriteFile(config, []byte("version: 1\ncache_max_size: 1KiB\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	code, stdout, _ = logInvocation(t, dir, "cache", "extract", "deps", "--output", "limited", "--format", "json")
+	if code != 3 || !strings.Contains(stdout, "raise cache_max_size") {
+		t.Fatalf("extraction beyond the limit: %d %s", code, stdout)
+	}
+	if err := os.Remove(config); err != nil {
+		t.Fatal(err)
+	}
+
 	other := t.TempDir()
 	for _, args := range [][]string{
 		{}, {"deps"}, {"missing", "--output", "absent"}, {"../bad", "--output", "absent"},

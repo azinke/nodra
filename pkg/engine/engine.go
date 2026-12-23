@@ -223,16 +223,21 @@ func (e *engine) Plan(ctx context.Context, request PlanRequest) (PlanResult, err
 			diagnostics = append(diagnostics, item)
 			continue
 		}
+		missingCapability := ""
+		if len(job.Requirements) > 0 {
+			missingCapability = "unavailable execution capability: " + strings.Join(job.Requirements, ", ")
+		}
+		for _, requirement := range job.Requirements {
+			diagnostics = append(diagnostics, workflow.Diagnostic{
+				Severity: workflow.SeverityWarning, Code: "plan.capability.unavailable",
+				Message: "unavailable execution capability: " + requirement, JobID: job.ID,
+			})
+		}
 		if job.PipelineStatus != nil {
 			if e.pipelineStatuses == nil {
 				diagnostics = append(diagnostics, errorDiagnostic("plan.pipeline_status.provider", "pipeline status jobs require an online PipelineStatusProvider", job.ID))
 			}
-			if len(job.Requirements) > 0 {
-				for _, requirement := range job.Requirements {
-					diagnostics = append(diagnostics, errorDiagnostic("plan.capability.unavailable", "unavailable execution capability: "+requirement, job.ID))
-				}
-			}
-			planned = append(planned, PlannedJob{job: cloneWorkflowJob(job)})
+			planned = append(planned, PlannedJob{job: cloneWorkflowJob(job), blockedReason: missingCapability})
 			continue
 		}
 		backendName := request.Backend
@@ -378,6 +383,9 @@ func (e *engine) Plan(ctx context.Context, request PlanRequest) (PlanResult, err
 				diagnostics = append(diagnostics, workflow.Diagnostic{Severity: workflow.SeverityWarning, Code: "plan.trigger.local_sync",
 					Message: "local default triggers synchronously await and propagate the child outcome; hosted asynchronous creation semantics are not emulated", JobID: job.ID})
 			}
+		}
+		if missingCapability != "" {
+			blockedReason = missingCapability
 		}
 		planned = append(planned, PlannedJob{
 			job: cloneWorkflowJob(job), backend: backendName, runner: runnerName, candidates: candidates,

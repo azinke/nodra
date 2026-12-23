@@ -18,9 +18,12 @@ type InspectContent struct {
 	ArtifactManifestRetained bool                 `json:"artifact_manifest_retained"`
 }
 
+// ArtifactFile describes one stored file. The size of a symbolic link is that
+// of its target text.
 type ArtifactFile struct {
-	Path string `json:"path"`
-	Size int64  `json:"size"`
+	Path    string `json:"path"`
+	Size    int64  `json:"size"`
+	Symlink bool   `json:"symlink,omitempty"`
 }
 
 func (reporter *Reporter) writeInspect(content InspectContent) error {
@@ -120,6 +123,10 @@ func (reporter *Reporter) writeInspect(content InspectContent) error {
 	} else {
 		output.WriteString("Artifacts:\n")
 		for _, file := range content.Artifacts {
+			if file.Symlink {
+				fmt.Fprintf(&output, "  - %s (symbolic link)\n", safeInline(file.Path))
+				continue
+			}
 			fmt.Fprintf(&output, "  - %s (%d bytes)\n", safeInline(file.Path), file.Size)
 		}
 		field("Extract", "nod artifact extract "+content.ID+" --output DIR")
